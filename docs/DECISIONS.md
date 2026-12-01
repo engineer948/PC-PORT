@@ -185,3 +185,12 @@ specific file's header before copying (projects can contain differently licensed
   Play!, BSD, with CREDITS). The game's own IRX modules → really executed on an emulated IOP CPU (R3000A, MIPS I:
   reuse our MIPS interpreter/lifter with an IOP register/memory model) and statically recompiled like EE code (whole-disc
   pre-scan finds them).
+
+## D22 — 2026-12-01 — Repository split plan and platform order (owner decision)
+- **Now:** repository stays `PC-PORT`, focused on PS2; nothing is moved yet.
+- **Later (when PS3 work starts):** this repository becomes **`pc-port-core`** (IR, codegen, difftest, MCP, scan,
+  runtime basics); PS2-specific crates (`arch-mips`, `platform-ps2`, PS2 GS/IOP/runtime) move to **`pc-port-2`**, which
+  depends on `pc-port-core`; PS3 gets its own repo on the same core. Shared core instead of forks, so fixes reach all.
+- **Names:** no console trademarks in repo/binary names (CLAUDE.md rule 5) — the planned names use numbers only.
+- **Platform order:** PS2 first (proof + first video), then PS3 (largest user benefit: RPCS3 needs a strong PC),
+  then the others; PS4/PS5 last (crowded field: shadPS4, fpPS4, Kyty).
