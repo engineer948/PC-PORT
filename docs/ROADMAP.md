@@ -85,3 +85,9 @@ frame generation, which need per-frame motion vectors + depth that PS2 games do 
 Settings live in an in-game overlay (hotkey) of every port, saved next to it; all enhancements OFF by default.
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
+
+## PS2 accelerators (owner, 2026-12-01)
+Ghidra EE specs → verified encodings + generated MMI/FPU tables; automatic divergence finder (`pc-port diverge`);
+generated PS2 syscall table + stubs (behaviour from Play!, BSD); incremental rebuild cache; ps2sdk sample corpus in CI
+with a daily "N of M samples work" number; GS tests from homebrew command streams. Estimate with these (rough):
+most simple/medium PS2 games convert automatically after ~9–14 months at 1 run/day, ~6–9 months at 2 runs/day.

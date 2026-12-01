@@ -25,6 +25,18 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
    design, COP0), EE kernel/IOP HLE (Play! is the main reference), VU, audio, pad, CDVD; whole-disc pre-scan.
 5. Later: motion-vector generation for FSR 2/3 + frame generation (ROADMAP), `pc-port auto`, compatibility harness.
 
+## PS2 accelerators (owner, 2026-12-01) — weave into the ORDER above where they fit
+- A. **Ghidra Emotion Engine specs (Apache-2.0)**: verify our UNVERIFIED R5900 encodings (LESSONS) and generate the
+     MMI/FPU decoder + disassembler tables from the spec instead of hand-writing them (do before ORDER step 4 CPU work).
+- B. **Automatic divergence finder**: run a program interpreter-only and recompiled side by side, report the first
+     diverging function/instruction (`pc-port diverge <elf>`); basis of `pc-port auto` (after the hybrid runtime).
+- C. **PS2 syscall table**: syscall numbers/names (facts) → generated table + "unimplemented" stubs; behaviour adapted
+     from Play! (BSD) with CREDITS; report missing syscalls per program (with the hybrid runtime's HLE hook).
+- D. **Incremental rebuild cache**: hash each lifted function's IR; only re-emit/re-compile changed ones.
+- E. **ps2sdk sample corpus in CI**: build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
+     daily, publish "N of M samples work" in STATUS and on the website.
+- F. **GS tests from homebrew command streams** (never commercial games) in addition to synthetic packets.
+
 ## Smaller open items (pick when a run has spare budget)
 - IR: `Switch`/indirect-jump terminator, `TrapIf`, IR eval budget = k × oracle steps (from the MIPS lifter report).
 - Security leftovers: open-once + fstat in `Workspace::read` (L2); escape runs of >2 combining marks (L3).
