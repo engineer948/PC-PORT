@@ -41,10 +41,13 @@ jobs:
           show() { echo; echo "######## $1"; head -c "${2:-6000}" "$1" | cat -v; echo; }
           for r in tyracraft tyra; do
             echo; echo "================ $r: top level"; ls -la "$r"
-            for f in "$r"/LICENSE* "$r"/COPYING* "$r"/.gitmodules; do [ -f "$f" ] && show "$f" 4000; done
+            for f in "$r"/.gitmodules $(find "$r" -maxdepth 3 \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' \) | sort | head -10); do
+              [ -f "$f" ] && show "$f" 4000
+            done
             for f in $(find "$r" -maxdepth 2 \( -iname 'Makefile*' -o -iname '*.mk' -o -iname 'Dockerfile*' \
                         -o -iname 'docker-compose*' -o -iname 'CMakeLists.txt' -o -iname '*.sh' \) | sort | head -20); do
               show "$f" 6000
             done
-            [ -f "$r/README.md" ] && show "$r/README.md" 8000
+            for f in "$r"/README*; do [ -f "$f" ] && show "$f" 8000; done
           done
+          exit 0
