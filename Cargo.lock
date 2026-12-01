@@ -524,7 +524,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pc-port"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "pc-port-arch-mips"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-core",
  "pc-port-difftest",
@@ -553,15 +553,15 @@ dependencies = [
 
 [[package]]
 name = "pc-port-arch-ppc"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-arch-spu"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-arch-toy"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-core",
  "pc-port-difftest",
@@ -570,11 +570,11 @@ dependencies = [
 
 [[package]]
 name = "pc-port-arch-x86"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-codegen-c"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-ir",
  "pc-port-runtime",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "pc-port-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-ir",
  "serde",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "pc-port-difftest"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-codegen-c",
  "pc-port-core",
@@ -602,14 +602,14 @@ dependencies = [
 
 [[package]]
 name = "pc-port-ir"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pc-port-mcp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "pc-port-arch-mips",
@@ -630,34 +630,34 @@ dependencies = [
 
 [[package]]
 name = "pc-port-platform-ps2"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-core",
 ]
 
 [[package]]
 name = "pc-port-platform-ps3"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-platform-ps4"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-platform-x360"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-platform-xbox"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-platform-xboxone"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-port-rt"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-arch-mips",
  "pc-port-core",
@@ -669,11 +669,11 @@ dependencies = [
 
 [[package]]
 name = "pc-port-runtime"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-runtime-ps2"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pc-port-arch-mips",
  "pc-port-codegen-c",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "pc-port-scan"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "regex",
  "serde",
