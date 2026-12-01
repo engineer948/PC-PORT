@@ -778,7 +778,82 @@ impl Lifter {
         self.b.bin(BinOp::Add, b, o)
     }
 
+    /// LWL/LWR/SWL/SWR: same formulas as the interpreter, with the byte
+    /// offset `b = ea & 3` and all shifts/masks computed at run time (i32).
+    fn mem_unaligned(&mut self, op: Mem, rt: u8, base: u8, imm: i16) {
+        let ea = self.ea(base, imm);
+        let not3 = self.k32(!3);
+        let aligned = self.b.bin(BinOp::And, ea, not3);
+        let three = self.k32(3);
+        let b = self.b.bin(BinOp::And, ea, three);
+        let w = self.b.load(Ty::I32, aligned);
+        let r32 = self.gpr32(rt);
+        let three_s = self.k32(3);
+        let inv = self.b.bin(BinOp::Xor, b, three_s); // 3 - b
+        let k3 = self.k32(3);
+        let sh_hi = self.b.bin(BinOp::Shl, inv, k3); // (3 - b) * 8
+        let k3b = self.k32(3);
+        let sh_lo = self.b.bin(BinOp::Shl, b, k3b); // b * 8
+        let ones = self.k32(u32::MAX);
+        let one = self.k32(1);
+        match op {
+            Mem::Lwl | Mem::Swr => {
+                // keep = (1 << sh) - 1, sh = sh_hi (LWL) / sh_lo (SWR)
+                let sh = if op == Mem::Lwl { sh_hi } else { sh_lo };
+                let p = self.b.bin(BinOp::Shl, one, sh);
+                let keep = self.b.bin(BinOp::Sub, p, one);
+                if op == Mem::Lwl {
+                    if rt == 0 {
+                        return;
+                    }
+                    let kept = self.b.bin(BinOp::And, r32, keep);
+                    let moved = self.b.bin(BinOp::Shl, w, sh);
+                    let merged = self.b.bin(BinOp::Or, kept, moved);
+                    let v = self.sx64(merged);
+                    self.set_gpr(rt, v);
+                } else {
+                    let kept = self.b.bin(BinOp::And, w, keep);
+                    let moved = self.b.bin(BinOp::Shl, r32, sh);
+                    let merged = self.b.bin(BinOp::Or, kept, moved);
+                    self.b.store(aligned, merged);
+                }
+            }
+            _ => {
+                // keep = !(0xFFFFFFFF >> sh), sh = sh_lo (LWR) / sh_hi (SWL)
+                let sh = if op == Mem::Lwr { sh_lo } else { sh_hi };
+                let low = self.b.bin(BinOp::LShr, ones, sh);
+                let keep = self.b.bin(BinOp::Xor, low, ones);
+                if op == Mem::Lwr {
+                    if rt == 0 {
+                        return;
+                    }
+                    let kept = self.b.bin(BinOp::And, r32, keep);
+                    let moved = self.b.bin(BinOp::LShr, w, sh);
+                    let merged = self.b.bin(BinOp::Or, kept, moved);
+                    let full = self.sx64(merged);
+                    let r = self.gpr(rt);
+                    let hi_mask = self.k64(0xFFFF_FFFF_0000_0000);
+                    let hi = self.b.bin(BinOp::And, r, hi_mask);
+                    let lo = self.zx64(merged);
+                    let part = self.b.bin(BinOp::Or, hi, lo);
+                    let zero = self.k32(0);
+                    let is_full = self.b.cmp(Cond::Eq, b, zero);
+                    let v = self.b.select(is_full, full, part);
+                    self.set_gpr(rt, v);
+                } else {
+                    let kept = self.b.bin(BinOp::And, w, keep);
+                    let moved = self.b.bin(BinOp::LShr, r32, sh);
+                    let merged = self.b.bin(BinOp::Or, kept, moved);
+                    self.b.store(aligned, merged);
+                }
+            }
+        }
+    }
+
     fn mem(&mut self, op: Mem, rt: u8, base: u8, imm: i16, at: At) {
+        if matches!(op, Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr) {
+            return self.mem_unaligned(op, rt, base, imm);
+        }
         let (ty, store) = match op {
             Mem::Lb | Mem::Lbu => (Ty::I8, false),
             Mem::Lh | Mem::Lhu => (Ty::I16, false),
@@ -788,6 +863,7 @@ impl Lifter {
             Mem::Sh => (Ty::I16, true),
             Mem::Sw => (Ty::I32, true),
             Mem::Sd => (Ty::I64, true),
+            Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr => unreachable!("handled above"),
         };
         let size = ty.bytes().expect("sized") as u64;
         if size > 1 {

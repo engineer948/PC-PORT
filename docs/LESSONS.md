@@ -46,6 +46,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   it runs interpreted (logged as fallback pcs). Plan: feed the fallback log back into discovery (NEXT).
 - **A fallback test must prove control returns to native code**: with `is_entry` stubbed to 0 everything still
   produces the right output; only counting separate fallbacks caught it.
+- **Differential tests cannot catch a shared misreading of the spec** (interpreter and lifter written from the same
+  formulas). For new instructions also add an independent semantics test, e.g. a known idiom (`lwl 3(a)/lwr 0(a)` =
+  unaligned load) checked against plain byte arithmetic (`arch-mips/tests/semantics.rs`).
+- Instruction counts are hard-coded in 4 tests (fuzz.rs, decode.rs, difftest.rs ×2 comments): update them together.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
@@ -60,5 +64,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 ## Unverified assumptions (test before relying on them)
 - **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
-  must-be-zero fields ignored (lenient decode); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
+  must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

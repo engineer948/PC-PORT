@@ -101,6 +101,11 @@ pub enum Mem {
     Sh,
     Sw,
     Sd,
+    /// Unaligned word access (little-endian merge semantics, ARCH_MIPS §4).
+    Lwl,
+    Lwr,
+    Swl,
+    Swr,
 }
 
 /// Two-register branches: `op rs, rt, target`.
@@ -369,6 +374,10 @@ fn mem_opcode(op: Mem) -> u32 {
         Mem::Sw => 0x2B,
         Mem::Ld => 0x37,
         Mem::Sd => 0x3F,
+        Mem::Lwl => 0x22,
+        Mem::Lwr => 0x26,
+        Mem::Swl => 0x2A,
+        Mem::Swr => 0x2E,
     }
 }
 
@@ -599,6 +608,10 @@ pub fn decode(w: u32) -> Op {
         0x2B => mem(Mem::Sw),
         0x37 => mem(Mem::Ld),
         0x3F => mem(Mem::Sd),
+        0x22 => mem(Mem::Lwl),
+        0x26 => mem(Mem::Lwr),
+        0x2A => mem(Mem::Swl),
+        0x2E => mem(Mem::Swr),
         _ => Op::Reserved(w),
     }
 }
@@ -774,6 +787,10 @@ pub fn mem_name(op: Mem) -> &'static str {
         Mem::Sh => "sh",
         Mem::Sw => "sw",
         Mem::Sd => "sd",
+        Mem::Lwl => "lwl",
+        Mem::Lwr => "lwr",
+        Mem::Swl => "swl",
+        Mem::Swr => "swr",
     }
 }
 
