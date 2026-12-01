@@ -62,9 +62,9 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
 
 ## Smaller open items (pick when a run has spare budget)
 - IR: `Switch`/indirect-jump terminator, `TrapIf` (from the MIPS lifter report).
-- Security leftovers: spaced-letter detector bypass; L2 rest (per-component O_NOFOLLOW/openat; local attacker only).
+- Security leftovers: spaced-letter detector bypass; L2 rest (O_NOFOLLOW/openat). Licenses to re-check: parallel-GS,
+  nxdk, libxenon, FidelityFX-SDK.
 - Verify README MCP config paths (Claude Code / Desktop / Cursor) against official docs (quarantine + scan first).
-- Re-check licenses not found in the survey: parallel-GS, nxdk, libxenon, FidelityFX-SDK.
 - MCP backlog: `list_failing`, `hle_skeleton`, `missing_hle`, `disasm` as an MCP tool. Next release notes: PS2 core + HLE.
 
 ## Commands
@@ -72,7 +72,6 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
 cargo build --workspace && cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check
 cargo run -p pc-port -- analyze <file.elf>     # ELF32 MIPS (PS2) or .toy
-cargo run -p pc-port -- test <file> --cases 100
 cargo run -p pc-port -- scan-injection <file>
 cargo run -p pc-port -- run <file.elf> [--max-steps N]   # interpreter-only PS2 run
 ```
