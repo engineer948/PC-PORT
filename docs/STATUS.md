@@ -3,7 +3,7 @@
 _Last updated: 2026-12-01 (session 1, Phase 0)._
 
 ## Phase
-**Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos + lint (run for e8bd917; re-check the latest push).
+**Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 No real console architecture exists yet.
 
 ## What works (verified locally on Linux, clang 18+)
@@ -34,4 +34,4 @@ No real console architecture exists yet.
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 1 (stdio MCP) |
 
 ## Last 5 sessions
-1. 2026-12-01 — Phase 0 built: workspace, IR, C codegen, difftest, toy CPU, scan-injection, MCP server, docs, CI.
+1. 2026-12-01 — Phase 0 built: workspace, IR, C codegen, difftest, toy CPU, scan-injection, MCP server, security review + DoS hardening, docs, CI (4 OS incl. Fedora), package plan (incl. Flatpak).
