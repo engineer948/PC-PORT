@@ -77,16 +77,54 @@ pub enum CastOp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Inst {
-    Const { dst: Value, value: u64 },
-    GetReg { dst: Value, reg: RegId },
-    SetReg { reg: RegId, src: Value },
-    Load { dst: Value, addr: Value },
-    Store { addr: Value, src: Value },
-    Bin { dst: Value, op: BinOp, a: Value, b: Value },
-    Un { dst: Value, op: UnOp, a: Value },
-    Cmp { dst: Value, cond: Cond, a: Value, b: Value },
-    Cast { dst: Value, op: CastOp, src: Value },
-    Select { dst: Value, cond: Value, a: Value, b: Value },
+    Const {
+        dst: Value,
+        value: u64,
+    },
+    GetReg {
+        dst: Value,
+        reg: RegId,
+    },
+    SetReg {
+        reg: RegId,
+        src: Value,
+    },
+    Load {
+        dst: Value,
+        addr: Value,
+    },
+    Store {
+        addr: Value,
+        src: Value,
+    },
+    Bin {
+        dst: Value,
+        op: BinOp,
+        a: Value,
+        b: Value,
+    },
+    Un {
+        dst: Value,
+        op: UnOp,
+        a: Value,
+    },
+    Cmp {
+        dst: Value,
+        cond: Cond,
+        a: Value,
+        b: Value,
+    },
+    Cast {
+        dst: Value,
+        op: CastOp,
+        src: Value,
+    },
+    Select {
+        dst: Value,
+        cond: Value,
+        a: Value,
+        b: Value,
+    },
 }
 
 impl Inst {
@@ -122,7 +160,11 @@ pub enum Terminator {
     /// Unconditional jump to another block of this function.
     Jump(BlockId),
     /// `cond` must be `i1`.
-    Branch { cond: Value, then_bb: BlockId, else_bb: BlockId },
+    Branch {
+        cond: Value,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
     /// Leave the function: PC := `next_pc` (same type as the PC register).
     Exit { next_pc: Value },
     /// Stop execution (guest halted). PC is whatever the block set.
@@ -215,7 +257,11 @@ fn lower<T: fmt::Debug>(t: &T) -> String {
 fn term_text(t: &Terminator) -> String {
     match *t {
         Terminator::Jump(b) => format!("jump bb{}", b.0),
-        Terminator::Branch { cond, then_bb, else_bb } => {
+        Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } => {
             format!("branch v{}, bb{}, bb{}", cond.0, then_bb.0, else_bb.0)
         }
         Terminator::Exit { next_pc } => format!("exit v{}", next_pc.0),

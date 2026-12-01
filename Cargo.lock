@@ -572,7 +572,6 @@ name = "pc-port-core"
 version = "0.0.1"
 dependencies = [
  "pc-port-ir",
- "pc-port-scan",
  "serde",
  "thiserror",
 ]

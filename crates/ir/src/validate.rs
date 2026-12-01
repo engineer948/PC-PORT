@@ -22,11 +22,17 @@ impl std::error::Error for ValidationError {}
 /// definition, operand types, register types, memory access sizes, branch targets.
 pub fn validate(f: &Function, rf: &RegFile) -> Result<(), ValidationError> {
     if f.blocks.is_empty() {
-        return Err(ValidationError { block: 0, message: "function has no blocks".into() });
+        return Err(ValidationError {
+            block: 0,
+            message: "function has no blocks".into(),
+        });
     }
     let mut defined_anywhere = HashSet::new();
     for (i, b) in f.blocks.iter().enumerate() {
-        let err = |m: String| ValidationError { block: i as u32, message: m };
+        let err = |m: String| ValidationError {
+            block: i as u32,
+            message: m,
+        };
         if b.id.0 as usize != i {
             return Err(err(format!("block id {} at index {i}", b.id.0)));
         }
@@ -40,7 +46,10 @@ pub fn validate(f: &Function, rf: &RegFile) -> Result<(), ValidationError> {
         for inst in &b.insts {
             for u in inst.uses() {
                 if !local.contains(&u) {
-                    return Err(err(format!("v{} used before definition in this block", u.0)));
+                    return Err(err(format!(
+                        "v{} used before definition in this block",
+                        u.0
+                    )));
                 }
             }
             if let Some(d) = inst.dst() {
@@ -56,8 +65,14 @@ pub fn validate(f: &Function, rf: &RegFile) -> Result<(), ValidationError> {
         }
         let target_ok = |t: BlockId| (t.0 as usize) < f.blocks.len();
         match b.term {
-            Terminator::Jump(t) if !target_ok(t) => return Err(err(format!("bad target bb{}", t.0))),
-            Terminator::Branch { cond, then_bb, else_bb } => {
+            Terminator::Jump(t) if !target_ok(t) => {
+                return Err(err(format!("bad target bb{}", t.0)))
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
                 if !local.contains(&cond) {
                     return Err(err(format!("branch cond v{} not defined in block", cond.0)));
                 }

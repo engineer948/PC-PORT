@@ -36,8 +36,16 @@ pub fn eval_function(
         }
         match b.term {
             Terminator::Jump(t) => bb = t,
-            Terminator::Branch { cond, then_bb, else_bb } => {
-                bb = if vals[cond.0 as usize] != 0 { then_bb } else { else_bb }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                bb = if vals[cond.0 as usize] != 0 {
+                    then_bb
+                } else {
+                    else_bb
+                }
             }
             Terminator::Exit { next_pc } => {
                 state.set_reg(rf, rf.pc, vals[next_pc.0 as usize]);
@@ -106,20 +114,40 @@ pub fn bin_op(op: BinOp, t: Ty, a: u64, b: u64) -> u64 {
     let neg = |x: u64| sext(x, t) >> 63 != 0;
     let abs = |x: u64| {
         let s = sext(x, t);
-        if s >> 63 != 0 { 0u64.wrapping_sub(s) } else { s }
+        if s >> 63 != 0 {
+            0u64.wrapping_sub(s)
+        } else {
+            s
+        }
     };
     let r = match op {
         BinOp::Add => a.wrapping_add(b),
         BinOp::Sub => a.wrapping_sub(b),
         BinOp::Mul => a.wrapping_mul(b),
-        BinOp::UDiv => if b == 0 { m } else { a / b },
-        BinOp::URem => if b == 0 { a } else { a % b },
+        BinOp::UDiv => {
+            if b == 0 {
+                m
+            } else {
+                a / b
+            }
+        }
+        BinOp::URem => {
+            if b == 0 {
+                a
+            } else {
+                a % b
+            }
+        }
         BinOp::SDiv => {
             if b == 0 {
                 m
             } else {
                 let q = abs(a) / abs(b);
-                if neg(a) != neg(b) { 0u64.wrapping_sub(q) } else { q }
+                if neg(a) != neg(b) {
+                    0u64.wrapping_sub(q)
+                } else {
+                    q
+                }
             }
         }
         BinOp::SRem => {
@@ -127,18 +155,38 @@ pub fn bin_op(op: BinOp, t: Ty, a: u64, b: u64) -> u64 {
                 a
             } else {
                 let r = abs(a) % abs(b);
-                if neg(a) { 0u64.wrapping_sub(r) } else { r }
+                if neg(a) {
+                    0u64.wrapping_sub(r)
+                } else {
+                    r
+                }
             }
         }
         BinOp::And => a & b,
         BinOp::Or => a | b,
         BinOp::Xor => a ^ b,
-        BinOp::Shl => if b >= w { 0 } else { a << b },
-        BinOp::LShr => if b >= w { 0 } else { a >> b },
+        BinOp::Shl => {
+            if b >= w {
+                0
+            } else {
+                a << b
+            }
+        }
+        BinOp::LShr => {
+            if b >= w {
+                0
+            } else {
+                a >> b
+            }
+        }
         BinOp::AShr => {
             let s = sext(a, t);
             if b >= w {
-                if neg(a) { u64::MAX } else { 0 }
+                if neg(a) {
+                    u64::MAX
+                } else {
+                    0
+                }
             } else {
                 let fill = if neg(a) { !(u64::MAX >> b) } else { 0 };
                 (s >> b) | fill
@@ -174,11 +222,23 @@ mod tests {
         let t = Ty::I32;
         assert_eq!(bin_op(BinOp::UDiv, t, 7, 0), 0xffff_ffff);
         assert_eq!(bin_op(BinOp::URem, t, 7, 0), 7);
-        assert_eq!(bin_op(BinOp::SDiv, t, 0x8000_0000, 0xffff_ffff), 0x8000_0000);
+        assert_eq!(
+            bin_op(BinOp::SDiv, t, 0x8000_0000, 0xffff_ffff),
+            0x8000_0000
+        );
         assert_eq!(bin_op(BinOp::SRem, t, 0x8000_0000, 0xffff_ffff), 0);
-        assert_eq!(bin_op(BinOp::SDiv, t, (-7i32) as u32 as u64, 2), (-3i32) as u32 as u64);
-        assert_eq!(bin_op(BinOp::SRem, t, (-7i32) as u32 as u64, 2), (-1i32) as u32 as u64);
-        assert_eq!(bin_op(BinOp::SDiv, Ty::I64, i64::MIN as u64, u64::MAX), i64::MIN as u64);
+        assert_eq!(
+            bin_op(BinOp::SDiv, t, (-7i32) as u32 as u64, 2),
+            (-3i32) as u32 as u64
+        );
+        assert_eq!(
+            bin_op(BinOp::SRem, t, (-7i32) as u32 as u64, 2),
+            (-1i32) as u32 as u64
+        );
+        assert_eq!(
+            bin_op(BinOp::SDiv, Ty::I64, i64::MIN as u64, u64::MAX),
+            i64::MIN as u64
+        );
     }
 
     #[test]

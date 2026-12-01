@@ -10,6 +10,5 @@ publish = false
 
 [dependencies]
 pc-port-ir.workspace = true
-pc-port-scan.workspace = true
 serde.workspace = true
 thiserror.workspace = true

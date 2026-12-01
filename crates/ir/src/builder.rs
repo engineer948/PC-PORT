@@ -34,7 +34,10 @@ impl FunctionBuilder {
     }
 
     pub fn switch_to(&mut self, b: BlockId) {
-        assert!(self.blocks[b.0 as usize].is_none(), "block already terminated");
+        assert!(
+            self.blocks[b.0 as usize].is_none(),
+            "block already terminated"
+        );
         self.cur = Some(b);
     }
 
@@ -52,7 +55,10 @@ impl FunctionBuilder {
 
     pub fn konst(&mut self, ty: Ty, value: u64) -> Value {
         let dst = self.val(ty);
-        self.push(Inst::Const { dst, value: value & ty.mask() });
+        self.push(Inst::Const {
+            dst,
+            value: value & ty.mask(),
+        });
         dst
     }
     pub fn get_reg(&mut self, reg: RegId, ty: Ty) -> Value {
@@ -101,7 +107,12 @@ impl FunctionBuilder {
     pub fn terminate(&mut self, term: Terminator) {
         let b = self.cur.take().expect("no current block");
         let (guest_addr, insts) = std::mem::take(&mut self.pending[b.0 as usize]);
-        self.blocks[b.0 as usize] = Some(Block { id: b, guest_addr, insts, term });
+        self.blocks[b.0 as usize] = Some(Block {
+            id: b,
+            guest_addr,
+            insts,
+            term,
+        });
     }
 
     /// Finishes the function. Panics if a block was left unterminated

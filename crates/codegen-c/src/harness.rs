@@ -80,7 +80,11 @@ int main(int argc, char **argv) {
     s.push_str("        status = pcp_fns[idx](&ctx);\n");
     s.push_str("        if (!wr(out, status, 4) || !wr(out, ctx.trap_code, 4)) return 2;\n");
     for r in &rf.regs {
-        let _ = writeln!(s, "        if (!wr(out, (uint64_t)ctx.r_{}, 8)) return 2;", r.name);
+        let _ = writeln!(
+            s,
+            "        if (!wr(out, (uint64_t)ctx.r_{}, 8)) return 2;",
+            r.name
+        );
     }
     s.push_str(
         "        if (fwrite(mem, 1, (size_t)PCP_MEM_SIZE, out) != (size_t)PCP_MEM_SIZE) return 2;\n    }\n    fclose(out);\n    fclose(in);\n    free(mem);\n    return 0;\n}\n",
@@ -115,7 +119,11 @@ pub fn decode_results(
 ) -> Result<Vec<CaseResult>, String> {
     let per = 8 + 8 * rf.len() + mm.size as usize;
     if data.len() != per * ncases {
-        return Err(format!("harness output has {} bytes, expected {}", data.len(), per * ncases));
+        return Err(format!(
+            "harness output has {} bytes, expected {}",
+            data.len(),
+            per * ncases
+        ));
     }
     let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
     let mut res = Vec::with_capacity(ncases);

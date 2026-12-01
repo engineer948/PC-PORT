@@ -183,7 +183,10 @@ mod tests {
 
     #[test]
     fn memory_endianness_and_wrap() {
-        let rf = RegFile { regs: vec![], pc: RegId(0) };
+        let rf = RegFile {
+            regs: vec![],
+            pc: RegId(0),
+        };
         for endian in [Endian::Big, Endian::Little] {
             let mm = MemModel::new(16, endian);
             let mut s = GuestState::new(&rf, &mm);

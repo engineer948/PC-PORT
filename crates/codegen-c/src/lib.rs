@@ -58,7 +58,9 @@ pub fn emit_ctx_struct(rf: &RegFile) -> Result<String, CodegenError> {
     );
     for (i, r) in rf.regs.iter().enumerate() {
         if !is_c_ident(&r.name) {
-            return Err(CodegenError(format!("register {i} name is not a C identifier")));
+            return Err(CodegenError(format!(
+                "register {i} name is not a C identifier"
+            )));
         }
         let _ = writeln!(s, "    {} r_{};", c_type(r.ty), r.name);
     }
@@ -98,8 +100,15 @@ pub fn emit_function(f: &Function, rf: &RegFile, mm: &MemModel) -> Result<String
         }
         let t = match b.term {
             Terminator::Jump(t) => format!("goto bb{};", t.0),
-            Terminator::Branch { cond, then_bb, else_bb } => {
-                format!("if (v{}) goto bb{}; else goto bb{};", cond.0, then_bb.0, else_bb.0)
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                format!(
+                    "if (v{}) goto bb{}; else goto bb{};",
+                    cond.0, then_bb.0, else_bb.0
+                )
             }
             Terminator::Exit { next_pc } => format!(
                 "ctx->{} = v{}; return PCP_STATUS_EXIT;",
@@ -133,7 +142,11 @@ fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str) -> String {
     let decl = |d: Value| format!("const {} v{} =", c_type(f.ty(d)), d.0);
     match *i {
         Inst::Const { dst, value } => {
-            format!("{} {};", decl(dst), wrap(f.ty(dst), &format!("UINT64_C({value:#x})")))
+            format!(
+                "{} {};",
+                decl(dst),
+                wrap(f.ty(dst), &format!("UINT64_C({value:#x})"))
+            )
         }
         Inst::GetReg { dst, reg } => format!("{} ctx->{};", decl(dst), reg_field(rf, reg)),
         Inst::SetReg { reg, src } => format!("ctx->{} = v{};", reg_field(rf, reg), src.0),
@@ -145,7 +158,11 @@ fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str) -> String {
         }
         Inst::Store { addr, src } => {
             let n = f.ty(src).bytes().unwrap_or(1);
-            format!("pcp_store_{end}(ctx->mem, ctx->mem_mask, {}, {}, {n});", u(addr), u(src))
+            format!(
+                "pcp_store_{end}(ctx->mem, ctx->mem_mask, {}, {}, {n});",
+                u(addr),
+                u(src)
+            )
         }
         Inst::Bin { dst, op, a, b } => {
             let t = f.ty(a);
@@ -236,7 +253,13 @@ mod tests {
 
     #[test]
     fn rejects_bad_function_name() {
-        let rf = RegFile { regs: vec![RegDesc { name: "pc".into(), ty: Ty::I32 }], pc: RegId(0) };
+        let rf = RegFile {
+            regs: vec![RegDesc {
+                name: "pc".into(),
+                ty: Ty::I32,
+            }],
+            pc: RegId(0),
+        };
         let mm = MemModel::new(16, Endian::Little);
         let mut b = FunctionBuilder::new("evil */ system(\"x\"); /*", 0);
         let bb = b.new_block(None);
