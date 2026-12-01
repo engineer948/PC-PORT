@@ -91,3 +91,10 @@ Ghidra EE specs → verified encodings + generated MMI/FPU tables; automatic div
 generated PS2 syscall table + stubs (behaviour from Play!, BSD); incremental rebuild cache; ps2sdk sample corpus in CI
 with a daily "N of M samples work" number; GS tests from homebrew command streams. Estimate with these (rough):
 most simple/medium PS2 games convert automatically after ~9–14 months at 1 run/day, ~6–9 months at 2 runs/day.
+
+## ARM targets (owner request, 2026-12-01) — after the first commercial-game-class PS2 program is playable on PC
+- macOS Apple Silicon: already covered (universal packages).
+- Linux ARM64 (Raspberry Pi, ARM laptops): add an aarch64 build + packages to CI — generated C compiles as is.
+- Windows ARM64: clang target + packaging.
+- **Android:** cross-compile ports with the Android NDK into an APK; Vulkan (graphics) and SDL (input/audio, zlib)
+  both run on Android; game data read from the user's own storage; touch-screen + controller input.
