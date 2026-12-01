@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# North-star test program (DECISIONS D28): TyraCraft on the Tyra engine.
+#
+# Stage 1 (this file): fetch the sources and PRINT their licenses and build
+# files, so a maintainer/AI can review them (docs/AUTOMATION.md §4: license and
+# every build script read before anything is run). Nothing from the fetched
+# projects is built or executed here. Stage 2 (after review) adds the build
+# with the ps2dev toolchain and `pc-port run` on the resulting ELF.
+#
+# The fetched code never enters this repository; it lives only in the runner.
+name: North star (TyraCraft)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/northstar.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  review-sources:
+    name: fetch + print licenses and build files (no build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch (shallow, no submodule code executed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ns && cd /tmp/ns
+          git clone --depth 1 https://github.com/Wellinator/tyracraft.git tyracraft
+          git clone --depth 1 https://github.com/h4570/tyra.git tyra
+          for r in tyracraft tyra; do echo "== $r commit: $(git -C $r rev-parse HEAD)"; done
+      - name: Print licenses, submodules, build files
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd /tmp/ns
+          show() { echo; echo "######## $1"; head -c "${2:-6000}" "$1" | cat -v; echo; }
+          for r in tyracraft tyra; do
+            echo; echo "================ $r: top level"; ls -la "$r"
+            for f in "$r"/.gitmodules $(find "$r" -maxdepth 3 \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' \) | sort | head -10); do
+              [ -f "$f" ] && show "$f" 4000
+            done
+            for f in $(find "$r" -maxdepth 2 \( -iname 'Makefile*' -o -iname '*.mk' -o -iname 'Dockerfile*' \
+                        -o -iname 'docker-compose*' -o -iname 'CMakeLists.txt' -o -iname '*.sh' \) | sort | head -20); do
+              show "$f" 6000
+            done
+            for f in "$r"/README*; do [ -f "$f" ] && show "$f" 8000; done
+          done
+          exit 0

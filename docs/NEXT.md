@@ -18,6 +18,12 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
       toolchain Docker image (verify each license from its repo first; quarantine + scan), uploads the ELF as artifact,
       and runs `pc-port run --max-steps N` on it; report the first stop (instruction / syscall / hardware access).
       That stop is always the next task. Same job later builds ps2sdk samples and a PS2 Doom port (Freedoom data).
+      **BLOCKED — owner decision needed (2026-12-01):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
+      assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
+      TyraCraft = Apache-2.0 (verified from its LICENSE, commit 7641cbe); Tyra (b4be27a) has no top-level LICENSE —
+      stage 1 now searches deeper and prints README*. Options for the owner: (1) find/verify an open-source VCL
+      replacement; (2) use the authors' prebuilt ELF (still built with VCL); (3) first 3D target = open ps2sdk/gsKit VU1
+      samples (dvp-as only), TyraCraft later.
    d. Then accelerator C (generated syscall table) as the TyraCraft run demands it.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested

@@ -17,8 +17,13 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
 - Work on branch `ccr-53e56fba-4px09l`: `git fetch origin main ccr-53e56fba-4px09l`, check it out, merge `origin/main`.
 - Commit locally; push at most once or twice per run. Commit messages end with the `Co-Authored-By:` line only.
 - Ensure one PR `ccr-53e56fba-4px09l` → `main` is open (open it if needed: short title, what changed, test results).
-- Wait for the PR's CI with one background wait (check every ~3 min, give up after 30 min). If every CI check (lint,
-  test ubuntu/windows/macos/fedora) succeeded — or CI was skipped because only docs changed — merge it:
+- Wait for CI **only with `scripts/ci-wait.sh <sha>`** (run it in the background; never hand-write a polling loop —
+  owner, 2026-12-01: hand-written loops waited 10–20 min for non-required packaging jobs). It watches only the 5
+  required checks (lint, test ubuntu/windows/macos/fedora), exits as soon as the answer is known, max 30 min.
+  Exit 0 = merge; 1 = a check failed (fix it); 2 = cancelled (usually no runner was assigned → re-run failed jobs once:
+  `gh api -X POST repos/engineer948/pc-port/actions/runs/<run_id>/rerun-failed-jobs`, then wait again);
+  3 = timeout. Packaging jobs (flatpak, msi, deb, macOS tar.gz) are not required; a hung one may be cancelled.
+  If every required check succeeded — or CI was skipped because only docs changed — merge it:
   `gh api -X PUT repos/engineer948/pc-port/pulls/<n>/merge -f merge_method=merge`. A failed check: fix it if small,
   otherwise do not merge and report it. "skipped" release jobs are normal.
 - Never force-push, never push directly to `main`, never create tags/releases (the session proxy refuses it).
