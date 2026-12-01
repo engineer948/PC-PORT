@@ -257,3 +257,12 @@ specific file's header before copying (projects can contain differently licensed
 - Legal: we never copy their code into this repo; CI clones and builds them (like ps2sdk, D19). Before adding each
   one: read the license from its own repository (Tyra was listed as Apache-2.0 — verify), quarantine + scan-injection
   per docs/AUTOMATION.md §4. Search results (2026-12-01) are only leads, not verified facts.
+
+## D29 — 2026-12-01 — TyraCraft: owner-supplied prebuilt ELF for local north-star runs (owner decision)
+- The owner chose option (2) of the VCL question: use the authors' prebuilt TyraCraft ELF ("v0.86.140 pre-alpha",
+  sha256 `f4f62a54113796d7286ffbac1f235914e0abdb69d48bf3464ad7db68cef7b1eb`), supplied by the owner. It is never
+  committed to the repo or uploaded to CI (CLAUDE.md rule 2/4); it lives only in `.quarantine/` of a session.
+- Checked 2026-12-01: valid ELF32 LE MIPS (entry 0x100000, one segment), 10 embedded IOP modules (ELF type 0xFF80),
+  no host executables/scripts/archives, URLs only to the project's own pages, scan-injection: only C++ mangled names.
+  ClamAV signature download is blocked by the session network policy (database.clamav.net → 403).
+- Building TyraCraft from source in CI stays blocked on the VCL question (open-source replacement wanted).

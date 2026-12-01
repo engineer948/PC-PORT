@@ -23,6 +23,9 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 
+**v0.1.0 published (pre-release, 2026-12-01).** First north-star run: TyraCraft (owner's prebuilt ELF) stops after
+8 instructions on `SQ` (128-bit store) → LQ/SQ + 128-bit GPRs is the next CPU task.
+
 ## What works (verified locally on Linux, clang 18+)
 - `cargo build --workspace`, `cargo test --workspace` (165 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
