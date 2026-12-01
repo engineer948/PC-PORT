@@ -26,7 +26,8 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 **v0.1.0 published (pre-release, 2026-12-01).** North star: TyraCraft (owner's prebuilt ELF) now runs
 **1,400,342 instructions** (was 8) and stops on `MFC0 v0, $12` (COP0 Status); kernel syscalls 60/61/62/100 are
 called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupThread/SetupHeap/EndOfHeap/FlushCache).
-Not re-measured: the ELF is not in this session (owner must upload it again). Run `scripts/northstar.sh <elf>` to measure.
+**Re-measured (same ELF, sha256 verified):** now runs into the **200,000,000-step limit**; syscall 122 is called
+22,066,393× from 0x002a7544 (a polling loop), 18/22/120 once each. Run `scripts/northstar.sh <elf>` to measure.
 
 ## What works (verified locally on Linux, clang 18+)
 - `cargo build --workspace`, `cargo test --workspace` (169 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
