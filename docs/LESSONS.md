@@ -40,6 +40,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   The native build adds them as resume points (`runtime-ps2/src/native.rs`); stripped ELFs depend on that.
 - **Native ports need resume points:** a function-entry-only dispatcher cannot resume after a `SYSCALL` or at a call's
   return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
+- **Build `pcport_rt` once per test binary (`OnceLock`)**: parallel tests each running `cargo build` raced on
+  macOS CI (one relinked `libpcport_rt.a` while another used it → "not found").
 - **`cargo test` does not produce `staticlib` artifacts.** Tests that link `pcport_rt` run `$CARGO build -p
   pc-port-port-rt` themselves (same profile); this does not deadlock because cargo releases its lock before running tests.
   Take the artifact path from `--message-format=json` (`compiler-artifact.filenames`): newer cargo puts test binaries
