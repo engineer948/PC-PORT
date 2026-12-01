@@ -2,6 +2,11 @@
 
 Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 
+## Pacing (user request, 2026-12-01 — usage limits)
+- At most **1 subagent at a time**; default **Sonnet**, Opus only for tricky CPU semantics / failing difftests / security.
+- One small task per session, commit + push after each step, rewrite this file **early** (do not wait for the end).
+- Do not poll CI in loops; check once at the end.
+
 ## 1. Close Phase 0 (do first)
 - Check CI of the latest push: `gh api "repos/engineer948/pc-port/actions/runs?per_page=3" --jq '.workflow_runs[]|[.head_sha[0:7],.status,.conclusion]|@tsv'` (first run e8bd917 was green on all 3 OSes + lint).
 - Ask the user whether to open a PR from branch `ccr-53e56fba-4px09l` to `main`.
