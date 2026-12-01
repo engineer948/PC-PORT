@@ -24,14 +24,18 @@ Next (small commits, difftests per step):
    Ghidra processor specs + PS2 Emotion Engine plugin (to VERIFY our UNVERIFIED R5900 encodings), Sail ISA models
    (MIPS/x86/PPC — second semantic reference), QEMU user-mode as an external second oracle in CI (no code copying),
    remill, Cranelift, yaxpeax/capstone. Rank by value: (1) independent verification of the oracle, (2) x86 decoder,
-   (3) GPU/HLE knowledge. Present the table to the owner and wait for approval.
+   (3) GPU/HLE knowledge. Record the table in DECISIONS and report it in the summary.
    More candidates: PPSSPP (MIPS JIT), Dolphin, Cemu (PowerPC recompiler), FEX-Emu, Box64, Rellume (x86), fpPS4, GPCS4,
    Kyty, RetDec, rev.ng, angr, Dynarmic, SPIRV-Cross, glslang, DobieStation. PS2-specific, high value: Play! (HLE of the
    PS2 OS/BIOS — we cannot use a real BIOS), parallel-GS (GS → Vulkan), PCSX2 (GS/VU/SPU2/IPU), ps2sdk (syscall numbers
    and semantics), public community PS2 hardware docs (check their license). Flag non-reusable licenses (e.g.
    non-commercial/no-derivatives, GPL-2.0-only). Also verify the licenses of the homebrew SDKs named in README/ROADMAP
    (ps2sdk, libxenon, nxdk, PSL1GHT, OpenOrbis): may we use them in CI to build (never distribute) test binaries? Every reuse → CREDITS.md entry + file header (CLAUDE.md rule 7).
-   Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
+   **Owner (2026-12-01): reuse WITHOUT asking is allowed** if ALL hold: license read from the project's own LICENSE /
+   file headers is GPL-3.0-compatible (MIT, BSD-2/3, Apache-2.0, ISC, zlib, 0BSD, GPL-3.0(-or-later),
+   GPL-2.0-or-later, LGPL-2.1/3.0-or-later); quarantine + scan-injection clean; code read and understood; adapted to our
+   design; CREDITS.md entry + file header; our tests pass. Skip (never copy): GPL-2.0-only, non-commercial,
+   no-derivatives, unclear or missing license, leaked/proprietary SDK material. Report what was reused in the summary.
 **STRATEGY (user decision, 2026-12-01): layer by layer** (not a vertical slice). Finish each layer completely:
   L1 full EE CPU (steps below) → L2 runtime + EE kernel syscalls (first ps2sdk homebrew) → L3 GS → Vulkan + VU0/VU1
   → L4 audio, pad, file I/O. Owner (2026-12-01): finish PS2 completely, then decide PS3 vs PS4.
