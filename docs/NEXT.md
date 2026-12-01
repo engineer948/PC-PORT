@@ -8,7 +8,7 @@ Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 - Optional hardening (security review leftovers): open-once + fstat in `Workspace::read` (L2); escape runs of >2 combining marks in `crates/scan/src/sanitize.rs` (L3).
 - Verify README MCP config paths (Claude Code, Claude Desktop, Cursor) against official docs; fetch into `.quarantine/`, run `pc-port scan-injection` on it first.
 
-## 2. Phase 1 start — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips`
+## 2. Phase 1 — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips` — spec: `docs/ARCH_MIPS.md` (IN PROGRESS, session 1)
 Order (small commits, difftests per step):
 1. IR extensions (Opus): `Call`/indirect-jump terminator design (jal/jr, jump tables), `i128` or vector values for R5900 128-bit GPRs, f32 with PS2 FPU semantics (no NaN/Inf, clamping). Update `crates/ir/src/func.rs` normative semantics + codegen + codegen fuzz.
 2. ELF32 loader (Sonnet, public ELF spec) → `CodeImage`; register in `crates/mcp/src/tools.rs::load`.

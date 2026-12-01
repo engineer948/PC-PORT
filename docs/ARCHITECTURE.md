@@ -71,4 +71,5 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
 | 3 Xbox | `arch-x86` (32-bit) | `platform-xbox` (XBE, kernel HLE, NV2A) |
 | 4 PS3 | `arch-ppc` (PPU) + `arch-spu` | `platform-ps3` (decrypted ELF, LV2 HLE, RSX) |
 | 5 PS4/XB1 | `arch-x86` (64-bit) | `platform-ps4`, `platform-xboxone` (HLE, GCN→SPIR-V) |
+Per-architecture design docs: `docs/ARCH_MIPS.md` (PS2 EE, Phase 1).
 To add an architecture: implement `Arch` + a `Loader`, register them in `crates/mcp/src/tools.rs::load`, add a fuzz generator and difftests like `crates/arch-toy/tests/difftest.rs`.
