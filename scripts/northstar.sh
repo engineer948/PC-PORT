@@ -24,6 +24,8 @@ for c in r.get("unimplemented_rpc_calls", [])[:20]:
     print(f"unimplemented IOP RPC : server {c['server']} function {c['function']} ({c['count']}x)")
 for d in r.get("dma", []):
     print(f"DMA channel {d['channel']:<12}: {d['transfers']} transfers, {d['qwords']} qwords")
+for p in r.get("library_hle", []):
+    print(f"library HLE stub      : {p['function']} at {p['entry']}")
 g = r.get("gs", {})
 print(f"GS primitives drawn   : {g.get('prims_drawn')}; frame: {g.get('frame')}")
 for c in r.get("unknown_iop_commands", [])[:20]:

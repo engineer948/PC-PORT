@@ -35,13 +35,15 @@ step limit polling DMAC channel 2 (GIF)** → MMIO bus + DMAC/GIF (D38) → **Ty
 via GIF (5.7M qwords): "Failed to load Applying SBV Patches sbv_patch_enable_lmb"** — the ps2sdk SBV patch needs IOP
 RAM + IOP kernel structures (D38 options). `run --trace-pc <addr>` records a0..a3 at an address.
 **FIRST IMAGE (D39):** GS software renderer (`crates/gpu-ps2`) fed by GIF DMA; `pc-port run <elf> --frame out.png`
-renders TyraCraft's assertion screen (640×448, text readable). Also called: CreateThread/StartThread/GetThreadId/ChangeThreadPriority (thread
+renders TyraCraft's assertion screen (640×448, text readable). → Library-function HLE (D40) stubs the 3 ps2sdk SBV
+BIOS patches → assertion gone; TyraCraft now **loads its IOP modules** (LOADFILE RPC 0x80000006 fn 6 ×9, server
+0x80000003 fn 1/2, 0x80000593 fn 1 — no HLE servers yet) and spins at 0x00210c94. Also called: CreateThread/StartThread/GetThreadId/ChangeThreadPriority (thread
 model needed), AddIntcHandler (16), GetEntryAddress (91), Get/SetOsdConfigParam (74/75/111); IOP RPC server
 0x80000001 functions 0/1/2 without an HLE server.
 Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <addr>` shows code at any address.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (191 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (193 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -66,11 +68,11 @@ Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <a
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 18 (interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad) · gpu-ps2 | 8 (sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| runtime-ps2 | 18 (interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 8 (sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
-7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`; HLE IOP step 1 (D32, D33); FPU + VU0 register moves (D34, D35); PMFHL (D36); IOP reboot (D37); MMIO + DMAC/GIF (D38); GS software renderer → first image (D39).
+7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`; HLE IOP step 1 (D32, D33); FPU + VU0 register moves (D34, D35); PMFHL (D36); IOP reboot (D37); MMIO + DMAC/GIF (D38); GS software renderer → first image (D39); SBV patches stubbed (D40).
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.

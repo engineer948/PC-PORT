@@ -23,6 +23,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Run `cargo fmt --all` after every scripted edit (sed/python)** and before each push: two lint failures on
   2026-12-01 came from hand-aligned comments / reflowed lines. Constant-size `chunks_exact` → use `as_chunks`.
+  The same lint then failed CI again in new code: **lint with CI's toolchain** — `rustup toolchain install stable`
+  works in the session; run `cargo +stable clippy --workspace --all-targets -- -D warnings` before pushing.
 - **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
 
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.

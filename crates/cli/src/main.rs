@@ -321,7 +321,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let rt_lib = find_rt_lib(rt_lib)?;
             let bytes = ws.read(&file)?;
-            let (_, img) = tools::load(&bytes)?;
+            let (_, mut img) = tools::load(&bytes)?;
+            // Same library stubs as the interpreter (D40), so native code and
+            // the fallback interpreter run the same program.
+            for p in pc_port_runtime_ps2::libhle::apply(&mut img) {
+                eprintln!(
+                    "[pc-port] library HLE stub: {} at {:#010x}",
+                    p.name, p.entry
+                );
+            }
             let out = output.unwrap_or_else(|| {
                 let stem = std::path::Path::new(&file)
                     .file_stem()
@@ -488,6 +496,7 @@ fn run_ps2(
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
             "trace": trace,
+            "library_hle": m.lib_patches.iter().map(|p| serde_json::json!({"function": p.name, "entry": format!("{:#010x}", p.entry)})).collect::<Vec<_>>(),
             "gs": {
                 "prims_drawn": r.gs_prims,
                 "frame": frame_info,

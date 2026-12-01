@@ -22,6 +22,7 @@
 pub mod devices;
 pub mod hle;
 pub mod iop;
+pub mod libhle;
 pub mod native;
 pub mod port;
 
@@ -88,15 +89,18 @@ pub struct Machine {
     mm: MemModel,
     image: CodeImage,
     pub state: GuestState,
+    /// Library functions replaced by stubs at load time (D40).
+    pub lib_patches: Vec<libhle::LibPatch>,
 }
 
 impl Machine {
     /// Loads `image` into fresh guest RAM. Bytes beyond a segment's file data
     /// (`.bss`) are zero because RAM starts zeroed.
-    pub fn new(image: CodeImage) -> Result<Self, RuntimeError> {
+    pub fn new(mut image: CodeImage) -> Result<Self, RuntimeError> {
         if image.arch != pc_port_arch_mips::ARCH_NAME {
             return Err(RuntimeError::WrongArch(image.arch.clone()));
         }
+        let lib_patches = libhle::apply(&mut image);
         let rf = MipsArch::new().reg_file().clone();
         let mm = MemModel::new(RAM_SIZE, Endian::Little);
         let mut state = GuestState::new(&rf, &mm);
@@ -122,6 +126,7 @@ impl Machine {
             mm,
             image,
             state,
+            lib_patches,
         })
     }
 

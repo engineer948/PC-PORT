@@ -367,3 +367,17 @@ specific file's header before copying (projects can contain differently licensed
   **First image (2026-12-01): TyraCraft's assertion screen, text readable.** Layout tables / register fields from
   public docs as remembered — UNVERIFIED; fill-rule tested with shared-edge coverage for both windings.
 
+## D40 — 2026-12-01 — Library-function HLE: stub SDK functions that only make sense on real hardware (owner chose this)
+- Problem: ps2sdk's `sbv_patch_*` functions scan the IOP **BIOS** in IOP RAM (LOADCORE/MODLOAD export tables, 7 exact
+  LOADFILE instructions at a fixed offset) and patch it. We have no BIOS and never will (CLAUDE.md rules 2/3).
+- Rejected: a fake IOP kernel image containing the expected BIOS instruction words (imitates BIOS firmware, legally
+  grey). Chosen (owner, 2026-12-01): `runtime-ps2::libhle` finds such functions in the loaded program by signature
+  and replaces their first two instructions with `jr ra; li v0, 0` before the run (interpreter and `pc-port build`).
+- Signature = the function's IOP code template in the program's data (facts from ps2sdk's public source, matched
+  only) + the function that loads its address with lui/addiu + a `jal` to its prologue. Short templates need
+  library context (next to the LMB template or a shared callee). Every patch is listed in the run report.
+- Rules: only functions whose whole purpose is real-hardware/BIOS specific AND whose effect the HLE provides itself
+  (here: LoadModuleBuffer over RPC, no prefix check, no FILEIO bugs); generic per SDK library, never per game.
+- Result: TyraCraft passes all three SBV patches (enable_lmb, disable_prefix_check, fileio) and starts loading its
+  IOP modules: LOADFILE RPC (server 0x80000006, function 6 ×9), 0x80000003 functions 1/2, 0x80000593 function 1.
+
