@@ -3,7 +3,7 @@
 _Last updated: 2026-12-01 (scheduled run: PS2 runtime skeleton, interpreter-only)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 109 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI as no-ops, 67 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 111 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), 68 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -23,11 +23,12 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 
-**v0.1.0 published (pre-release, 2026-12-01).** First north-star run: TyraCraft (owner's prebuilt ELF) stops after
-8 instructions on `SQ` (128-bit store) → LQ/SQ + 128-bit GPRs is the next CPU task.
+**v0.1.0 published (pre-release, 2026-12-01).** North star: TyraCraft (owner's prebuilt ELF) now runs
+**1,400,342 instructions** (was 8) and stops on `MFC0 v0, $12` (COP0 Status); kernel syscalls 60/61/62/100 are
+called but unimplemented. Run `scripts/northstar.sh <elf>` to measure.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (165 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (166 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.

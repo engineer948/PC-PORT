@@ -266,3 +266,11 @@ specific file's header before copying (projects can contain differently licensed
   no host executables/scripts/archives, URLs only to the project's own pages, scan-injection: only C++ mangled names.
   ClamAV signature download is blocked by the session network policy (database.clamav.net → 403).
 - Building TyraCraft from source in CI stays blocked on the VCL question (open-source replacement wanted).
+
+## D30 — 2026-12-01 — 128-bit GPRs as two i64 halves (no IR i128 type yet)
+- R5900 GPRs are 128 bits. The register file keeps `r0..r31` (low 64 bits, unchanged) and adds `r0h..r31h` (upper
+  64 bits, register ids 37..68). Ordinary instructions write only the low half and leave the upper half unchanged
+  (R5900 behaviour as observed by PCSX2; UNVERIFIED on hardware). LQ/SQ move both halves; MMI will too.
+- Why: no new IR type, so the evaluator, C generator, difftest and native ports handle it unchanged; MMI lanes are
+  ≤ 64-bit operations on the halves anyway. Alternative (IR `i128`) rejected for now: touches every IR layer.
+- LQ/SQ: address `(base + imm) & !15`, never traps (the low 4 bits are ignored).

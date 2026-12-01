@@ -28,6 +28,15 @@ fn gpr(st: &GuestState, i: u8) -> u64 {
     }
 }
 
+/// Reads the upper 64 bits of 128-bit GPR `i` (r0 reads 0).
+fn gpr_hi(st: &GuestState, i: u8) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        st.regs[crate::gpr_hi(i).0 as usize]
+    }
+}
+
 /// Writes GPR `i` (writes to r0 are ignored).
 fn set_gpr(st: &mut GuestState, i: u8, v: u64) {
     if i != 0 {
@@ -275,6 +284,26 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             }
         }
         Op::Mem {
+            op: op @ (Mem::Lq | Mem::Sq),
+            rt,
+            base,
+            imm,
+        } => {
+            // 128-bit access; the low 4 address bits are ignored (no trap).
+            let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32) & !15;
+            let a = ea as u64;
+            if op == Mem::Sq {
+                let (lo, hi) = (gpr(st, rt), gpr_hi(st, rt));
+                st.write(mm, a, 8, lo);
+                st.write(mm, a + 8, 8, hi);
+            } else if rt != 0 {
+                let lo = st.read(mm, a, 8);
+                let hi = st.read(mm, a + 8, 8);
+                set_gpr(st, rt, lo);
+                st.regs[crate::gpr_hi(rt).0 as usize] = hi;
+            }
+        }
+        Op::Mem {
             op: op @ (Mem::Ldl | Mem::Ldr | Mem::Sdl | Mem::Sdr),
             rt,
             base,
@@ -316,7 +345,9 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 | Mem::Ldl
                 | Mem::Ldr
                 | Mem::Sdl
-                | Mem::Sdr => {
+                | Mem::Sdr
+                | Mem::Lq
+                | Mem::Sq => {
                     unreachable!("handled above")
                 }
             };

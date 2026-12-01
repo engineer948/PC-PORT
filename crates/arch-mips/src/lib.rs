@@ -8,7 +8,8 @@
 //! differential fuzzing ([`fuzz`]).
 //!
 //! Register file (order = [`RegId`] order): `r0..r31` (i64), `hi`, `lo` (i64),
-//! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot").
+//! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot"), then
+//! `r0h..r31h` (i64): the upper halves of the 128-bit R5900 GPRs.
 
 pub mod discover;
 pub mod fuzz;
@@ -50,6 +51,11 @@ pub const LO: RegId = RegId(33);
 pub const PC: RegId = RegId(34);
 pub const NPC: RegId = RegId(35);
 pub const DS: RegId = RegId(36);
+/// Upper 64 bits of 128-bit GPR `i` (R5900). Written only by 128-bit
+/// instructions (LQ, later MMI); every other instruction leaves them unchanged.
+pub const fn gpr_hi(i: u8) -> RegId {
+    RegId(37 + i as u32)
+}
 
 pub struct MipsArch {
     rf: RegFile,
@@ -80,6 +86,12 @@ impl MipsArch {
             regs.push(RegDesc {
                 name: name.into(),
                 ty,
+            });
+        }
+        for i in 0..32 {
+            regs.push(RegDesc {
+                name: format!("r{i}h"),
+                ty: Ty::I64,
             });
         }
         MipsArch {
@@ -124,5 +136,6 @@ impl Arch for MipsArch {
         state.set_reg(&self.rf, NPC, pc.wrapping_add(4) as u64);
         state.set_reg(&self.rf, DS, 0);
         state.set_reg(&self.rf, gpr(0), 0);
+        state.set_reg(&self.rf, gpr_hi(0), 0);
     }
 }

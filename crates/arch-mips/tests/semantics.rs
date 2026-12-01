@@ -770,7 +770,7 @@ fn trap_instructions() {
 fn reserved_traps_ri() {
     for w in [
         0x0000_0028u32,
-        0x7800_0000,
+        0x4800_0000, // COP2 (VU0 macro, not yet implemented)
         0x4000_0000, // COP0 MFC0 (not yet implemented)
         0x4400_0000,
         0x7000_0018,
@@ -889,4 +889,51 @@ fn unaligned_doubleword_idioms() {
     assert_eq!(run(Mem::Sdl, 1, r).1, 0x8877_6655_4433_AAAA);
     // SDR at byte 6: rt's low 2 bytes → bytes 6..=7.
     assert_eq!(run(Mem::Sdr, 6, r).1, 0xDDDD_6655_4433_2211);
+}
+
+/// LQ/SQ: 16 bytes at `(base + imm) & !15` (the low 4 bits are ignored, no
+/// trap); the upper half lives in `r{n}h`. Ordinary instructions leave the
+/// upper half unchanged.
+#[test]
+fn lq_sq_128_bit() {
+    use pc_port_arch_mips::gpr_hi;
+    let bytes: Vec<u8> = (0x40..0x50).collect(); // 16 bytes at 0x110
+    let mut c = Cpu::new(&[
+        mem_op(Mem::Lq, T0, 0xF), // a0 = 0x110 → 0x11F & !15 = 0x110
+        Op::Alu3 {
+            op: Alu3::Addu,
+            rd: T0,
+            rs: T0,
+            rt: ZERO,
+        },
+        Op::Mem {
+            op: Mem::Sq,
+            rt: T0,
+            base: A0,
+            imm: 0x23, // 0x133 & !15 = 0x130
+        },
+        Op::Mem {
+            op: Mem::Sq,
+            rt: ZERO,
+            base: A0,
+            imm: 0x10, // r0 stores 16 zero bytes at 0x120
+        },
+    ]);
+    c.st.mem[0x110..0x120].copy_from_slice(&bytes);
+    c.st.mem[0x120..0x130].fill(0xEE);
+    c.set(A0, 0x110);
+    c.ok();
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    assert_eq!(c.r(T0), lo);
+    assert_eq!(c.st.regs[gpr_hi(T0).0 as usize], hi);
+    c.ok(); // addu: rewrites the low half (sx32), upper half unchanged
+    assert_eq!(c.r(T0), lo as u32 as i32 as i64 as u64);
+    assert_eq!(c.st.regs[gpr_hi(T0).0 as usize], hi);
+    c.ok();
+    let mut want = (lo as u32 as i32 as i64 as u64).to_le_bytes().to_vec();
+    want.extend_from_slice(&hi.to_le_bytes());
+    assert_eq!(&c.st.mem[0x130..0x140], &want[..]);
+    c.ok();
+    assert_eq!(&c.st.mem[0x120..0x130], &[0u8; 16]);
 }

@@ -111,6 +111,9 @@ pub enum Mem {
     Ldr,
     Sdl,
     Sdr,
+    /// 128-bit load/store (R5900): address `& !15`, never traps.
+    Lq,
+    Sq,
 }
 
 /// Instructions without architectural effect in our model.
@@ -409,6 +412,8 @@ fn mem_opcode(op: Mem) -> u32 {
         Mem::Ldr => 0x1B,
         Mem::Sdl => 0x2C,
         Mem::Sdr => 0x2D,
+        Mem::Lq => 0x1E,
+        Mem::Sq => 0x1F,
     }
 }
 
@@ -647,6 +652,8 @@ pub fn decode(w: u32) -> Op {
         0x1B => mem(Mem::Ldr),
         0x2C => mem(Mem::Sdl),
         0x2D => mem(Mem::Sdr),
+        0x1E => mem(Mem::Lq),
+        0x1F => mem(Mem::Sq),
         0x33 | 0x2F => Op::NoEffect {
             op: if opc == 0x33 {
                 NoEffect::Pref
@@ -851,6 +858,8 @@ pub fn mem_name(op: Mem) -> &'static str {
         Mem::Ldr => "ldr",
         Mem::Sdl => "sdl",
         Mem::Sdr => "sdr",
+        Mem::Lq => "lq",
+        Mem::Sq => "sq",
     }
 }
 
@@ -1050,8 +1059,9 @@ mod tests {
         // jalr ra, t9 = 0x0320F809
         assert_eq!(disasm(&decode(0x0320_F809), 0), "jalr t9");
         assert_eq!(disasm(&decode(0x0000_000C), 0), "syscall");
-        // LQ (0x1E) is out of scope for step 1.
-        assert_eq!(decode(0x7800_0000), Op::Reserved(0x7800_0000));
+        // The first instruction TyraCraft's crt0 stopped on: sq zero, 0(v0).
+        assert_eq!(disasm(&decode(0x7C40_0000), 0), "sq zero, 0(v0)");
+        assert_eq!(disasm(&decode(0x7800_0000), 0), "lq zero, 0(zero)");
     }
 
     #[test]
