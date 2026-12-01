@@ -231,3 +231,11 @@ specific file's header before copying (projects can contain differently licensed
 - Cost: the tool must ship the prebuilt library per OS (`libpcport_rt.a` / `pcport_rt.lib`); users still need only
   clang. Link flags per OS in `native::rt_link_args` (Linux from `rustc --print native-static-libs`; macOS/Windows
   lists verified by CI). Windows uses `-fms-runtime-lib=dll` to match Rust's dynamic CRT.
+
+## D26 — 2026-12-01 — Fallback feedback loop through a log file next to the port
+- A port appends each new interpreter-fallback pc to `<exe stem>.fallback.txt` next to itself (deduplicated across
+  runs, errors ignored). `pc-port build` reads `<output>.fallback.txt` automatically (and `--entries <file>`) and adds
+  the pcs as discovery entries, so code reachable only via computed jumps is lifted on the next build.
+- The log is untrusted input (anyone can edit it): strict parser (`native::parse_entry_list`: one 32-bit address per
+  line, `#` comments), capped at 65 536 entries; malformed lines fail the build with the line number.
+- Alternative rejected for now: the port rewriting/rebuilding itself (needs the compiler at play time).

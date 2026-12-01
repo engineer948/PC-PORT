@@ -6,7 +6,7 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
 ## 1. Each run
 1. Read `CLAUDE.md`, then `docs/STATUS.md`, `docs/NEXT.md`, `docs/LESSONS.md`, `docs/ROADMAP.md`;
    other docs only where the task needs them.
-2. Do the **first open item in `docs/NEXT.md`** that fits the budget (§3). Implement it with tests.
+2. Do the **first open items in `docs/NEXT.md`** that fit the budget (§3: 2–3 small ones). Implement them with tests.
 3. `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` must pass.
 4. **Rewrite the plan every run:** update `docs/STATUS.md`, rewrite `docs/NEXT.md` (next concrete tasks), update
    `docs/ROADMAP.md` when a milestone or the plan changed, add lessons to `docs/LESSONS.md`, decisions to
@@ -24,7 +24,9 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
 - Never force-push, never push directly to `main`, never create tags/releases (the session proxy refuses it).
 
 ## 3. Budget
-- Each run should use only about half of a 5-hour usage window: exactly **one small task**, then stop.
+- Each run should use only about half of a 5-hour usage window. **Batch 2–3 small tasks into one PR** (owner,
+  2026-12-01: one task per PR is too little); take the next items from `docs/NEXT.md` in order and stop early if a task
+  turns out large. Never start a big task just to fill the budget.
 - At most 1 subagent at a time; Sonnet by default, Opus only for tricky CPU semantics, failing differential tests or
   security review. If the task grows, stop at a clean, tested intermediate step and put the rest into `docs/NEXT.md`.
 

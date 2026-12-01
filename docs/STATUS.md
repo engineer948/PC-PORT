@@ -5,6 +5,9 @@ _Last updated: 2026-12-01 (scheduled run: PS2 runtime skeleton, interpreter-only
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 97 ops, 64 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
+**Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
+them (verified end to end: second build no longer falls back).
+
 **Hybrid runtime part 3 (interpreter fallback) DONE:** ports link the Rust runtime library `pcport_rt`
 (`crates/port-rt`, staticlib) → still one exe; unknown pc → interpreter until a lifted entry; one shared HLE + loop.
 Shipped in every release package (tar.gz, deb, rpm, Flatpak, zip, msi, macOS universal); each package job runs
@@ -21,7 +24,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (159 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (162 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -31,12 +34,12 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
   - Mutation test: a lifter turning `add` into `sub` is caught on both layers.
 - **scan-injection** (`crates/scan`): ~45 rules (AI directives, action/secret requests, hidden Unicode incl. controls, HTML comments, hidden CSS, base64 with recursive decode, whitespace); `UntrustedText` sanitizer.
 - **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`; workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
-- **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). Open: L2 TOCTOU between canonicalize and read (local attacker only), L3 combining-mark stacking not escaped, spaced-letter detector bypass.
+- **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). L3 fixed (combining-mark runs > 2 escaped). Open: L2 TOCTOU between canonicalize and read (local attacker only), spaced-letter detector bypass.
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
 - No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
-- Runtime: guest data embedded in the C file; fallback code is never rediscovered; only 2 syscalls; no memory map beyond 32 MiB masked RAM; no GPU.
+- Runtime: guest data embedded in the C file; only 2 syscalls; no memory map beyond 32 MiB masked RAM; no GPU.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -49,6 +52,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 3 (stdio MCP, `run`, `build`) |
 
 ## Last 5 sessions
+6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3, AUTOMATION budget rule.
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.
 3. 2026-12-01 (owner: "next") — `pc-port build`: native ports with dispatcher + resume points; mutation-checked.

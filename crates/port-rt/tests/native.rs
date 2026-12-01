@@ -141,7 +141,8 @@ fn rt_lib() -> &'static PathBuf {
 
 fn run_native(img: &CodeImage) -> Native {
     let dir = tempfile::tempdir().unwrap();
-    let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib()).expect("build");
+    let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib(), &Default::default())
+        .expect("build");
     let o = Command::new(&exe).output().expect("run native");
     Native {
         code: o.status.code().expect("exit code"),

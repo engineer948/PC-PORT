@@ -5,7 +5,7 @@ Goal and principles: `docs/DECISIONS.md` D17 (general, automatic PS2 conversion;
 D18 (no closed-source components), D19 (license survey of reusable projects). Feature plan: `docs/ROADMAP.md`.
 
 ## Pacing
-- One small task per run, at most 1 subagent (Sonnet by default, Opus for CPU semantics / failing difftests / security).
+- 2–3 small tasks per run, batched into one PR (owner 2026-12-01; AUTOMATION §3), at most 1 subagent (Sonnet by default, Opus for CPU semantics / failing difftests / security).
 - Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
@@ -13,8 +13,7 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
    DECISIONS D23–D25). **Next small tasks, in order:**
    a. DONE: `pcport_rt` ships in every package; `pc-port self-test` runs in each package job (release.yml).
       Leftover: AppImage still not produced (packaging/README.md); rpm has no install smoke test.
-   b. **Fallback feedback loop:** write the fallback pcs to a file next to the port; `pc-port build --entries <file>`
-      adds them as discovery entries (code reachable only via computed jumps gets lifted on the next build).
+   b. DONE: fallback feedback loop (`<port>.fallback.txt` → next `pc-port build`, D26).
    c. Then: real ps2sdk ELFs (accelerator E) → many unimplemented syscalls → accelerator C (generated syscall table).
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
@@ -43,7 +42,7 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 
 ## Smaller open items (pick when a run has spare budget)
 - IR: `Switch`/indirect-jump terminator, `TrapIf`, IR eval budget = k × oracle steps (from the MIPS lifter report).
-- Security leftovers: open-once + fstat in `Workspace::read` (L2); escape runs of >2 combining marks (L3).
+- Security leftovers: open-once + fstat in `Workspace::read` (L2); spaced-letter detector bypass.
 - Verify README MCP config paths (Claude Code / Desktop / Cursor) against official docs (quarantine + scan first).
 - Re-check licenses not found in the survey: parallel-GS, nxdk, libxenon, FidelityFX-SDK.
 - v0.0.1 release notes say "toy CPU only" — next release notes must mention the PS2 integer core.

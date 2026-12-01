@@ -148,3 +148,64 @@ fn self_test_passes() {
     assert!(o.status.success(), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("self-test ok"));
 }
+
+/// Code reachable only through a computed jump runs in the interpreter and
+/// its pc lands in `<port>.fallback.txt`; the next `pc-port build` reads that
+/// log, lifts the code, and the rebuilt port no longer falls back.
+#[test]
+fn fallback_log_feeds_the_next_build() {
+    let target: u32 = 0x0010_0000 + 4 * 5;
+    let ops = [
+        Op::Lui {
+            rt: 25,
+            imm: (target >> 16) as u16,
+        },
+        Op::AluImm {
+            op: AluImm::Ori,
+            rt: 25,
+            rs: 25,
+            imm: (target & 0xffff) as u16,
+        },
+        Op::Jr { rs: 25 },
+        li(0, 0),
+        Op::Break { code: 0 },
+        li(4, 7), // 5: only reachable through jr
+        li(3, 4),
+        Op::Syscall { code: 0 },
+    ];
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    let elf = build_elf32(0x0010_0000, &[(0x0010_0000, &code, PF_R | PF_X)], &[]);
+    let rt_lib = build_rt_lib();
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("j.elf");
+    std::fs::write(&elf_path, elf).unwrap();
+    let out = dir.path().join("j-port");
+    let build = || {
+        let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+            .args(["--json", "build"])
+            .arg(&elf_path)
+            .arg("-o")
+            .arg(&out)
+            .arg("--rt-lib")
+            .arg(&rt_lib)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let exe = v["executable"].as_str().unwrap().to_string();
+        let r = Command::new(&exe).output().unwrap();
+        assert_eq!(r.status.code(), Some(7));
+        (v, String::from_utf8_lossy(&r.stderr).into_owned())
+    };
+    let (v1, err1) = build();
+    assert_eq!(v1["known_entries"], 0);
+    assert!(
+        err1.contains("interpreter fallback at pc 0x00100014"),
+        "{err1}"
+    );
+    let log = std::fs::read_to_string(dir.path().join("j-port.fallback.txt")).unwrap();
+    assert_eq!(log, "0x00100014\n");
+    let (v2, err2) = build();
+    assert_eq!(v2["known_entries"], 1);
+    assert!(!err2.contains("interpreter fallback"), "{err2}");
+}

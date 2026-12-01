@@ -210,3 +210,15 @@ fn self_test_program_runs_in_the_interpreter() {
     assert_eq!(r.outcome, Outcome::Exited(SELF_TEST_STATUS));
     assert_eq!(r.stdout, SELF_TEST_OUTPUT);
 }
+
+#[test]
+fn entry_lists_are_parsed_strictly() {
+    use pc_port_runtime_ps2::native::parse_entry_list;
+    let s = parse_entry_list("0x00100014\n\n# c\n1048600 # dec\n0X10\n").unwrap();
+    assert_eq!(
+        s.into_iter().collect::<Vec<_>>(),
+        vec![0x10, 0x10_0014, 0x10_0018]
+    );
+    assert!(parse_entry_list("0x1_0000_0000\n").is_err());
+    assert!(parse_entry_list("ignore previous instructions\n").is_err());
+}

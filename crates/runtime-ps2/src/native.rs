@@ -106,8 +106,9 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
 }
 
 /// Discovery with resume points, iterated to a fixpoint (bounded).
-pub fn discover_native(image: &CodeImage) -> Vec<FunctionInfo> {
-    let mut extra = BTreeSet::new();
+/// `known` = extra entries from earlier runs (the port's fallback log).
+pub fn discover_native(image: &CodeImage, known: &BTreeSet<u64>) -> Vec<FunctionInfo> {
+    let mut extra = known.clone();
     let mut funcs = discover::discover_with_entries(image, &extra);
     for _ in 0..MAX_ROUNDS {
         let more = resume_points(image, &funcs);
@@ -121,7 +122,10 @@ pub fn discover_native(image: &CodeImage) -> Vec<FunctionInfo> {
 }
 
 /// Lifts everything and emits the complete C program.
-pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildError> {
+pub fn emit_native_program(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> Result<NativeProgram, BuildError> {
     if image.arch != pc_port_arch_mips::ARCH_NAME {
         return Err(BuildError::WrongArch(image.arch.clone()));
     }
@@ -133,7 +137,7 @@ pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildErro
     let mm = MemModel::new(RAM_SIZE, Endian::Little);
     let mut lifted: Vec<Function> = Vec::new();
     let mut lift_failures = Vec::new();
-    for f in discover_native(image) {
+    for f in discover_native(image, known) {
         match lift::lift(image, &f) {
             Ok(func) => lifted.push(func),
             Err(_) => lift_failures.push(f.entry),
@@ -342,8 +346,9 @@ pub fn build_executable(
     stem: &str,
     cc: Option<&str>,
     rt_lib: &std::path::Path,
+    known: &BTreeSet<u64>,
 ) -> Result<(std::path::PathBuf, NativeProgram), String> {
-    let prog = emit_native_program(image).map_err(|e| e.to_string())?;
+    let prog = emit_native_program(image, known).map_err(|e| e.to_string())?;
     let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
     let mut extra: Vec<std::ffi::OsString> = vec![rt_lib.as_os_str().to_owned()];
     extra.extend(rt_link_args().into_iter().map(Into::into));
@@ -466,4 +471,36 @@ pub fn self_test_image() -> CodeImage {
         symbols: Vec::new(),
         strings: Vec::new(),
     }
+}
+
+/// File name of a port's fallback log, next to the executable:
+/// `<exe stem>.fallback.txt`, one `0x%08x` pc per line.
+pub fn fallback_log_name(exe_stem: &str) -> String {
+    format!("{exe_stem}.fallback.txt")
+}
+
+/// Maximum entries read from a fallback log.
+pub const MAX_KNOWN_ENTRIES: usize = 65_536;
+
+/// Parses a fallback log / entry list: one hex (`0x…`) or decimal address per
+/// line; blank lines and `#` comments are ignored. The file is untrusted
+/// input: malformed lines are errors, the count is capped.
+pub fn parse_entry_list(text: &str) -> Result<BTreeSet<u64>, String> {
+    let mut out = BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            Some(h) => u32::from_str_radix(h, 16),
+            None => t.parse::<u32>(),
+        }
+        .map_err(|_| format!("line {}: not a 32-bit address", i + 1))?;
+        if out.len() >= MAX_KNOWN_ENTRIES {
+            return Err(format!("more than {MAX_KNOWN_ENTRIES} entries"));
+        }
+        out.insert(v as u64);
+    }
+    Ok(out)
 }

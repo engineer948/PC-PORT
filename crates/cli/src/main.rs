@@ -80,6 +80,10 @@ enum Cmd {
         /// the pc-port executable).
         #[arg(long)]
         rt_lib: Option<PathBuf>,
+        /// Extra function entries (one address per line). The port's own
+        /// fallback log `<output>.fallback.txt` is always read when present.
+        #[arg(long)]
+        entries: Option<PathBuf>,
     },
     /// Check that native ports can be built here: compile a tiny built-in
     /// program with the C compiler + runtime library, run it, check its output.
@@ -259,6 +263,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             output,
             cc,
             rt_lib,
+            entries,
         } => {
             let rt_lib = find_rt_lib(rt_lib)?;
             let bytes = ws.read(&file)?;
@@ -279,12 +284,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .context("output path has no file name")?
                 .to_string_lossy()
                 .into_owned();
+            let known = read_entries(entries.as_deref(), &dir, &stem)?;
             let (exe, prog) = pc_port_runtime_ps2::native::build_executable(
                 &img,
                 &dir,
                 &stem,
                 cc.as_deref(),
                 &rt_lib,
+                &known,
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             let failures: Vec<String> = prog
@@ -295,6 +302,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if cli.json {
                 print_json(&serde_json::json!({
                     "executable": exe.display().to_string(),
+                    "known_entries": known.len(),
                     "functions": prog.functions,
                     "lift_failures": failures,
                 }))?;
@@ -317,6 +325,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "self-test",
                 cc.as_deref(),
                 &rt_lib,
+                &Default::default(),
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             let o = std::process::Command::new(&exe)
@@ -450,4 +459,28 @@ fn find_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf> {
                 candidates[1].display()
             )
         })
+}
+
+/// Extra discovery entries: `--entries` file plus the port's fallback log
+/// (`<dir>/<stem>.fallback.txt`) from earlier runs, if it exists.
+fn read_entries(
+    explicit: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    stem: &str,
+) -> Result<std::collections::BTreeSet<u64>> {
+    use pc_port_runtime_ps2::native::{fallback_log_name, parse_entry_list};
+    let mut out = std::collections::BTreeSet::new();
+    let log = dir.join(fallback_log_name(stem));
+    for (path, required) in [(explicit.map(PathBuf::from), true), (Some(log), false)] {
+        let Some(path) = path else { continue };
+        if !required && !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let set =
+            parse_entry_list(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        out.extend(set);
+    }
+    Ok(out)
 }
