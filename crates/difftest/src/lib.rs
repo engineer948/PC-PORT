@@ -18,14 +18,20 @@ use pc_port_core::{Arch, CodeImage, FunctionInfo, SplitMix64, StepResult};
 use pc_port_ir::{eval_function, validate, Function, GuestState, Outcome, RegFile};
 use serde::Serialize;
 
+/// IR blocks allowed per oracle step (worst case today: a `jr` dispatch by
+/// binary search over ≤ 20 000 addresses ≈ 15 blocks, plus trap splits).
+pub const IR_BLOCKS_PER_STEP: u64 = 64;
+
 #[derive(Clone, Debug)]
 pub struct DiffConfig {
     /// Random initial states per function.
     pub cases: usize,
     pub seed: u64,
-    /// Step budget of the oracle (and block budget of the IR evaluator).
-    /// Cases where the oracle does not finish are skipped (the generated C
-    /// has no budget and would hang).
+    /// Step budget of the oracle. The IR evaluator gets
+    /// `max_steps * IR_BLOCKS_PER_STEP` blocks, because one guest instruction
+    /// can cost several IR blocks (trap splits, `jr` dispatch). Cases where
+    /// the oracle does not finish are skipped (the generated C has no budget
+    /// and would hang).
     pub max_steps: u64,
     /// Also compile and run the generated C (required for "verified").
     pub check_c: bool,
@@ -299,7 +305,8 @@ pub fn run(
             }
             rep.cases_run += 1;
             let mut act = init.clone();
-            let ir_out = eval_function(&ir, rf, mm, &mut act, cfg.max_steps.max(1));
+            let ir_budget = cfg.max_steps.saturating_mul(IR_BLOCKS_PER_STEP).max(1);
+            let ir_out = eval_function(&ir, rf, mm, &mut act, ir_budget);
             if let Some(m) = compare(rf, Layer::Ir, i, &init, (&out, &exp), (&ir_out, &act)) {
                 rep.ir_mismatches += 1;
                 rep.first_mismatch.get_or_insert(m);

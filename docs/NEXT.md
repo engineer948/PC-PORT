@@ -41,8 +41,8 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 - H. **MCP fix workflow** (D20): MCP prompt that drives diverge → missing_report → fix → run_tests → rebuild.
 
 ## Smaller open items (pick when a run has spare budget)
-- IR: `Switch`/indirect-jump terminator, `TrapIf`, IR eval budget = k × oracle steps (from the MIPS lifter report).
-- Security leftovers: open-once + fstat in `Workspace::read` (L2); spaced-letter detector bypass.
+- IR: `Switch`/indirect-jump terminator, `TrapIf` (from the MIPS lifter report).
+- Security leftovers: spaced-letter detector bypass; L2 rest (per-component O_NOFOLLOW/openat; local attacker only).
 - Verify README MCP config paths (Claude Code / Desktop / Cursor) against official docs (quarantine + scan first).
 - Re-check licenses not found in the survey: parallel-GS, nxdk, libxenon, FidelityFX-SDK.
 - v0.0.1 release notes say "toy CPU only" — next release notes must mention the PS2 integer core.

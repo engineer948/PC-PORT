@@ -93,9 +93,33 @@ impl Workspace {
         Ok(real)
     }
 
+    /// Reads a resolved file. Type and size are re-checked on the *opened*
+    /// handle and the read is bounded, so a file swapped or grown after
+    /// `resolve_file` cannot become a non-regular or oversized read
+    /// (security review L2). Remaining gap: a path component replaced by a
+    /// symlink between canonicalize and open (needs a local attacker with
+    /// write access inside the workspace).
     pub fn read(&self, p: &str) -> Result<Vec<u8>, ToolError> {
+        use std::io::Read as _;
         let path = self.resolve_file(p)?;
-        std::fs::read(&path).map_err(|e| terr(format!("read failed: {e}")))
+        let f = std::fs::File::open(&path).map_err(|e| terr(format!("read failed: {e}")))?;
+        let md = f
+            .metadata()
+            .map_err(|e| terr(format!("read failed: {e}")))?;
+        if !md.is_file() {
+            return Err(terr("not a regular file"));
+        }
+        if md.len() > MAX_FILE_BYTES {
+            return Err(terr("file too large"));
+        }
+        let mut buf = Vec::with_capacity(md.len() as usize);
+        f.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| terr(format!("read failed: {e}")))?;
+        if buf.len() as u64 > MAX_FILE_BYTES {
+            return Err(terr("file too large"));
+        }
+        Ok(buf)
     }
 
     /// Path as shown in results: relative to the root when possible.

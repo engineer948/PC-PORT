@@ -26,7 +26,7 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
 ## 3. Budget
 - Each run should use only about half of a 5-hour usage window. **Batch 2–3 small tasks into one PR** (owner,
   2026-12-01: one task per PR is too little); take the next items from `docs/NEXT.md` in order and stop early if a task
-  turns out large. Never start a big task just to fill the budget.
+  turns out large. A single big task that cannot be split sensibly is also fine (owner, 2026-12-01).
 - At most 1 subagent at a time; Sonnet by default, Opus only for tricky CPU semantics, failing differential tests or
   security review. If the task grows, stop at a clean, tested intermediate step and put the rest into `docs/NEXT.md`.
 
