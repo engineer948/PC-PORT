@@ -112,5 +112,9 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
   4. **Compatibility harness:** homebrew corpus tested in CI; users run their own games locally and get a
      boots/stops-at report — no game data ever leaves their machine or enters the repo.
   5. Cadence: one scheduled run per day + manual runs by the owner.
+  6. **Minimize unseen code ahead of time (owner idea):** before the first run, scan the user's whole disc dump for every
+     executable (main ELF, extra ELFs, IRX modules) and recompile all of them statically; targets found at runtime are
+     recorded and recompiled on the next build. The interpreter is only the safety net for truly dynamic code; a later
+     option is a JIT for those parts (Cranelift on top of our IR — clang cannot be used at runtime).
 - **Estimate (2026-12-01, rough):** most simple/medium games convert automatically after ~12–18 months at 1 run/day,
   ~8–12 months at 2/day.
