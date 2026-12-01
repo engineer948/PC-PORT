@@ -177,3 +177,11 @@ specific file's header before copying (projects can contain differently licensed
 - **Fix flow:** fixes are generic (never per-game in the core), each comes with a synthetic test (no game data);
   contributing upstream is a normal PR prepared by the AI client with the user's consent; CI runs every test so
   conflicting fixes cannot both land. Supersedes the `pc-port auto` parts of D4 and D17.
+
+## D21 — 2026-12-01 — Hybrid IOP, not pure HLE (owner question)
+- **Problem:** pure HLE of the IOP only covers Sony's standard BIOS modules; many games ship their own IRX modules
+  (custom sound/streaming/CDVD), which pure HLE would have to imitate per game — against D17.
+- **Decision:** standard BIOS IOP modules → HLE (we cannot ship the real, copyrighted BIOS; behaviour adapted from
+  Play!, BSD, with CREDITS). The game's own IRX modules → really executed on an emulated IOP CPU (R3000A, MIPS I:
+  reuse our MIPS interpreter/lifter with an IOP register/memory model) and statically recompiled like EE code (whole-disc
+  pre-scan finds them).
