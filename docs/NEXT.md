@@ -30,14 +30,10 @@ Next (small commits, difftests per step):
    non-commercial/no-derivatives, GPL-2.0-only). Also verify the licenses of the homebrew SDKs named in README/ROADMAP
    (ps2sdk, libxenon, nxdk, PSL1GHT, OpenOrbis): may we use them in CI to build (never distribute) test binaries? Every reuse → CREDITS.md entry + file header (CLAUDE.md rule 7).
    Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
-**STRATEGY (user, 2026-12-01): vertical slice first.** Goal = first ps2sdk "Hello World" homebrew running natively ASAP.
-Only build what that program needs; MMI/FPU/VU/GS wait until a program needs them. Order:
-  a. Runtime crate: load ELF segments into guest RAM (32 MiB), dispatcher loop (pc → lifted fn via a table, fallback
-     interpreter for unknown pc), compile all functions of an ELF into one C file + main (`pc-port build <elf>`).
-  b. SYSCALL → Rust/C HLE hook; implement only the syscalls the hello-world ELF uses (find them with the interpreter).
-  c. Missing instructions found while running it (likely LQ/SQ, some COP0) — each with difftests.
-  d. ps2sdk toolchain in CI to build the hello-world from source (ask owner first: download approval).
-1. IR improvements found by the MIPS lifter (Opus) — only if they block a–d: `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
+**STRATEGY (user decision, 2026-12-01): layer by layer** (not a vertical slice). Finish each layer completely:
+  L1 full EE CPU (steps below) → L2 runtime + EE kernel syscalls (first ps2sdk homebrew; ask the owner before
+  downloading the ps2sdk toolchain) → L3 GS → Vulkan + VU0/VU1 → L4 audio, pad, file I/O.
+1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
 3. Step 3: MMI + MULT1/DIV1 (hi1/lo1). Step 4: IR f32 design (PS2 FPU: no NaN/Inf, clamping) then COP1.
 4. Runtime: dispatcher (pc → lifted fn), memory map (32 MiB RAM), syscall → HLE hook; first "hello" homebrew.
