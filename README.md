@@ -1,16 +1,59 @@
+<div align="center">
+
 # PC-PORT
 
-PC-PORT is an open-source toolkit for **static recompilation** of console game executables into native programs for Windows, Linux and macOS. It takes a game binary that you legally own and have already dumped and decrypted yourself, lifts the machine code into an architecture-independent intermediate representation (IR), generates portable C11 from that IR, and compiles it with clang into a native binary.
+**AI-assisted static recompilation of console executables into native Windows, Linux and macOS programs — where every AI output is machine-verified.**
 
-The tedious part of this work (finding functions, writing lifter rules, writing HLE stubs for system calls) is done by an AI model that talks to PC-PORT over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). The key rule: **nothing unverified is accepted.** Every AI output is machine-verified by differential tests against an in-repo reference interpreter, which acts as the oracle. If the tests do not pass, the output is not merged.
+[![CI](https://github.com/engineer948/PC-PORT/actions/workflows/ci.yml/badge.svg)](https://github.com/engineer948/PC-PORT/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/engineer948/PC-PORT?include_prereleases&label=release)](https://github.com/engineer948/PC-PORT/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-PC-PORT generalizes ideas proven by earlier static recompilation projects such as N64Recomp / Zelda64Recomp, XenonRecomp and Unleashed Recompiled. They are an inspiration only; PC-PORT is not affiliated with them.
+[Website](https://engineer948.github.io/PC-PORT/) · [Releases](https://github.com/engineer948/PC-PORT/releases) · [Roadmap](docs/ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md)
 
-License: **GPL-3.0-or-later**. Anyone may use, modify and sell it, but every distributed version must stay open source under the same license.
+</div>
+
+---
+
+## What is it?
+
+PC-PORT takes an executable **that you legally own and have dumped and decrypted yourself**, translates its machine code
+into an architecture-independent IR, generates portable **C11**, and compiles it with clang into a **native program** —
+not an emulator running the game, but the game's code turned into a real PC program.
+
+The tedious work (finding functions, lifting rules, HLE stubs for system calls) is done by an **AI model over MCP**,
+under one rule: **nothing unverified is accepted.** Every translation is checked by differential tests against an
+in-repo reference interpreter (the *oracle*): random register and memory states, three layers that must agree bit for bit.
+
+```
+ executable ──► loader ──► discovery ──► lifter ──► IR ──► C11 ──► clang ──► native program
+                                            │                         ▲
+                     reference interpreter ─┴── must match ── IR eval ┴── compiled C
+```
 
 ## Status
 
-**Pre-alpha, Phase 0.** The architecture-independent core (IR, C code generator, differential test harness) is proven end to end on a 15-instruction toy CPU. **No real console is supported yet.** There is nothing here you can use to run a commercial game today.
+**Pre-alpha.** No game runs yet — this is the foundation.
+
+| Component | State |
+|---|---|
+| IR, C11 generator, 3-layer differential testing | ✅ done |
+| MCP server + CLI (`--json`), prompt-injection defenses | ✅ done |
+| Packages: msi, zip, deb, rpm, Flatpak, tar.gz (Linux, macOS universal) | ✅ automated |
+| PS2: ELF loader, EE CPU integer core (97 instructions, all verified) | ✅ done |
+| PS2: hybrid runtime (native + interpreter fallback) | 🚧 next |
+| PS2: rest of the CPU (128-bit, MMI, FPU), OS/IOP HLE, GS → Vulkan, VU, audio | ⏳ planned |
+| Xbox 360, original Xbox, PS3, PS4 / Xbox One | ⏳ later |
+
+Goal for PS2: convert games **generally and automatically** — no per-game code in the core. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+### FAQ
+- **Is this an emulator?** No. Emulators interpret or JIT the game at runtime. PC-PORT produces a native program ahead of time
+  (with an embedded interpreter only as a safety net for code that cannot be seen in advance).
+- **Can I download games here?** No. Never. You use your own legally obtained copies; the project contains no games, BIOS or keys.
+- **Does it remove copy protection?** No. It never decrypts anything and never bypasses protection.
+- **Does it use closed-source parts?** No. Everything is open source and GPL-3.0-compatible.
+- **Prior art?** PC-PORT generalizes ideas proven by static recompilation projects such as N64Recomp / Zelda64Recomp,
+  XenonRecomp and Unleashed Recompiled. They are an inspiration only; PC-PORT is not affiliated with them.
 
 ## Legal boundaries
 
