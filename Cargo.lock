@@ -591,6 +591,9 @@ dependencies = [
 [[package]]
 name = "pc-port-ir"
 version = "0.0.1"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "pc-port-mcp"
