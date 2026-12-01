@@ -230,7 +230,7 @@ fn every_opcode_all_layers() {
     let img = image_from_words(BASE, &words, &entries[1..]);
     let arch = MipsArch::new();
     let funcs = arch.discover_functions(&img);
-    assert_eq!(funcs.len(), 117);
+    assert_eq!(funcs.len(), 121);
     let rep = run(
         &arch,
         &img,
@@ -250,6 +250,68 @@ fn every_opcode_all_layers() {
         let name = names.iter().find(|(a, _)| *a == f.entry).unwrap().1;
         assert_eq!(f.status, FnStatus::Verified, "{name}: {f:#?}");
         assert_eq!(f.cases_run, 200, "{name}");
+    }
+}
+
+/// Hard-wired registers on all layers: r0 (and its upper half) and vf0 =
+/// (0, 0, 0, 1.0) as sources and destinations. Random states hold garbage in
+/// the storage of r0h/vf0, so reading the storage instead of the constant is
+/// caught (the per-kind test above picks register 0 too rarely).
+#[test]
+fn hard_wired_registers_all_layers() {
+    let mem = |op, rt, base| Op::Mem {
+        op,
+        rt,
+        base,
+        imm: 0x10,
+    };
+    let cases = [
+        Op::Qmfc2 {
+            rt: T0,
+            fd: 0,
+            il: false,
+        },
+        Op::Qmtc2 {
+            rt: 0,
+            fd: 2,
+            il: false,
+        },
+        Op::Qmtc2 {
+            rt: T0,
+            fd: 0,
+            il: true,
+        },
+        mem(Mem::Sqc2, 0, A0),
+        mem(Mem::Lqc2, 0, A0),
+        mem(Mem::Sq, 0, A0),
+        Op::Mtc1 { rt: 0, fs: 3 },
+        Op::Mtc0 { rt: 0, rd: 12 },
+    ];
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for op in cases {
+        entries.push(BASE + 4 * words.len() as u32);
+        for o in [op, NOP, Op::Jr { rs: T1 }, NOP] {
+            words.push(encode(&o));
+        }
+    }
+    let img = image_from_words(BASE, &words, &entries[1..]);
+    let arch = MipsArch::new();
+    let funcs = arch.discover_functions(&img);
+    assert_eq!(funcs.len(), cases.len());
+    let rep = run(
+        &arch,
+        &img,
+        &funcs,
+        &DiffConfig {
+            cases: 100,
+            seed: 11,
+            ..Default::default()
+        },
+    );
+    assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
+    for f in &rep.functions {
+        assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
     }
 }
 

@@ -11,7 +11,9 @@
 //! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot"), then
 //! `r0h..r31h` (i64): the upper halves of the 128-bit R5900 GPRs, then
 //! `c0r0..c0r31` (i32): the COP0 (system control) registers (DECISIONS D31), then
-//! `f0..f31` (i32 bit patterns): the COP1 (FPU) registers (DECISIONS D34).
+//! `f0..f31` (i32 bit patterns): the COP1 (FPU) registers (DECISIONS D34), then
+//! `vf0l, vf0h, .., vf31l, vf31h` (i64): the VU0 vector registers as two halves
+//! (`l` = x,y lanes, `h` = z,w lanes, D35).
 
 pub mod discover;
 pub mod fuzz;
@@ -69,6 +71,16 @@ pub const fn cop0(i: u8) -> RegId {
 pub const fn fpr(i: u8) -> RegId {
     RegId(101 + i as u32)
 }
+/// VU0 register `vf{i}`: low half (x | y << 32) and high half (z | w << 32).
+pub const fn vf_lo(i: u8) -> RegId {
+    RegId(133 + 2 * i as u32)
+}
+pub const fn vf_hi(i: u8) -> RegId {
+    RegId(134 + 2 * i as u32)
+}
+/// vf0 is hard-wired to (0, 0, 0, 1.0): reads give these, writes are dropped.
+pub const VF0_LO: u64 = 0;
+pub const VF0_HI: u64 = 0x3F80_0000_0000_0000;
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
 
@@ -120,6 +132,14 @@ impl MipsArch {
                 name: format!("f{i}"),
                 ty: Ty::I32,
             });
+        }
+        for i in 0..32 {
+            for h in ["l", "h"] {
+                regs.push(RegDesc {
+                    name: format!("vf{i}{h}"),
+                    ty: Ty::I64,
+                });
+            }
         }
         MipsArch {
             rf: RegFile { regs, pc: PC },

@@ -1005,3 +1005,50 @@ fn fpu_moves_are_bit_exact() {
     assert_eq!(c.st.regs[fpr(7).0 as usize], 1);
     c.traps(TRAP_ADEL);
 }
+
+/// LQC2/SQC2 move 16 bytes (address & !15) to/from a VU0 register; QMTC2 /
+/// QMFC2 move all 128 GPR bits; vf0 reads (0, 0, 0, 1.0) and ignores writes (D35).
+#[test]
+fn vu0_moves_and_constant_vf0() {
+    use pc_port_arch_mips::{gpr_hi, vf_hi, vf_lo};
+    let bytes: Vec<u8> = (0x60..0x70).collect();
+    let mut c = Cpu::new(&[
+        mem_op(Mem::Lqc2, 1, 0x7), // vf1 = mem[0x100] (0x107 & !15)
+        Op::Qmfc2 {
+            rt: T0,
+            fd: 1,
+            il: false,
+        },
+        Op::Qmtc2 {
+            rt: T0,
+            fd: 2,
+            il: true,
+        },
+        mem_op(Mem::Sqc2, 0, 0x20), // mem[0x120] = vf0 = (0, 0, 0, 1.0)
+        mem_op(Mem::Lqc2, 0, 0x0),  // write to vf0: ignored
+        Op::Qmfc2 {
+            rt: T1,
+            fd: 0,
+            il: false,
+        },
+    ]);
+    c.st.mem[0x100..0x110].copy_from_slice(&bytes);
+    c.set(A0, 0x100);
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    c.ok();
+    assert_eq!(c.st.regs[vf_lo(1).0 as usize], lo);
+    assert_eq!(c.st.regs[vf_hi(1).0 as usize], hi);
+    c.ok();
+    assert_eq!((c.r(T0), c.st.regs[gpr_hi(T0).0 as usize]), (lo, hi));
+    c.ok();
+    assert_eq!(c.st.regs[vf_hi(2).0 as usize], hi);
+    c.ok();
+    let mut want = [0u8; 16];
+    want[12..].copy_from_slice(&1.0f32.to_le_bytes());
+    assert_eq!(&c.st.mem[0x120..0x130], &want);
+    c.ok();
+    c.ok();
+    assert_eq!(c.r(T1), 0);
+    assert_eq!(c.st.regs[gpr_hi(T1).0 as usize], 0x3F80_0000_0000_0000);
+}

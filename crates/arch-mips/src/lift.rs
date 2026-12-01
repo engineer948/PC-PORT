@@ -410,6 +410,22 @@ impl Lifter {
             }
             Op::Mul { op, rd, rs, rt } => self.mul(op, rd, rs, rt),
             Op::Div { op, rs, rt } => self.div(op, rs, rt),
+            Op::Qmfc2 { rt, fd, .. } => {
+                let (lo, hi) = self.vf(fd);
+                if rt != 0 {
+                    self.set_gpr(rt, lo);
+                    self.b.set_reg(crate::gpr_hi(rt), hi);
+                }
+            }
+            Op::Qmtc2 { rt, fd, .. } => {
+                let lo = self.gpr(rt);
+                let hi = if rt == 0 {
+                    self.k64(0)
+                } else {
+                    self.b.get_reg(crate::gpr_hi(rt), Ty::I64)
+                };
+                self.set_vf(fd, lo, hi);
+            }
             Op::Mfc1 { rt, fs } => {
                 let v = self.b.get_reg(crate::fpr(fs), Ty::I32);
                 let v = self.sx64(v);
@@ -952,7 +968,46 @@ impl Lifter {
         }
     }
 
+    /// Reads `vf{i}` as (low, high) i64 halves (vf0 is constant).
+    fn vf(&mut self, i: u8) -> (Value, Value) {
+        if i == 0 {
+            (self.k64(crate::VF0_LO), self.k64(crate::VF0_HI))
+        } else {
+            (
+                self.b.get_reg(crate::vf_lo(i), Ty::I64),
+                self.b.get_reg(crate::vf_hi(i), Ty::I64),
+            )
+        }
+    }
+    fn set_vf(&mut self, i: u8, lo: Value, hi: Value) {
+        if i != 0 {
+            self.b.set_reg(crate::vf_lo(i), lo);
+            self.b.set_reg(crate::vf_hi(i), hi);
+        }
+    }
+
+    /// LQC2/SQC2: like LQ/SQ, with a VU0 register.
+    fn mem_vf(&mut self, op: Mem, ft: u8, base: u8, imm: i16) {
+        let ea = self.ea(base, imm);
+        let m = self.k32(!15);
+        let a = self.b.bin(BinOp::And, ea, m);
+        let eight = self.k32(8);
+        let a_hi = self.b.bin(BinOp::Add, a, eight);
+        if op == Mem::Sqc2 {
+            let (lo, hi) = self.vf(ft);
+            self.b.store(a, lo);
+            self.b.store(a_hi, hi);
+        } else if ft != 0 {
+            let lo = self.b.load(Ty::I64, a);
+            let hi = self.b.load(Ty::I64, a_hi);
+            self.set_vf(ft, lo, hi);
+        }
+    }
+
     fn mem(&mut self, op: Mem, rt: u8, base: u8, imm: i16, at: At) {
+        if matches!(op, Mem::Lqc2 | Mem::Sqc2) {
+            return self.mem_vf(op, rt, base, imm);
+        }
         if matches!(op, Mem::Lq | Mem::Sq) {
             return self.mem128(op, rt, base, imm);
         }
@@ -980,7 +1035,9 @@ impl Lifter {
             | Mem::Sdl
             | Mem::Sdr
             | Mem::Lq
-            | Mem::Sq => {
+            | Mem::Sq
+            | Mem::Lqc2
+            | Mem::Sqc2 => {
                 unreachable!("handled above")
             }
             Mem::Lwc1 => (Ty::I32, false),

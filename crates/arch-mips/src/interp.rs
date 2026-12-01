@@ -37,6 +37,23 @@ fn gpr_hi(st: &GuestState, i: u8) -> u64 {
     }
 }
 
+/// Reads VU0 register `vf{i}` as (low, high) halves; vf0 is constant.
+fn vf(st: &GuestState, i: u8) -> (u64, u64) {
+    if i == 0 {
+        (crate::VF0_LO, crate::VF0_HI)
+    } else {
+        (st.reg(crate::vf_lo(i)), st.reg(crate::vf_hi(i)))
+    }
+}
+
+/// Writes VU0 register `vf{i}` (writes to vf0 are ignored).
+fn set_vf(st: &mut GuestState, i: u8, lo: u64, hi: u64) {
+    if i != 0 {
+        st.regs[crate::vf_lo(i).0 as usize] = lo;
+        st.regs[crate::vf_hi(i).0 as usize] = hi;
+    }
+}
+
 /// Writes GPR `i` (writes to r0 are ignored).
 fn set_gpr(st: &mut GuestState, i: u8, v: u64) {
     if i != 0 {
@@ -300,6 +317,33 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             }
         }
         Op::Mem {
+            op: op @ (Mem::Lqc2 | Mem::Sqc2),
+            rt,
+            base,
+            imm,
+        } => {
+            let a = ((gpr(st, base) as u32).wrapping_add(imm as i32 as u32) & !15) as u64;
+            if op == Mem::Sqc2 {
+                let (lo, hi) = vf(st, rt);
+                st.write(mm, a, 8, lo);
+                st.write(mm, a + 8, 8, hi);
+            } else {
+                let (lo, hi) = (st.read(mm, a, 8), st.read(mm, a + 8, 8));
+                set_vf(st, rt, lo, hi);
+            }
+        }
+        Op::Qmfc2 { rt, fd, .. } => {
+            let (lo, hi) = vf(st, fd);
+            if rt != 0 {
+                set_gpr(st, rt, lo);
+                st.regs[crate::gpr_hi(rt).0 as usize] = hi;
+            }
+        }
+        Op::Qmtc2 { rt, fd, .. } => {
+            let (lo, hi) = (gpr(st, rt), gpr_hi(st, rt));
+            set_vf(st, fd, lo, hi);
+        }
+        Op::Mem {
             op: op @ (Mem::Lq | Mem::Sq),
             rt,
             base,
@@ -363,7 +407,9 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 | Mem::Sdl
                 | Mem::Sdr
                 | Mem::Lq
-                | Mem::Sq => {
+                | Mem::Sq
+                | Mem::Lqc2
+                | Mem::Sqc2 => {
                     unreachable!("handled above")
                 }
                 Mem::Lwc1 => (4, false),

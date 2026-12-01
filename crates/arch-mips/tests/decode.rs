@@ -18,6 +18,8 @@ fn mnemonic(op: &Op) -> String {
     match m.as_str() {
         "nop" => "sll".into(),
         "sync.p" => "sync".into(),
+        "qmfc2.i" => "qmfc2".into(),
+        "qmtc2.i" => "qmtc2".into(),
         _ => m,
     }
 }
@@ -72,6 +74,8 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         0x4082_6000,
         0x4402_0800,
         0x4482_0800,
+        0x4822_0800,
+        0x48A2_0801,
     ] {
         let op = decode(w);
         assert_eq!(encode(&op), w);
@@ -80,8 +84,9 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
-    // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117.
-    assert_eq!(names.len(), 117, "{names:?}");
+    // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
+    // + lqc2/sqc2/qmfc2/qmtc2 = 121.
+    assert_eq!(names.len(), 121, "{names:?}");
 }
 
 #[test]
@@ -216,8 +221,7 @@ fn reserved_words() {
         0x4002_C801,    // COP0 MFC0-form with low bits set (MFPS/MFPC family)
         0x4600_0000,    // COP1 ADD.S (FPU arithmetic, not yet)
         0xD400_0000,    // LDC1 (opcode 0x35, not on the EE)
-        0xD800_0000,    // LQC2 (opcode 0x36)
-        0xF800_0000,    // SQC2 (opcode 0x3E)
+        0x4A00_0000,    // COP2 VU0 macro arithmetic (not yet)
     ] {
         assert_eq!(decode(w), Op::Reserved(w), "{w:#010x}");
         assert_eq!(disasm(&decode(w), 0), format!(".word {w:#010x}"));

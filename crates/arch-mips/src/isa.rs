@@ -117,6 +117,9 @@ pub enum Mem {
     /// FPU word load/store (`rt` = FPU register `ft`); aligned like LW/SW.
     Lwc1,
     Swc1,
+    /// VU0 128-bit load/store (`rt` = vf register); address `& !15` like LQ.
+    Lqc2,
+    Sqc2,
 }
 
 /// Instructions without architectural effect in our model.
@@ -300,6 +303,19 @@ pub enum Op {
         rt: u8,
         fs: u8,
     },
+    /// `QMFC2[.I] rt, vfd`: 128-bit GPR = vf register (`il` = interlock bit,
+    /// no effect in our model).
+    Qmfc2 {
+        rt: u8,
+        fd: u8,
+        il: bool,
+    },
+    /// `QMTC2[.I] rt, vfd`: vf register = 128-bit GPR.
+    Qmtc2 {
+        rt: u8,
+        fd: u8,
+        il: bool,
+    },
     /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
     /// modelled (DECISIONS D27).
     Ei,
@@ -338,6 +354,7 @@ const OP_LUI: u32 = 0x0F;
 const OP_MMI: u32 = 0x1C;
 const OP_COP0: u32 = 0x10;
 const OP_COP1: u32 = 0x11;
+const OP_COP2: u32 = 0x12;
 
 fn alu3_funct(op: Alu3) -> u32 {
     match op {
@@ -441,6 +458,8 @@ fn mem_opcode(op: Mem) -> u32 {
         Mem::Sq => 0x1F,
         Mem::Lwc1 => 0x31,
         Mem::Swc1 => 0x39,
+        Mem::Lqc2 => 0x36,
+        Mem::Sqc2 => 0x3E,
     }
 }
 
@@ -683,6 +702,18 @@ pub fn decode(w: u32) -> Op {
         0x1F => mem(Mem::Sq),
         0x31 => mem(Mem::Lwc1),
         0x39 => mem(Mem::Swc1),
+        0x36 => mem(Mem::Lqc2),
+        0x3E => mem(Mem::Sqc2),
+        OP_COP2 if rs == 1 && w & 0x7FE == 0 => Op::Qmfc2 {
+            rt,
+            fd: rd,
+            il: w & 1 != 0,
+        },
+        OP_COP2 if rs == 5 && w & 0x7FE == 0 => Op::Qmtc2 {
+            rt,
+            fd: rd,
+            il: w & 1 != 0,
+        },
         OP_COP1 if rs == 0 && w & 0x7FF == 0 => Op::Mfc1 { rt, fs: rd },
         OP_COP1 if rs == 4 && w & 0x7FF == 0 => Op::Mtc1 { rt, fs: rd },
         0x33 | 0x2F => Op::NoEffect {
@@ -759,6 +790,8 @@ pub fn encode(op: &Op) -> u32 {
         }
         Op::Mfc0 { rt, rd } => r_type(OP_COP0, 0, rt, rd, 0, 0),
         Op::Mfc1 { rt, fs } => r_type(OP_COP1, 0, rt, fs, 0, 0),
+        Op::Qmfc2 { rt, fd, il } => r_type(OP_COP2, 1, rt, fd, 0, il as u32),
+        Op::Qmtc2 { rt, fd, il } => r_type(OP_COP2, 5, rt, fd, 0, il as u32),
         Op::Mtc1 { rt, fs } => r_type(OP_COP1, 4, rt, fs, 0, 0),
         Op::Mtc0 { rt, rd } => r_type(OP_COP0, 4, rt, rd, 0, 0),
         Op::Ei => EI_WORD,
@@ -901,6 +934,8 @@ pub fn mem_name(op: Mem) -> &'static str {
         Mem::Sq => "sq",
         Mem::Lwc1 => "lwc1",
         Mem::Swc1 => "swc1",
+        Mem::Lqc2 => "lqc2",
+        Mem::Sqc2 => "sqc2",
     }
 }
 
@@ -999,6 +1034,12 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             base,
             imm,
         } => format!("{} $f{rt}, {}({})", mem_name(op), imm, rn(base)),
+        Op::Mem {
+            op: op @ (Mem::Lqc2 | Mem::Sqc2),
+            rt,
+            base,
+            imm,
+        } => format!("{} $vf{rt}, {}({})", mem_name(op), imm, rn(base)),
         Op::Mem { op, rt, base, imm } => {
             format!("{} {}, {}({})", mem_name(op), rn(rt), imm, rn(base))
         }
@@ -1039,6 +1080,12 @@ pub fn disasm(op: &Op, pc: u64) -> String {
         }
         Op::Mfc0 { rt, rd } => format!("mfc0 {}, ${rd}", rn(rt)),
         Op::Mfc1 { rt, fs } => format!("mfc1 {}, $f{fs}", rn(rt)),
+        Op::Qmfc2 { rt, fd, il } => {
+            format!("qmfc2{} {}, $vf{fd}", if il { ".i" } else { "" }, rn(rt))
+        }
+        Op::Qmtc2 { rt, fd, il } => {
+            format!("qmtc2{} {}, $vf{fd}", if il { ".i" } else { "" }, rn(rt))
+        }
         Op::Mtc1 { rt, fs } => format!("mtc1 {}, $f{fs}", rn(rt)),
         Op::Mtc0 { rt, rd } => format!("mtc0 {}, ${rd}", rn(rt)),
         Op::Ei => "ei".into(),
@@ -1128,6 +1175,9 @@ mod tests {
         );
         assert_eq!(disasm(&decode(0xC480_16DC), 0), "lwc1 $f0, 5852(a0)");
         assert_eq!(disasm(&decode(0x4482_0000), 0), "mtc1 v0, $f0");
+        // The fourth TyraCraft stop: lqc2 $vf1, 0(a1).
+        assert_eq!(disasm(&decode(0xD8A1_0000), 0), "lqc2 $vf1, 0(a1)");
+        assert_eq!(disasm(&decode(0x48A2_0801), 0), "qmtc2.i v0, $vf1");
         // MFPS-style variants (low bits set) stay reserved.
         assert_eq!(decode(0x4002_C801), Op::Reserved(0x4002_C801));
     }
