@@ -3,7 +3,7 @@
 _Last updated: 2026-12-01 (session 1, Phase 0)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS:** ELF32 loader (`platform-ps2`, 14 tests) and R5900 integer-core decoder + reference interpreter (`arch-mips`, 97 ops, 46 tests) merged; MIPS lifter + difftests being written. ELF/MIPS files already load in MCP/CLI (`analyze`, `show-function` disassembly; `test` reports lift_error until the lifter lands).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 97 ops, 64 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 No real console architecture exists yet.

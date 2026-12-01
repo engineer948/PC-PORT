@@ -6,7 +6,7 @@ be listed in `docs/LESSONS.md` until confirmed by a hardware test. Never copy em
 GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only → never).
 
 ## Step plan (Phase 1 CPU)
-1. **Integer core** (this document, §2–§6): decoder, reference interpreter, discovery, lifter, difftests.
+1. **Integer core** (this document, §2–§7): decoder, reference interpreter, discovery, lifter, difftests — **DONE 2026-12-01**.
 2. Unaligned loads/stores (LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR) + 128-bit LQ/SQ and upper GPR halves.
 3. MMI (parallel 128-bit integer ops), MULT1/DIV1 pipeline-1 ops.
 4. COP1 FPU (PS2 single precision: no NaN/Inf/denormals, clamping) — needs IR f32 design first.
@@ -84,3 +84,13 @@ always belongs to the function of its branch. Budget-limit discovery like `crate
   have before this instruction, then `Trap(code)` — no earlier writes of that instruction may happen.
 - Every exit writes `pc`, `npc = pc + 4` and `ds = 0`.
 - 32-bit ops: compute on `trunc` to i32, then `sext` to i64.
+
+## 7. Corrections found while implementing the lifter (2026-12-01; these override §5/§6)
+- A call (`jal`, `bltzal`, ...) whose target is **inside** the current function is lifted as a jump (the difftest
+  oracle keeps stepping while pc is in the function), not as an exit.
+- `jr`/`jalr`: the target may land inside the function; the lifter writes the target into `npc` before the delay slot
+  (exactly the oracle's state) and dispatches with a binary search over the function's instruction addresses, falling
+  back to an exit. Functions containing `jr`/`jalr` therefore get one IR block per instruction (until the IR has a
+  switch/indirect-jump terminator).
+- Exit state is `npc = pc + 4, ds = 0` **except** when a branch's delay slot lies outside the function (last word of a
+  segment, or discovery budget hit): then the function exits with `ds = 1` and `npc` = target or slot + 4, as the oracle.

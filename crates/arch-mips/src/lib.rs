@@ -2,16 +2,19 @@
 //! MIPS R5900 (PS2 Emotion Engine) integer core, step 1 of Phase 1.
 //!
 //! Normative spec: `docs/ARCH_MIPS.md`. This crate provides the decoder
-//! ([`isa`]), the reference interpreter / oracle ([`interp`]) and a simple
-//! recursive-descent function discovery ([`discover`]). The lifter is not
-//! implemented yet.
+//! ([`isa`]), the reference interpreter / oracle ([`interp`]), a simple
+//! recursive-descent function discovery ([`discover`]), the lifter
+//! ([`lift`], machine code → IR) and a random program generator for
+//! differential fuzzing ([`fuzz`]).
 //!
 //! Register file (order = [`RegId`] order): `r0..r31` (i64), `hi`, `lo` (i64),
 //! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot").
 
 pub mod discover;
+pub mod fuzz;
 pub mod interp;
 pub mod isa;
+pub mod lift;
 
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, StepResult};
 use pc_port_ir::{Endian, Function, GuestState, MemModel, RegDesc, RegFile, RegId, Ty};
@@ -108,8 +111,8 @@ impl Arch for MipsArch {
     fn discover_functions(&self, image: &CodeImage) -> Vec<FunctionInfo> {
         discover::discover(image)
     }
-    fn lift_function(&self, _image: &CodeImage, _f: &FunctionInfo) -> Result<Function, LiftError> {
-        Err(LiftError::Other("MIPS lifter not implemented yet".into()))
+    fn lift_function(&self, image: &CodeImage, f: &FunctionInfo) -> Result<Function, LiftError> {
+        lift::lift(image, f)
     }
     fn step(&self, image: &CodeImage, state: &mut GuestState) -> StepResult {
         interp::step(&self.mm, image, state)

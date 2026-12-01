@@ -544,6 +544,7 @@ name = "pc-port-arch-mips"
 version = "0.0.1"
 dependencies = [
  "pc-port-core",
+ "pc-port-difftest",
  "pc-port-ir",
 ]
 

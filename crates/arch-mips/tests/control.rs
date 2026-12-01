@@ -458,7 +458,7 @@ fn arch_glue() {
     assert!(arch.decode(&img, BASE + 2).is_none());
 
     let funcs = arch.discover_functions(&img);
-    assert!(arch.lift_function(&img, &funcs[0]).is_err());
+    assert!(arch.lift_function(&img, &funcs[0]).is_ok());
 }
 
 #[test]

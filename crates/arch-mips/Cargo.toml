@@ -1,6 +1,6 @@
 [package]
 name = "pc-port-arch-mips"
-description = "MIPS R5900 (PS2 Emotion Engine) integer core: decoder and reference interpreter"
+description = "MIPS R5900 (PS2 Emotion Engine) integer core: decoder, reference interpreter and lifter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,6 @@ publish = false
 [dependencies]
 pc-port-ir.workspace = true
 pc-port-core.workspace = true
+
+[dev-dependencies]
+pc-port-difftest.workspace = true

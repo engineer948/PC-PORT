@@ -11,7 +11,7 @@ Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 ## 2. Phase 1 — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips` — spec: `docs/ARCH_MIPS.md` (IN PROGRESS, session 1)
 Done: ELF32 loader (`crates/platform-ps2`), R5900 integer oracle (`crates/arch-mips`), MCP wiring.
 Next (small commits, difftests per step):
-1. If not merged yet: MIPS lifter + fuzz + difftests (`crates/arch-mips/src/lift.rs`, `fuzz.rs`, `tests/difftest.rs`) — check `git log`.
+1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
 3. Step 3: MMI + MULT1/DIV1 (hi1/lo1). Step 4: IR f32 design (PS2 FPU: no NaN/Inf, clamping) then COP1.
 4. Runtime: dispatcher (pc → lifted fn), memory map (32 MiB RAM), syscall → HLE hook; first "hello" homebrew.

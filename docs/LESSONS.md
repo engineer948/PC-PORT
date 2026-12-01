@@ -23,6 +23,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
 
+- **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
+- **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
+- **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch) → a case near the step limit could be misreported as `Limit` on the IR side. TODO: make the IR budget a multiple of the step budget.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
