@@ -3,7 +3,7 @@
 _Last updated: 2026-12-01 (scheduled run: MFC0/MTC0 + crt0 kernel syscalls 60/61/62/100)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 113 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 with COP0 registers as plain storage (D31), 69 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 121 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), 73 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -30,12 +30,14 @@ called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupT
 22,066,393× from 0x002a7544 (a polling loop), 18/22/120 once each → SIF register HLE (D32) passes that loop; now it
 polls `SIF_SREG_RPCINIT` → **HLE IOP step 1 built (D32)**: SIF command channel, RPC bind/call, nested DMAC handler
 calls; semaphores placeholder (D33). Now: **1,475,616 instructions, stops on `LWC1` (FPU, opcode 0x31) at
-0x002bce74**; IOP RPC server 0x80000001 functions 0/1/2 called without an HLE server; syscalls -67 (now done), 75,
-111 (GetOsdConfigParam/2) unimplemented.
+0x002bce74** → FPU moves (D34) + VU0 moves (D35) → **1,482,515 instructions, stops on MMI `PMFHL.LW` (0x70001030,
+needs HI1/LO1) at 0x0027b96c**. Also called: CreateThread/StartThread/GetThreadId/ChangeThreadPriority (thread
+model needed), AddIntcHandler (16), GetEntryAddress (91), Get/SetOsdConfigParam (74/75/111); IOP RPC server
+0x80000001 functions 0/1/2 without an HLE server.
 Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <addr>` shows code at any address.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (174 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (177 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -63,7 +65,7 @@ Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <a
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
-7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`; HLE IOP step 1 (D32, D33) → TyraCraft stops on the FPU.
+7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`; HLE IOP step 1 (D32, D33); FPU + VU0 register moves (D34, D35) → TyraCraft stops on MMI.
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.

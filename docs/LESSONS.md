@@ -51,6 +51,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   unaligned load) checked against plain byte arithmetic (`arch-mips/tests/semantics.rs`).
 - The decode slot scan randomizes rs/rd/sa, so encodings with a fixed rs *and* fixed low bits (EI/DI, MFC0/MTC0)
   must be added to its exact-word list in `tests/decode.rs`.
+- The every-opcode difftest builds ONE instance per kind, so register 0 (r0, vf0) is almost never an operand: a lifter
+  reading vf0's storage instead of the constant passed. Hard-wired registers have their own difftest
+  (`hard_wired_registers_all_layers`) — extend it for every new hard-wired/special register.
 - Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
   semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
 - **CI waiting:** use `scripts/ci-wait.sh` (required checks only). Hand-written loops that waited for *all* checks

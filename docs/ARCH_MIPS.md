@@ -71,6 +71,8 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 - `LQ/SQ` (0x1E/0x1F): 16 bytes at `(base + imm) & !15`, no trap; low half ↔ `rN`, upper half ↔ `rNh` (D30).
 - `MFC0 rt, rd` (0x10, rs 0) `rt = sx32(c0r[rd])`; `MTC0 rt, rd` (rs 4) `c0r[rd] = rt[31:0]`; low 11 bits must be 0
   (else reserved: perf-counter/debug forms). COP0 registers are plain storage; Count does not advance (D31).
+- `LWC1/SWC1` (0x31/0x39, aligned like LW/SW), `MFC1/MTC1` (COP1 rs 0/4): raw bit patterns in `f0..f31` (D34).
+- `LQC2/SQC2` (0x36/0x3E, address & !15), `QMFC2/QMTC2` (COP2 rs 1/5, bit 0 = `.I`): `vf` halves, vf0 = (0,0,0,1.0) (D35).
 - Branches (target = `pc + 4 + (sext(imm16) << 2)`): `BEQ BNE BLEZ BGTZ BLTZ BGEZ BLTZAL BGEZAL` + likely
   `BEQL BNEL BLEZL BGTZL BLTZL BGEZL BLTZALL BGEZALL` (compares on 64-bit values). AL variants link
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),

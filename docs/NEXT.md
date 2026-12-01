@@ -20,12 +20,13 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
       DONE → SIF register HLE 121/122 (D32) DONE; numbers verified vs ps2sdk `syscallnr.h` → now polls
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
-      → HLE IOP step 1 DONE (D32/D33) → now **stops on `LWC1` (FPU) at 0x002bce74 after 1.48M instructions.**
-      **Next, in order:** (a) **FPU (COP1)** — needs the IR f32 design first (Opus; PS2 FPU is non-IEEE: no NaN/Inf,
-      clamping, round-to-zero; add a D-entry), start with LWC1/SWC1/MTC1/MFC1 + ADD/SUB/MUL/DIV.S/C.cond/BC1x;
-      (b) HLE RPC server 0x80000001 (FILEIO: functions 0/1/2 = open/close/read per ps2sdk — verify) reading files
-      next to the ELF, workspace-confined; (c) GetOsdConfigParam (75/111). Tools: `pc-port disasm`, `run --json`
-      (stop `pc`, unimplemented IOP RPC calls/commands).
+      → HLE IOP step 1 (D32/D33) → FPU + VU0 moves (D34/D35) → now **stops on MMI `PMFHL.LW` at 0x0027b96c
+      (1.48M instructions)**. **Next, in order:** (a) HI1/LO1 registers + PMFHL/PMTHL, then other MMI ops as they
+      stop the run (Opus: lane/saturation semantics; follow the Ghidra EE spec idea, accelerator A); (b) thread model
+      (CreateThread/StartThread/…: TyraCraft starts threads — design D-entry first; replaces D33 placeholders);
+      (c) FPU/VU0 arithmetic per D34 plan when the run reaches it; (d) HLE FILEIO server 0x80000001 (functions 0/1/2,
+      verify names) reading files next to the ELF, workspace-confined; (e) AddIntcHandler (16), GetOsdConfigParam.
+      Tools: `pc-port disasm`, `run --json` (stop `pc`, unimplemented IOP RPC calls/commands).
       ELF: owner uploads it per session (sha256 f4f62a54…7b1eb; quarantine per D29, never committed).
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
