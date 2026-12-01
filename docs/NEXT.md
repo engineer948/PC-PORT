@@ -9,12 +9,13 @@ Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 - Verify README MCP config paths (Claude Code, Claude Desktop, Cursor) against official docs; fetch into `.quarantine/`, run `pc-port scan-injection` on it first.
 
 ## 2. Phase 1 — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips` — spec: `docs/ARCH_MIPS.md` (IN PROGRESS, session 1)
-Order (small commits, difftests per step):
-1. IR extensions (Opus): `Call`/indirect-jump terminator design (jal/jr, jump tables), `i128` or vector values for R5900 128-bit GPRs, f32 with PS2 FPU semantics (no NaN/Inf, clamping). Update `crates/ir/src/func.rs` normative semantics + codegen + codegen fuzz.
-2. ELF32 loader (Sonnet, public ELF spec) → `CodeImage`; register in `crates/mcp/src/tools.rs::load`.
-3. R5900 reference interpreter (Opus for delay slots / branch-likely / MMI): integer core first.
-4. Lifter with delay slots; per-opcode difftests + random-program fuzz like `crates/arch-toy/tests/difftest.rs`.
-5. ps2sdk homebrew built in CI from source (needs a CI job installing the ps2dev toolchain — check its license and scan its install script before running it).
+Done: ELF32 loader (`crates/platform-ps2`), R5900 integer oracle (`crates/arch-mips`), MCP wiring.
+Next (small commits, difftests per step):
+1. If not merged yet: MIPS lifter + fuzz + difftests (`crates/arch-mips/src/lift.rs`, `fuzz.rs`, `tests/difftest.rs`) — check `git log`.
+2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
+3. Step 3: MMI + MULT1/DIV1 (hi1/lo1). Step 4: IR f32 design (PS2 FPU: no NaN/Inf, clamping) then COP1.
+4. Runtime: dispatcher (pc → lifted fn), memory map (32 MiB RAM), syscall → HLE hook; first "hello" homebrew.
+5. ps2sdk homebrew built in CI from source (ps2dev toolchain — check license, scan install script first).
 
 ## 3. Packaging (end of Phase 1, see ROADMAP "Distribution")
 - Release workflow on `v*` tags: msi/zip, rpm, deb, tar.gz, AppImage, Flatpak, macOS universal tar.gz.
