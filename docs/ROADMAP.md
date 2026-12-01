@@ -68,3 +68,7 @@ CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` contain
   patches) individually switchable, all OFF by default (original look).
 - **Output layout:** one native executable containing recompiled code + embedded interpreter fallback + runtime/HLE/GPU
   layers; game data is read from the user's own dump next to it (never bundled for distribution).
+- **Candidates for later (after the GS → Vulkan layer; verify licenses from their LICENSE files first):**
+  NVIDIA RTX Remix runtime / dxvk-remix (reported MIT/zlib; parts depend on the proprietary RTX SDK → only an optional,
+  user-installed "RTX mode", never bundled) and OptiScaler (reported GPL-3.0; upscaler/frame-generation switching —
+  reference for letting users pick FSR / XeSS / DLSS-if-installed).
