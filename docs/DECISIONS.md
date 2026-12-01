@@ -124,3 +124,45 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 ## D18 — 2026-12-01 — No closed-source components (owner decision)
 - Nothing closed-source is bundled, linked or loaded as an optional plugin (e.g. DLSS, proprietary RTX SDK parts). Upscaling
   and frame generation use open implementations (FSR, MIT — verify). Recorded as CLAUDE.md legal rule 8.
+
+## D19 — 2026-12-01 — Reuse license survey (licenses read from each project's own files, quarantined + scanned clean)
+"Compatible" = may be adapted into our GPL-3.0-or-later code (with CREDITS.md entry + file header). Re-check the
+specific file's header before copying (projects can contain differently licensed files).
+
+| Project | License (verified) | Reusable? | Most valuable for us |
+|---|---|---|---|
+| Play! (PS2) | BSD-2-Clause | ✅ | PS2 OS/BIOS HLE, IOP modules, VU |
+| PCSX2 (PS2) | GPL-3.0 | ✅ | GS, VU, SPU2, IPU behaviour |
+| DobieStation (PS2) | GPL-3.0 | ✅ | compact EE/GS/VU reference |
+| PPSSPP (MIPS, PSP) | GPL-2.0-or-later (file headers) | ✅ | MIPS JIT/semantics ideas |
+| ps2sdk | AFL-2.0 | ⚠️ CI tool only | AFL is GPL-incompatible: never copy its code; using it to build test ELFs we never distribute is fine |
+| ps2toolchain | BSD-2-Clause | ✅ (CI) | toolchain build scripts |
+| XenonRecomp / XenosRecomp (360) | MIT | ✅ | PowerPC recompiler, Xenos shader translation |
+| N64Recomp | MIT | ✅ | recompiler design, function tables |
+| Xenia (360) | BSD-3-Clause | ✅ | 360 kernel HLE, Xenos |
+| Dolphin (PowerPC) | GPL-2.0-or-later (headers) | ✅ | PowerPC semantics |
+| Cemu (Wii U PowerPC) | MPL-2.0 (not "incompatible with secondary licenses") | ✅ | PowerPC recompiler |
+| xemu (Xbox) | GPL-2.0-or-later (file headers; QEMU-based, check each file) | ✅ per file | NV2A |
+| Cxbx-Reloaded (Xbox) | GPL-2.0-or-later (file headers) | ✅ | Xbox kernel HLE |
+| PSL1GHT (PS3 SDK) | MIT | ✅ (CI) | homebrew SDK |
+| RPCS3 (PS3) | GPL-2.0-only | ❌ never | — |
+| shadPS4 (PS4) | GPL-2.0-or-later (SPDX headers) | ✅ | PS4 HLE, GCN → SPIR-V |
+| fpPS4 (PS4) | LGPL-2.1 | ✅ | PS4 HLE |
+| Kyty (PS4) | MIT | ✅ | PS4 HLE, GCN |
+| GPCS4 (PS4) | GPL-3.0 | ✅ | PS4 HLE |
+| OpenOrbis toolchain | GPL-3.0 | ✅ (CI) | PS4 homebrew |
+| iced (x86 decoder) | MIT | ✅ | x86/x64 decoding (Xbox, PS4) |
+| FEX-Emu, Box64 (x86) | MIT | ✅ | x86 flag semantics |
+| Dynarmic | 0BSD/ISC-style | ✅ | JIT design |
+| remill, Ghidra, Cranelift/wasmtime | Apache-2.0 | ✅ | lifter ideas, SLEIGH specs (verify encodings), JIT backend |
+| RetDec | MIT | ✅ | decompiler ideas |
+| angr | BSD-2-Clause | ✅ | analysis ideas |
+| rev.ng | GPL-2.0 (whole project, depends on QEMU) | ❌ (unclear "or later") | — |
+| Sail ISA models | BSD-2-Clause, except ASL-derived Arm parts | ✅ (non-Arm models) | second semantic reference for MIPS/x86 |
+| QEMU | GPL-2.0 overall, mixed files | ⚠️ per file | external second oracle in CI (no copying) |
+| Capstone | BSD-style (LICENSES/) | ✅ | disassembly cross-check |
+| SPIRV-Cross, glslang | Apache-2.0 (glslang mixed) | ✅ | shader pipeline |
+| AMD FSR2 | MIT | ✅ | upscaling |
+| dxvk-remix | zlib (DXVK); NVIDIA parts need separate check | ⚠️ | open parts only (CLAUDE.md rule 8) |
+| OptiScaler | GPL-3.0 | ✅ | upscaler switching reference |
+| parallel-GS, nxdk, libxenon, FidelityFX-SDK | LICENSE file not found at the repo root / repo not found | ❓ | check again before use (nxdk README: mixed BSD/OpenXDK) |

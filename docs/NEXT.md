@@ -16,7 +16,7 @@ Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 ## 2. Phase 1 — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips` — spec: `docs/ARCH_MIPS.md` (IN PROGRESS, session 1)
 Done: ELF32 loader (`crates/platform-ps2`), R5900 integer oracle (`crates/arch-mips`), MCP wiring.
 Next (small commits, difftests per step):
-0. **License survey of reusable code (user request, 2026-12-01; do this first, no code copying yet):** read the LICENSE files
+0. **DONE → see DECISIONS D19.** (Kept for context:) License survey of reusable code: read the LICENSE files
    (quarantine + scan-injection) of PCSX2, Play!, XenonRecomp, N64Recomp, Xenia, xemu, Cxbx-Reloaded, shadPS4 and the
    `iced-x86` crate; record per project: license, whether compatible with GPL-3.0-or-later, which parts are worth reusing
    (GS/VU, HLE tables, NV2A, GCN→SPIR-V, x86 decoder) in a DECISIONS entry. RPCS3 is GPL-2.0-only → excluded.
@@ -42,7 +42,7 @@ pad, CDVD, IPU), following the principles in DECISIONS D17: hybrid engine (inter
 → recompile), accurate generic hardware/OS behaviour (no game hacks in core; per-game config file only as last resort),
 self-improving `pc-port auto` loop (fixes go into the generic tool), compatibility harness (homebrew corpus in CI;
 local user-game reports without game data). Finish PS2, then decide PS3 vs PS4.
-**ORDER: run 1 = license survey (item 0 below, already promised to the owner); run 2 onward = hybrid runtime.**
+**ORDER: license survey DONE (DECISIONS D19, 2026-12-01). Next = hybrid runtime.**
 **Hybrid runtime from the start (owner, 2026-12-01)** — before finishing the remaining CPU steps, build the minimal
 runtime that runs ANY PS2 ELF: load segments into 32 MiB guest RAM, dispatcher (pc → lifted fn table; anything not
 lifted — missing instructions, unknown pc — runs in the reference interpreter), SYSCALL → HLE hook with an "unimplemented
