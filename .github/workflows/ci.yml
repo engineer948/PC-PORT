@@ -54,6 +54,32 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  # Fedora: build and test with the distribution's own Rust and clang
+  # packages (no rustup), inside the official Fedora container image.
+  fedora:
+    name: test (fedora)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    env:
+      PCPORT_CC: clang
+    steps:
+      - name: Install toolchain (dnf)
+        run: dnf install -y --setopt=install_weak_deps=False rust cargo clang git
+
+      - uses: actions/checkout@v4
+
+      - name: Show versions
+        run: |
+          cat /etc/fedora-release
+          rustc --version
+          clang --version
+
+      - name: Build
+        run: cargo build --workspace --locked --all-targets
+
+      - name: Test
+        run: cargo test --workspace --locked
+
   lint:
     name: lint
     runs-on: ubuntu-latest
