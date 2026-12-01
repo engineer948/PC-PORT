@@ -19,6 +19,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 
+- **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

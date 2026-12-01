@@ -17,7 +17,8 @@ Release notes: `release-notes/<tag>.md` (required; the publish job fails without
 Release checklist:
 1. Bump `version` in the root `Cargo.toml` (and the metainfo `<release>`), run `cargo build` to update `Cargo.lock`.
 2. Add `release-notes/vX.Y.Z.md`.
-3. Merge, then tag the commit: `git tag vX.Y.Z && git push origin vX.Y.Z`. Tags `v0.*` are published as pre-releases.
+3. Tag the commit (`git tag vX.Y.Z && git push origin vX.Y.Z`) **or** in the GitHub UI: Releases → Draft a new release → new tag `vX.Y.Z` on the right branch → Publish. The workflow builds everything and attaches the files (and the notes from `release-notes/`). Tags `v0.*` are pre-releases.
+   Note: the AI cloud sessions cannot create tags/releases (proxy policy); a maintainer does this step.
 
 Not yet produced: AppImage, Homebrew formula (needs a tap repository), signed/notarized builds.
 Recompiled games are **never** packaged or distributed by this project.

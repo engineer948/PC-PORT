@@ -621,6 +621,9 @@ dependencies = [
 [[package]]
 name = "pc-port-platform-ps2"
 version = "0.0.1"
+dependencies = [
+ "pc-port-core",
+]
 
 [[package]]
 name = "pc-port-platform-ps3"

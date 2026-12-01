@@ -2,10 +2,14 @@ name: Release
 
 # Builds all packages of the pc-port tool.
 # - On pull requests touching packaging: build + smoke-test only (no publishing).
-# - On a `v*` tag push: build, then publish a GitHub Release with all files.
+# - On a `v*` tag push, or when a release is published in the GitHub UI
+#   ("Draft a new release" -> tag vX.Y.Z): build, then create the release or
+#   attach all files to the existing one.
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
   pull_request:
     paths:
       - ".github/workflows/release.yml"
@@ -15,6 +19,12 @@ on:
 
 permissions:
   contents: read
+
+# A UI-created release can fire both the tag push and the release event:
+# run them one after another for the same tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -170,7 +180,7 @@ jobs:
 
   publish:
     name: publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
     needs: [linux, flatpak, windows, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -194,6 +204,12 @@ jobs:
           cat SHA256SUMS.txt
           NOTES="../packaging/release-notes/${TAG}.md"
           [ -f "$NOTES" ] || { echo "missing $NOTES"; exit 1; }
-          PRE=""
+          PRE="--prerelease=false"
           case "$TAG" in v0.*) PRE="--prerelease" ;; esac
-          gh release create "$TAG" --title "PC-PORT $TAG" --notes-file "$NOTES" $PRE --target "$GITHUB_SHA" ./*
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Created in the UI (or by an earlier run): attach files, set notes.
+            gh release upload "$TAG" ./* --clobber
+            gh release edit "$TAG" --title "PC-PORT $TAG" --notes-file "$NOTES" $PRE
+          else
+            gh release create "$TAG" --title "PC-PORT $TAG" --notes-file "$NOTES" $PRE ./*
+          fi

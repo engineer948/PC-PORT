@@ -1,6 +1,6 @@
 [package]
 name = "pc-port-platform-ps2"
-description = "PS2-compatible platform layer (planned, phase 1)"
+description = "PS2-compatible platform layer (planned, phase 1); currently the hostile-input-safe ELF32 loader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Exposes `testutil` (a minimal ELF32 builder) to other crates' tests.
+testutil = []
+
 [dependencies]
+pc-port-core.workspace = true
