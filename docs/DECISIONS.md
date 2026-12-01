@@ -88,3 +88,8 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 - **Context:** User asked which packages will be delivered (rpm for Fedora, exe for Windows, ...).
 - **Decision:** Tool: msi+zip (Windows), rpm, deb, tar.gz, AppImage, Flatpak (Linux; added at the user's request), universal tar.gz + Homebrew (macOS), via a tag-triggered release workflow, first at the end of Phase 1. Recompiled games are never distributed by the project (copyright); a future `pc-port package` packages a user's own build locally. Flatpak also for that later GUI runner. CI additionally tests Fedora with distro toolchains.
 - **Consequences:** Release tooling (cargo-deb / rpm generation / WiX) is CI-only, not a runtime dependency; to be added and justified when the release workflow is written.
+
+## D15 — 2026-12-01 — First release v0.0.1 now (supersedes the "first release at end of Phase 1" part of D14)
+- **Context:** User asked to publish a release immediately.
+- **Decision:** Tag-triggered `release.yml` builds msi+zip, deb, rpm, flatpak, Linux tar.gz, macOS universal tar.gz, each smoke-tested where possible; `v0.*` tags are GitHub pre-releases. CI-only packaging tools (not runtime deps): cargo-deb 3.8.0, cargo-generate-rpm 0.21.1, WiX Toolset 5.0.2 (dotnet tool), flatpak-builder from Ubuntu. Flatpak uses the freedesktop **SDK** as runtime because it contains a C compiler needed by `pc-port test`.
+- **Consequences:** AppImage and Homebrew deferred (AppImage tooling is an unpinned external binary; Homebrew needs a tap repo). Release notes must state the toy-CPU-only scope.

@@ -76,6 +76,14 @@ AI-written code (lifter rules, HLE functions, GPU command translation) is only a
 
 More detail in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
+## Install
+
+Download a package from the [Releases page](https://github.com/engineer948/pc-port/releases):
+Windows `.msi` (installer, adds `pc-port` to PATH) or `.zip`; Linux `.deb`, `.rpm`, `.flatpak` or `.tar.gz`;
+macOS universal `.tar.gz`. Check files against `SHA256SUMS.txt`. Details: [`packaging/README.md`](packaging/README.md).
+With the Flatpak, the command is `flatpak run io.github.engineer948.PcPort` instead of `pc-port`
+(also in MCP client configs: `"command": "flatpak", "args": ["run", "io.github.engineer948.PcPort", "mcp", "--workspace", "..."]`).
+
 ## Build from source
 
 Requirements:

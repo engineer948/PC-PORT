@@ -1,0 +1,199 @@
+name: Release
+
+# Builds all packages of the pc-port tool.
+# - On pull requests touching packaging: build + smoke-test only (no publishing).
+# - On a `v*` tag push: build, then publish a GitHub Release with all files.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+      - "crates/cli/Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DEB_VERSION: "3.8.0"
+  CARGO_GENERATE_RPM_VERSION: "0.21.1"
+  WIX_VERSION: "5.0.2"
+
+jobs:
+  linux:
+    name: linux (tar.gz, deb, rpm)
+    # Oldest supported Ubuntu image -> binary works on glibc >= 2.35.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --release --locked -p pc-port
+      - name: Install packaging tools
+        run: |
+          cargo install cargo-deb --version "=${CARGO_DEB_VERSION}" --locked
+          cargo install cargo-generate-rpm --version "=${CARGO_GENERATE_RPM_VERSION}" --locked
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=${{ steps.v.outputs.version }}
+          mkdir -p dist stage/pc-port-$V
+          cp target/release/pc-port README.md LICENSE stage/pc-port-$V/
+          tar -C stage -czf dist/pc-port-$V-x86_64-linux.tar.gz pc-port-$V
+          cargo deb -p pc-port --no-build -o dist/
+          cargo generate-rpm -p crates/cli -o dist/
+          cp target/release/pc-port dist/pc-port-linux-binary
+          ls -la dist
+      - name: Smoke test (deb)
+        run: |
+          sudo apt-get install -y ./dist/pc-port_*_amd64.deb
+          pc-port --version
+          pc-port toy-asm examples/toy/sum.s -o /tmp/sum.toy
+          pc-port test /tmp/sum.toy --cases 20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  flatpak:
+    name: linux (flatpak)
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: dist
+      - name: Install flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          M=packaging/flatpak/io.github.engineer948.PcPort.yml
+          install -m755 dist/pc-port-linux-binary packaging/flatpak/pc-port
+          flatpak-builder --user --install-deps-from=flathub --repo=repo --force-clean build-dir "$M"
+          mkdir -p out
+          flatpak build-bundle repo out/pc-port-$V.flatpak io.github.engineer948.PcPort \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Smoke test (flatpak)
+        shell: bash
+        run: |
+          set -euo pipefail
+          flatpak install --user -y --noninteractive out/*.flatpak
+          flatpak run io.github.engineer948.PcPort --version
+          mkdir -p "$HOME/pcport-smoke"
+          cp examples/toy/sum.s "$HOME/pcport-smoke/"
+          flatpak run io.github.engineer948.PcPort toy-asm "$HOME/pcport-smoke/sum.s" -o "$HOME/pcport-smoke/sum.toy"
+          flatpak run io.github.engineer948.PcPort test "$HOME/pcport-smoke/sum.toy" --cases 20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: out/*.flatpak
+
+  windows:
+    name: windows (zip, msi)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked -p pc-port
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $V = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force dist, "stage/pc-port-$V" | Out-Null
+          Copy-Item target/release/pc-port.exe, README.md, LICENSE "stage/pc-port-$V/"
+          Compress-Archive -Path "stage/pc-port-$V" -DestinationPath "dist/pc-port-$V-x86_64-windows.zip"
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix build packaging/windows/pc-port.wxs -arch x64 -d Version=$V -d BinDir=target\release -o "dist/pc-port-$V-x86_64-windows.msi"
+          Get-ChildItem dist
+      - name: Smoke test (msi)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-ChildItem dist/*.msi).FullName
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec failed: $($p.ExitCode)" }
+          & "$env:ProgramFiles\PC-PORT\pc-port.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "pc-port did not run" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.msi
+
+  macos:
+    name: macos (universal tar.gz)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked -p pc-port --target x86_64-apple-darwin
+          cargo build --release --locked -p pc-port --target aarch64-apple-darwin
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir -p dist stage/pc-port-$V
+          lipo -create -output stage/pc-port-$V/pc-port \
+            target/x86_64-apple-darwin/release/pc-port target/aarch64-apple-darwin/release/pc-port
+          lipo -info stage/pc-port-$V/pc-port
+          stage/pc-port-$V/pc-port --version
+          cp README.md LICENSE stage/pc-port-$V/
+          tar -C stage -czf dist/pc-port-$V-universal-macos.tar.gz pc-port-$V
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  publish:
+    name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, flatpak, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          rm -f pc-port-linux-binary
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          NOTES="../packaging/release-notes/${TAG}.md"
+          [ -f "$NOTES" ] || { echo "missing $NOTES"; exit 1; }
+          PRE=""
+          case "$TAG" in v0.*) PRE="--prerelease" ;; esac
+          gh release create "$TAG" --title "PC-PORT $TAG" --notes-file "$NOTES" $PRE --target "$GITHUB_SHA" ./*
