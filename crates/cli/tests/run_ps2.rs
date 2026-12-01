@@ -209,3 +209,26 @@ fn fallback_log_feeds_the_next_build() {
     assert_eq!(v2["known_entries"], 1);
     assert!(!err2.contains("interpreter fallback"), "{err2}");
 }
+
+/// `pc-port disasm` lists instructions from any address; `run --json` reports
+/// the pc where the program stopped.
+#[test]
+fn disasm_any_address_and_stop_pc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.elf");
+    std::fs::write(&path, elf(0)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .args(["--json", "disasm"])
+        .arg(&path)
+        .args(["0x100012", "--count", "2"]) // misaligned → rounded down
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["addr"], "0x00100010");
+    assert_eq!(v[0]["text"], "syscall");
+    assert_eq!(v[1]["text"], "addiu v1, zero, 64");
+    let o = run(&elf(0), true);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["pc"], "0x00100024"); // the Exit syscall
+}

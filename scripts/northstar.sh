@@ -17,6 +17,7 @@ elf, out = sys.argv[1], sys.argv[2]
 r = json.loads(out)
 print(f"instructions executed : {r['steps']:,}")
 print(f"outcome               : {r['outcome']}")
+print(f"pc at stop            : {r.get('pc', '?')}")
 for u in r["unimplemented_syscalls"][:20]:
     print(f"unimplemented syscall : {u['syscall']} (first at {u['first_pc']}, {u['count']}x)")
 # Show the instruction word at the stop pc (ELF32 LE, first PT_LOAD segments).

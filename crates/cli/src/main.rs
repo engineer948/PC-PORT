@@ -37,6 +37,13 @@ enum Cmd {
     Analyze { file: String },
     /// Show disassembly, IR and generated C of one function.
     ShowFunction { file: String, address: String },
+    /// Disassemble `count` PS2 (MIPS R5900) instructions starting at any address.
+    Disasm {
+        file: String,
+        address: String,
+        #[arg(long, default_value_t = 32)]
+        count: u32,
+    },
     /// Run differential tests (interpreter vs IR evaluator vs compiled C).
     Test {
         file: String,
@@ -173,6 +180,38 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     println!("{:>10}  {}  {}", i.addr, i.bytes, i.text);
                 }
                 println!("\n{}\n{}", r.ir, r.c);
+            }
+        }
+        Cmd::Disasm {
+            file,
+            address,
+            count,
+        } => {
+            use pc_port_arch_mips::isa;
+            let bytes = ws.read(&file)?;
+            let (_, img) = tools::load(&bytes)?;
+            let start = tools::parse_addr(&address)? & !3;
+            let mut out = Vec::new();
+            for i in 0..u64::from(count.min(4096)) {
+                let a = start + 4 * i;
+                let Some(w) = isa::fetch(&img, a) else { break };
+                out.push(serde_json::json!({
+                    "addr": format!("{a:#010x}"),
+                    "word": format!("{w:#010x}"),
+                    "text": isa::disasm(&isa::decode(w), a),
+                }));
+            }
+            if cli.json {
+                print_json(&out)?;
+            } else {
+                for o in &out {
+                    println!(
+                        "{}  {}  {}",
+                        o["addr"].as_str().unwrap_or(""),
+                        o["word"].as_str().unwrap_or(""),
+                        o["text"].as_str().unwrap_or("")
+                    );
+                }
             }
         }
         Cmd::Test {
@@ -405,6 +444,7 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
         print_json(&serde_json::json!({
             "outcome": outcome,
             "steps": r.steps,
+            "pc": format!("{:#010x}", m.state.reg(pc_port_arch_mips::PC) as u32),
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
         }))?;

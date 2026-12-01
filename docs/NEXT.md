@@ -19,11 +19,12 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       **First north-star run (2026-12-01, owner's prebuilt ELF, D29):** `pc-port run` stops after 8 instructions at
       0x0010001c on `SQ` → LQ/SQ + 128-bit GPRs DONE (D30) → now **1,400,342 instructions**, stops at 0x002a6ba0 on
       `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
-      (SetupThread/SetupHeap/EndOfHeap/FlushCache) DONE → re-measured: **200M-step limit**, polling syscall 122
-      (22M×, from 0x002a7544); 18, 22, 120 once each. From memory of the public list (UNVERIFIED): 122 = SifGetReg,
-      120 = SifSetDChain, 18 = AddDmacHandler, 22 = _EnableDmac → the EE waits for the IOP over SIF. **Next task:**
-      verify these numbers (accelerator C syscall table), disassemble the loop around 0x002a7544 to see which SIF
-      register/bit it waits for, then design the minimal SIF/IOP HLE answer (DECISIONS D21 hybrid IOP; add a D-entry).
+      DONE → SIF register HLE 121/122 (D32) DONE; numbers verified vs ps2sdk `syscallnr.h` → now polls
+      `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
+      unimplemented. **Next milestone (D32 plan, Opus design first):** (1) minimal handler-call model: run a
+      registered DMAC/INTC handler as a nested guest call; (2) sceSifSetDma parses DMA descriptors → HLE IOP decodes
+      SIF command packets; answer INIT_CMD with SET_SREG(RPCINIT); (3) then SifBindRpc/SifCallRpc + HLE servers.
+      Tools: `pc-port disasm <elf> <addr>`, `run --json` reports the stop `pc`.
       ELF: owner uploads it per session (sha256 f4f62a54…7b1eb; quarantine per D29, never committed).
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
@@ -31,7 +32,7 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       stage 1 now searches deeper and prints README*. Options for the owner: (1) find/verify an open-source VCL
       replacement; (2) use the authors' prebuilt ELF (still built with VCL); (3) first 3D target = open ps2sdk/gsKit VU1
       samples (dvp-as only), TyraCraft later.
-   d. Then accelerator C (generated syscall table) as the TyraCraft run demands it.
+   d. Accelerator C (generated syscall table from the verified numbers) as the TyraCraft run demands it.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),
@@ -63,8 +64,7 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
 - Security leftovers: spaced-letter detector bypass; L2 rest (per-component O_NOFOLLOW/openat; local attacker only).
 - Verify README MCP config paths (Claude Code / Desktop / Cursor) against official docs (quarantine + scan first).
 - Re-check licenses not found in the survey: parallel-GS, nxdk, libxenon, FidelityFX-SDK.
-- v0.0.1 release notes say "toy CPU only" — next release notes must mention the PS2 integer core.
-- MCP backlog: `list_failing`, `hle_skeleton`, `missing_hle`.
+- MCP backlog: `list_failing`, `hle_skeleton`, `missing_hle`, `disasm` as an MCP tool. Next release notes: PS2 core + HLE.
 
 ## Commands
 ```

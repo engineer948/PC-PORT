@@ -286,3 +286,16 @@ specific file's header before copying (projects can contain differently licensed
   surface as a visible stop instead of silently wrong values.
 - Kernel syscalls 60/61/62/100 (SetupThread/SetupHeap/EndOfHeap/FlushCache) got minimal HLE (stack at the top of RAM
   for `stack == -1`, heap up to the stack bottom); numbers UNVERIFIED until the generated syscall table (accel. C).
+  → numbers verified the same day against ps2sdk's `syscallnr.h` (facts only, CREDITS).
+
+## D32 — 2026-12-01 — SIF: "IOP already booted" HLE answer; next milestone = HLE IOP command/RPC layer
+- sceSifGetReg/sceSifSetReg (121/122) keep a small register store; unwritten SMFLAG reads SIFINIT|CMDINIT|BOOTEND
+  and SUBADDR a placeholder IOP buffer address — the EE behaves as after a finished IOP boot. sceSifSetDChain = no-op.
+- TyraCraft then sends `SIF_CMD_INIT_CMD` with sceSifSetDma (119) and polls `SIF_SREG_RPCINIT` (an EE-side array the
+  IOP fills with a SIF_CMD_SET_SREG command, normally delivered by the DMA-ch5 interrupt handler that the program
+  registered with AddDmacHandler/_EnableDmac, syscalls 18/22).
+- Plan (not built yet): HLE IOP in Rust — sceSifSetDma parses the EE's DMA descriptors, decodes SIF command packets
+  and answers them; replies go back by writing the EE receive buffer and running the registered DMAC handler
+  (needs a minimal interrupt/handler-call model in the runtime). Then RPC: SifBindRpc/SifCallRpc to HLE servers
+  (module loading for the embedded IRX, file I/O, pad, audio) — the hybrid-IOP design of D21 decides which IRX run
+  interpreted (IOP R3000A core) and which are replaced by HLE.

@@ -27,10 +27,12 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 **1,400,342 instructions** (was 8) and stops on `MFC0 v0, $12` (COP0 Status); kernel syscalls 60/61/62/100 are
 called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupThread/SetupHeap/EndOfHeap/FlushCache).
 **Re-measured (same ELF, sha256 verified):** now runs into the **200,000,000-step limit**; syscall 122 is called
-22,066,393× from 0x002a7544 (a polling loop), 18/22/120 once each. Run `scripts/northstar.sh <elf>` to measure.
+22,066,393× from 0x002a7544 (a polling loop), 18/22/120 once each → SIF register HLE (D32) passes that loop; now it
+polls `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD (sceSifSetDma 119) → needs an HLE IOP (D32).
+Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <addr>` shows code at any address.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (169 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (171 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -41,11 +43,11 @@ called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupT
 - **scan-injection** (`crates/scan`): ~45 rules (AI directives, action/secret requests, hidden Unicode incl. controls, HTML comments, hidden CSS, base64 with recursive decode, whitespace); `UntrustedText` sanitizer.
 - **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`; workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
 - **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). L3 fixed (combining-mark runs > 2 escaped); L2 mostly fixed (type/size re-checked on the open handle, bounded read; symlink swap between canonicalize and open remains). Open: spaced-letter detector bypass.
-- **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `toy-asm`, `mcp`; `--json`.
+- **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
 - No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
-- Runtime: guest data embedded in the C file; only 6 syscalls (Exit, debug print, SetupThread, SetupHeap, EndOfHeap, FlushCache); COP0 Count does not advance; no memory map beyond 32 MiB masked RAM; no GPU.
+- Runtime: guest data embedded in the C file; 9 syscalls (Exit, debug print, SetupThread, SetupHeap, EndOfHeap, FlushCache, sceSifSetDChain/SetReg/GetReg); no IOP; COP0 Count does not advance; no memory map beyond 32 MiB masked RAM; no GPU.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -54,11 +56,11 @@ called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupT
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 9 (interpreter, incl. crt0 kernel calls) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
-| ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 3 (stdio MCP, `run`, `build`) |
+| runtime-ps2 | 10 (interpreter, crt0 kernel calls, SIF registers) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
-7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100.
+7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`.
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.
