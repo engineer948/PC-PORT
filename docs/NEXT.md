@@ -54,9 +54,8 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
      diverging function/instruction (`pc-port diverge <elf>` + MCP tool `diverge`); basis of the MCP fix workflow (D20).
 - C. **PS2 syscall table**: generate names from ps2sdk `syscallnr.h` facts (numbers verified 2026-12-01) + stubs.
 - D. **Incremental rebuild cache**: hash each lifted function's IR; only re-emit/re-compile changed ones.
-- E. **ps2sdk sample corpus in CI**: build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
+- E./F. **ps2sdk sample corpus in CI** (+ GS tests from homebrew command streams, never commercial games): build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
      daily, publish "N of M samples work" in STATUS and on the website.
-- F. **GS tests from homebrew command streams** (never commercial games) in addition to synthetic packets.
 - G. **Frequency-based priorities**: `missing_report` (CLI + MCP) counts missing syscalls / GS features / instructions
      per program (from the user's own local runs; reports contain no game data); work on the most frequent first.
 - H. **MCP fix workflow** (D20): MCP prompt that drives diverge → missing_report → fix → run_tests → rebuild.
