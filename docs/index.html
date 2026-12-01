@@ -8,125 +8,153 @@
 <meta name="description" content="PC-PORT: open-source, AI-assisted static recompilation of console executables into native Windows, Linux and macOS programs, with every translation machine-verified.">
 <style>
   :root {
-    --bg: #07090f; --bg2: #0d1220; --fg: #e8ecf5; --muted: #8b95ad;
-    --accent: #43e6b5; --accent2: #6c8cff; --warn: #ffb547; --line: #1c2438;
+    --bg: #06080d; --fg: #eef1f8; --muted: #8b95ad; --soft: #c3cadb;
+    --a: #43e6b5; --b: #6c8cff; --c: #ffb547; --line: rgba(140,160,210,.16);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   html, body { margin: 0; background: var(--bg); color: var(--fg);
-    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif; }
-  a { color: var(--accent); text-decoration: none; }
+    font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif; }
+  a { color: var(--a); text-decoration: none; }
   a:hover { text-decoration: underline; }
   #scene { position: fixed; inset: 0; z-index: 0; display: block; }
-  .glow { position: fixed; inset: 0; z-index: 0; pointer-events: none;
-    background: radial-gradient(60vw 60vh at 70% 20%, rgba(108,140,255,.12), transparent 70%),
-                radial-gradient(50vw 50vh at 20% 90%, rgba(67,230,181,.10), transparent 70%); }
-  nav { position: fixed; top: 0; left: 0; right: 0; z-index: 10; display: flex; align-items: center;
-    justify-content: space-between; padding: 14px 24px; backdrop-filter: blur(10px);
-    background: rgba(7,9,15,.55); border-bottom: 1px solid var(--line); }
-  nav .logo { font-weight: 800; letter-spacing: .08em; }
-  nav .logo span { color: var(--accent); }
-  nav .links a { color: var(--muted); margin-left: 20px; font-size: 14px; }
-  nav .links a:hover { color: var(--fg); text-decoration: none; }
+  .grid { position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: .5;
+    background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
+    background-size: 64px 64px; mask-image: radial-gradient(ellipse at 50% 30%, #000 20%, transparent 75%);
+    -webkit-mask-image: radial-gradient(ellipse at 50% 30%, #000 20%, transparent 75%); }
+  .progress { position: fixed; left: 0; top: 0; height: 2px; z-index: 11; width: 0;
+    background: linear-gradient(90deg, var(--a), var(--b)); }
+  nav { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 10; display: flex;
+    align-items: center; gap: 22px; padding: 10px 18px; border-radius: 999px; width: max-content; max-width: calc(100% - 24px);
+    background: rgba(10,13,22,.7); border: 1px solid var(--line); backdrop-filter: blur(12px); }
+  nav .logo { font: 800 15px/1 var(--mono); letter-spacing: .12em; }
+  nav .logo span { color: var(--a); }
+  nav a.l { color: var(--muted); font-size: 14px; }
+  nav a.l:hover { color: var(--fg); text-decoration: none; }
+  nav a.gh { font-size: 14px; padding: 6px 12px; border-radius: 999px; background: rgba(67,230,181,.12); }
   main { position: relative; z-index: 1; }
   section { min-height: 100vh; display: flex; align-items: center; padding: 120px 8vw 80px; }
   section.right { justify-content: flex-end; }
-  .card { min-width: 0; width: 100%; max-width: 560px; background: rgba(13,18,32,.72); border: 1px solid var(--line);
-    border-radius: 18px; padding: 34px 36px; backdrop-filter: blur(8px);
+  .hero { flex-direction: column; align-items: flex-start; justify-content: center; }
+  h1 { font-size: clamp(42px, 7vw, 88px); line-height: 1.0; margin: 0 0 20px; letter-spacing: -.03em; max-width: 12ch; }
+  h1 em { font-style: normal; background: linear-gradient(90deg, var(--a), var(--b) 70%); -webkit-background-clip: text;
+    background-clip: text; color: transparent; }
+  .badge { display: inline-flex; gap: 8px; align-items: center; font: 600 12px var(--mono); letter-spacing: .14em;
+    text-transform: uppercase; color: var(--a); padding: 6px 12px; border: 1px solid rgba(67,230,181,.35);
+    border-radius: 999px; margin-bottom: 22px; }
+  .badge i { width: 7px; height: 7px; border-radius: 50%; background: var(--a); box-shadow: 0 0 10px var(--a); }
+  .lead { font-size: 19px; color: var(--soft); max-width: 560px; margin: 0 0 28px; }
+  .btns { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn { padding: 12px 20px; border-radius: 12px; font-weight: 600; font-size: 15px; color: var(--fg);
+    border: 1px solid var(--line); background: rgba(255,255,255,.03); }
+  .btn.primary { background: linear-gradient(90deg, var(--a), #3cc9ff); color: #04120d; border: 0; }
+  .btn:hover { text-decoration: none; filter: brightness(1.12); }
+  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin-top: 56px; max-width: 720px;
+    width: 100%; background: var(--line); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  .stats div { background: rgba(8,11,19,.85); padding: 16px 18px; }
+  .stats b { display: block; font: 700 26px/1.1 var(--mono); }
+  .stats span { color: var(--muted); font-size: 13px; }
+  .card { position: relative; min-width: 0; width: 100%; max-width: 560px; padding: 34px 36px; border-radius: 20px;
+    background: linear-gradient(rgba(10,14,24,.84), rgba(10,14,24,.84)) padding-box,
+                linear-gradient(135deg, rgba(67,230,181,.55), rgba(108,140,255,.15) 40%, rgba(255,181,71,.35)) border-box;
+    border: 1px solid transparent; backdrop-filter: blur(8px);
     opacity: 0; transform: translateY(40px); transition: opacity .9s ease, transform .9s ease; }
   .card.visible { opacity: 1; transform: none; }
-  .hero .card { max-width: 680px; background: transparent; border: 0; backdrop-filter: none; padding: 0; }
-  h1 { font-size: clamp(42px, 7vw, 84px); line-height: 1.02; margin: 0 0 18px; letter-spacing: -.02em; }
-  h1 em { font-style: normal; background: linear-gradient(90deg, var(--accent), var(--accent2));
-    -webkit-background-clip: text; background-clip: text; color: transparent; }
-  h2 { font-size: clamp(28px, 3.6vw, 42px); line-height: 1.15; margin: 0 0 14px; letter-spacing: -.01em; }
-  .kicker { color: var(--accent); font-size: 13px; letter-spacing: .2em; text-transform: uppercase; margin-bottom: 10px; }
-  p { color: #c5cce0; margin: 0 0 14px; }
-  .lead { font-size: 19px; color: #d4daea; }
-  .btns { margin-top: 26px; display: flex; gap: 12px; flex-wrap: wrap; }
-  .btn { display: inline-block; padding: 12px 20px; border-radius: 12px; font-weight: 600; font-size: 15px;
-    border: 1px solid var(--line); color: var(--fg); background: rgba(255,255,255,.03); }
-  .btn.primary { background: linear-gradient(90deg, var(--accent), #3cc9ff); color: #051015; border: 0; }
-  .btn:hover { text-decoration: none; filter: brightness(1.1); }
+  .num { font: 700 13px var(--mono); color: var(--muted); letter-spacing: .1em; margin-bottom: 8px; }
+  .num b { color: var(--a); }
+  h2 { font-size: clamp(28px, 3.6vw, 42px); line-height: 1.12; margin: 0 0 14px; letter-spacing: -.02em; }
+  p { color: var(--soft); margin: 0 0 14px; }
   ul.clean { list-style: none; padding: 0; margin: 8px 0 0; }
-  ul.clean li { padding: 7px 0 7px 26px; position: relative; color: #c5cce0; }
-  ul.clean li::before { content: ""; position: absolute; left: 4px; top: 15px; width: 9px; height: 9px;
-    border-radius: 2px; background: var(--accent); transform: rotate(45deg); }
-  .pipeline { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 6px; align-items: center; }
-  .pipeline span { font: 600 13px ui-monospace, Menlo, Consolas, monospace; padding: 6px 10px; border-radius: 8px;
-    background: rgba(108,140,255,.12); border: 1px solid rgba(108,140,255,.35); }
+  ul.clean li { padding: 7px 0 7px 26px; position: relative; color: var(--soft); }
+  ul.clean li::before { content: ""; position: absolute; left: 4px; top: 15px; width: 9px; height: 9px; border-radius: 2px;
+    background: var(--a); transform: rotate(45deg); }
+  .pipeline { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 10px; align-items: center; }
+  .pipeline span { font: 600 13px var(--mono); padding: 6px 10px; border-radius: 8px; background: rgba(108,140,255,.12);
+    border: 1px solid rgba(108,140,255,.35); }
   .pipeline i { color: var(--muted); font-style: normal; }
   table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 15px; }
   td { padding: 9px 6px; border-bottom: 1px solid var(--line); }
-  td:last-child { text-align: right; white-space: nowrap; }
-  .ok { color: var(--accent); } .wip { color: var(--warn); } .todo { color: var(--muted); }
-  .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 18px 0 4px; }
-  .bar > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2));
-    transition: width 1.6s ease; }
-  code { font: 14px ui-monospace, Menlo, Consolas, monospace; background: rgba(255,255,255,.06);
-    padding: 2px 6px; border-radius: 6px; }
-  pre { font: 13.5px/1.55 ui-monospace, Menlo, Consolas, monospace; background: #05070c; border: 1px solid var(--line);
-    border-radius: 12px; padding: 14px 16px; overflow-x: auto; color: #b8f5df; }
-  footer { position: relative; z-index: 1; text-align: center; color: var(--muted); font-size: 13px;
-    padding: 40px 20px 60px; border-top: 1px solid var(--line); background: rgba(7,9,15,.8); }
-  .progress { position: fixed; left: 0; top: 0; height: 2px; z-index: 11; width: 0;
-    background: linear-gradient(90deg, var(--accent), var(--accent2)); }
-  @media (max-width: 720px) {
-    nav .links a:not(.gh) { display: none; }
+  td:last-child { text-align: right; white-space: nowrap; font: 600 13px var(--mono); }
+  .ok { color: var(--a); } .wip { color: var(--c); } .todo { color: var(--muted); }
+  code { font: 14px var(--mono); background: rgba(255,255,255,.06); padding: 2px 6px; border-radius: 6px; }
+  pre { font: 13.5px/1.55 var(--mono); background: #04060a; border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px; overflow-x: auto; color: #b8f5df; }
+  .labels { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
+  .tag { position: absolute; font: 600 12px var(--mono); color: var(--fg); padding: 4px 9px; border-radius: 6px;
+    background: rgba(8,11,19,.8); border: 1px solid rgba(67,230,181,.45); white-space: nowrap; opacity: 0;
+    transform: translate(12px, -50%); transition: opacity .25s; }
+  .tag::before { content: ""; position: absolute; left: -12px; top: 50%; width: 12px; height: 1px; background: rgba(67,230,181,.7); }
+  .tag.flip { transform: translate(calc(-100% - 12px), -50%); }
+  .tag.flip::before { left: auto; right: -12px; }
+  footer { position: relative; z-index: 1; padding: 44px 8vw 60px; border-top: 1px solid var(--line);
+    background: rgba(6,8,13,.92); display: flex; flex-wrap: wrap; gap: 18px 40px; justify-content: space-between;
+    color: var(--muted); font-size: 14px; }
+  footer a { color: var(--soft); }
+  @media (max-width: 760px) {
+    nav a.l { display: none; }
     section, section.right { justify-content: center; padding: 100px 16px 60px; }
     .card { padding: 26px 22px; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     #scene { opacity: .4; }
+    .tag { display: none; }
   }
-  @media (prefers-reduced-motion: reduce) { .card { transition: none; opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .card { transition: none; opacity: 1; transform: none; } html { scroll-behavior: auto; } }
 </style>
 </head>
 <body>
 <div class="progress" id="progress"></div>
 <canvas id="scene" aria-hidden="true"></canvas>
-<div class="glow"></div>
+<div class="grid"></div>
+<div class="labels" id="labels" aria-hidden="true"></div>
 
 <nav>
   <div class="logo">PC<span>·</span>PORT</div>
-  <div class="links">
-    <a href="#how">How it works</a>
-    <a href="#verify">Verification</a>
-    <a href="#ai">AI &amp; MCP</a>
-    <a href="#roadmap">Roadmap</a>
-    <a class="gh" href="https://github.com/engineer948/PC-PORT">GitHub ↗</a>
-  </div>
+  <a class="l" href="#how">How it works</a>
+  <a class="l" href="#verify">Verification</a>
+  <a class="l" href="#ai">AI &amp; MCP</a>
+  <a class="l" href="#roadmap">Roadmap</a>
+  <a class="l" href="https://github.com/engineer948/PC-PORT/blob/main/LICENSE">License</a>
+  <a class="gh" href="https://github.com/engineer948/PC-PORT">GitHub ↗</a>
 </nav>
 
 <main>
   <section class="hero" data-stage="0">
-    <div class="card">
-      <div class="kicker">Open source · GPL-3.0-or-later</div>
-      <h1>Console code,<br><em>recompiled native.</em></h1>
-      <p class="lead">PC-PORT turns console executables you legally own into real Windows, Linux and macOS programs —
-        with an AI doing the tedious work and a machine verifying every single result.</p>
-      <div class="btns">
-        <a class="btn primary" href="https://github.com/engineer948/PC-PORT/releases">Download</a>
-        <a class="btn" href="https://github.com/engineer948/PC-PORT">Source code</a>
-      </div>
+    <a class="badge" href="https://github.com/engineer948/PC-PORT/blob/main/LICENSE"><i></i>Open source · GPL-3.0-or-later</a>
+    <h1>Console code, <em>recompiled native.</em></h1>
+    <p class="lead">PC-PORT turns console executables you legally own into real Windows, Linux and macOS programs —
+      an AI does the tedious work, a machine verifies every single result.</p>
+    <div class="btns">
+      <a class="btn primary" href="https://github.com/engineer948/PC-PORT/releases">Download</a>
+      <a class="btn" href="https://github.com/engineer948/PC-PORT">Source code</a>
+      <a class="btn" href="https://github.com/engineer948/PC-PORT/blob/main/LICENSE">License</a>
+    </div>
+    <div class="stats">
+      <div><b>3</b><span>verification layers</span></div>
+      <div><b>97</b><span>PS2 CPU instructions verified</span></div>
+      <div><b>144</b><span>automated tests</span></div>
+      <div><b>7</b><span>package formats</span></div>
     </div>
   </section>
 
   <section class="right" id="how" data-stage="1">
     <div class="card">
-      <div class="kicker">How it works</div>
+      <div class="num"><b>01</b> / HOW IT WORKS</div>
       <h2>Not an emulator. A translator.</h2>
-      <p>Emulators interpret a game while it runs. PC-PORT translates the machine code <em>ahead of time</em> into
-        portable C11 and compiles it into a native program.</p>
+      <p>Emulators interpret a game while it runs. PC-PORT takes the machine code apart <em>ahead of time</em> — layer by
+        layer, like the processor beside this text — and rebuilds it as portable C11 compiled into a native program.</p>
       <div class="pipeline">
         <span>executable</span><i>→</i><span>discovery</span><i>→</i><span>lifter</span><i>→</i>
         <span>IR</span><i>→</i><span>C11</span><i>→</i><span>clang</span><i>→</i><span>native</span>
       </div>
-      <p>A hybrid runtime embeds an interpreter as a safety net for code that cannot be seen in advance; that code is
-        recorded and recompiled on the next build.</p>
+      <p>An embedded interpreter is the safety net for code that cannot be seen in advance; that code is recorded and
+        recompiled on the next build.</p>
     </div>
   </section>
 
   <section id="verify" data-stage="2">
     <div class="card">
-      <div class="kicker">The verification rule</div>
+      <div class="num"><b>02</b> / VERIFICATION</div>
       <h2>Nothing unverified is accepted.</h2>
       <p>Every architecture has an in-repo reference interpreter — the oracle. Random register and memory states run
         through three layers that must agree bit for bit:</p>
@@ -142,7 +170,7 @@
 
   <section class="right" id="ai" data-stage="3">
     <div class="card">
-      <div class="kicker">AI over MCP</div>
+      <div class="num"><b>03</b> / AI OVER MCP</div>
       <h2>Any AI can drive it. None is trusted.</h2>
       <p><code>pc-port mcp</code> exposes analysis, disassembly, IR, generated C and differential tests to Claude Code,
         Claude Desktop, Cursor, VS Code or any MCP client.</p>
@@ -157,25 +185,24 @@
 
   <section id="roadmap" data-stage="4">
     <div class="card">
-      <div class="kicker">Roadmap</div>
+      <div class="num"><b>04</b> / ROADMAP</div>
       <h2>Layer by layer.</h2>
       <table>
-        <tr><td>Core: IR, C11 generator, 3-layer verification, MCP</td><td class="ok">done</td></tr>
-        <tr><td>Packages: msi · zip · deb · rpm · Flatpak · tar.gz</td><td class="ok">done</td></tr>
-        <tr><td>PS2 · EE CPU integer core (97 instructions)</td><td class="ok">done</td></tr>
-        <tr><td>PS2 · hybrid runtime, rest of CPU, OS/IOP HLE</td><td class="wip">in progress</td></tr>
-        <tr><td>PS2 · GS → Vulkan, VU, audio</td><td class="todo">planned</td></tr>
-        <tr><td>Xbox 360 · original Xbox · PS3 · PS4 / Xbox One</td><td class="todo">later</td></tr>
+        <tr><td>Core: IR, C11 generator, 3-layer verification, MCP</td><td class="ok">DONE</td></tr>
+        <tr><td>Packages: msi · zip · deb · rpm · Flatpak · tar.gz</td><td class="ok">DONE</td></tr>
+        <tr><td>PS2 · EE CPU integer core (97 instructions)</td><td class="ok">DONE</td></tr>
+        <tr><td>PS2 · hybrid runtime, rest of CPU, OS/IOP HLE</td><td class="wip">IN PROGRESS</td></tr>
+        <tr><td>PS2 · GS → Vulkan, VU, audio</td><td class="todo">PLANNED</td></tr>
+        <tr><td>Xbox 360 · original Xbox · PS3 · PS4 / Xbox One</td><td class="todo">LATER</td></tr>
       </table>
-      <div class="bar"><div id="bar"></div></div>
-      <p style="font-size:13px;color:var(--muted)">Pre-alpha — no game runs yet. Console names describe compatibility only;
-        they are trademarks of their owners and this project is not affiliated with them.</p>
+      <p style="margin-top:14px;font-size:13px;color:var(--muted)">Pre-alpha — no game runs yet. Console names describe
+        compatibility only; they are trademarks of their owners and this project is not affiliated with them.</p>
     </div>
   </section>
 
   <section class="right" data-stage="5">
     <div class="card">
-      <div class="kicker">Rules we never break</div>
+      <div class="num"><b>05</b> / PRINCIPLES</div>
       <h2>Clean, open, legal.</h2>
       <ul class="clean">
         <li>Bring your own legally owned, already decrypted executables</li>
@@ -184,16 +211,22 @@
         <li>No closed-source components — not even optional plugins</li>
         <li>Every reused line of code is credited, whatever its license</li>
       </ul>
-      <div class="btns">
+      <div class="btns" style="margin-top:22px">
         <a class="btn primary" href="https://github.com/engineer948/PC-PORT">Contribute on GitHub</a>
-        <a class="btn" href="https://github.com/engineer948/PC-PORT/blob/main/docs/ROADMAP.md">Full roadmap</a>
+        <a class="btn" href="https://github.com/engineer948/PC-PORT/blob/main/LICENSE">Read the license</a>
       </div>
     </div>
   </section>
 </main>
 
 <footer>
-  PC-PORT · GPL-3.0-or-later · <a href="https://github.com/engineer948/PC-PORT">github.com/engineer948/PC-PORT</a>
+  <div><b style="color:var(--fg);font-family:var(--mono)">PC·PORT</b><br>AI-assisted, machine-verified static recompilation.</div>
+  <div>
+    <a href="https://github.com/engineer948/PC-PORT/blob/main/LICENSE">License: GPL-3.0-or-later</a><br>
+    <a href="https://github.com/engineer948/PC-PORT/blob/main/CREDITS.md">Credits</a> ·
+    <a href="https://github.com/engineer948/PC-PORT/blob/main/docs/ROADMAP.md">Roadmap</a> ·
+    <a href="https://github.com/engineer948/PC-PORT/releases">Releases</a>
+  </div>
 </footer>
 
 <script type="importmap">
@@ -207,12 +240,12 @@ const canvas = document.getElementById('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0x07090f, 9, 26);
-const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
-camera.position.set(0, 1.2, 9);
+scene.fog = new THREE.Fog(0x06080d, 10, 28);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+camera.position.set(0, 1.6, 9);
 
 scene.add(new THREE.AmbientLight(0x8899cc, 0.55));
-const key = new THREE.DirectionalLight(0xffffff, 1.4); key.position.set(4, 6, 5); scene.add(key);
+const key = new THREE.DirectionalLight(0xffffff, 1.5); key.position.set(4, 7, 5); scene.add(key);
 const rimA = new THREE.PointLight(0x43e6b5, 30, 30); rimA.position.set(-5, -2, 3); scene.add(rimA);
 const rimB = new THREE.PointLight(0x6c8cff, 30, 30); rimB.position.set(5, 3, -3); scene.add(rimB);
 
@@ -287,216 +320,195 @@ const dieGlowTex = canvasTex(1024, (g, S) => {
   for (let i = 0; i < 60; i++) { const x = 70 + r() * 880, y = 70 + r() * 880; g.beginPath(); g.moveTo(x, y); g.lineTo(x + (r() > .5 ? 60 : 0), y + (r() > .5 ? 0 : 60)); g.stroke(); }
 });
 
-const chip = new THREE.Group();
+
+// --- Assembly: every physical part is its own group so the processor can be exploded ---
 const std = (o) => new THREE.MeshStandardMaterial(o);
-// substrate (with darker edge sides)
+const chip = new THREE.Group(); scene.add(chip);
+const part = (name, label) => { const g = new THREE.Group(); g.userData = { label, explode: 0 }; chip.add(g); return g; };
+
+const P = {
+  lid: part('lid', 'Heat spreader'),
+  die: part('die', 'Silicon die · 4 cores + cache'),
+  underfill: part('underfill', 'Underfill + bumps'),
+  caps: part('caps', 'Decoupling capacitors'),
+  substrate: part('substrate', 'Package substrate'),
+  leads: part('leads', 'Gull-wing leads'),
+};
+P.lid.userData.explode = 3.1; P.die.userData.explode = 2.05; P.underfill.userData.explode = 1.25;
+P.caps.userData.explode = 0.6; P.substrate.userData.explode = 0; P.leads.userData.explode = -0.95;
+
+// heat spreader lid (only visible while exploded/rebuilt)
+const lidTex = canvasTex(512, (g, S) => {
+  const grd = g.createLinearGradient(0, 0, S, S); grd.addColorStop(0, '#c9d2e3'); grd.addColorStop(1, '#8590a8');
+  g.fillStyle = grd; g.fillRect(0, 0, S, S);
+  g.fillStyle = 'rgba(20,26,40,.75)'; g.font = 'bold 54px ui-monospace, monospace'; g.fillText('PC-PORT', 40, S / 2);
+  g.font = '26px ui-monospace, monospace'; g.fillText('VERIFIED  ·  GPL-3.0', 40, S / 2 + 46);
+});
+const lidMat = std({ map: lidTex, roughness: 0.25, metalness: 0.95, transparent: true, opacity: 0 });
+const lidSide = std({ color: 0xaab3c6, roughness: 0.3, metalness: 1, transparent: true, opacity: 0 });
+const lid = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.09, 2.1), [lidSide, lidSide, lidMat, lidSide, lidSide, lidSide]);
+lid.position.y = 0.24; P.lid.add(lid);
+
+// substrate
 const subSide = std({ color: 0x0b1424, roughness: 0.8, metalness: 0.2 });
 const subTop = std({ map: substrateTex, roughness: 0.55, metalness: 0.35 });
-const substrate = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 3.2),
-  [subSide, subSide, subTop, subSide, subSide, subSide]);
-chip.add(substrate);
-// die (silicon) with floorplan + glow
+P.substrate.add(new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 3.2), [subSide, subSide, subTop, subSide, subSide, subSide]));
+
+// silicon die
 const dieTop = std({ map: dieTex, emissiveMap: dieGlowTex, emissive: 0xffffff, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.85 });
 const dieSide = std({ color: 0x2b3550, roughness: 0.3, metalness: 0.9 });
 const die = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.07, 1.5), [dieSide, dieSide, dieTop, dieSide, dieSide, dieSide]);
-die.position.y = 0.115; chip.add(die);
-const core = die; // kept for the pulse animation below
-// underfill rim around the die
-const rim = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.03, 1.62), std({ color: 0x31394d, roughness: 0.9 }));
-rim.position.y = 0.09; chip.add(rim);
-// SMD capacitors ring (silver end caps)
+die.position.y = 0.125; P.die.add(die);
+
+// underfill + solder bumps (instanced spheres under the die)
+const uf = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.025, 1.62), std({ color: 0x31394d, roughness: 0.9 }));
+uf.position.y = 0.09; P.underfill.add(uf);
+const bumps = new THREE.InstancedMesh(new THREE.SphereGeometry(0.022, 8, 8), std({ color: 0xc0c6d4, metalness: 1, roughness: 0.2 }), 400);
+{ const m = new THREE.Matrix4(); let k = 0;
+  for (let i = 0; i < 20; i++) for (let j = 0; j < 20; j++) { m.makeTranslation(-0.68 + i * 0.0716, 0.1, -0.68 + j * 0.0716); bumps.setMatrixAt(k++, m); } }
+P.underfill.add(bumps);
+
+// SMD capacitors
 const capBody = std({ color: 0x8a6a3c, roughness: 0.6 });
 const capEnd = std({ color: 0xd9dde6, roughness: 0.2, metalness: 1 });
 for (let i = 0; i < 28; i++) {
   const g = new THREE.Group();
   const body = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.05, 0.055), capBody);
   const e1 = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.052, 0.057), capEnd); e1.position.x = 0.055;
-  const e2 = e1.clone(); e2.position.x = -0.055;
-  g.add(body, e1, e2);
+  const e2 = e1.clone(); e2.position.x = -0.055; g.add(body, e1, e2);
   const side = i % 4, t = -0.95 + Math.floor(i / 4) * 0.32;
-  if (side === 0) g.position.set(t, 0.105, 1.05);
-  if (side === 1) g.position.set(t, 0.105, -1.05);
-  if (side === 2) { g.position.set(1.05, 0.105, t); g.rotation.y = Math.PI / 2; }
-  if (side === 3) { g.position.set(-1.05, 0.105, t); g.rotation.y = Math.PI / 2; }
-  chip.add(g);
+  if (side === 0) g.position.set(t, 0.105, 1.15);
+  if (side === 1) g.position.set(t, 0.105, -1.15);
+  if (side === 2) { g.position.set(1.15, 0.105, t); g.rotation.y = Math.PI / 2; }
+  if (side === 3) { g.position.set(-1.15, 0.105, t); g.rotation.y = Math.PI / 2; }
+  P.caps.add(g);
 }
-// gull-wing leads (instanced for speed): flat shoulder + foot
+
+// gull-wing leads (instanced)
 const leadMat = std({ color: 0xd8b46a, roughness: 0.28, metalness: 1 });
-const shoulderGeo = new THREE.BoxGeometry(0.07, 0.035, 0.22);
-const footGeo = new THREE.BoxGeometry(0.07, 0.035, 0.16);
-const legGeo = new THREE.BoxGeometry(0.07, 0.16, 0.035);
-const LEADS = 16 * 4;
-const shoulders = new THREE.InstancedMesh(shoulderGeo, leadMat, LEADS);
-const feet = new THREE.InstancedMesh(footGeo, leadMat, LEADS);
-const legs = new THREE.InstancedMesh(legGeo, leadMat, LEADS);
-const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
-let n = 0;
-for (let side = 0; side < 4; side++) for (let i = 0; i < 16; i++, n++) {
-  const t = -1.35 + i * 0.18;
-  q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), [0, Math.PI, Math.PI / 2, -Math.PI / 2][side]);
-  const place = (mesh, z, y) => {
-    v.set(t, y, z).applyQuaternion(q); m4.compose(v, q, one); mesh.setMatrixAt(n, m4);
-  };
-  place(shoulders, 1.7, 0.0); place(legs, 1.81, -0.07); place(feet, 1.9, -0.14);
-}
-chip.add(shoulders, feet, legs);
-// data pulses travelling along the traces toward the die
-const pulseGeo = new THREE.SphereGeometry(0.03, 10, 10);
+const LEADS = 64;
+const shoulders = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 0.035, 0.22), leadMat, LEADS);
+const legs = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 0.16, 0.035), leadMat, LEADS);
+const feet = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 0.035, 0.16), leadMat, LEADS);
+{ const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
+  let n = 0;
+  for (let side = 0; side < 4; side++) for (let i = 0; i < 16; i++, n++) {
+    const t = -1.35 + i * 0.18;
+    q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), [0, Math.PI, Math.PI / 2, -Math.PI / 2][side]);
+    const place = (mesh, z, y) => { v.set(t, y, z).applyQuaternion(q); m4.compose(v, q, one); mesh.setMatrixAt(n, m4); };
+    place(shoulders, 1.7, 0.0); place(legs, 1.81, -0.07); place(feet, 1.9, -0.14);
+  } }
+P.leads.add(shoulders, legs, feet);
+
+// data pulses (part of the substrate layer)
 const pulses = [];
 for (let i = 0; i < 26; i++) {
-  const m = new THREE.Mesh(pulseGeo, new THREE.MeshBasicMaterial({ color: i % 3 ? 0x43e6b5 : 0x6c8cff }));
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.03, 10, 10), new THREE.MeshBasicMaterial({ color: i % 3 ? 0x43e6b5 : 0x6c8cff, transparent: true }));
   m.userData = { side: i % 4, lane: -1.2 + Math.random() * 2.4, speed: 0.35 + Math.random() * 0.5, off: Math.random() };
-  pulses.push(m); chip.add(m);
+  pulses.push(m); P.substrate.add(m);
 }
-function updatePulses(t) {
+function updatePulses(t, vis) {
   pulses.forEach(p => {
-    const u = (t * p.userData.speed + p.userData.off) % 1;            // 0 = edge, 1 = die
-    const d = 1.6 - u * 0.85, lane = p.userData.lane * (1 - u * 0.55);
+    const u = (t * p.userData.speed + p.userData.off) % 1, d = 1.6 - u * 0.85, lane = p.userData.lane * (1 - u * 0.55);
     const s = p.userData.side;
-    const x = s === 0 ? lane : s === 1 ? -lane : s === 2 ? d : -d;
-    const z = s === 0 ? d : s === 1 ? -d : s === 2 ? lane : -lane;
-    p.position.set(x, 0.09, z);
-    p.scale.setScalar(0.6 + Math.sin(u * Math.PI) * 0.8);
+    p.position.set(s === 0 ? lane : s === 1 ? -lane : s === 2 ? d : -d, 0.09, s === 0 ? d : s === 1 ? -d : s === 2 ? lane : -lane);
+    p.scale.setScalar((0.6 + Math.sin(u * Math.PI) * 0.8) * vis + 0.0001);
   });
 }
-scene.add(chip);
 
-// --- Pipeline layers: stacked translucent plates that separate on scroll ---
-const layers = new THREE.Group();
-const layerColors = [0x6c8cff, 0x5aa9ff, 0x43e6b5, 0x9bf5d0, 0xffffff];
-const plates = layerColors.map((c, i) => {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.06, 2.6),
-    new THREE.MeshStandardMaterial({ color: c, transparent: true, opacity: 0.0, roughness: 0.2, metalness: 0.4 }));
-  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry),
-    new THREE.LineBasicMaterial({ color: c, transparent: true, opacity: 0.0 }));
-  m.add(edges); m.userData.edges = edges; m.userData.i = i;
-  layers.add(m); return m;
-});
-scene.add(layers);
+// HTML labels attached to exploded parts
+const labelsEl = document.getElementById('labels');
+const tags = Object.values(P).map(g => { const d = document.createElement('div'); d.className = 'tag'; d.textContent = g.userData.label; labelsEl.appendChild(d); return d; });
+const tmp = new THREE.Vector3();
 
-// --- Verification: three orbiting rings that align ---
-const rings = new THREE.Group();
-const ringMats = [0x43e6b5, 0x6c8cff, 0xffb547].map(c =>
-  new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.0 }));
-const ringMeshes = ringMats.map((m, i) => {
-  const r = new THREE.Mesh(new THREE.TorusGeometry(2.4 + i * 0.12, 0.022, 8, 160), m);
+// --- Verification rings ---
+const rings = new THREE.Group(); scene.add(rings);
+const ringMeshes = [0x43e6b5, 0x6c8cff, 0xffb547].map((c, i) => {
+  const r = new THREE.Mesh(new THREE.TorusGeometry(2.5 + i * 0.13, 0.022, 8, 160), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0 }));
   rings.add(r); return r;
 });
-scene.add(rings);
 
-// --- Particle field: "instructions" flowing ---
-const N = 1400;
-const pos = new Float32Array(N * 3);
-for (let i = 0; i < N; i++) {
-  pos[i * 3] = (Math.random() - 0.5) * 30;
-  pos[i * 3 + 1] = (Math.random() - 0.5) * 18;
-  pos[i * 3 + 2] = (Math.random() - 0.5) * 30 - 4;
-}
-const pGeo = new THREE.BufferGeometry();
-pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: 0x7fa2ff, size: 0.035, transparent: true, opacity: 0.7 }));
+// --- Particle field ---
+const N = 1400, pos = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) { pos[i * 3] = (Math.random() - .5) * 30; pos[i * 3 + 1] = (Math.random() - .5) * 18; pos[i * 3 + 2] = (Math.random() - .5) * 30 - 4; }
+const pGeo = new THREE.BufferGeometry(); pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: 0x7fa2ff, size: 0.035, transparent: true, opacity: 0.6 }));
 scene.add(particles);
 
-// --- Scroll state ---
-let scrollT = 0, targetT = 0;
+// --- Scroll / resize ---
+let scrollT = 0, targetT = 0, wide = true;
 function onScroll() {
   const max = document.documentElement.scrollHeight - innerHeight;
   targetT = max > 0 ? scrollY / max : 0;
   document.getElementById('progress').style.width = (targetT * 100) + '%';
 }
 addEventListener('scroll', onScroll, { passive: true });
-
 function resize() {
   renderer.setSize(innerWidth, innerHeight, false);
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  // keep the model off the text column on wide screens
-  chip.userData.baseX = innerWidth > 900 ? 3.1 : 0;
-  chip.userData.mobile = innerWidth <= 900;
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  wide = innerWidth > 900;
 }
-addEventListener('resize', resize);
-resize(); onScroll();
+addEventListener('resize', resize); resize(); onScroll();
 
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const clock = new THREE.Clock();
+let curX = 2.85;
 
 function frame() {
   const t = clock.getElapsedTime();
   scrollT += (targetT - scrollT) * 0.07;
-  const s = scrollT * 5; // 0..5 across the six sections
+  const s = scrollT * 5;                                   // 0..5 across the six sections
+  // alternate sides with the sections: +x on even sections, -x on odd ones (deterministic, scroll-driven)
+  curX = wide ? 2.85 * Math.cos(Math.PI * s) : 0;
 
-  // side the model sits on alternates with the text column
-  const sideX = chip.userData.baseX * (Math.floor(s + 0.5) % 2 === 0 ? 1 : -1);
-  const groupX = THREE.MathUtils.lerp(layers.position.x, sideX, 0.05);
-
-  // Stage 0: spinning chip
-  chip.position.x = groupX;
-  chip.rotation.y = t * 0.35 + s * 1.2;
-  chip.rotation.x = 0.55 + Math.sin(t * 0.6) * 0.06;
-  const chipFade = 1 - smooth(0.6, 1.3, s);
-  chip.scale.setScalar((0.001 + chipFade) * (chip.userData.mobile ? 0.75 : 1.0));
+  // explode during section 01, rebuild for 02+
+  const ex = smooth(0.55, 1.1, s) * (1 - smooth(1.4, 1.85, s));
+  chip.position.x = curX;
+  chip.position.y = ex * -1.0;
+  chip.scale.setScalar(wide ? 1.0 - ex * 0.22 : 0.75);
+  chip.rotation.y = (t * 0.3 + s * 1.1) * (1 - ex) + ex * (0.6 + Math.sin(t * 0.4) * 0.25);
+  chip.rotation.x = 0.55 - ex * 0.3 + Math.sin(t * 0.6) * 0.05;
+  Object.values(P).forEach(g => { g.position.y = g.userData.explode * ex; });
+  // lid fades in while exploded and stays on the rebuilt chip later (sections 03+)
+  const lidVis = Math.max(ex, smooth(2.6, 3.2, s));
+  lidMat.opacity = lidSide.opacity = lidVis; lid.visible = lidVis > 0.01;
   dieTop.emissiveIntensity = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 2.2));
-  updatePulses(t);
+  updatePulses(t, 1 - ex);
 
-  // Stage 1: pipeline plates separate
-  const sep = smooth(0.7, 1.4, s) * (1 - smooth(1.6, 2.2, s));
-  layers.position.x = groupX;
-  layers.rotation.y = t * 0.25 + s * 0.8;
-  layers.rotation.x = 0.5;
-  plates.forEach((p, i) => {
-    p.position.y = (i - 2) * (0.12 + sep * 0.75);
-    p.material.opacity = 0.22 * sep;
-    p.userData.edges.material.opacity = 0.9 * sep;
+  // labels next to exploded parts
+  Object.values(P).forEach((g, i) => {
+    const el = tags[i];
+    if (ex < 0.6 || !wide) { el.style.opacity = 0; return; }
+    const leftSide = chip.position.x < 0;          // labels go to the free side, away from the text card
+    g.getWorldPosition(tmp); tmp.x += (leftSide ? -2.0 : 2.0) * chip.scale.x; tmp.project(camera);
+    el.classList.toggle('flip', leftSide);
+    el.style.left = ((tmp.x * 0.5 + 0.5) * innerWidth) + 'px';
+    el.style.top = ((-tmp.y * 0.5 + 0.5) * innerHeight) + 'px';
+    el.style.opacity = Math.min(1, (ex - 0.6) * 3);
   });
 
-  // Stage 2: three rings align (verification)
-  const ringIn = smooth(1.6, 2.2, s) * (1 - smooth(2.6, 3.2, s));
-  const align = smooth(1.9, 2.5, s);
-  rings.position.x = groupX;
+  // verification rings align around the rebuilt chip
+  const ringIn = smooth(1.55, 2.1, s) * (1 - smooth(2.6, 3.1, s)), align = smooth(1.9, 2.5, s);
+  rings.position.x = curX;
   ringMeshes.forEach((r, i) => {
     r.material.opacity = ringIn;
-    const wobble = (1 - align) * (1.1 + i * 0.5);
-    r.rotation.x = Math.PI / 2 + Math.sin(t * (0.7 + i * 0.3)) * wobble;
-    r.rotation.y = Math.cos(t * (0.5 + i * 0.2)) * wobble;
+    const w = (1 - align) * (1.1 + i * 0.5);
+    r.rotation.x = Math.PI / 2 + Math.sin(t * (0.7 + i * 0.3)) * w;
+    r.rotation.y = Math.cos(t * (0.5 + i * 0.2)) * w;
   });
 
-  // Stage 3+: chip returns, smaller, orbiting with plates (AI + roadmap)
-  const back = smooth(2.7, 3.4, s);
-  if (back > 0) {
-    chip.scale.setScalar(0.001 + Math.max(chipFade, back * 0.75));
-    chip.position.y = Math.sin(t) * 0.15;
-  }
-  const stack = smooth(3.6, 4.4, s);
-  plates.forEach((p, i) => {
-    if (stack > 0) {
-      p.position.y = -1.6 + i * 0.18 * stack - (1 - stack) * 0.0;
-      p.userData.edges.material.opacity = Math.max(p.userData.edges.material.opacity, 0.7 * stack);
-    }
-  });
-
-  // particles drift, faster with scroll
-  particles.rotation.y = t * 0.02 + s * 0.15;
-  particles.position.y = -s * 0.6;
-
-  // camera breathes
+  particles.rotation.y = t * 0.02 + s * 0.15; particles.position.y = -s * 0.6;
   camera.position.x = Math.sin(t * 0.2) * 0.4;
-  camera.position.y = 1.2 + Math.cos(t * 0.25) * 0.2 - s * 0.05;
+  camera.position.y = 1.6 + Math.cos(t * 0.25) * 0.2;
   camera.lookAt(0, 0, 0);
-
   renderer.render(scene, camera);
   if (!reduceMotion) requestAnimationFrame(frame);
 }
 frame();
 if (reduceMotion) addEventListener('scroll', () => requestAnimationFrame(frame), { passive: true });
 
-// Reveal cards on scroll
-const io = new IntersectionObserver(entries => {
-  entries.forEach(e => { if (e.isIntersecting) e.target.classList.add('visible'); });
-}, { threshold: 0.25 });
+const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) e.target.classList.add('visible'); }), { threshold: 0.25 });
 document.querySelectorAll('.card').forEach(c => io.observe(c));
-const bar = document.getElementById('bar');
-new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) bar.style.width = '18%'; }), { threshold: 0.5 })
-  .observe(bar);
 </script>
 </body>
 </html>
