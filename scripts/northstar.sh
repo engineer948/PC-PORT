@@ -20,6 +20,10 @@ print(f"outcome               : {r['outcome']}")
 print(f"pc at stop            : {r.get('pc', '?')}")
 for u in r["unimplemented_syscalls"][:20]:
     print(f"unimplemented syscall : {u['syscall']} (first at {u['first_pc']}, {u['count']}x)")
+for c in r.get("unimplemented_rpc_calls", [])[:20]:
+    print(f"unimplemented IOP RPC : server {c['server']} function {c['function']} ({c['count']}x)")
+for c in r.get("unknown_iop_commands", [])[:20]:
+    print(f"unknown IOP command   : {c['cid']} ({c['count']}x)")
 # Show the instruction word at the stop pc (ELF32 LE, first PT_LOAD segments).
 if "at pc " in r["outcome"]:
     pc = int(r["outcome"].split("at pc ")[1], 16)

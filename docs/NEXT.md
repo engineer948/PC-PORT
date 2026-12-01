@@ -21,10 +21,12 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
       DONE → SIF register HLE 121/122 (D32) DONE; numbers verified vs ps2sdk `syscallnr.h` → now polls
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
-      unimplemented. **Next milestone (D32 plan, Opus design first):** (1) minimal handler-call model: run a
-      registered DMAC/INTC handler as a nested guest call; (2) sceSifSetDma parses DMA descriptors → HLE IOP decodes
-      SIF command packets; answer INIT_CMD with SET_SREG(RPCINIT); (3) then SifBindRpc/SifCallRpc + HLE servers.
-      Tools: `pc-port disasm <elf> <addr>`, `run --json` reports the stop `pc`.
+      → HLE IOP step 1 DONE (D32/D33) → now **stops on `LWC1` (FPU) at 0x002bce74 after 1.48M instructions.**
+      **Next, in order:** (a) **FPU (COP1)** — needs the IR f32 design first (Opus; PS2 FPU is non-IEEE: no NaN/Inf,
+      clamping, round-to-zero; add a D-entry), start with LWC1/SWC1/MTC1/MFC1 + ADD/SUB/MUL/DIV.S/C.cond/BC1x;
+      (b) HLE RPC server 0x80000001 (FILEIO: functions 0/1/2 = open/close/read per ps2sdk — verify) reading files
+      next to the ELF, workspace-confined; (c) GetOsdConfigParam (75/111). Tools: `pc-port disasm`, `run --json`
+      (stop `pc`, unimplemented IOP RPC calls/commands).
       ELF: owner uploads it per session (sha256 f4f62a54…7b1eb; quarantine per D29, never committed).
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
@@ -39,9 +41,8 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
    `ash` for Vulkan (add to DECISIONS when introduced); reuse GS knowledge from PCSX2 (GPL-3.0) / Play! (BSD) per
    docs/AUTOMATION.md §4 with per-file license check + CREDITS entry.
 3. **In-game settings overlay** (hotkey, e.g. F1; settings file next to the port) + internal resolution scaling + FSR 1.
-4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR + PREF/CACHE/EI/DI DONE;
-   LQ/SQ + 128-bit GPRs DONE (D30); MFC0/MTC0 DONE (D31; Count does not advance yet); next: MFSA/MTSA, then MMI, FPU via an IR f32
-   design, COP0), EE kernel HLE + **hybrid IOP** (DECISIONS D21), VU, audio, pad, CDVD; whole-disc pre-scan.
+4. Rest of EE CPU as the north star demands (done: integer core, LQ/SQ D30, MFC0/MTC0 D31; next FPU, MFSA/MTSA, MMI),
+   EE kernel HLE + **hybrid IOP** (D21, D32), threads, VU, audio, pad, CDVD; whole-disc pre-scan.
 5. Later: motion-vector generation for FSR 2/3 + frame generation (ROADMAP), MCP fix workflow (DECISIONS D20), compatibility harness.
 
 ## PS2 accelerators (owner, 2026-12-01) — weave into the ORDER above where they fit

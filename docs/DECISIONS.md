@@ -299,3 +299,15 @@ specific file's header before copying (projects can contain differently licensed
   (needs a minimal interrupt/handler-call model in the runtime). Then RPC: SifBindRpc/SifCallRpc to HLE servers
   (module loading for the embedded IRX, file I/O, pad, audio) — the hybrid-IOP design of D21 decides which IRX run
   interpreted (IOP R3000A core) and which are replaced by HLE.
+- Built the same day (owner: "go to the next big task"): `crates/runtime-ps2/src/iop.rs` decodes EE → IOP packets
+  from sceSifSetDma; answers INIT_CMD(opt 1) with SET_SREG(RPCINIT, 1), RPC_BIND with RPC_END + a placeholder server
+  handle for **any** server id (so the program proceeds and its calls show up), RPC_CALL with RPC_END and no return
+  data (counted in the run report as "unimplemented IOP RPC"). Delivery: packet → EE `pktbuf` (via SIF system
+  register 1), then every enabled SIF0 DMAC handler runs as a nested guest call (`a0` = 5, return address
+  0xFFFFFFF0, all registers restored, 1M-step budget). Mutation-tested (not restoring registers is caught).
+
+## D33 — 2026-12-01 — Semaphores: single-threaded placeholder until threads exist
+- CreateSema hands out ids; DeleteSema/SignalSema/iSignalSema/WaitSema/PollSema succeed immediately. Correct only as
+  long as no thread really has to block (today the HLE IOP answers synchronously inside sceSifSetDma, so a WaitSema
+  on an RPC reply is already satisfied). Real semaphores come with the thread model (ROADMAP Phase 1 item 6).
+- Test programs must not use 0x40 (= CreateSema) as an "unknown syscall" any more; they use 0x43 (unassigned).

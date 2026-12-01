@@ -188,12 +188,12 @@ fn loop_print_store_and_exit() {
         li(A1, 7),
     ];
     ops.extend(set_v1(SYS_PCPORT_DEBUG_PRINT));
-    ops.extend([SYSCALL, li(V1, 0x40), SYSCALL]);
+    ops.extend([SYSCALL, li(V1, 0x43), SYSCALL]);
     ops.extend(exit_with(T0));
     let n = assert_same(image(&ops, b"hello\r\n"), 55);
     assert_eq!(n.stdout, b"hello\r\n");
     assert!(
-        n.stderr.contains("unimplemented syscall 64"),
+        n.stderr.contains("unimplemented syscall 67"),
         "{}",
         n.stderr
     );
