@@ -120,3 +120,7 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
      option is a JIT for those parts (Cranelift on top of our IR — clang cannot be used at runtime).
 - **Estimate (2026-12-01, rough):** most simple/medium games convert automatically after ~12–18 months at 1 run/day,
   ~8–12 months at 2/day.
+
+## D18 — 2026-12-01 — No closed-source components (owner decision)
+- Nothing closed-source is bundled, linked or loaded as an optional plugin (e.g. DLSS, proprietary RTX SDK parts). Upscaling
+  and frame generation use open implementations (FSR, MIT — verify). Recorded as CLAUDE.md legal rule 8.

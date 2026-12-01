@@ -61,14 +61,12 @@ CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` contain
 - Mod/patch system: community patches (widescreen, 60 FPS) in separate files, never in the core.
 - Memory card / save files on the PC; SDL (zlib license) for controllers and audio output.
 - Compatibility list (boots / stops at …) without any game data; a simple GUI ("pick dump → Port") later.
-- **Upscaling / frame generation:** primary = AMD FidelityFX FSR (MIT license — verify), works on all GPUs; NVIDIA Image
-  Scaling if its license allows; DLSS only if its license allows an optional plugin loaded from the user's system (it is
-  proprietary — never bundled into the GPL core). Verify all licenses first.
+- **Upscaling / frame generation:** AMD FidelityFX FSR (MIT license — verify), works on all GPUs; other options only if
+  fully open source. **No DLSS or any closed-source component, not even optional** (CLAUDE.md rule 8).
 - **Settings panel:** in-game overlay + config file; every enhancement (resolution, filtering, FSR/frame generation,
   patches) individually switchable, all OFF by default (original look).
 - **Output layout:** one native executable containing recompiled code + embedded interpreter fallback + runtime/HLE/GPU
   layers; game data is read from the user's own dump next to it (never bundled for distribution).
 - **Candidates for later (after the GS → Vulkan layer; verify licenses from their LICENSE files first):**
-  NVIDIA RTX Remix runtime / dxvk-remix (reported MIT/zlib; parts depend on the proprietary RTX SDK → only an optional,
-  user-installed "RTX mode", never bundled) and OptiScaler (reported GPL-3.0; upscaler/frame-generation switching —
-  reference for letting users pick FSR / XeSS / DLSS-if-installed).
+  the open-source parts of NVIDIA RTX Remix / dxvk-remix (reported MIT/zlib) ONLY if usable without the proprietary RTX
+  SDK; OptiScaler (reported GPL-3.0) as a reference for switching between open upscalers. No closed-source parts.

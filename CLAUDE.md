@@ -76,6 +76,8 @@ Detection is heuristic and will never be perfect. The real defense is: treat it 
 
 7. **Always give credit, whatever the license (ethics, not just law).** Any code, algorithm, table or idea taken from another project — even MIT/BSD/public domain — gets: an entry in `CREDITS.md` (project, URL, license, what was taken, where it lives in our tree) and a header comment in each file that contains derived code. Reused code is adapted to our design and must pass our differential tests like everything else.
 
+8. **No closed-source components at all** (owner decision, 2026-12-01) — not bundled, not linked, not even as an optional plugin loaded from the user's system (e.g. no DLSS / proprietary RTX SDK parts). Only open-source, GPL-3.0-compatible code and libraries.
+
 If a task would break a rule above, stop and tell the user.
 
 ---
