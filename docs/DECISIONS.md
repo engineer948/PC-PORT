@@ -166,3 +166,14 @@ specific file's header before copying (projects can contain differently licensed
 | dxvk-remix | zlib (DXVK); NVIDIA parts need separate check | ⚠️ | open parts only (CLAUDE.md rule 8) |
 | OptiScaler | GPL-3.0 | ✅ | upscaler switching reference |
 | parallel-GS, nxdk, libxenon, FidelityFX-SDK | LICENSE file not found at the repo root / repo not found | ❓ | check again before use (nxdk README: mixed BSD/OpenXDK) |
+
+## D20 — 2026-12-01 — Remove `pc-port auto`; the automatic loop runs through MCP (owner decision)
+- **Context:** `pc-port auto` would call model APIs with the user's API key (token costs). The owner uses a Claude
+  subscription and wants no API keys or token handling in the tool.
+- **Decision:** no `pc-port auto`, no API keys. PC-PORT exposes MCP tools + an MCP **prompt/workflow** ("port this
+  binary" / "fix this port") that tells the AI client which tools to call in which order: `diverge` (first diverging
+  function), `missing_report` (missing syscalls / GS features / instructions, with frequency counts), `show_function`,
+  `run_tests`, rebuild, re-run. The AI client edits code with its own tools; PC-PORT's MCP still has no shell/write tool.
+- **Fix flow:** fixes are generic (never per-game in the core), each comes with a synthetic test (no game data);
+  contributing upstream is a normal PR prepared by the AI client with the user's consent; CI runs every test so
+  conflicting fixes cannot both land. Supersedes the `pc-port auto` parts of D4 and D17.
