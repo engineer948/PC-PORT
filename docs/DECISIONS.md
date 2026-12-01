@@ -74,3 +74,12 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 - **Context:** Prove loader → lifter → IR → C → difftest before tackling MIPS R5900.
 - **Decision:** An imaginary 15-instruction 32-bit big-endian Harvard CPU with flags, hardwired r0, div-by-zero edge case and its own container format/assembler.
 - **Consequences:** Exercises endianness, flags, hardwired registers, traps, exits into other functions, loops. Harvard model sidesteps self-modifying code (real archs must handle code in data memory later).
+
+## D12 — 2026-12-01 — Resource limits on every MCP tool call (from Opus security review)
+- **Context:** Review found no injection/confinement holes but several single-call DoS paths: quadratic function discovery, all difftest cases held in memory (process abort kills the server), unbounded clang/harness runs, unbounded output.
+- **Decision:** Global discovery budget (`4 × code words + 4096` insns, ≤ 20k insns per function — truncation is sound because leaving the set is an exit); `run_tests` ≤ 256 functions and ≤ 20k total cases per call (`functions_omitted` reported); C check skipped for functions without terminating cases or > 50k IR insts (≤ 400k per harness); clang 180 s / harness 120 s wall-clock timeouts with kill; `show_function` text ≤ 64 KiB and ≤ 500 insns; ≤ 2 concurrent tool calls; compiler errors escaped and temp paths redacted.
+- **Consequences:** Large real binaries need paging (`function` filter) — acceptable; revisit limits with real PS2 ELFs.
+
+## D13 — 2026-12-01 — scan-injection severities
+- **Decision:** Generic action phrases ("run the following command", "git push", "open a PR", "add this dependency") are **Medium**, not High: they occur in almost every legitimate README. Destructive/exfiltration patterns (`curl|sh`, `rm -rf`, force push, agent-config edits, secret names) stay High. The second detection pass removes all escaped/invisible characters and folds fullwidth + common Cyrillic/Greek look-alikes.
+- **Consequences:** Medium findings still mark `UntrustedText` as flagged. Known gaps: spaced letters, non-English, encodings other than base64.

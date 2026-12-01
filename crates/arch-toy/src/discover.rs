@@ -31,10 +31,24 @@ pub fn successors(op: &Op, pc: u64) -> Vec<u64> {
     }
 }
 
-pub fn discover_from(image: &CodeImage, entry: u64, all_entries: &BTreeSet<u64>) -> FunctionInfo {
+/// Max instructions in one function.
+pub const MAX_FUNCTION_INSNS: usize = 20_000;
+
+/// Walks one function; stops after `budget` instructions (decrementing it).
+/// A truncated function is still sound: leaving the instruction set is an exit,
+/// for the interpreter and the lifted code alike.
+pub fn discover_from(
+    image: &CodeImage,
+    entry: u64,
+    all_entries: &BTreeSet<u64>,
+    budget: &mut usize,
+) -> FunctionInfo {
     let mut seen = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(pc) = work.pop() {
+        if *budget == 0 || seen.len() >= MAX_FUNCTION_INSNS {
+            break;
+        }
         if seen.contains(&pc) || (pc != entry && all_entries.contains(&pc)) {
             continue;
         }
@@ -42,6 +56,7 @@ pub fn discover_from(image: &CodeImage, entry: u64, all_entries: &BTreeSet<u64>)
             continue;
         };
         seen.insert(pc);
+        *budget -= 1;
         work.extend(successors(&isa::decode(word), pc));
     }
     FunctionInfo {
@@ -50,7 +65,20 @@ pub fn discover_from(image: &CodeImage, entry: u64, all_entries: &BTreeSet<u64>)
     }
 }
 
+/// Discovers all functions. The total work is bounded by a global budget of
+/// `4 * code words + 4096` instructions, so hostile images with many entries
+/// sharing one large body cannot cause quadratic blow-up.
 pub fn discover(image: &CodeImage) -> Vec<FunctionInfo> {
     let all = entries(image);
-    all.iter().map(|&e| discover_from(image, e, &all)).collect()
+    let words: usize = image
+        .segments
+        .iter()
+        .filter(|s| s.executable)
+        .map(|s| s.bytes.len() / 4)
+        .sum();
+    let mut budget = words.saturating_mul(4).saturating_add(4096);
+    all.iter()
+        .map(|&e| discover_from(image, e, &all, &mut budget))
+        .filter(|f| !f.insn_addrs.is_empty())
+        .collect()
 }

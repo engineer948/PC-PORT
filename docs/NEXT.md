@@ -3,8 +3,9 @@
 Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 
 ## 1. Close Phase 0 (do first)
-- Check CI: `gh api repos/engineer948/pc-port/actions/runs?per_page=5` → all 3 OSes + lint green?
-  - If Windows fails on clang/linking: see LESSONS "Unverified assumptions"; options: install LLVM via `choco`/`winget` step, or set `PCPORT_CC=clang-cl`-compatible flags in `crates/difftest/src/cc.rs`.
+- Check CI of the latest push: `gh api "repos/engineer948/pc-port/actions/runs?per_page=3" --jq '.workflow_runs[]|[.head_sha[0:7],.status,.conclusion]|@tsv'` (first run e8bd917 was green on all 3 OSes + lint).
+- Ask the user whether to open a PR from branch `ccr-53e56fba-4px09l` to `main`.
+- Optional hardening (security review leftovers): open-once + fstat in `Workspace::read` (L2); escape runs of >2 combining marks in `crates/scan/src/sanitize.rs` (L3).
 - Verify README MCP config paths (Claude Code, Claude Desktop, Cursor) against official docs; fetch into `.quarantine/`, run `pc-port scan-injection` on it first.
 
 ## 2. Phase 1 start — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips`
@@ -17,7 +18,6 @@ Order (small commits, difftests per step):
 
 ## 3. MCP backlog
 - `list_failing` (failed functions + diffs), `hle_skeleton` (stub + test template), `missing_hle` once syscalls exist.
-- Opus security review findings (see STATUS) if any remain open.
 
 ## Commands
 ```

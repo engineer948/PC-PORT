@@ -173,6 +173,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             .unwrap_or_default()
                     );
                 }
+                if r.functions_omitted > 0 {
+                    println!(
+                        "{} more functions not tested (per-call limit); use --function",
+                        r.functions_omitted
+                    );
+                }
                 if let Some(e) = &r.c_error {
                     println!("C layer error: {e}");
                 }

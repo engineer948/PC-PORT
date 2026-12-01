@@ -3,11 +3,11 @@
 _Last updated: 2026-12-01 (session 1, Phase 0)._
 
 ## Phase
-**Phase 0 — architecture-independent core: functionally complete; awaiting first CI run on all 3 OSes.**
+**Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos + lint (run for e8bd917; re-check the latest push).
 No real console architecture exists yet.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (61 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (65 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -17,10 +17,10 @@ No real console architecture exists yet.
   - Mutation test: a lifter turning `add` into `sub` is caught on both layers.
 - **scan-injection** (`crates/scan`): ~45 rules (AI directives, action/secret requests, hidden Unicode incl. controls, HTML comments, hidden CSS, base64 with recursive decode, whitespace); `UntrustedText` sanitizer.
 - **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`; workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
+- **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). Open: L2 TOCTOU between canonicalize and read (local attacker only), L3 combining-mark stacking not escaped, spaced-letter detector bypass.
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
-- CI not yet observed green on Windows/macOS (workflow written, unverified).
 - No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
 - No HLE, no runtime memory map, no GPU.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
@@ -28,9 +28,9 @@ No real console architecture exists yet.
 ## Test counts
 | crate | tests |
 |---|---|
-| scan | 33 (+1 ignored perf) |
+| scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
-| mcp | 6 (injection suite) |
+| mcp | 9 (6 injection suite + 3 resource limits) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 1 (stdio MCP) |
 
 ## Last 5 sessions

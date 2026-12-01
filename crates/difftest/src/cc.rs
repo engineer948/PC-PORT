@@ -2,7 +2,51 @@
 //! Locating and invoking the host C compiler.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Wall-clock limit for one C compilation.
+pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall-clock limit for one harness run.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `cmd` to completion, killing it after `limit`. Output is captured via
+/// temporary files (avoids pipe-buffer deadlocks without extra threads).
+pub fn output_with_timeout(
+    mut cmd: Command,
+    limit: Duration,
+    what: &str,
+) -> Result<Output, String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let out_f = std::fs::File::create(dir.path().join("out")).map_err(|e| e.to_string())?;
+    let err_f = std::fs::File::create(dir.path().join("err")).map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(out_f)
+        .stderr(err_f)
+        .spawn()
+        .map_err(|e| format!("cannot start {what}: {e}"))?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(st) => break st,
+            None if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{what} timed out after {}s and was killed",
+                    limit.as_secs()
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: std::fs::read(dir.path().join("out")).unwrap_or_default(),
+        stderr: std::fs::read(dir.path().join("err")).unwrap_or_default(),
+    })
+}
 
 /// Picks the C compiler: explicit override, then `$PCPORT_CC`, then the first
 /// of clang, cc, gcc that answers `--version`.
@@ -38,19 +82,16 @@ pub fn compile_executable(cc: &str, src: &str, dir: &Path, stem: &str) -> Result
         stem.to_string()
     });
     std::fs::write(&c_path, src).map_err(|e| format!("write C source: {e}"))?;
-    let out = Command::new(cc)
-        .arg("-std=c11")
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=c11")
         .arg("-O1")
         .arg("-o")
         .arg(&exe)
-        .arg(&c_path)
-        .output()
-        .map_err(|e| format!("run {cc}: {e}"))?;
+        .arg(&c_path);
+    let out = output_with_timeout(cmd, COMPILE_TIMEOUT, "C compiler")?;
     if !out.status.success() {
-        return Err(format!(
-            "C compilation failed: {}",
-            truncate(&String::from_utf8_lossy(&out.stderr), 4000)
-        ));
+        let msg = String::from_utf8_lossy(&out.stderr).replace(&*dir.to_string_lossy(), "<tmp>");
+        return Err(format!("C compilation failed: {}", truncate(&msg, 4000)));
     }
     Ok(exe)
 }

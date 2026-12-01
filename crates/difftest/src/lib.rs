@@ -31,6 +31,11 @@ pub struct DiffConfig {
     pub check_c: bool,
     /// C compiler override; default: `$PCPORT_CC`, then clang, cc, gcc.
     pub cc: Option<String>,
+    /// Functions with more IR instructions than this are not C-checked
+    /// (keeps compile time and memory bounded on hostile inputs).
+    pub max_c_insts_per_fn: usize,
+    /// Upper bound on IR instructions in one harness translation unit.
+    pub max_c_insts_total: usize,
 }
 
 impl Default for DiffConfig {
@@ -41,6 +46,8 @@ impl Default for DiffConfig {
             max_steps: 100_000,
             check_c: true,
             cc: None,
+            max_c_insts_per_fn: 50_000,
+            max_c_insts_total: 400_000,
         }
     }
 }
@@ -117,6 +124,9 @@ pub struct DiffReport {
     pub c_compiler: Option<String>,
     /// Toolchain/harness failure, if any (functions are then `unchecked`).
     pub c_error: Option<String>,
+    /// Functions not tested in this call because of per-call limits
+    /// (set by the caller; use a function filter to test them).
+    pub functions_omitted: usize,
     pub functions: Vec<FunctionReport>,
 }
 
@@ -247,6 +257,7 @@ pub fn run(
     let mut lifted: Vec<Function> = Vec::new();
     let mut lifted_slot: Vec<usize> = Vec::new(); // lifted[i] belongs to reports[lifted_slot[i]]
     let mut cases: Vec<Case> = Vec::new();
+    let mut c_insts = 0usize;
 
     for f in funcs {
         let mut rep = FunctionReport {
@@ -307,8 +318,21 @@ pub fn run(
         } else {
             FnStatus::IrOnly
         };
-        lifted_slot.push(slot);
-        lifted.push(ir);
+        // Only functions with at least one terminating case go to the C layer,
+        // and only while the translation unit stays within its size budget.
+        let n = ir.inst_count();
+        if rep.cases_run > 0 {
+            if n > cfg.max_c_insts_per_fn || c_insts + n > cfg.max_c_insts_total {
+                rep.error = Some(format!(
+                    "function too large for the C check ({n} IR instructions)"
+                ));
+                cases.retain(|c| c.fn_slot != slot);
+            } else {
+                c_insts += n;
+                lifted_slot.push(slot);
+                lifted.push(ir);
+            }
+        }
         reports.push(rep);
     }
 
@@ -357,6 +381,7 @@ pub fn run(
         cases_per_function: cfg.cases,
         c_compiler,
         c_error,
+        functions_omitted: 0,
         functions: reports,
     }
 }
@@ -388,11 +413,9 @@ fn run_c(
     let input = dir.path().join("in.bin");
     let output = dir.path().join("out.bin");
     std::fs::write(&input, encode_cases(&enc)).map_err(|e| format!("write input: {e}"))?;
-    let st = std::process::Command::new(&exe)
-        .arg(&input)
-        .arg(&output)
-        .output()
-        .map_err(|e| format!("run harness: {e}"))?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(&input).arg(&output);
+    let st = cc::output_with_timeout(cmd, cc::RUN_TIMEOUT, "C harness")?;
     if !st.status.success() {
         return Err(format!(
             "harness failed ({}): {}",

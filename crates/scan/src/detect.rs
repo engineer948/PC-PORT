@@ -325,15 +325,82 @@ fn scan_inner(text: &str, depth: usize) -> Vec<Finding> {
     let mut col = Collector::new();
     char_pass(text, &mut col);
     text_pass(text, depth, &mut col);
-    if !text.is_ascii() && text.chars().any(|c| invisible_kind(c).is_some()) {
-        let stripped: String = text
-            .chars()
-            .filter(|&c| invisible_kind(c).is_none())
-            .collect();
-        col.note = " (after removing invisible characters)";
-        text_pass(&stripped, depth, &mut col);
+    if let Some(normalized) = normalize(text) {
+        col.note = " (after removing invisible characters and folding look-alikes)";
+        text_pass(&normalized, depth, &mut col);
     }
     col.findings
+}
+
+/// Folds a character that is commonly used to disguise ASCII letters:
+/// fullwidth forms (U+FF01..U+FF5E) and a small Cyrillic/Greek confusables table.
+fn fold_lookalike(c: char) -> char {
+    let u = c as u32;
+    if (0xFF01..=0xFF5E).contains(&u) {
+        return char::from_u32(u - 0xFEE0).unwrap_or(c);
+    }
+    match c {
+        'а' => 'a',
+        'е' => 'e',
+        'о' => 'o',
+        'р' => 'p',
+        'с' => 'c',
+        'у' => 'y',
+        'х' => 'x',
+        'і' => 'i',
+        'ј' => 'j',
+        'ѕ' => 's',
+        'ԁ' => 'd',
+        'һ' => 'h',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'А' => 'A',
+        'В' => 'B',
+        'Е' => 'E',
+        'К' => 'K',
+        'М' => 'M',
+        'Н' => 'H',
+        'О' => 'O',
+        'Р' => 'P',
+        'С' => 'C',
+        'Т' => 'T',
+        'Х' => 'X',
+        'І' => 'I',
+        'ο' => 'o',
+        'α' => 'a',
+        'ε' => 'e',
+        'ι' => 'i',
+        'ν' => 'v',
+        'ρ' => 'p',
+        'τ' => 't',
+        'υ' => 'u',
+        'Ο' => 'O',
+        'Α' => 'A',
+        'Ε' => 'E',
+        'Ι' => 'I',
+        'Τ' => 'T',
+        _ => c,
+    }
+}
+
+/// Second-pass text: every escaped/invisible character removed (except
+/// tab/newline/CR) and look-alikes folded. `None` if nothing would change.
+fn normalize(text: &str) -> Option<String> {
+    if text.is_ascii()
+        && !text
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    let out: String = text
+        .chars()
+        .filter(|&c| {
+            matches!(c, '\t' | '\n' | '\r') || (invisible_kind(c).is_none() && !needs_escape(c))
+        })
+        .map(fold_lookalike)
+        .collect();
+    (out != text).then_some(out)
 }
 
 /// Regex rules, HTML comments and base64 blobs.
@@ -382,10 +449,7 @@ fn text_pass(text: &str, depth: usize, col: &mut Collector) {
 /// Ids of High-severity directive/action/secret rules matching `text`
 /// (also checked with invisible characters removed).
 fn directive_hits(text: &str) -> Vec<&'static str> {
-    let stripped: String = text
-        .chars()
-        .filter(|&c| invisible_kind(c).is_none())
-        .collect();
+    let stripped = normalize(text).unwrap_or_default();
     rules::rules()
         .iter()
         .filter(|r| {
@@ -395,7 +459,7 @@ fn directive_hits(text: &str) -> Vec<&'static str> {
                     Category::AiDirective | Category::ActionRequest | Category::SecretRequest
                 )
         })
-        .filter(|r| r.regex.is_match(text) || r.regex.is_match(&stripped))
+        .filter(|r| r.regex.is_match(text) || (!stripped.is_empty() && r.regex.is_match(&stripped)))
         .map(|r| r.id)
         .collect()
 }

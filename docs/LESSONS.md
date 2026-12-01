@@ -3,6 +3,7 @@
 Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete obsolete entries.
 
 ## Gotchas
+- **CI confirmed (2026-12-01):** `windows-latest` has LLVM clang on PATH and it links with the preinstalled MSVC toolchain; ubuntu/macos/windows + lint all green on first run.
 - **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
 - **Windows binary I/O:** stdin/stdout are text mode on Windows; the C harness exchanges state via files opened `rb`/`wb`.
 - **Harness executable name:** needs `.exe` on Windows (`cfg!(windows)` in `difftest/src/cc.rs`).
@@ -15,7 +16,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
 - **Detector gaps found by the MCP injection suite:** C0/C1 controls (ANSI escapes) were escaped but not *flagged*; the ASCII fast path skipped them. Fixed with rule `unicode.control`.
 
+- **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
+- **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
+
 ## Past bugs
+- 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
 
 ## Don't do this
@@ -25,5 +30,4 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Don't copy GPL-2.0-only code (RPCS3).
 
 ## Unverified assumptions (test before relying on them)
-- GitHub `windows-latest` runners have LLVM `clang` on PATH and it can link with the preinstalled MSVC toolchain (CI prints `clang --version`).
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.
