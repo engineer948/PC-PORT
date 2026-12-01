@@ -8,7 +8,8 @@
 //! * [`Machine::run_interp`] executes the program with the reference
 //!   interpreter (`pc_port_arch_mips::interp`) under a step budget;
 //! * `SYSCALL` traps go to the HLE hook ([`hle`]): `Exit`, a PC-PORT debug
-//!   print, and an "unimplemented syscall" log for everything else.
+//!   print, the crt0 calls `SetupThread`/`SetupHeap`/`EndOfHeap`/`FlushCache`,
+//!   and an "unimplemented syscall" log for everything else.
 //!
 //! * [`native`] lifts every function to C with a dispatcher `main` (part 2).
 //!
