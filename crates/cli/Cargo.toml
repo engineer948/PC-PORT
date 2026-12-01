@@ -26,6 +26,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
+pc-port-gpu-ps2 = { path = "../gpu-ps2" }
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }

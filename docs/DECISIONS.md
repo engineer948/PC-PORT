@@ -355,3 +355,15 @@ specific file's header before copying (projects can contain differently licensed
   RAM or kernel structures yet. Options: (a) GS software renderer first → first image = that screen; (b) IOP RAM +
   HLE loadfile/kernel-table model so library code like SBV works (generic, many homebrew use it).
 
+## D39 — 2026-12-01 — GS software renderer as its own crate, fed live by GIF DMA (owner: "a first, then b")
+- `crates/gpu-ps2` (no dependencies): GIFtag PACKED/REGLIST/IMAGE parser, 4 MiB local memory with the PSMCT32/24
+  page/block/column layout, host→local transfers, points/lines/triangles (list/strip/fan, flat + Gouraud, top-left
+  fill rule)/sprites, scissor, FBMSK; `snapshot` reads the displayed frame via PMODE/DISPFB/DISPLAY; minimal PNG
+  writer (stored deflate, no dependency). Textures, alpha blending, depth test, other formats are counted in
+  `Unsupported`, not drawn. It is the reference the Vulkan layer will be tested against.
+- Alternatives: render in the Vulkan layer directly (rejected: owner wants the CPU renderer first, two renderers
+  cross-check each other); log GIF data and render afterwards (rejected: the log would be huge; live is simpler).
+- `runtime-ps2::devices` feeds GIF DMA (channel 2) straight into it; `pc-port run --frame out.png` writes the frame.
+  **First image (2026-12-01): TyraCraft's assertion screen, text readable.** Layout tables / register fields from
+  public docs as remembered — UNVERIFIED; fill-rule tested with shared-edge coverage for both windings.
+

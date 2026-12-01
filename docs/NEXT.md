@@ -22,9 +22,10 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
       → HLE IOP (D32/D33) → FPU/VU0 moves (D34/D35) → PMFHL (D36) → IOP reboot (D37) → now **polls DMAC ch2 (GIF)
       CHCR** → MMIO + DMAC/GIF (D38) → **draws its assertion screen ("Failed to load … sbv_patch_enable_lmb")**.
-      **Next (owner to pick, D38):** (a) **GS software renderer** over the GIF log (GIFtag PACKED/REGLIST/IMAGE,
-      PRIM/XYZ/RGBAQ/TEX, BITBLT/TRXDIR) → PNG of the frame = first image (it shows that screen); (b) IOP RAM model +
-      RPC_RDATA + HLE kernel/loadfile tables so ps2sdk's SBV patch succeeds; then MMI ops as needed; (c) thread model
+      (a) GS software renderer DONE (D39, first image = that screen). **Next (owner: "a, then b"):** (b) IOP RAM
+      model (2 MiB) + SIF DMA to/from it + RPC_RDATA (0x8000000c) + HLE IOP kernel/loadfile structures so ps2sdk's
+      SBV patch (scans modload exports, patches LoadModuleBuffer) succeeds — design D-entry first (generic, no
+      per-game hacks); then MMI ops as needed; GS: textures/alpha/depth, VIF1→VU1 path; (c) thread model
       (CreateThread/StartThread/…: TyraCraft starts threads — design D-entry first; replaces D33 placeholders);
       (c) FPU/VU0 arithmetic per D34 plan when the run reaches it; (d) HLE FILEIO server 0x80000001 (functions 0/1/2,
       verify names) reading files next to the ELF, workspace-confined; (e) SIF_CMD_RPC_RDATA (0x8000000c), AddIntcHandler (16), SetGsCrt (2), GetOsdConfigParam.
@@ -37,9 +38,8 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       replacement; (2) use the authors' prebuilt ELF (still built with VCL); (3) first 3D target = open ps2sdk/gsKit VU1
       samples (dvp-as only), TyraCraft later.
    d. Accelerator C (generated syscall table from the verified numbers) as the TyraCraft run demands it.
-2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
-   CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
-   against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),
+2. **GS layer — software rasterizer FIRST**: step 1 DONE (`crates/gpu-ps2`, D39, first image); next textures/alpha/
+   depth/formats; then the **GS → Vulkan layer**, tested against the software renderer:
    `ash` for Vulkan (add to DECISIONS when introduced); reuse GS knowledge from PCSX2 (GPL-3.0) / Play! (BSD) per
    docs/AUTOMATION.md §4 with per-file license check + CREDITS entry.
 3. **In-game settings overlay** (hotkey, e.g. F1; settings file next to the port) + internal resolution scaling + FSR 1.

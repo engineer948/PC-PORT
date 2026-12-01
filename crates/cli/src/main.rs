@@ -75,6 +75,10 @@ enum Cmd {
         /// Debugging aid: record a0..a3 each time the pc reaches this address.
         #[arg(long)]
         trace_pc: Option<String>,
+        /// Write the frame on screen at the end of the run as a PNG (GS
+        /// software renderer).
+        #[arg(long)]
+        frame: Option<PathBuf>,
     },
     /// Build a native executable from a PS2 ELF: lift every function to C and
     /// compile it with clang (writes `<output>.c` next to the executable).
@@ -303,9 +307,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             file,
             max_steps,
             trace_pc,
+            frame,
         } => {
             let t = trace_pc.map(|a| tools::parse_addr(&a)).transpose()?;
-            return run_ps2(&ws, &file, max_steps, t.map(|a| a as u32), cli.json);
+            return run_ps2(&ws, &file, max_steps, t.map(|a| a as u32), frame, cli.json);
         }
         Cmd::Build {
             file,
@@ -439,6 +444,7 @@ fn run_ps2(
     file: &str,
     max_steps: u64,
     trace_pc: Option<u32>,
+    frame_out: Option<PathBuf>,
     json: bool,
 ) -> Result<ExitCode> {
     use pc_port_runtime_ps2::{Machine, Outcome};
@@ -447,6 +453,23 @@ fn run_ps2(
     let mut m = Machine::new(img)?;
     let (r, trace) = m.run_interp_traced(max_steps, trace_pc);
     let trace: Vec<_> = trace.iter().map(|a| a.map(|v| format!("{v:#x}"))).collect();
+    let frame_info = match (&r.frame, &frame_out) {
+        (Some(f), Some(path)) => {
+            std::fs::write(
+                path,
+                pc_port_gpu_ps2::png::encode(f.width, f.height, &f.rgba),
+            )
+            .with_context(|| format!("writing {}", path.display()))?;
+            Some(format!(
+                "{}x{} written to {}",
+                f.width,
+                f.height,
+                path.display()
+            ))
+        }
+        (Some(f), None) => Some(format!("{}x{}", f.width, f.height)),
+        (None, _) => None,
+    };
     let outcome = match r.outcome {
         Outcome::Exited(s) => format!("exited with status {s}"),
         Outcome::Trap { code, pc } => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
@@ -465,6 +488,16 @@ fn run_ps2(
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
             "trace": trace,
+            "gs": {
+                "prims_drawn": r.gs_prims,
+                "frame": frame_info,
+                "unsupported": {
+                    "textured_prims": r.gs_unsupported.textured_prims,
+                    "alpha_blended_prims": r.gs_unsupported.alpha_blended_prims,
+                    "depth_tested_prims": r.gs_unsupported.depth_tested_prims,
+                    "pixel_formats": r.gs_unsupported.pixel_formats,
+                },
+            },
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
             "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
             "unknown_iop_commands": r.unknown_iop_commands.iter().map(|c| serde_json::json!({"cid": format!("{:#010x}", c.cid), "count": c.count})).collect::<Vec<_>>(),

@@ -2,8 +2,9 @@
 //! PS2 memory-mapped devices for the interpreter (DECISIONS D38), step 1:
 //! scratchpad, a sparse register store for 0x1000_0000..0x2000_0000 (EE and
 //! GS registers, VU memory, ...) and the DMA controller, whose transfers
-//! complete immediately. GIF data (channel 2) is kept in a log for the GS
-//! layer; other channels are counted.
+//! complete immediately. GIF data (channel 2) goes to the GS software
+//! renderer (`pc-port-gpu-ps2`, D39; the first qwords are also kept in a small
+//! log); other channels are counted.
 //!
 //! Register addresses and DMA tag layout are from public PS2 hardware
 //! documentation as remembered — UNVERIFIED until checked against a hardware
@@ -41,7 +42,13 @@ const CHCR_STR: u32 = 1 << 8;
 const CHCR_TIE: u32 = 1 << 7;
 /// Maximum DMA tags followed per transfer / GIF qwords kept per run.
 const MAX_TAGS: u32 = 1 << 16;
-pub const MAX_GIF_LOG: usize = 1 << 20;
+pub const MAX_GIF_LOG: usize = 4096;
+/// GS privileged registers used for the displayed frame.
+pub const GS_PMODE: u32 = 0x1200_0000;
+pub const GS_DISPFB1: u32 = 0x1200_0070;
+pub const GS_DISPLAY1: u32 = 0x1200_0080;
+pub const GS_DISPFB2: u32 = 0x1200_0090;
+pub const GS_DISPLAY2: u32 = 0x1200_00A0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Devices {
@@ -53,6 +60,8 @@ pub struct Devices {
     pub dma_qwords: [u64; 10],
     /// Completed DMA transfers per channel.
     pub dma_transfers: [u64; 10],
+    /// The GS (software renderer) fed by GIF DMA.
+    pub gs: pc_port_gpu_ps2::Gs,
 }
 
 impl Default for Devices {
@@ -63,6 +72,7 @@ impl Default for Devices {
             gif_log: Vec::new(),
             dma_qwords: [0; 10],
             dma_transfers: [0; 10],
+            gs: pc_port_gpu_ps2::Gs::default(),
         }
     }
 }
@@ -127,8 +137,11 @@ impl Devices {
         for i in 0..qwc {
             let q = self.dma_qword(mem, addr.wrapping_add(16 * i));
             self.dma_qwords[ch] += 1;
-            if ch == DMA_GIF && self.gif_log.len() < MAX_GIF_LOG {
-                self.gif_log.push(q);
+            if ch == DMA_GIF {
+                self.gs.gif_qword(&q);
+                if self.gif_log.len() < MAX_GIF_LOG {
+                    self.gif_log.push(q);
+                }
             }
         }
     }
@@ -189,6 +202,17 @@ impl Devices {
         let stat = self.reg(D_STAT, 4) as u32;
         self.set_reg(D_STAT, 4, (stat | 1 << ch) as u64);
         self.dma_transfers[ch] += 1;
+    }
+}
+
+impl Devices {
+    /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any.
+    pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
+        self.gs.snapshot(
+            self.reg(GS_PMODE, 8),
+            [self.reg(GS_DISPFB1, 8), self.reg(GS_DISPFB2, 8)],
+            [self.reg(GS_DISPLAY1, 8), self.reg(GS_DISPLAY2, 8)],
+        )
     }
 }
 
@@ -285,6 +309,41 @@ mod tests {
         let got: Vec<u8> = d.gif_log.iter().map(|q| q[0]).collect();
         assert_eq!(got, [0xAA, 0xBB]);
         assert_eq!(d.dma_transfers[DMA_GIF], 1);
+    }
+
+    /// GIF DMA feeds the GS: an A+D packet that sets up a frame and draws a
+    /// sprite; the displayed frame (PMODE/DISPFB/DISPLAY written through
+    /// the bus) shows it.
+    #[test]
+    fn gif_dma_draws_into_the_displayed_frame() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        let writes: [(u64, u64); 5] = [
+            (0x4C, 1 << 16),                   // FRAME_1: FBW 1 (64 px), PSMCT32
+            (0x40, 63 << 16 | 31 << 48),       // SCISSOR_1
+            (0x00, 6),                         // PRIM sprite
+            (0x01, 0x00FF_00FF),               // RGBAQ magenta
+            (0x05, (8 << 4) | (4 << 4) << 16), // XYZ2 (8, 4)
+        ];
+        put_q(&mut mem, 0x400, 6 | 1 << 15 | 1 << 60, 0xE); // GIFtag: 6 loops of A+D
+        for (i, (r, v)) in writes.iter().enumerate() {
+            put_q(&mut mem, 0x410 + 16 * i, *v, *r);
+        }
+        put_q(&mut mem, 0x460, (16 << 4) | (8 << 4) << 16, 0x05); // XYZ2 (16, 8)
+        let gif = DMA_CHANNELS[DMA_GIF];
+        d.write(&mut mem, gif + 0x10, 4, 0x400);
+        d.write(&mut mem, gif + 0x20, 4, 7);
+        d.write(&mut mem, gif, 4, 0x101);
+        assert_eq!(d.gs.prims_drawn, 1);
+        d.write(&mut mem, GS_PMODE, 8, 1);
+        d.write(&mut mem, GS_DISPFB1, 8, 1 << 9); // FBW 1
+        d.write(&mut mem, GS_DISPLAY1, 8, 63u64 << 32 | 31u64 << 44); // 64 × 32
+        let f = d.frame().unwrap();
+        assert_eq!((f.width, f.height), (64, 32));
+        let at = |x: usize, y: usize| &f.rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        assert_eq!(at(8, 4), &[0xFF, 0, 0xFF, 255]);
+        assert_eq!(at(15, 7), &[0xFF, 0, 0xFF, 255]);
+        assert_eq!(at(16, 8), &[0, 0, 0, 255]);
     }
 
     #[test]

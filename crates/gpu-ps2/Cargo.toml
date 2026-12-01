@@ -1,0 +1,11 @@
+[package]
+name = "pc-port-gpu-ps2"
+description = "PS2-compatible graphics synthesizer (GS): GIF parser and software renderer (reference for the later Vulkan layer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

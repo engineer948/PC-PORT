@@ -77,6 +77,10 @@ pub struct RunReport {
     /// Qwords sent per DMA channel / completed transfers (D38).
     pub dma_qwords: [u64; 10],
     pub dma_transfers: [u64; 10],
+    /// GS: primitives drawn, unsupported features met, displayed frame (D39).
+    pub gs_prims: u64,
+    pub gs_unsupported: pc_port_gpu_ps2::Unsupported,
+    pub frame: Option<pc_port_gpu_ps2::Frame>,
 }
 
 pub struct Machine {
@@ -169,6 +173,9 @@ impl Machine {
             unknown_iop_commands: hs.iop.unknown,
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,
+            gs_prims: hs.devices.gs.prims_drawn,
+            frame: hs.devices.frame(),
+            gs_unsupported: hs.devices.gs.unsupported,
         };
         (report, trace)
     }
