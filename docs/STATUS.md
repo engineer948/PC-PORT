@@ -1,9 +1,9 @@
 # STATUS
 
-_Last updated: 2026-12-01 (scheduled run: PS2 runtime skeleton, interpreter-only)._
+_Last updated: 2026-12-01 (scheduled run: MFC0/MTC0 + crt0 kernel syscalls 60/61/62/100)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 111 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), 68 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 113 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 with COP0 registers as plain storage (D31), 69 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -25,10 +25,11 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 
 **v0.1.0 published (pre-release, 2026-12-01).** North star: TyraCraft (owner's prebuilt ELF) now runs
 **1,400,342 instructions** (was 8) and stops on `MFC0 v0, $12` (COP0 Status); kernel syscalls 60/61/62/100 are
-called but unimplemented. Run `scripts/northstar.sh <elf>` to measure.
+called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupThread/SetupHeap/EndOfHeap/FlushCache).
+Not re-measured: the ELF is not in this session (owner must upload it again). Run `scripts/northstar.sh <elf>` to measure.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (166 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (169 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -43,7 +44,7 @@ called but unimplemented. Run `scripts/northstar.sh <elf>` to measure.
 
 ## What does not work / not done
 - No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
-- Runtime: guest data embedded in the C file; only 2 syscalls; no memory map beyond 32 MiB masked RAM; no GPU.
+- Runtime: guest data embedded in the C file; only 6 syscalls (Exit, debug print, SetupThread, SetupHeap, EndOfHeap, FlushCache); COP0 Count does not advance; no memory map beyond 32 MiB masked RAM; no GPU.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -52,13 +53,12 @@ called but unimplemented. Run `scripts/northstar.sh <elf>` to measure.
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 5 (interpreter) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| runtime-ps2 | 9 (interpreter, incl. crt0 kernel calls) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 3 (stdio MCP, `run`, `build`) |
 
 ## Last 5 sessions
+7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100.
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.
 3. 2026-12-01 (owner: "next") — `pc-port build`: native ports with dispatcher + resume points; mutation-checked.
-2. 2026-12-01 (scheduled) — `runtime-ps2` crate + `pc-port run`: ELF → RAM, interpreter run loop, syscall HLE hook; mutation-checked.
-1. 2026-12-01 — Phase 0 built (+ Phase 1 start: ELF loader, R5900 oracle; release workflow; v0.0.1 awaiting a maintainer to publish the tag in the GitHub UI) — workspace, IR, C codegen, difftest, toy CPU, scan-injection, MCP server, security review + DoS hardening, docs, CI (4 OS incl. Fedora), package plan (incl. Flatpak).

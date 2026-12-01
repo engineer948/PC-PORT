@@ -771,7 +771,7 @@ fn reserved_traps_ri() {
     for w in [
         0x0000_0028u32,
         0x4800_0000, // COP2 (VU0 macro, not yet implemented)
-        0x4000_0000, // COP0 MFC0 (not yet implemented)
+        0x4002_C801, // COP0 MFC0-form with low bits (perf counters, not implemented)
         0x4400_0000,
         0x7000_0018,
     ] {
@@ -936,4 +936,45 @@ fn lq_sq_128_bit() {
     assert_eq!(&c.st.mem[0x130..0x140], &want[..]);
     c.ok();
     assert_eq!(&c.st.mem[0x120..0x130], &[0u8; 16]);
+}
+
+/// MTC0 stores the low 32 bits of rt; MFC0 sign-extends the 32-bit COP0
+/// register into rt (D31). Count (9) is plain storage: it does not advance.
+#[test]
+fn mfc0_mtc0_status_and_count() {
+    use pc_port_arch_mips::{cop0, COP0_COUNT, COP0_STATUS};
+    let mut c = Cpu::new(&[
+        Op::Mtc0 {
+            rt: A0,
+            rd: COP0_STATUS,
+        },
+        Op::Mfc0 {
+            rt: V0,
+            rd: COP0_STATUS,
+        },
+        Op::Mfc0 {
+            rt: T0,
+            rd: COP0_COUNT,
+        },
+        Op::Mfc0 {
+            rt: ZERO,
+            rd: COP0_STATUS,
+        },
+        Op::Mtc0 {
+            rt: ZERO,
+            rd: COP0_COUNT,
+        },
+    ]);
+    c.set(A0, 0x1234_5678_8000_0401); // only the low word reaches Status
+    c.st.regs[cop0(COP0_COUNT).0 as usize] = 0x7FFF_FFFF;
+    c.ok();
+    assert_eq!(c.st.regs[cop0(COP0_STATUS).0 as usize], 0x8000_0401);
+    c.ok();
+    assert_eq!(c.r(V0), 0xFFFF_FFFF_8000_0401); // sign-extended
+    c.ok();
+    assert_eq!(c.r(T0), 0x7FFF_FFFF); // positive: zero upper half, unchanged
+    c.ok();
+    assert_eq!(c.r(ZERO), 0);
+    c.ok();
+    assert_eq!(c.st.regs[cop0(COP0_COUNT).0 as usize], 0);
 }

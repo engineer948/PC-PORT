@@ -277,6 +277,16 @@ pub enum Op {
         base: u8,
         imm: i16,
     },
+    /// `MFC0 rt, rd`: `rt = sext(cop0[rd])`.
+    Mfc0 {
+        rt: u8,
+        rd: u8,
+    },
+    /// `MTC0 rt, rd`: `cop0[rd] = rt[31:0]`.
+    Mtc0 {
+        rt: u8,
+        rd: u8,
+    },
     /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
     /// modelled (DECISIONS D27).
     Ei,
@@ -313,6 +323,7 @@ const OP_J: u32 = 0x02;
 const OP_JAL: u32 = 0x03;
 const OP_LUI: u32 = 0x0F;
 const OP_MMI: u32 = 0x1C;
+const OP_COP0: u32 = 0x10;
 
 fn alu3_funct(op: Alu3) -> u32 {
     match op {
@@ -664,6 +675,10 @@ pub fn decode(w: u32) -> Op {
             base: rs,
             imm: w as u16 as i16,
         },
+        // MF0/MT0 with a zero low field only: R5900 uses the low bits of
+        // rd 24/25 for debug/performance-counter variants (not implemented).
+        OP_COP0 if rs == 0 && w & 0x7FF == 0 => Op::Mfc0 { rt, rd },
+        OP_COP0 if rs == 4 && w & 0x7FF == 0 => Op::Mtc0 { rt, rd },
         0x10 if w == EI_WORD => Op::Ei,
         0x10 if w == DI_WORD => Op::Di,
         _ => Op::Reserved(w),
@@ -722,6 +737,8 @@ pub fn encode(op: &Op) -> u32 {
             };
             i_type(opc, base, rt as u32, imm as u16)
         }
+        Op::Mfc0 { rt, rd } => r_type(OP_COP0, 0, rt, rd, 0, 0),
+        Op::Mtc0 { rt, rd } => r_type(OP_COP0, 4, rt, rd, 0, 0),
         Op::Ei => EI_WORD,
         Op::Di => DI_WORD,
         Op::TrapR { op, rs, rt, code } => {
@@ -990,6 +1007,8 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             };
             format!("{m} {rt:#x}, {imm}({})", REG_NAMES[base as usize])
         }
+        Op::Mfc0 { rt, rd } => format!("mfc0 {}, ${rd}", rn(rt)),
+        Op::Mtc0 { rt, rd } => format!("mtc0 {}, ${rd}", rn(rt)),
         Op::Ei => "ei".into(),
         Op::Di => "di".into(),
         Op::TrapR {
@@ -1062,6 +1081,11 @@ mod tests {
         // The first instruction TyraCraft's crt0 stopped on: sq zero, 0(v0).
         assert_eq!(disasm(&decode(0x7C40_0000), 0), "sq zero, 0(v0)");
         assert_eq!(disasm(&decode(0x7800_0000), 0), "lq zero, 0(zero)");
+        // The second TyraCraft stop: mfc0 v0, $12 (Status).
+        assert_eq!(disasm(&decode(0x4002_6000), 0), "mfc0 v0, $12");
+        assert_eq!(disasm(&decode(0x4082_6000), 0), "mtc0 v0, $12");
+        // MFPS-style variants (low bits set) stay reserved.
+        assert_eq!(decode(0x4002_C801), Op::Reserved(0x4002_C801));
     }
 
     #[test]

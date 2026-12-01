@@ -69,6 +69,8 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
   `LDL/LDR/SDL/SDR`: the same four formulas on the aligned doubleword (`ea & ~7`, `b = ea & 7`, `7-b`), 64-bit, no
   sign extension.
 - `LQ/SQ` (0x1E/0x1F): 16 bytes at `(base + imm) & !15`, no trap; low half ↔ `rN`, upper half ↔ `rNh` (D30).
+- `MFC0 rt, rd` (0x10, rs 0) `rt = sx32(c0r[rd])`; `MTC0 rt, rd` (rs 4) `c0r[rd] = rt[31:0]`; low 11 bits must be 0
+  (else reserved: perf-counter/debug forms). COP0 registers are plain storage; Count does not advance (D31).
 - Branches (target = `pc + 4 + (sext(imm16) << 2)`): `BEQ BNE BLEZ BGTZ BLTZ BGEZ BLTZAL BGEZAL` + likely
   `BEQL BNEL BLEZL BGTZL BLTZL BGEZL BLTZALL BGEZALL` (compares on 64-bit values). AL variants link
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),

@@ -13,6 +13,22 @@
 /// UNVERIFIED until the generated syscall table (NEXT accelerator C) exists.
 pub const SYS_EXIT: i32 = 4;
 
+/// `SetupThread(gp, stack, stack_size, args, root)` → initial stack pointer.
+/// Called by ps2sdk's crt0 (`RFU060` in the public list). `stack == -1` puts
+/// the stack at the top of RAM. Sets `gp` and records the stack bottom (for
+/// `SetupHeap(.., -1)`); `args` is left untouched (argc stays 0 in `.bss`).
+pub const SYS_SETUP_THREAD: i32 = 60;
+/// `SetupHeap(heap_start, heap_size)` → heap end; `heap_size == -1` means
+/// "up to the stack bottom" (`RFU061`).
+pub const SYS_SETUP_HEAP: i32 = 61;
+/// `EndOfHeap()` → heap end recorded by `SetupHeap`.
+pub const SYS_END_OF_HEAP: i32 = 62;
+/// `FlushCache(op)`: no caches are modelled → no-op, returns 0.
+pub const SYS_FLUSH_CACHE: i32 = 100;
+// Numbers 60/61/62/100 and their argument conventions: from the public ps2sdk
+// kernel syscall list, written from memory — UNVERIFIED like `SYS_EXIT`
+// until the generated syscall table (NEXT accelerator C) exists.
+
 /// PC-PORT private debug print: `a0` = guest address, `a1` = byte length.
 /// Deliberately far outside the kernel's syscall number range, so it can never
 /// collide with a real call. Used by our own test programs only.
@@ -45,6 +61,10 @@ pub struct HleState {
     pub stdout_total: usize,
     /// Sorted by first occurrence; capped at [`MAX_UNIMPLEMENTED`] entries.
     pub unimplemented: Vec<UnimplementedSyscall>,
+    /// Lowest address of the main thread's stack (set by `SetupThread`).
+    pub stack_bottom: Option<u32>,
+    /// Heap end (set by `SetupHeap`, read by `EndOfHeap`).
+    pub heap_end: u32,
 }
 
 /// What the caller must do after [`syscall`].
@@ -61,6 +81,13 @@ const V0: u8 = 2;
 const V1: u8 = 3;
 const A0: u8 = 4;
 const A1: u8 = 5;
+const A2: u8 = 6;
+const GP: u8 = 28;
+
+/// Sign-extends a 32-bit kernel result into a 64-bit GPR value.
+fn sx(v: u32) -> u64 {
+    v as i32 as i64 as u64
+}
 
 /// Handles the `SYSCALL` at `pc` (the interpreter/lifted code left the state
 /// exactly as before the instruction). Debug output goes to `out`.
@@ -78,6 +105,31 @@ pub fn syscall(
     let mut new_unimplemented = None;
     match num {
         SYS_EXIT => return Action::Exit(st.reg(gpr(A0)) as u32 as i32),
+        SYS_SETUP_THREAD => {
+            let ram_top = (mem_mask as u32).wrapping_add(1);
+            let (stack, size) = (st.reg(gpr(A1)) as u32, st.reg(gpr(A2)) as u32);
+            let (bottom, top) = if stack == u32::MAX {
+                (ram_top.wrapping_sub(size), ram_top)
+            } else {
+                (stack, stack.wrapping_add(size))
+            };
+            hs.stack_bottom = Some(bottom);
+            let gp = st.reg(gpr(A0));
+            st.set_reg(rf, gpr(GP), gp);
+            st.set_reg(rf, gpr(V0), sx(top & !15));
+        }
+        SYS_SETUP_HEAP => {
+            let (start, size) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
+            hs.heap_end = if size == u32::MAX {
+                hs.stack_bottom
+                    .unwrap_or_else(|| (mem_mask as u32).wrapping_add(1))
+            } else {
+                start.wrapping_add(size)
+            };
+            st.set_reg(rf, gpr(V0), sx(hs.heap_end));
+        }
+        SYS_END_OF_HEAP => st.set_reg(rf, gpr(V0), sx(hs.heap_end)),
+        SYS_FLUSH_CACHE => st.set_reg(rf, gpr(V0), 0),
         SYS_PCPORT_DEBUG_PRINT => {
             let addr = st.reg(gpr(A0));
             let len = st.reg(gpr(A1)).min(MAX_PRINT_LEN);
@@ -118,6 +170,10 @@ pub fn syscall(
 pub fn syscall_name(num: i32) -> Option<&'static str> {
     match num.checked_abs()? {
         SYS_EXIT => Some("Exit"),
+        SYS_SETUP_THREAD => Some("SetupThread"),
+        SYS_SETUP_HEAP => Some("SetupHeap"),
+        SYS_END_OF_HEAP => Some("EndOfHeap"),
+        SYS_FLUSH_CACHE => Some("FlushCache"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }

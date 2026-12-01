@@ -219,6 +219,14 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             set(st, LO, lo as i64 as u64);
             set(st, HI, hi as i64 as u64);
         }
+        Op::Mfc0 { rt, rd } => {
+            let v = st.reg(crate::cop0(rd));
+            set_gpr(st, rt, sx32(v));
+        }
+        Op::Mtc0 { rt, rd } => {
+            let v = gpr(st, rt) as u32 as u64;
+            st.regs[crate::cop0(rd).0 as usize] = v;
+        }
         Op::Mfhi { rd } => {
             let v = st.reg(HI);
             set_gpr(st, rd, v);

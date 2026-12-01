@@ -230,7 +230,7 @@ fn every_opcode_all_layers() {
     let img = image_from_words(BASE, &words, &entries[1..]);
     let arch = MipsArch::new();
     let funcs = arch.discover_functions(&img);
-    assert_eq!(funcs.len(), 111);
+    assert_eq!(funcs.len(), 113);
     let rep = run(
         &arch,
         &img,

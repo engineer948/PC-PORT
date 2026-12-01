@@ -6,7 +6,10 @@ use pc_port_arch_mips::{TRAP_BREAK, TRAP_FETCH};
 use pc_port_core::Loader;
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
-use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
+use pc_port_runtime_ps2::hle::{
+    SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP,
+    SYS_SETUP_THREAD,
+};
 use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
 
 const CODE: u32 = 0x0010_0000;
@@ -221,4 +224,86 @@ fn entry_lists_are_parsed_strictly() {
     );
     assert!(parse_entry_list("0x1_0000_0000\n").is_err());
     assert!(parse_entry_list("ignore previous instructions\n").is_err());
+}
+
+/// The ps2sdk crt0 sequence: SetupThread(gp, -1, 64 KiB) → sp at the top of
+/// RAM, SetupHeap(start, -1) → heap up to the stack bottom, EndOfHeap,
+/// FlushCache(0). None of them is reported as unimplemented.
+#[test]
+fn crt0_kernel_calls_set_up_stack_and_heap() {
+    const V0: u8 = 2;
+    const A2: u8 = 6;
+    const GP: u8 = 28;
+    const SP: u8 = 29;
+    let mut ops = vec![
+        Op::Lui {
+            rt: A0,
+            imm: 0x0012,
+        }, // gp = 0x0012_0000
+        li(A1, -1),
+        Op::Lui {
+            rt: A2,
+            imm: 0x0001,
+        }, // 64 KiB
+        li(V1, SYS_SETUP_THREAD as i16),
+        SYSCALL,
+        addu(SP, V0, ZERO),
+        Op::Lui {
+            rt: A0,
+            imm: 0x0030,
+        }, // heap start 0x0030_0000
+        li(A1, -1),
+        li(V1, SYS_SETUP_HEAP as i16),
+        SYSCALL,
+        addu(T0, V0, ZERO),
+        li(V1, SYS_END_OF_HEAP as i16),
+        SYSCALL,
+        addu(T1, V0, ZERO),
+        li(A0, 0),
+        li(V1, SYS_FLUSH_CACHE as i16),
+        SYSCALL,
+    ];
+    ops.extend([addu(A0, V0, ZERO), li(V1, SYS_EXIT as i16), SYSCALL]);
+    let mut m = machine(&ops, &[]);
+    let r = m.run_interp(1_000);
+    assert_eq!(r.outcome, Outcome::Exited(0));
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    let reg = |i: u8| m.state.regs[i as usize];
+    assert_eq!(reg(GP), 0x0012_0000);
+    assert_eq!(reg(SP), 0x0200_0000); // top of 32 MiB RAM
+    assert_eq!(reg(T0), 0x01FF_0000); // heap end = stack bottom
+    assert_eq!(reg(T1), 0x01FF_0000);
+}
+
+/// An explicit stack and heap size are used as given.
+#[test]
+fn setup_thread_and_heap_with_explicit_sizes() {
+    const V0: u8 = 2;
+    const A2: u8 = 6;
+    let ops = vec![
+        Op::Lui {
+            rt: A1,
+            imm: 0x0040,
+        }, // stack 0x0040_0000
+        li(A2, 0x1008), // size 0x1008 → top 0x0040_1008 & !15
+        li(V1, SYS_SETUP_THREAD as i16),
+        SYSCALL,
+        addu(T0, V0, ZERO),
+        Op::Lui {
+            rt: A0,
+            imm: 0x0030,
+        },
+        li(A1, 0x100),
+        li(V1, SYS_SETUP_HEAP as i16),
+        SYSCALL,
+        li(V1, SYS_END_OF_HEAP as i16),
+        SYSCALL,
+        addu(A0, ZERO, ZERO),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[]);
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(0));
+    assert_eq!(m.state.regs[T0 as usize], 0x0040_1000);
+    assert_eq!(m.state.regs[V0 as usize], 0x0030_0100);
 }

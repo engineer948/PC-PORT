@@ -410,6 +410,15 @@ impl Lifter {
             }
             Op::Mul { op, rd, rs, rt } => self.mul(op, rd, rs, rt),
             Op::Div { op, rs, rt } => self.div(op, rs, rt),
+            Op::Mfc0 { rt, rd } => {
+                let v = self.b.get_reg(crate::cop0(rd), Ty::I32);
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Mtc0 { rt, rd } => {
+                let v = self.gpr32(rt);
+                self.b.set_reg(crate::cop0(rd), v);
+            }
             Op::Mfhi { rd } => {
                 let v = self.b.get_reg(HI, Ty::I64);
                 self.set_gpr(rd, v);
