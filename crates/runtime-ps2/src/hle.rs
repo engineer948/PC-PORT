@@ -110,6 +110,8 @@ pub struct HleState {
     /// SIF registers written by the program (`None` = never written).
     pub sif_hw: [Option<u32>; SIF_REGS],
     pub sif_sys: [Option<u32>; SIF_REGS],
+    /// SMFLAG bits cleared by the EE (see [`HleState::sif_get`]).
+    pub smflag_cleared: u32,
     /// Last semaphore id handed out.
     pub sema_id: u32,
     /// Last SIF DMA transfer id handed out.
@@ -135,7 +137,18 @@ impl HleState {
     }
 
     /// `sceSifGetReg`: a written value, else the "IOP booted" defaults.
+    /// SMFLAG is a flag register: EE writes clear bits (ps2sdk's IOP reset
+    /// clears BOOTEND/SIFINIT/CMDINIT and waits for them); an IOP reboot
+    /// started by SIF_CMD_RESET_CMD completes on the next SMFLAG read and
+    /// sets all three again (D32).
     pub fn sif_get(&mut self, reg: u32) -> u32 {
+        if reg == SIF_REG_SMFLAG {
+            if self.iop.rebooting {
+                self.iop.finish_reboot();
+                self.smflag_cleared = 0;
+            }
+            return (SIF_STAT_SIFINIT | SIF_STAT_CMDINIT | SIF_STAT_BOOTEND) & !self.smflag_cleared;
+        }
         if let Some(Some(v)) = self.sif_slot(reg).map(|s| *s) {
             return v;
         }
@@ -148,6 +161,10 @@ impl HleState {
 
     /// `sceSifSetReg`: stores the value (unknown registers are ignored).
     pub fn sif_set(&mut self, reg: u32, v: u32) {
+        if reg == SIF_REG_SMFLAG {
+            self.smflag_cleared |= v;
+            return;
+        }
         if let Some(s) = self.sif_slot(reg) {
             *s = Some(v);
         }

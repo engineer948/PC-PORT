@@ -464,3 +464,25 @@ fn iop_answer_runs_the_programs_dmac_handler() {
     assert_eq!(m.state.mem[pk], 24);
     assert_eq!(&m.state.mem[pk + 8..pk + 12], &0x8000_0001u32.to_le_bytes());
 }
+
+/// IOP reset as ps2sdk does it: send SIF_CMD_RESET_CMD, clear BOOTEND /
+/// SIFINIT / CMDINIT by writing SMFLAG, then poll until the rebooted IOP sets
+/// them again (D32). Without a reboot the cleared bits stay cleared.
+#[test]
+fn iop_reset_clears_and_reboot_restores_smflag() {
+    use pc_port_runtime_ps2::hle::{
+        HleState, SIF_REG_SMFLAG, SIF_STAT_BOOTEND, SIF_STAT_CMDINIT, SIF_STAT_SIFINIT,
+    };
+    use pc_port_runtime_ps2::iop::{packet, SIF_CMD_INIT_CMD, SIF_CMD_RESET_CMD};
+    let all = SIF_STAT_SIFINIT | SIF_STAT_CMDINIT | SIF_STAT_BOOTEND;
+    let mut hs = HleState::default();
+    hs.sif_set(SIF_REG_SMFLAG, SIF_STAT_BOOTEND);
+    assert_eq!(hs.sif_get(SIF_REG_SMFLAG), all & !SIF_STAT_BOOTEND); // no reboot running
+    hs.iop.command(&packet(SIF_CMD_INIT_CMD, &[0x1234])); // EE buffer known
+    hs.iop.command(&packet(SIF_CMD_RESET_CMD, &[]));
+    hs.sif_set(SIF_REG_SMFLAG, SIF_STAT_SIFINIT);
+    hs.sif_set(SIF_REG_SMFLAG, SIF_STAT_CMDINIT);
+    assert_eq!(hs.sif_get(SIF_REG_SMFLAG), all); // reboot completes on the poll
+    assert_eq!(hs.iop.reboots, 1);
+    assert_eq!(hs.iop.ee_pktbuf, None); // the new IOP forgot the old buffer
+}

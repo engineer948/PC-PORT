@@ -37,6 +37,12 @@ pub enum Kind {
     Mtc1,
     Qmfc2,
     Qmtc2,
+    Mfhi1,
+    Mflo1,
+    Mthi1,
+    Mtlo1,
+    Pmfhl(u8),
+    Pmthl,
     Mem(Mem),
     Br2(Br2),
     Br1(Br1),
@@ -132,6 +138,14 @@ pub fn all_kinds() -> Vec<Kind> {
         K::Mtc1,
         K::Qmfc2,
         K::Qmtc2,
+        K::Mfhi1,
+        K::Mflo1,
+        K::Mthi1,
+        K::Mtlo1,
+        K::Pmfhl(0),
+        K::Pmfhl(1),
+        K::Pmfhl(3),
+        K::Pmthl,
     ]);
     v.extend(
         [
@@ -234,6 +248,14 @@ impl Kind {
             Kind::Mtc1 => "mtc1",
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
+            Kind::Mfhi1 => "mfhi1",
+            Kind::Mflo1 => "mflo1",
+            Kind::Mthi1 => "mthi1",
+            Kind::Mtlo1 => "mtlo1",
+            Kind::Pmfhl(0) => "pmfhl.lw",
+            Kind::Pmfhl(1) => "pmfhl.uw",
+            Kind::Pmfhl(_) => "pmfhl.lh",
+            Kind::Pmthl => "pmthl.lw",
             Kind::Mem(o) => isa::mem_name(o),
             Kind::Br2(o) => isa::br2_name(o),
             Kind::Br1(o) => isa::br1_name(o),
@@ -294,6 +316,12 @@ impl Kind {
             Kind::Mtc0 => Op::Mtc0 { rt, rd },
             Kind::Mfc1 => Op::Mfc1 { rt, fs: rd },
             Kind::Mtc1 => Op::Mtc1 { rt, fs: rd },
+            Kind::Mfhi1 => Op::Mfhi1 { rd },
+            Kind::Mflo1 => Op::Mflo1 { rd },
+            Kind::Mthi1 => Op::Mthi1 { rs },
+            Kind::Mtlo1 => Op::Mtlo1 { rs },
+            Kind::Pmfhl(fmt) => Op::Pmfhl { rd, fmt },
+            Kind::Pmthl => Op::Pmthl { rs },
             Kind::Qmfc2 => Op::Qmfc2 {
                 rt,
                 fd: rd,
@@ -415,6 +443,12 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Mtc1
                     | Kind::Qmfc2
                     | Kind::Qmtc2
+                    | Kind::Mfhi1
+                    | Kind::Mflo1
+                    | Kind::Mthi1
+                    | Kind::Mtlo1
+                    | Kind::Pmfhl(_)
+                    | Kind::Pmthl
             )
         }),
         66..=83 => in_cat(rng, &|k| matches!(k, Kind::Br1(_) | Kind::Br2(_))),
@@ -556,11 +590,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 121);
+        assert_eq!(k.len(), 129);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 121);
+        assert_eq!(names.len(), 129);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

@@ -13,7 +13,8 @@
 //! `c0r0..c0r31` (i32): the COP0 (system control) registers (DECISIONS D31), then
 //! `f0..f31` (i32 bit patterns): the COP1 (FPU) registers (DECISIONS D34), then
 //! `vf0l, vf0h, .., vf31l, vf31h` (i64): the VU0 vector registers as two halves
-//! (`l` = x,y lanes, `h` = z,w lanes, D35).
+//! (`l` = x,y lanes, `h` = z,w lanes, D35), then `hi1`, `lo1` (i64): the upper
+//! halves of the 128-bit HI/LO (pipeline 1 of the R5900 multiplier, D36).
 
 pub mod discover;
 pub mod fuzz;
@@ -81,6 +82,8 @@ pub const fn vf_hi(i: u8) -> RegId {
 /// vf0 is hard-wired to (0, 0, 0, 1.0): reads give these, writes are dropped.
 pub const VF0_LO: u64 = 0;
 pub const VF0_HI: u64 = 0x3F80_0000_0000_0000;
+pub const HI1: RegId = RegId(197);
+pub const LO1: RegId = RegId(198);
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
 
@@ -140,6 +143,12 @@ impl MipsArch {
                     ty: Ty::I64,
                 });
             }
+        }
+        for name in ["hi1", "lo1"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I64,
+            });
         }
         MipsArch {
             rf: RegFile { regs, pc: PC },

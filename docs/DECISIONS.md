@@ -325,3 +325,17 @@ specific file's header before copying (projects can contain differently licensed
   vf0 reads (0, 0, 0, 1.0) and ignores writes. LQC2/SQC2 (address & !15, like LQ/SQ — UNVERIFIED), QMFC2/QMTC2
   (`.I` interlock bit decoded, no effect). VU0 arithmetic waits for the float design (D34).
 
+## D36 — 2026-12-01 — HI1/LO1 as two more i64 registers; PMFHL/PMTHL subset
+- The R5900 HI/LO are 128 bits (pipeline 1 = upper half, used by MULT1/DIV1/MADD1 and PMFHL/PMTHL). Added `hi1`,
+  `lo1` (ids 197, 198) and MFHI1/MFLO1/MTHI1/MTLO1, PMFHL.LW/UW/LH, PMTHL.LW (keeps the upper words). Saturating
+  PMFHL.SLW/SH and MULT1/DIV1/MADD1 stay reserved until a program needs them. Semantics from public R5900
+  descriptions as remembered — UNVERIFIED (Ghidra EE spec check = accelerator A).
+
+## D37 — 2026-12-01 — IOP reboot in the HLE; SMFLAG is a flag register
+- EE writes to SMFLAG clear bits (ps2sdk's IOP reset clears BOOTEND/SIFINIT/CMDINIT one by one and waits for them).
+  SIF_CMD_RESET_CMD starts an HLE "reboot" that completes on the next SMFLAG read: all three bits set again, the
+  HLE IOP forgets the EE buffer, RPC init and bound servers (reports are kept).
+- Next blocker after this: the EE programs DMAC channel 2 (GIF, `D2_CHCR` at 0x1000A000) and waits for STR to clear.
+  Guest RAM is a masked 32 MiB array, so hardware addresses currently alias low RAM — an MMIO layer (DMAC, GIF, GS
+  privileged registers, INTC) is the next milestone; it also feeds the GS software renderer (NEXT step 2).
+

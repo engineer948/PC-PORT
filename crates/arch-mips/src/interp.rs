@@ -8,8 +8,8 @@
 
 use crate::isa::{self, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR};
 use crate::{
-    DS, HI, LO, NPC, PC, RA, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_FETCH, TRAP_OV, TRAP_RI,
-    TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
+    DS, HI, HI1, LO, LO1, NPC, PC, RA, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_FETCH, TRAP_OV,
+    TRAP_RI, TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
 };
 use pc_port_core::{CodeImage, StepResult};
 use pc_port_ir::{GuestState, MemModel};
@@ -52,6 +52,24 @@ fn set_vf(st: &mut GuestState, i: u8, lo: u64, hi: u64) {
         st.regs[crate::vf_lo(i).0 as usize] = lo;
         st.regs[crate::vf_hi(i).0 as usize] = hi;
     }
+}
+
+/// PMFHL: packs (low 64, high 64) of the result from LO/HI and LO1/HI1.
+/// LW: low words; UW: upper words; LH: the low halfword of each word.
+pub fn pmfhl(fmt: u8, lo: u64, hi: u64, lo1: u64, hi1: u64) -> (u64, u64) {
+    let pack = |l: u64, h: u64| -> u64 {
+        match fmt {
+            0 => (l & 0xFFFF_FFFF) | (h << 32),
+            1 => (l >> 32) | (h & 0xFFFF_FFFF_0000_0000),
+            _ => {
+                (l & 0xFFFF)
+                    | ((l >> 32) & 0xFFFF) << 16
+                    | (h & 0xFFFF) << 32
+                    | ((h >> 32) & 0xFFFF) << 48
+            }
+        }
+    };
+    (pack(lo, hi), pack(lo1, hi1))
 }
 
 /// Writes GPR `i` (writes to r0 are ignored).
@@ -235,6 +253,27 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             };
             set(st, LO, lo as i64 as u64);
             set(st, HI, hi as i64 as u64);
+        }
+        Op::Mfhi1 { rd } => set_gpr(st, rd, st.reg(HI1)),
+        Op::Mflo1 { rd } => set_gpr(st, rd, st.reg(LO1)),
+        Op::Mthi1 { rs } => st.regs[HI1.0 as usize] = gpr(st, rs),
+        Op::Mtlo1 { rs } => st.regs[LO1.0 as usize] = gpr(st, rs),
+        Op::Pmfhl { rd, fmt } => {
+            let (l, h) = pmfhl(fmt, st.reg(LO), st.reg(HI), st.reg(LO1), st.reg(HI1));
+            if rd != 0 {
+                set_gpr(st, rd, l);
+                st.regs[crate::gpr_hi(rd).0 as usize] = h;
+            }
+        }
+        Op::Pmthl { rs } => {
+            // LW: word 0 → LO[31:0], 1 → HI[31:0], 2 → LO1[31:0], 3 → HI1[31:0];
+            // the upper words of LO/HI/LO1/HI1 are kept.
+            let (l, h) = (gpr(st, rs), gpr_hi(st, rs));
+            let put = |old: u64, w: u64| (old & 0xFFFF_FFFF_0000_0000) | (w & 0xFFFF_FFFF);
+            st.regs[LO.0 as usize] = put(st.reg(LO), l);
+            st.regs[HI.0 as usize] = put(st.reg(HI), l >> 32);
+            st.regs[LO1.0 as usize] = put(st.reg(LO1), h);
+            st.regs[HI1.0 as usize] = put(st.reg(HI1), h >> 32);
         }
         Op::Mfc1 { rt, fs } => {
             let v = st.reg(crate::fpr(fs));

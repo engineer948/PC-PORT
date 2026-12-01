@@ -32,6 +32,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Mutation-testing an untracked file:** `git checkout -- f` cannot restore a file that was never committed; back it
   up first (scratchpad) or commit before mutating.
+- **Hardware registers alias RAM today:** guest memory is `addr & (32 MiB - 1)`, so a store to 0x1000A000 (DMAC)
+  silently writes RAM 0xA000. TyraCraft hit this (D37). Fix with an MMIO layer before trusting any run past it.
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
   runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.

@@ -17,6 +17,9 @@ use std::collections::VecDeque;
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
 pub const SIF_CMD_SET_SREG: u32 = SIF_CMD_SYSTEM | 1;
 pub const SIF_CMD_INIT_CMD: u32 = SIF_CMD_SYSTEM | 2;
+/// IOP reset/reboot request (`sceSifIopReset`); the module path in the
+/// packet is not used by the HLE.
+pub const SIF_CMD_RESET_CMD: u32 = SIF_CMD_SYSTEM | 3;
 pub const SIF_CMD_RPC_END: u32 = SIF_CMD_SYSTEM | 8;
 pub const SIF_CMD_RPC_BIND: u32 = SIF_CMD_SYSTEM | 9;
 pub const SIF_CMD_RPC_CALL: u32 = SIF_CMD_SYSTEM | 10;
@@ -64,6 +67,10 @@ pub struct HleIop {
     pub unknown: Vec<UnknownCommand>,
     /// SIF_CMD_SET_SREG(RPCINIT) was already sent.
     rpc_ready: bool,
+    /// A reset was requested and the IOP has not come back yet.
+    pub rebooting: bool,
+    /// Completed IOP reboots.
+    pub reboots: u32,
 }
 
 fn word(p: &[u8], i: usize) -> u32 {
@@ -90,6 +97,7 @@ impl HleIop {
             // opt 1: sceSifInitRpc waits for SET_SREG(RPCINIT, 1), which the
             // IOP sends once its RPC layer is up (always, in the HLE).
             SIF_CMD_INIT_CMD if opt == 0 => self.ee_pktbuf = Some(word(p, 4)),
+            SIF_CMD_RESET_CMD => self.rebooting = true,
             SIF_CMD_INIT_CMD => {
                 if !self.rpc_ready {
                     self.rpc_ready = true;
@@ -153,6 +161,17 @@ impl HleIop {
             SIF_CMD_RPC_END,
             &[rec, pkt, rpc, cd, cid, sd, buf, 0],
         ));
+    }
+
+    /// The rebooted IOP forgets the EE buffer, its RPC state and bound
+    /// servers; pending answers are dropped.
+    pub fn finish_reboot(&mut self) {
+        *self = HleIop {
+            unknown: std::mem::take(&mut self.unknown),
+            rpc_calls: std::mem::take(&mut self.rpc_calls),
+            reboots: self.reboots + 1,
+            ..HleIop::default()
+        };
     }
 
     fn send(&mut self, p: Vec<u8>) {

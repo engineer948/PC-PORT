@@ -1052,3 +1052,43 @@ fn vu0_moves_and_constant_vf0() {
     assert_eq!(c.r(T1), 0);
     assert_eq!(c.st.regs[gpr_hi(T1).0 as usize], 0x3F80_0000_0000_0000);
 }
+
+/// PMFHL.LW/UW/LH pack words/halfwords of LO, HI, LO1, HI1 into a 128-bit
+/// GPR; PMTHL.LW writes the low words back and keeps the upper words (D36).
+/// Expected values written out by hand.
+#[test]
+fn pmfhl_and_pmthl() {
+    use pc_port_arch_mips::{gpr_hi, HI1, LO1};
+    let run = |fmt: u8| {
+        let mut c = Cpu::new(&[Op::Pmfhl { rd: T0, fmt }]);
+        c.set_hilo(0x1111_2222_3333_4444, 0x5555_6666_7777_8888); // hi, lo
+        c.st.regs[HI1.0 as usize] = 0x9999_AAAA_BBBB_CCCC;
+        c.st.regs[LO1.0 as usize] = 0xDDDD_EEEE_FFFF_0000;
+        c.ok();
+        (c.r(T0), c.st.regs[gpr_hi(T0).0 as usize])
+    };
+    // LW: {lo.w0, hi.w0} {lo1.w0, hi1.w0}
+    assert_eq!(run(0), (0x3333_4444_7777_8888, 0xBBBB_CCCC_FFFF_0000));
+    // UW: {lo.w1, hi.w1} {lo1.w1, hi1.w1}
+    assert_eq!(run(1), (0x1111_2222_5555_6666, 0x9999_AAAA_DDDD_EEEE));
+    // LH: {lo.h0, lo.h2, hi.h0, hi.h2} {lo1.h0, lo1.h2, hi1.h0, hi1.h2}
+    assert_eq!(run(3), (0x2222_4444_6666_8888, 0xAAAA_CCCC_EEEE_0000));
+
+    let mut c = Cpu::new(&[
+        Op::Pmthl { rs: T0 },
+        Op::Mfhi1 { rd: V0 },
+        Op::Mflo1 { rd: A1 },
+    ]);
+    c.set(T0, 0x0102_0304_0506_0708);
+    c.st.regs[gpr_hi(T0).0 as usize] = 0x0A0B_0C0D_0E0F_1011;
+    c.set_hilo(0xFFFF_FFFF_FFFF_FFFF, 0xEEEE_EEEE_EEEE_EEEE);
+    c.st.regs[HI1.0 as usize] = 0xCCCC_CCCC_CCCC_CCCC;
+    c.st.regs[LO1.0 as usize] = 0xDDDD_DDDD_DDDD_DDDD;
+    c.ok();
+    assert_eq!(c.lo(), 0xEEEE_EEEE_0506_0708);
+    assert_eq!(c.hi(), 0xFFFF_FFFF_0102_0304);
+    c.ok();
+    assert_eq!(c.r(V0), 0xCCCC_CCCC_0A0B_0C0D);
+    c.ok();
+    assert_eq!(c.r(A1), 0xDDDD_DDDD_0E0F_1011);
+}
