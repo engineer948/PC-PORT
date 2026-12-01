@@ -93,3 +93,8 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 - **Context:** User asked to publish a release immediately.
 - **Decision:** Tag-triggered `release.yml` builds msi+zip, deb, rpm, flatpak, Linux tar.gz, macOS universal tar.gz, each smoke-tested where possible; `v0.*` tags are GitHub pre-releases. CI-only packaging tools (not runtime deps): cargo-deb 3.8.0, cargo-generate-rpm 0.21.1, WiX Toolset 5.0.2 (dotnet tool), flatpak-builder from Ubuntu. Flatpak uses the freedesktop **SDK** as runtime because it contains a C compiler needed by `pc-port test`.
 - **Consequences:** AppImage and Homebrew deferred (AppImage tooling is an unpinned external binary; Homebrew needs a tap repo). Release notes must state the toy-CPU-only scope.
+
+## D16 — 2026-12-01 — PS2 disc protection and ported code
+- **Context:** User asked whether DRM/encryption ends up in a port made from their own disc.
+- **Facts (from public knowledge, consistent with PCSX2's model):** PS2 copy protection lives in the disc's physical format and the console's drive controller; the main executable on the disc is a plain, unencrypted ELF. The tool decrypts nothing.
+- **Decision:** Game code is recompiled as-is, including any in-game checks; we never add features that remove or bypass such checks. Ported output contains the game's own code and is never distributed by the project. For later platforms with encrypted executables the user must supply already-decrypted files (CLAUDE.md legal rule 1).

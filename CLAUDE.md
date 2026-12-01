@@ -134,4 +134,5 @@ cargo run -p pc-port -- mcp        # start MCP server
 
 ## 💬 Communication
 - Code, comments, commits, docs: **English** (international open-source project).
+- Commit messages end with the `Co-Authored-By:` line only — **no `Claude-Session:` line** (user preference, 2026-12-01). PR descriptions: no session link either.
 - Talk to the user in **Turkish**.
