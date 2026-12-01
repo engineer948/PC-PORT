@@ -51,6 +51,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   unaligned load) checked against plain byte arithmetic (`arch-mips/tests/semantics.rs`).
 - Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
   semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
+- **CI waiting:** use `scripts/ci-wait.sh` (required checks only). Hand-written loops that waited for *all* checks
+  ran 10–20 min longer because the Flatpak job hung on "Install flatpak tooling" (network) and macOS jobs were
+  cancelled after 15 min without a runner (`steps: []`). Neither is a code failure.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.

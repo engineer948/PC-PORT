@@ -136,6 +136,7 @@ AI-written code (lifter rules, HLE syscalls, GPU command translation) is only me
 cargo build --workspace
 cargo test --workspace
 cargo run -p pc-port -- mcp        # start MCP server
+scripts/ci-wait.sh <sha>           # wait for the required CI checks of a commit (AUTOMATION §2)
 ```
 
 ## 💬 Communication
