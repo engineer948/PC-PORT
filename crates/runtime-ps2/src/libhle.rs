@@ -64,12 +64,12 @@ const FILEIO_TEMPLATE: [u32; 6] = [
 const MAX_FN_BYTES: u32 = 8192;
 
 fn words(seg: &pc_port_core::Segment) -> impl Iterator<Item = (u32, u32)> + '_ {
-    seg.bytes.chunks_exact(4).enumerate().map(move |(i, c)| {
-        (
-            seg.addr as u32 + 4 * i as u32,
-            u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-        )
-    })
+    seg.bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .map(move |(i, c)| (seg.addr as u32 + 4 * i as u32, u32::from_le_bytes(*c)))
 }
 
 fn find_all_data(image: &CodeImage, sig: &[u32]) -> Vec<u32> {
