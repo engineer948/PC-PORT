@@ -35,7 +35,7 @@ crates/
   mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
   cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`
 examples/toy/  toy assembly examples
-docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG)
+docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG, AUTOMATION) + website index.html
 ```
 Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `arch-*`; `scan` standalone; `mcp` uses all; `cli` uses `mcp`.
 

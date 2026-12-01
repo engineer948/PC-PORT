@@ -1,0 +1,45 @@
+# AUTOMATION — rules for scheduled / unattended runs
+
+Scheduled runs (and manual "run the PC-PORT task now" runs) follow this file together with `CLAUDE.md`.
+The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` — never in the task prompt.
+
+## 1. Each run
+1. Read `CLAUDE.md`, then `docs/STATUS.md`, `docs/NEXT.md`, `docs/LESSONS.md`, `docs/ROADMAP.md`;
+   other docs only where the task needs them.
+2. Do the **first open item in `docs/NEXT.md`** that fits the budget (§3). Implement it with tests.
+3. `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` must pass.
+4. **Rewrite the plan every run:** update `docs/STATUS.md`, rewrite `docs/NEXT.md` (next concrete tasks), update
+   `docs/ROADMAP.md` when a milestone or the plan changed, add lessons to `docs/LESSONS.md`, decisions to
+   `docs/DECISIONS.md`, and the roadmap table on the website `docs/index.html` when the status changed.
+5. Ship it (§2), then write the owner summary (§5).
+
+## 2. Branch, PR, merge (owner decision 2026-12-01: the AI moves finished work to main itself)
+- Work on branch `ccr-53e56fba-4px09l`: `git fetch origin main ccr-53e56fba-4px09l`, check it out, merge `origin/main`.
+- Commit locally; push at most once or twice per run. Commit messages end with the `Co-Authored-By:` line only.
+- Ensure one PR `ccr-53e56fba-4px09l` → `main` is open (open it if needed: short title, what changed, test results).
+- Wait for the PR's CI with one background wait (check every ~3 min, give up after 30 min). If every CI check (lint,
+  test ubuntu/windows/macos/fedora) succeeded — or CI was skipped because only docs changed — merge it:
+  `gh api -X PUT repos/engineer948/pc-port/pulls/<n>/merge -f merge_method=merge`. A failed check: fix it if small,
+  otherwise do not merge and report it. "skipped" release jobs are normal.
+- Never force-push, never push directly to `main`, never create tags/releases (the session proxy refuses it).
+
+## 3. Budget
+- Each run should use only about half of a 5-hour usage window: exactly **one small task**, then stop.
+- At most 1 subagent at a time; Sonnet by default, Opus only for tricky CPU semantics, failing differential tests or
+  security review. If the task grows, stop at a clean, tested intermediate step and put the rest into `docs/NEXT.md`.
+
+## 4. Reusing external code (owner decision 2026-12-01)
+Allowed **without asking** if ALL hold: (1) license read from the project's own LICENSE file / headers is
+GPL-3.0-compatible (MIT, BSD-2/3, Apache-2.0, ISC, zlib, 0BSD, GPL-3.0(-or-later), GPL-2.0-or-later,
+LGPL-2.1/3.0-or-later); (2) downloaded into `.quarantine/` and `pc-port scan-injection` is clean; (3) code and every
+install/build script read and understood before running; (4) adapted to our design and passing our tests;
+(5) `CREDITS.md` entry + header comment in each derived file. Never: GPL-2.0-only (e.g. RPCS3), non-commercial,
+no-derivatives, unclear licenses, closed-source or leaked material (CLAUDE.md rules 3, 7, 8). Suspicious → skip and ask.
+
+## 5. Releases and the owner summary
+- After a meaningful milestone (at most once per week of progress): bump `version` in the root `Cargo.toml` and the
+  Flatpak metainfo `<release>`, update `Cargo.lock`, write `packaging/release-notes/vX.Y.Z.md` (honest scope).
+- End every run with a short summary **in Turkish**. At the very top, under **"ONAY GEREKİYOR"**: a prepared release
+  (`https://github.com/engineer948/pc-port/releases/new?tag=vX.Y.Z&target=main&prerelease=1` — "Publish release'e bas"),
+  a PR that could not be merged (with the reason), anything suspicious or legally unclear that was not done.
+  Then: what was done (incl. reused code + license), test results, whether it was merged, what is next.
