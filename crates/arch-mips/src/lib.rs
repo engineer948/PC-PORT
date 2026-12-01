@@ -9,7 +9,8 @@
 //!
 //! Register file (order = [`RegId`] order): `r0..r31` (i64), `hi`, `lo` (i64),
 //! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot"), then
-//! `r0h..r31h` (i64): the upper halves of the 128-bit R5900 GPRs.
+//! `r0h..r31h` (i64): the upper halves of the 128-bit R5900 GPRs, then
+//! `c0r0..c0r31` (i32): the COP0 (system control) registers (DECISIONS D31).
 
 pub mod discover;
 pub mod fuzz;
@@ -57,6 +58,15 @@ pub const fn gpr_hi(i: u8) -> RegId {
     RegId(37 + i as u32)
 }
 
+/// COP0 register `i` (0..=31), e.g. 9 = Count, 12 = Status (32 bits each).
+/// Plain storage in the CPU core: only MFC0/MTC0 read/write them; Count does
+/// not advance by itself (time belongs to the runtime, DECISIONS D31).
+pub const fn cop0(i: u8) -> RegId {
+    RegId(69 + i as u32)
+}
+pub const COP0_COUNT: u8 = 9;
+pub const COP0_STATUS: u8 = 12;
+
 pub struct MipsArch {
     rf: RegFile,
     mm: MemModel,
@@ -92,6 +102,12 @@ impl MipsArch {
             regs.push(RegDesc {
                 name: format!("r{i}h"),
                 ty: Ty::I64,
+            });
+        }
+        for i in 0..32 {
+            regs.push(RegDesc {
+                name: format!("c0r{i}"),
+                ty: Ty::I32,
             });
         }
         MipsArch {

@@ -31,6 +31,8 @@ pub enum Kind {
     Mflo,
     Mthi,
     Mtlo,
+    Mfc0,
+    Mtc0,
     Mem(Mem),
     Br2(Br2),
     Br1(Br1),
@@ -115,7 +117,7 @@ pub fn all_kinds() -> Vec<Kind> {
     v.push(K::Lui);
     v.extend([Mul::Mult, Mul::Multu, Mul::Madd, Mul::Maddu].map(K::Mul));
     v.extend([Div::Div, Div::Divu].map(K::Div));
-    v.extend([K::Mfhi, K::Mflo, K::Mthi, K::Mtlo]);
+    v.extend([K::Mfhi, K::Mflo, K::Mthi, K::Mtlo, K::Mfc0, K::Mtc0]);
     v.extend(
         [
             Mem::Lb,
@@ -207,6 +209,8 @@ impl Kind {
             Kind::Mflo => "mflo",
             Kind::Mthi => "mthi",
             Kind::Mtlo => "mtlo",
+            Kind::Mfc0 => "mfc0",
+            Kind::Mtc0 => "mtc0",
             Kind::Mem(o) => isa::mem_name(o),
             Kind::Br2(o) => isa::br2_name(o),
             Kind::Br1(o) => isa::br1_name(o),
@@ -263,6 +267,8 @@ impl Kind {
             Kind::Mflo => Op::Mflo { rd },
             Kind::Mthi => Op::Mthi { rs },
             Kind::Mtlo => Op::Mtlo { rs },
+            Kind::Mfc0 => Op::Mfc0 { rt, rd },
+            Kind::Mtc0 => Op::Mtc0 { rt, rd },
             Kind::Mem(op) => Op::Mem {
                 op,
                 rt,
@@ -362,7 +368,14 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
         57..=65 => in_cat(rng, &|k| {
             matches!(
                 k,
-                Kind::Mul(_) | Kind::Div(_) | Kind::Mfhi | Kind::Mflo | Kind::Mthi | Kind::Mtlo
+                Kind::Mul(_)
+                    | Kind::Div(_)
+                    | Kind::Mfhi
+                    | Kind::Mflo
+                    | Kind::Mthi
+                    | Kind::Mtlo
+                    | Kind::Mfc0
+                    | Kind::Mtc0
             )
         }),
         66..=83 => in_cat(rng, &|k| matches!(k, Kind::Br1(_) | Kind::Br2(_))),
@@ -504,11 +517,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 111);
+        assert_eq!(k.len(), 113);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 111);
+        assert_eq!(names.len(), 113);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {
