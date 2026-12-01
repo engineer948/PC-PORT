@@ -22,10 +22,11 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
       → HLE IOP (D32/D33) → FPU/VU0 moves (D34/D35) → PMFHL (D36) → IOP reboot (D37) → now **polls DMAC ch2 (GIF)
       CHCR** → MMIO + DMAC/GIF (D38) → **draws its assertion screen ("Failed to load … sbv_patch_enable_lmb")**.
-      (a) GS software renderer DONE (D39, first image = that screen). **Next (owner: "a, then b"):** (b) IOP RAM
-      model (2 MiB) + SIF DMA to/from it + RPC_RDATA (0x8000000c) + HLE IOP kernel/loadfile structures so ps2sdk's
-      SBV patch (scans modload exports, patches LoadModuleBuffer) succeeds — design D-entry first (generic, no
-      per-game hacks); then MMI ops as needed; GS: textures/alpha/depth, VIF1→VU1 path; (c) thread model
+      (a) GS renderer DONE (D39) → (b) SBV patches stubbed (D40) → now loads IOP modules. **Next:** HLE RPC
+      servers (verify ids/function numbers from ps2sdk facts first): LOADFILE 0x80000006 (fn 6 LoadModuleBuffer:
+      identify the IRX by name, return success), 0x80000003 (fns 1/2), 0x80000593, FILEIO 0x80000001 (open/read
+      files next to the ELF, workspace-confined), RPC_RDATA; find what spins at 0x00210c94 (`run --trace-pc`);
+      then MMI as needed; GS textures/alpha/depth + VIF1→VU1 path; (c) thread model
       (CreateThread/StartThread/…: TyraCraft starts threads — design D-entry first; replaces D33 placeholders);
       (c) FPU/VU0 arithmetic per D34 plan when the run reaches it; (d) HLE FILEIO server 0x80000001 (functions 0/1/2,
       verify names) reading files next to the ELF, workspace-confined; (e) SIF_CMD_RPC_RDATA (0x8000000c), AddIntcHandler (16), SetGsCrt (2), GetOsdConfigParam.
@@ -37,7 +38,6 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       stage 1 now searches deeper and prints README*. Options for the owner: (1) find/verify an open-source VCL
       replacement; (2) use the authors' prebuilt ELF (still built with VCL); (3) first 3D target = open ps2sdk/gsKit VU1
       samples (dvp-as only), TyraCraft later.
-   d. Accelerator C (generated syscall table from the verified numbers) as the TyraCraft run demands it.
 2. **GS layer — software rasterizer FIRST**: step 1 DONE (`crates/gpu-ps2`, D39, first image); next textures/alpha/
    depth/formats; then the **GS → Vulkan layer**, tested against the software renderer:
    `ash` for Vulkan (add to DECISIONS when introduced); reuse GS knowledge from PCSX2 (GPL-3.0) / Play! (BSD) per
@@ -52,7 +52,7 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
      MMI/FPU decoder + disassembler tables from the spec instead of hand-writing them (do before ORDER step 4 CPU work).
 - B. **Automatic divergence finder**: run a program interpreter-only and recompiled side by side, report the first
      diverging function/instruction (`pc-port diverge <elf>` + MCP tool `diverge`); basis of the MCP fix workflow (D20).
-- C. **PS2 syscall table**: generate names from ps2sdk `syscallnr.h` facts (numbers verified 2026-12-01) + stubs.
+- C. **PS2 syscall table** (ORDER 1d): generate names from ps2sdk `syscallnr.h` facts (verified 2026-12-01) + stubs.
 - D. **Incremental rebuild cache**: hash each lifted function's IR; only re-emit/re-compile changed ones.
 - E./F. **ps2sdk sample corpus in CI** (+ GS tests from homebrew command streams, never commercial games): build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
      daily, publish "N of M samples work" in STATUS and on the website.
