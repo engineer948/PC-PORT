@@ -27,7 +27,8 @@ Next (small commits, difftests per step):
    (3) GPU/HLE knowledge. Present the table to the owner and wait for approval.
    More candidates: PPSSPP (MIPS JIT), Dolphin, Cemu (PowerPC recompiler), FEX-Emu, Box64, Rellume (x86), fpPS4, GPCS4,
    Kyty, RetDec, rev.ng, angr, Dynarmic, SPIRV-Cross, glslang, DobieStation. Flag non-reusable licenses (e.g.
-   non-commercial/no-derivatives, GPL-2.0-only). Every reuse → CREDITS.md entry + file header (CLAUDE.md rule 7).
+   non-commercial/no-derivatives, GPL-2.0-only). Also verify the licenses of the homebrew SDKs named in README/ROADMAP
+   (ps2sdk, libxenon, nxdk, PSL1GHT, OpenOrbis): may we use them in CI to build (never distribute) test binaries? Every reuse → CREDITS.md entry + file header (CLAUDE.md rule 7).
    Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
 1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
