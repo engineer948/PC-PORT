@@ -216,29 +216,148 @@ const key = new THREE.DirectionalLight(0xffffff, 1.4); key.position.set(4, 6, 5)
 const rimA = new THREE.PointLight(0x43e6b5, 30, 30); rimA.position.set(-5, -2, 3); scene.add(rimA);
 const rimB = new THREE.PointLight(0x6c8cff, 30, 30); rimB.position.set(5, 3, -3); scene.add(rimB);
 
-// --- Abstract chip: substrate, die, pins (generic processor, no console likeness) ---
-const chip = new THREE.Group();
-const metal = (c, r = 0.35, m = 0.6) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
-const substrate = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.18, 3.2), metal(0x12213a, 0.6, 0.3));
-chip.add(substrate);
-const die = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.16, 1.6), metal(0x9fb3d9, 0.18, 0.95));
-die.position.y = 0.17; chip.add(die);
-const glowMat = new THREE.MeshBasicMaterial({ color: 0x43e6b5 });
-const core = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.02, 0.5), glowMat);
-core.position.y = 0.26; chip.add(core);
-const pinGeo = new THREE.BoxGeometry(0.08, 0.06, 0.34);
-const pinMat = metal(0xd8b46a, 0.3, 1.0);
-for (let side = 0; side < 4; side++) {
-  for (let i = 0; i < 12; i++) {
-    const p = new THREE.Mesh(pinGeo, pinMat);
-    const t = -1.32 + i * 0.24;
-    const off = 1.75;
-    if (side === 0) p.position.set(t, -0.02, off);
-    if (side === 1) p.position.set(t, -0.02, -off);
-    if (side === 2) { p.position.set(off, -0.02, t); p.rotation.y = Math.PI / 2; }
-    if (side === 3) { p.position.set(-off, -0.02, t); p.rotation.y = Math.PI / 2; }
-    chip.add(p);
+// --- Detailed abstract processor (generic, no console likeness) ---
+// Procedural canvas textures: substrate traces, die floorplan (cores, caches, interconnect).
+function canvasTex(size, draw) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'); draw(g, size);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t;
+}
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+
+const substrateTex = canvasTex(1024, (g, S) => {
+  g.fillStyle = '#0d1a2e'; g.fillRect(0, 0, S, S);
+  const r = rng(7);
+  g.strokeStyle = 'rgba(214,176,96,.55)'; g.lineWidth = 2;
+  for (let i = 0; i < 120; i++) {            // gold traces fanning out to the edge
+    const side = i % 4, t = 0.08 + 0.84 * ((i >> 2) / 30);
+    const inner = [S * (0.32 + 0.36 * t), S * 0.32];
+    const edge = [S * t, 0];
+    const rot = (x, y) => side === 0 ? [x, y] : side === 1 ? [S - y, x] : side === 2 ? [S - x, S - y] : [y, S - x];
+    g.beginPath();
+    const p0 = rot(edge[0], edge[1] + 4), p1 = rot(edge[0], S * (0.12 + 0.1 * r())), p2 = rot(inner[0], inner[1]);
+    g.moveTo(...p0); g.lineTo(...p1); g.lineTo(...p2); g.stroke();
   }
+  g.fillStyle = 'rgba(214,176,96,.7)';
+  for (let i = 0; i < 260; i++) { g.beginPath(); g.arc(r() * S, r() * S, 2.2, 0, 7); g.fill(); } // vias
+  g.fillStyle = 'rgba(255,255,255,.75)'; g.font = 'bold 34px ui-monospace, monospace';
+  g.fillText('PC-PORT', S * 0.06, S * 0.95); g.font = '22px ui-monospace, monospace';
+  g.fillText('GPL-3.0  REV A', S * 0.66, S * 0.95);
+  g.beginPath(); g.arc(S * 0.07, S * 0.07, 12, 0, 7); g.fill(); // pin-1 marker
+});
+
+let dieGlowCanvas;
+const dieTex = canvasTex(1024, (g, S) => {
+  g.fillStyle = '#1a2233'; g.fillRect(0, 0, S, S);
+  const r = rng(42);
+  // fine metal grid
+  g.strokeStyle = 'rgba(140,170,220,.10)'; g.lineWidth = 1;
+  for (let i = 0; i < S; i += 8) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i, S); g.stroke(); g.beginPath(); g.moveTo(0, i); g.lineTo(S, i); g.stroke(); }
+  const block = (x, y, w, h, fill, label) => {
+    g.fillStyle = fill; g.fillRect(x, y, w, h);
+    g.strokeStyle = 'rgba(200,220,255,.35)'; g.lineWidth = 2; g.strokeRect(x, y, w, h);
+    if (label) { g.fillStyle = 'rgba(230,240,255,.55)'; g.font = '20px ui-monospace, monospace'; g.fillText(label, x + 10, y + 28); }
+  };
+  // 4 cores with internal units
+  [[60, 60], [540, 60], [60, 540], [540, 540]].forEach(([x, y], k) => {
+    block(x, y, 420, 420, '#24304a', 'CORE ' + k);
+    for (let i = 0; i < 6; i++) block(x + 20 + (i % 3) * 130, y + 60 + Math.floor(i / 3) * 110, 115, 95, 'rgba(108,140,255,.18)');
+    // cache SRAM arrays
+    for (let j = 0; j < 4; j++) {
+      const cx = x + 20 + j * 98, cy = y + 300;
+      block(cx, cy, 88, 100, 'rgba(67,230,181,.10)');
+      g.strokeStyle = 'rgba(67,230,181,.25)';
+      for (let l = cy + 6; l < cy + 100; l += 6) { g.beginPath(); g.moveTo(cx + 4, l); g.lineTo(cx + 84, l); g.stroke(); }
+    }
+  });
+  // central interconnect cross
+  g.fillStyle = 'rgba(255,181,71,.18)'; g.fillRect(490, 40, 44, S - 80); g.fillRect(40, 490, S - 80, 44);
+  // bond pads ring
+  g.fillStyle = '#c9a75c';
+  for (let i = 0; i < 40; i++) { const t = 24 + i * 24.4; g.fillRect(t, 10, 12, 12); g.fillRect(t, S - 22, 12, 12); g.fillRect(10, t, 12, 12); g.fillRect(S - 22, t, 12, 12); }
+});
+// emissive map: glowing interconnect + core outlines, animated via emissiveIntensity
+const dieGlowTex = canvasTex(1024, (g, S) => {
+  g.fillStyle = '#000'; g.fillRect(0, 0, S, S);
+  g.strokeStyle = '#43e6b5'; g.lineWidth = 3;
+  [[60, 60], [540, 60], [60, 540], [540, 540]].forEach(([x, y]) => g.strokeRect(x, y, 420, 420));
+  g.fillStyle = '#6c8cff'; g.fillRect(505, 40, 14, S - 80); g.fillRect(40, 505, S - 80, 14);
+  const r = rng(3); g.strokeStyle = '#43e6b5'; g.lineWidth = 2;
+  for (let i = 0; i < 60; i++) { const x = 70 + r() * 880, y = 70 + r() * 880; g.beginPath(); g.moveTo(x, y); g.lineTo(x + (r() > .5 ? 60 : 0), y + (r() > .5 ? 0 : 60)); g.stroke(); }
+});
+
+const chip = new THREE.Group();
+const std = (o) => new THREE.MeshStandardMaterial(o);
+// substrate (with darker edge sides)
+const subSide = std({ color: 0x0b1424, roughness: 0.8, metalness: 0.2 });
+const subTop = std({ map: substrateTex, roughness: 0.55, metalness: 0.35 });
+const substrate = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 3.2),
+  [subSide, subSide, subTop, subSide, subSide, subSide]);
+chip.add(substrate);
+// die (silicon) with floorplan + glow
+const dieTop = std({ map: dieTex, emissiveMap: dieGlowTex, emissive: 0xffffff, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.85 });
+const dieSide = std({ color: 0x2b3550, roughness: 0.3, metalness: 0.9 });
+const die = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.07, 1.5), [dieSide, dieSide, dieTop, dieSide, dieSide, dieSide]);
+die.position.y = 0.115; chip.add(die);
+const core = die; // kept for the pulse animation below
+// underfill rim around the die
+const rim = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.03, 1.62), std({ color: 0x31394d, roughness: 0.9 }));
+rim.position.y = 0.09; chip.add(rim);
+// SMD capacitors ring (silver end caps)
+const capBody = std({ color: 0x8a6a3c, roughness: 0.6 });
+const capEnd = std({ color: 0xd9dde6, roughness: 0.2, metalness: 1 });
+for (let i = 0; i < 28; i++) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.05, 0.055), capBody);
+  const e1 = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.052, 0.057), capEnd); e1.position.x = 0.055;
+  const e2 = e1.clone(); e2.position.x = -0.055;
+  g.add(body, e1, e2);
+  const side = i % 4, t = -0.95 + Math.floor(i / 4) * 0.32;
+  if (side === 0) g.position.set(t, 0.105, 1.05);
+  if (side === 1) g.position.set(t, 0.105, -1.05);
+  if (side === 2) { g.position.set(1.05, 0.105, t); g.rotation.y = Math.PI / 2; }
+  if (side === 3) { g.position.set(-1.05, 0.105, t); g.rotation.y = Math.PI / 2; }
+  chip.add(g);
+}
+// gull-wing leads (instanced for speed): flat shoulder + foot
+const leadMat = std({ color: 0xd8b46a, roughness: 0.28, metalness: 1 });
+const shoulderGeo = new THREE.BoxGeometry(0.07, 0.035, 0.22);
+const footGeo = new THREE.BoxGeometry(0.07, 0.035, 0.16);
+const legGeo = new THREE.BoxGeometry(0.07, 0.16, 0.035);
+const LEADS = 16 * 4;
+const shoulders = new THREE.InstancedMesh(shoulderGeo, leadMat, LEADS);
+const feet = new THREE.InstancedMesh(footGeo, leadMat, LEADS);
+const legs = new THREE.InstancedMesh(legGeo, leadMat, LEADS);
+const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
+let n = 0;
+for (let side = 0; side < 4; side++) for (let i = 0; i < 16; i++, n++) {
+  const t = -1.35 + i * 0.18;
+  q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), [0, Math.PI, Math.PI / 2, -Math.PI / 2][side]);
+  const place = (mesh, z, y) => {
+    v.set(t, y, z).applyQuaternion(q); m4.compose(v, q, one); mesh.setMatrixAt(n, m4);
+  };
+  place(shoulders, 1.7, 0.0); place(legs, 1.81, -0.07); place(feet, 1.9, -0.14);
+}
+chip.add(shoulders, feet, legs);
+// data pulses travelling along the traces toward the die
+const pulseGeo = new THREE.SphereGeometry(0.03, 10, 10);
+const pulses = [];
+for (let i = 0; i < 26; i++) {
+  const m = new THREE.Mesh(pulseGeo, new THREE.MeshBasicMaterial({ color: i % 3 ? 0x43e6b5 : 0x6c8cff }));
+  m.userData = { side: i % 4, lane: -1.2 + Math.random() * 2.4, speed: 0.35 + Math.random() * 0.5, off: Math.random() };
+  pulses.push(m); chip.add(m);
+}
+function updatePulses(t) {
+  pulses.forEach(p => {
+    const u = (t * p.userData.speed + p.userData.off) % 1;            // 0 = edge, 1 = die
+    const d = 1.6 - u * 0.85, lane = p.userData.lane * (1 - u * 0.55);
+    const s = p.userData.side;
+    const x = s === 0 ? lane : s === 1 ? -lane : s === 2 ? d : -d;
+    const z = s === 0 ? d : s === 1 ? -d : s === 2 ? lane : -lane;
+    p.position.set(x, 0.09, z);
+    p.scale.setScalar(0.6 + Math.sin(u * Math.PI) * 0.8);
+  });
 }
 scene.add(chip);
 
@@ -315,8 +434,9 @@ function frame() {
   chip.rotation.y = t * 0.35 + s * 1.2;
   chip.rotation.x = 0.55 + Math.sin(t * 0.6) * 0.06;
   const chipFade = 1 - smooth(0.6, 1.3, s);
-  chip.scale.setScalar((0.001 + chipFade) * (chip.userData.mobile ? 0.7 : 0.85));
-  core.material.color.setHSL(0.45 + 0.05 * Math.sin(t * 2), 0.8, 0.55 + 0.1 * Math.sin(t * 3));
+  chip.scale.setScalar((0.001 + chipFade) * (chip.userData.mobile ? 0.75 : 1.0));
+  dieTop.emissiveIntensity = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 2.2));
+  updatePulses(t);
 
   // Stage 1: pipeline plates separate
   const sep = smooth(0.7, 1.4, s) * (1 - smooth(1.6, 2.2, s));
