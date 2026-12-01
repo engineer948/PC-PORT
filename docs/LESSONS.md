@@ -21,6 +21,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
 
+- **Run `cargo fmt --all` after every scripted edit (sed/python)** and before each push: two lint failures on
+  2026-12-01 came from hand-aligned comments / reflowed lines. Constant-size `chunks_exact` → use `as_chunks`.
 - **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
 
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.

@@ -240,15 +240,17 @@ impl Gs {
         };
         match dpsm {
             PSMCT32 => {
-                for c in q.chunks_exact(4) {
-                    put(self, u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                for c in q.as_chunks::<4>().0 {
+                    put(self, u32::from_le_bytes(*c));
                 }
             }
             PSMCT24 => {
                 self.trx_bytes.extend_from_slice(q);
                 let full = self.trx_bytes.len() / 3 * 3;
                 let px: Vec<u32> = self.trx_bytes[..full]
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0]))
                     .collect();
                 self.trx_bytes.drain(..full);
