@@ -12,7 +12,10 @@ publish = false
 pc-port-ir.workspace = true
 pc-port-core.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
+pc-port-codegen-c.workspace = true
+pc-port-difftest.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
+tempfile.workspace = true

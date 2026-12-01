@@ -66,6 +66,17 @@ enum Cmd {
         #[arg(long, default_value_t = 50_000_000)]
         max_steps: u64,
     },
+    /// Build a native executable from a PS2 ELF: lift every function to C and
+    /// compile it with clang (writes `<output>.c` next to the executable).
+    Build {
+        file: String,
+        /// Output executable path without extension (default: `<file stem>-port`).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// C compiler to use (default: $PCPORT_CC, clang, cc, gcc).
+        #[arg(long)]
+        cc: Option<String>,
+    },
     /// Assemble a toy-CPU source file into a `.toy` binary.
     ToyAsm {
         input: PathBuf,
@@ -231,6 +242,48 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
         }
         Cmd::Run { file, max_steps } => return run_ps2(&ws, &file, max_steps, cli.json),
+        Cmd::Build { file, output, cc } => {
+            let bytes = ws.read(&file)?;
+            let (_, img) = tools::load(&bytes)?;
+            let out = output.unwrap_or_else(|| {
+                let stem = std::path::Path::new(&file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "program".into());
+                PathBuf::from(format!("{stem}-port"))
+            });
+            let dir = match out.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let stem = out
+                .file_name()
+                .context("output path has no file name")?
+                .to_string_lossy()
+                .into_owned();
+            let (exe, prog) =
+                pc_port_runtime_ps2::native::build_executable(&img, &dir, &stem, cc.as_deref())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            let failures: Vec<String> = prog
+                .lift_failures
+                .iter()
+                .map(|a| format!("{a:#010x}"))
+                .collect();
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "executable": exe.display().to_string(),
+                    "functions": prog.functions,
+                    "lift_failures": failures,
+                }))?;
+            } else {
+                println!(
+                    "built {} ({} functions lifted, {} need the interpreter)",
+                    exe.display(),
+                    prog.functions,
+                    failures.len()
+                );
+            }
+        }
         Cmd::ToyAsm { input, output } => {
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("reading {}", input.display()))?;

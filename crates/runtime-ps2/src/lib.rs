@@ -10,14 +10,16 @@
 //! * `SYSCALL` traps go to the HLE hook ([`hle`]): `Exit`, a PC-PORT debug
 //!   print, and an "unimplemented syscall" log for everything else.
 //!
-//! Not yet: lifted native functions + dispatcher (the "hybrid" part), which
-//! will call back into this interpreter for any pc that was not lifted.
+//! * [`native`] lifts every function to C with a dispatcher `main` (part 2).
+//!
+//! Not yet: interpreter fallback inside the native program (part 3).
 //!
 //! Known limitation: the interpreter fetches instructions from the immutable
 //! [`CodeImage`], not from guest RAM, so self-modifying / runtime-loaded code
 //! is not executed correctly yet (stores to code only change data reads).
 
 pub mod hle;
+pub mod native;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
 use pc_port_core::{Arch, CodeImage, StepResult};

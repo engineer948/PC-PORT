@@ -204,3 +204,18 @@ specific file's header before copying (projects can contain differently licensed
 - Debug print uses a **PC-PORT private number `0x50435054`** ("PCPT"), far outside the kernel's range, instead of
   guessing a real kernel call. Alternative rejected: reusing a real syscall number (could collide with real programs).
 - Guest output is untrusted: the CLI escapes everything but printable ASCII/newline/tab; JSON marks it `untrusted`.
+
+## D24 — 2026-12-01 — Native build (`pc-port build`): resume-point entries, embedded data, fixed exit codes
+- Every discovered function is lifted and emitted into ONE C file with a generated `main`: sorted `(pc, fn)` table +
+  binary-search dispatcher; `SYSCALL` traps go to a C copy of the `runtime-ps2` HLE (kept in sync by tests that compare
+  native vs `run_interp` output and exit status).
+- The dispatcher can only start functions at their entry, so discovery adds **resume points** as extra entries
+  (`discover_with_entries`, iterated to a fixpoint): call targets, call return sites (`call + 8`), the instruction after
+  each `SYSCALL`, and the target of a static branch whose delay slot is a `SYSCALL`. Splitting a function there keeps
+  the semantics (leaving the instruction set = exit to the dispatcher). Alternative rejected for now: per-instruction
+  entry labels inside functions (bigger code; revisit with the IR switch terminator).
+- Unknown pc → exit status 125 ("needs interpreter at pc X"), fatal trap → 126, guest `Exit(s)` → `s & 0xff`.
+  Part 3 replaces the 125 stop with an interpreter fallback.
+- Guest segments are embedded as C byte arrays (≤ 16 MiB) for now; the ROADMAP output layout (data read from the user's
+  own dump at run time) comes with real ps2sdk ELFs. The port prints guest output raw (it *is* the program);
+  `pc-port run` escapes it because it prints into the tool's own terminal session.
