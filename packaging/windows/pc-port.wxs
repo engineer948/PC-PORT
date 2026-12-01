@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     WiX Toolset v5 source for the PC-PORT Windows installer.
+     Build: wix build packaging/windows/pc-port.wxs -arch x64 -d Version=0.0.1 -d BinDir=target\release -o pc-port.msi -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="PC-PORT"
+           Manufacturer="PC-PORT contributors"
+           Version="$(var.Version)"
+           UpgradeCode="8F627C36-98D8-4472-AC58-6E4E052F4F29"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PC-PORT is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="PC-PORT">
+        <Component Id="MainExecutable">
+          <File Id="PcPortExe" Source="$(var.BinDir)\pc-port.exe" KeyPath="yes" />
+          <!-- Make `pc-port` available in new terminals and to MCP clients. -->
+          <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]"
+                       Action="set" Part="last" System="yes" Permanent="no" />
+        </Component>
+        <Component Id="LicenseFile">
+          <File Id="LicenseTxt" Source="LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="ReadmeFile">
+          <File Id="ReadmeMd" Source="README.md" Name="README.md" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="PC-PORT">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LicenseFile" />
+      <ComponentRef Id="ReadmeFile" />
+    </Feature>
+  </Package>
+</Wix>

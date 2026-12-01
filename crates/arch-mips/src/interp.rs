@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Reference interpreter (the oracle) for the R5900 integer core, exactly per
+//! `docs/ARCH_MIPS.md` §3–§4. Written to be obviously correct, not fast: plain
+//! Rust integer ops. It deliberately does NOT reuse the IR evaluator.
+//!
+//! Every instruction first computes everything that can trap and only then
+//! writes state, so a trap leaves the state untouched.
+
+use crate::isa::{self, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR};
+use crate::{
+    DS, HI, LO, NPC, PC, RA, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_FETCH, TRAP_OV, TRAP_RI,
+    TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
+};
+use pc_port_core::{CodeImage, StepResult};
+use pc_port_ir::{GuestState, MemModel};
+
+/// Sign-extends the low 32 bits of `x` to 64 bits.
+pub fn sx32(x: u64) -> u64 {
+    x as u32 as i32 as i64 as u64
+}
+
+/// Reads GPR `i` (r0 always reads 0).
+fn gpr(st: &GuestState, i: u8) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        st.regs[i as usize]
+    }
+}
+
+/// Writes GPR `i` (writes to r0 are ignored).
+fn set_gpr(st: &mut GuestState, i: u8, v: u64) {
+    if i != 0 {
+        st.regs[i as usize] = v;
+    }
+}
+
+fn set(st: &mut GuestState, id: pc_port_ir::RegId, v: u64) {
+    st.regs[id.0 as usize] = v;
+}
+
+/// Normal sequential advance: `pc = npc; npc = npc + 4; ds = 0`.
+fn advance(st: &mut GuestState) {
+    let npc = st.reg(NPC) as u32;
+    set(st, PC, npc as u64);
+    set(st, NPC, npc.wrapping_add(4) as u64);
+    set(st, DS, 0);
+}
+
+/// Executes one instruction at `pc`.
+pub fn step(mm: &MemModel, image: &CodeImage, st: &mut GuestState) -> StepResult {
+    let pc = st.reg(PC) as u32;
+    if !pc.is_multiple_of(4) {
+        return StepResult::Trap(TRAP_ADEL);
+    }
+    let Some(word) = isa::fetch(image, pc as u64) else {
+        return StepResult::Trap(TRAP_FETCH);
+    };
+    let op = isa::decode(word);
+    if op.is_branch() {
+        if st.reg(DS) != 0 {
+            return StepResult::Trap(TRAP_UNPREDICTABLE);
+        }
+        return branch(st, pc, &op);
+    }
+    match exec(mm, st, &op) {
+        Ok(()) => {
+            advance(st);
+            StepResult::Continue
+        }
+        Err(code) => StepResult::Trap(code),
+    }
+}
+
+/// Executes a non-branch instruction. `Err(code)` = trap, nothing written.
+fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
+    match *op {
+        Op::Alu3 { op, rd, rs, rt } => {
+            let a = gpr(st, rs);
+            let b = gpr(st, rt);
+            let v = match op {
+                Alu3::Add => {
+                    let r = (a as i32).checked_add(b as i32).ok_or(TRAP_OV)?;
+                    r as i64 as u64
+                }
+                Alu3::Addu => sx32((a as u32).wrapping_add(b as u32) as u64),
+                Alu3::Sub => {
+                    let r = (a as i32).checked_sub(b as i32).ok_or(TRAP_OV)?;
+                    r as i64 as u64
+                }
+                Alu3::Subu => sx32((a as u32).wrapping_sub(b as u32) as u64),
+                Alu3::And => a & b,
+                Alu3::Or => a | b,
+                Alu3::Xor => a ^ b,
+                Alu3::Nor => !(a | b),
+                Alu3::Slt => ((a as i64) < (b as i64)) as u64,
+                Alu3::Sltu => (a < b) as u64,
+                Alu3::Dadd => (a as i64).checked_add(b as i64).ok_or(TRAP_OV)? as u64,
+                Alu3::Daddu => a.wrapping_add(b),
+                Alu3::Dsub => (a as i64).checked_sub(b as i64).ok_or(TRAP_OV)? as u64,
+                Alu3::Dsubu => a.wrapping_sub(b),
+                Alu3::Movz => {
+                    if b == 0 {
+                        set_gpr(st, rd, a);
+                    }
+                    return Ok(());
+                }
+                Alu3::Movn => {
+                    if b != 0 {
+                        set_gpr(st, rd, a);
+                    }
+                    return Ok(());
+                }
+            };
+            set_gpr(st, rd, v);
+        }
+        Op::Shift { op, rd, rt, sa } => {
+            let x = gpr(st, rt);
+            let sa = sa as u32;
+            let v = match op {
+                Shift::Sll => sx32(((x as u32) << sa) as u64),
+                Shift::Srl => sx32(((x as u32) >> sa) as u64),
+                Shift::Sra => ((x as u32 as i32) >> sa) as i64 as u64,
+                Shift::Dsll => x << sa,
+                Shift::Dsrl => x >> sa,
+                Shift::Dsra => ((x as i64) >> sa) as u64,
+                Shift::Dsll32 => x << (sa + 32),
+                Shift::Dsrl32 => x >> (sa + 32),
+                Shift::Dsra32 => ((x as i64) >> (sa + 32)) as u64,
+            };
+            set_gpr(st, rd, v);
+        }
+        Op::ShiftV { op, rd, rt, rs } => {
+            let x = gpr(st, rt);
+            let s = gpr(st, rs);
+            let v = match op {
+                ShiftV::Sllv => sx32(((x as u32) << (s & 31)) as u64),
+                ShiftV::Srlv => sx32(((x as u32) >> (s & 31)) as u64),
+                ShiftV::Srav => ((x as u32 as i32) >> (s & 31)) as i64 as u64,
+                ShiftV::Dsllv => x << (s & 63),
+                ShiftV::Dsrlv => x >> (s & 63),
+                ShiftV::Dsrav => ((x as i64) >> (s & 63)) as u64,
+            };
+            set_gpr(st, rd, v);
+        }
+        Op::AluImm { op, rt, rs, imm } => {
+            let a = gpr(st, rs);
+            let sext = imm as i16 as i64 as u64;
+            let zext = imm as u64;
+            let v = match op {
+                AluImm::Addi => {
+                    let r = (a as i32).checked_add(imm as i16 as i32).ok_or(TRAP_OV)?;
+                    r as i64 as u64
+                }
+                AluImm::Addiu => sx32((a as u32).wrapping_add(sext as u32) as u64),
+                AluImm::Slti => ((a as i64) < (sext as i64)) as u64,
+                AluImm::Sltiu => (a < sext) as u64,
+                AluImm::Andi => a & zext,
+                AluImm::Ori => a | zext,
+                AluImm::Xori => a ^ zext,
+                AluImm::Daddi => (a as i64).checked_add(sext as i64).ok_or(TRAP_OV)? as u64,
+                AluImm::Daddiu => a.wrapping_add(sext),
+            };
+            set_gpr(st, rt, v);
+        }
+        Op::Lui { rt, imm } => set_gpr(st, rt, sx32((imm as u64) << 16)),
+        Op::Mul { op, rd, rs, rt } => {
+            let a = gpr(st, rs) as u32;
+            let b = gpr(st, rt) as u32;
+            let product: u64 = match op {
+                Mul::Mult | Mul::Madd => ((a as i32 as i64) * (b as i32 as i64)) as u64,
+                Mul::Multu | Mul::Maddu => (a as u64) * (b as u64),
+            };
+            let result = match op {
+                Mul::Mult | Mul::Multu => product,
+                Mul::Madd | Mul::Maddu => {
+                    let acc = ((st.reg(HI) as u32 as u64) << 32) | (st.reg(LO) as u32 as u64);
+                    acc.wrapping_add(product)
+                }
+            };
+            let lo = sx32(result);
+            let hi = sx32(result >> 32);
+            set(st, LO, lo);
+            set(st, HI, hi);
+            set_gpr(st, rd, lo);
+        }
+        Op::Div { op, rs, rt } => {
+            let (lo, hi) = match op {
+                Div::Div => {
+                    let a = gpr(st, rs) as u32 as i32;
+                    let b = gpr(st, rt) as u32 as i32;
+                    if b == 0 {
+                        // UNVERIFIED (docs/ARCH_MIPS.md §4).
+                        (if a < 0 { 1i32 } else { -1i32 }, a)
+                    } else {
+                        // wrapping_*: INT_MIN / -1 = INT_MIN rem 0.
+                        (a.wrapping_div(b), a.wrapping_rem(b))
+                    }
+                }
+                Div::Divu => {
+                    let a = gpr(st, rs) as u32;
+                    let b = gpr(st, rt) as u32;
+                    match (a.checked_div(b), a.checked_rem(b)) {
+                        (Some(q), Some(r)) => (q as i32, r as i32),
+                        // UNVERIFIED (docs/ARCH_MIPS.md §4).
+                        _ => (-1i32, a as i32),
+                    }
+                }
+            };
+            set(st, LO, lo as i64 as u64);
+            set(st, HI, hi as i64 as u64);
+        }
+        Op::Mfhi { rd } => {
+            let v = st.reg(HI);
+            set_gpr(st, rd, v);
+        }
+        Op::Mflo { rd } => {
+            let v = st.reg(LO);
+            set_gpr(st, rd, v);
+        }
+        Op::Mthi { rs } => {
+            let v = gpr(st, rs);
+            set(st, HI, v);
+        }
+        Op::Mtlo { rs } => {
+            let v = gpr(st, rs);
+            set(st, LO, v);
+        }
+        Op::Mem { op, rt, base, imm } => {
+            // Effective address: low 32 bits of base + sext(imm).
+            let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
+            let (size, store) = match op {
+                Mem::Lb | Mem::Lbu => (1u32, false),
+                Mem::Lh | Mem::Lhu => (2, false),
+                Mem::Lw | Mem::Lwu => (4, false),
+                Mem::Ld => (8, false),
+                Mem::Sb => (1, true),
+                Mem::Sh => (2, true),
+                Mem::Sw => (4, true),
+                Mem::Sd => (8, true),
+            };
+            if !ea.is_multiple_of(size) {
+                return Err(if store { TRAP_ADES } else { TRAP_ADEL });
+            }
+            let addr = ea as u64;
+            if store {
+                let v = gpr(st, rt);
+                st.write(mm, addr, size, v);
+            } else {
+                let raw = st.read(mm, addr, size);
+                let v = match op {
+                    Mem::Lb => raw as u8 as i8 as i64 as u64,
+                    Mem::Lh => raw as u16 as i16 as i64 as u64,
+                    Mem::Lw => sx32(raw),
+                    // LBU / LHU / LWU / LD: raw is already zero-extended.
+                    _ => raw,
+                };
+                set_gpr(st, rt, v);
+            }
+        }
+        Op::Syscall { .. } => return Err(TRAP_SYSCALL),
+        Op::Break { .. } => return Err(TRAP_BREAK),
+        Op::Sync { .. } => {}
+        Op::TrapR { op, rs, rt, .. } => {
+            let a = gpr(st, rs);
+            let b = gpr(st, rt);
+            let hit = match op {
+                TrapR::Tge => (a as i64) >= (b as i64),
+                TrapR::Tgeu => a >= b,
+                TrapR::Tlt => (a as i64) < (b as i64),
+                TrapR::Tltu => a < b,
+                TrapR::Teq => a == b,
+                TrapR::Tne => a != b,
+            };
+            if hit {
+                return Err(TRAP_TR);
+            }
+        }
+        Op::TrapI { op, rs, imm } => {
+            let a = gpr(st, rs);
+            let b = imm as i64 as u64;
+            let hit = match op {
+                TrapI::Tgei => (a as i64) >= (b as i64),
+                TrapI::Tgeiu => a >= b,
+                TrapI::Tlti => (a as i64) < (b as i64),
+                TrapI::Tltiu => a < b,
+                TrapI::Teqi => a == b,
+                TrapI::Tnei => a != b,
+            };
+            if hit {
+                return Err(TRAP_TR);
+            }
+        }
+        Op::Reserved(_) => return Err(TRAP_RI),
+        Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. } => {
+            unreachable!("branches are handled by `branch`")
+        }
+    }
+    Ok(())
+}
+
+/// Executes a branch/jump at `pc` (not in a delay slot).
+fn branch(st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
+    // Link value: pc + 8, sign-extended to 64 bits.
+    let link_val = sx32(pc.wrapping_add(8) as u64);
+    // (taken, target, likely, link register or None)
+    let (taken, target, likely, link): (bool, u32, bool, Option<u8>) = match *op {
+        Op::Br2 { op, rs, rt, off } => {
+            let a = gpr(st, rs);
+            let b = gpr(st, rt);
+            let (cond, likely) = match op {
+                Br2::Beq => (a == b, false),
+                Br2::Bne => (a != b, false),
+                Br2::Beql => (a == b, true),
+                Br2::Bnel => (a != b, true),
+            };
+            (cond, isa::branch_target(pc, off), likely, None)
+        }
+        Op::Br1 { op, rs, off } => {
+            let a = gpr(st, rs) as i64;
+            let (cond, likely, link) = match op {
+                Br1::Blez => (a <= 0, false, false),
+                Br1::Bgtz => (a > 0, false, false),
+                Br1::Bltz => (a < 0, false, false),
+                Br1::Bgez => (a >= 0, false, false),
+                Br1::Bltzal => (a < 0, false, true),
+                Br1::Bgezal => (a >= 0, false, true),
+                Br1::Blezl => (a <= 0, true, false),
+                Br1::Bgtzl => (a > 0, true, false),
+                Br1::Bltzl => (a < 0, true, false),
+                Br1::Bgezl => (a >= 0, true, false),
+                Br1::Bltzall => (a < 0, true, true),
+                Br1::Bgezall => (a >= 0, true, true),
+            };
+            let link = link.then_some(RA.0 as u8);
+            (cond, isa::branch_target(pc, off), likely, link)
+        }
+        Op::J { link, index } => (
+            true,
+            isa::jump_target(pc, index),
+            false,
+            link.then_some(RA.0 as u8),
+        ),
+        Op::Jr { rs } => (true, gpr(st, rs) as u32, false, None),
+        // Target read before the link write (matters when rd == rs).
+        Op::Jalr { rd, rs } => (true, gpr(st, rs) as u32, false, Some(rd)),
+        _ => unreachable!("not a branch"),
+    };
+    if let Some(r) = link {
+        set_gpr(st, r, link_val);
+    }
+    let npc = st.reg(NPC) as u32;
+    if taken {
+        set(st, PC, npc as u64);
+        set(st, NPC, target as u64);
+        set(st, DS, 1);
+    } else if likely {
+        // Delay slot nullified.
+        let new_pc = npc.wrapping_add(4);
+        set(st, PC, new_pc as u64);
+        set(st, NPC, new_pc.wrapping_add(4) as u64);
+        set(st, DS, 0);
+    } else {
+        set(st, PC, npc as u64);
+        set(st, NPC, npc.wrapping_add(4) as u64);
+        set(st, DS, 1);
+    }
+    StepResult::Continue
+}

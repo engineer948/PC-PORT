@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `pc-port`: command line and MCP server.
+//!
+//! Every MCP tool is also a subcommand; `--json` prints exactly what the MCP
+//! tool would return.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use pc_port_mcp::tools::{self, TestOptions, Workspace};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "pc-port",
+    version,
+    about = "AI-assisted static recompilation toolkit (GPL-3.0-or-later)"
+)]
+struct Cli {
+    /// Print machine-readable JSON (same as the MCP tool result).
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the MCP server on stdio.
+    Mcp {
+        /// Directory the server may read files from (default: current directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Analyze a binary: architecture, entry, functions, symbols, strings.
+    Analyze { file: String },
+    /// Show disassembly, IR and generated C of one function.
+    ShowFunction { file: String, address: String },
+    /// Run differential tests (interpreter vs IR evaluator vs compiled C).
+    Test {
+        file: String,
+        /// Only test the function at this entry address.
+        #[arg(long)]
+        function: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        cases: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Skip the compiled-C layer (functions can then not become "verified").
+        #[arg(long)]
+        no_c: bool,
+    },
+    /// How many functions are verified.
+    Progress { file: String },
+    /// Heuristic prompt-injection scan. Exit code: 0 clean, 1 findings, 2 error.
+    ScanInjection {
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Assemble a toy-CPU source file into a `.toy` binary.
+    ToyAsm {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+}
+
+fn print_json<T: Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let ws = Workspace::unconfined();
+    match cli.cmd {
+        Cmd::Mcp { workspace } => {
+            let root = match workspace {
+                Some(w) => w,
+                None => std::env::current_dir()?,
+            };
+            let ws = Workspace::confined(&root)?;
+            eprintln!(
+                "pc-port MCP server on stdio, workspace: {}",
+                ws.root().display()
+            );
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(pc_port_mcp::serve_stdio(ws))?;
+        }
+        Cmd::Analyze { file } => {
+            let r = tools::analyze(&ws, &file)?;
+            if cli.json {
+                print_json(&r)?;
+            } else {
+                println!("{} ({} / {}), entry {}", r.file, r.format, r.arch, r.entry);
+                println!("functions ({}):", r.functions.len());
+                for f in &r.functions {
+                    let sym = f
+                        .symbol
+                        .as_ref()
+                        .map(|s| format!("  [symbol, untrusted: {}]", s.text))
+                        .unwrap_or_default();
+                    println!("  {} {} ({} insns){}", f.entry, f.name, f.instructions, sym);
+                }
+                println!("symbols: {}  strings: {}", r.symbols_total, r.strings_total);
+                for s in &r.strings {
+                    println!("  string[{}] (untrusted): {}", s.index, s.text.text);
+                }
+                if r.injection.flagged_items > 0 {
+                    println!(
+                        "WARNING: {} item(s) look like prompt injection: {}",
+                        r.injection.flagged_items,
+                        r.injection.flagged_rules.join(", ")
+                    );
+                }
+            }
+        }
+        Cmd::ShowFunction { file, address } => {
+            let r = tools::show_function(&ws, &file, &address)?;
+            if cli.json {
+                print_json(&r)?;
+            } else {
+                println!("; {} @ {}", r.name, r.entry);
+                for i in &r.disassembly {
+                    println!("{:>10}  {}  {}", i.addr, i.bytes, i.text);
+                }
+                println!("\n{}\n{}", r.ir, r.c);
+            }
+        }
+        Cmd::Test {
+            file,
+            function,
+            cases,
+            seed,
+            no_c,
+        } => {
+            let opt = TestOptions {
+                function,
+                cases,
+                seed,
+                check_c: !no_c,
+            };
+            let r = tools::run_tests(&ws, &file, &opt)?;
+            if cli.json {
+                print_json(&r)?;
+            } else {
+                for f in &r.functions {
+                    println!(
+                        "{:#010x} {:<14} {:?}  cases={} skipped={} ir_mismatch={} c_mismatch={}{}",
+                        f.entry,
+                        f.name,
+                        f.status,
+                        f.cases_run,
+                        f.cases_skipped,
+                        f.ir_mismatches,
+                        f.c_mismatches,
+                        f.error
+                            .as_ref()
+                            .map(|e| format!(" error: {e}"))
+                            .unwrap_or_default()
+                    );
+                }
+                if r.functions_omitted > 0 {
+                    println!(
+                        "{} more functions not tested (per-call limit); use --function",
+                        r.functions_omitted
+                    );
+                }
+                if let Some(e) = &r.c_error {
+                    println!("C layer error: {e}");
+                }
+                println!(
+                    "{} of {} functions verified",
+                    r.verified_count(),
+                    r.functions.len()
+                );
+            }
+            return Ok(if r.all_verified() || (no_c && r.c_error.is_none()) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
+        Cmd::Progress { file } => {
+            let r = tools::progress(&ws, &file)?;
+            if cli.json {
+                print_json(&r)?;
+            } else {
+                println!("{}", r.summary);
+            }
+        }
+        Cmd::ScanInjection { files } => {
+            let mut any = false;
+            let mut outs = vec![];
+            for f in &files {
+                let r = tools::scan_injection(&ws, f)?;
+                any |= !r.clean;
+                if !cli.json {
+                    print!("{}", r.report.render_human(&r.file));
+                }
+                outs.push(r);
+            }
+            if cli.json {
+                print_json(&outs)?;
+            }
+            return Ok(if any {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
+        Cmd::ToyAsm { input, output } => {
+            let src = std::fs::read_to_string(&input)
+                .with_context(|| format!("reading {}", input.display()))?;
+            let a = pc_port_arch_toy::asm::assemble(&src)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", input.display()))?;
+            std::fs::write(&output, a.to_bytes())
+                .with_context(|| format!("writing {}", output.display()))?;
+            if cli.json {
+                print_json(
+                    &serde_json::json!({"output": output.display().to_string(), "instructions": a.code.len()}),
+                )?;
+            } else {
+                println!("wrote {} ({} instructions)", output.display(), a.code.len());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

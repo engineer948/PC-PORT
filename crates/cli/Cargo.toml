@@ -1,0 +1,56 @@
+[package]
+name = "pc-port"
+description = "PC-PORT command line and MCP server binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "pc-port"
+path = "src/main.rs"
+
+[dependencies]
+pc-port-core.workspace = true
+pc-port-scan.workspace = true
+pc-port-mcp.workspace = true
+pc-port-arch-toy.workspace = true
+pc-port-difftest.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# --- Packaging metadata (see packaging/README.md) ---
+[package.metadata.deb]
+name = "pc-port"
+maintainer = "PC-PORT contributors"
+copyright = "PC-PORT contributors, GPL-3.0-or-later"
+license-file = ["../../LICENSE", "0"]
+extended-description = "AI-assisted static recompilation toolkit with an MCP server. Pre-alpha: only the built-in toy CPU is supported."
+depends = "$auto, clang"
+section = "devel"
+priority = "optional"
+assets = [
+    ["target/release/pc-port", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/pc-port/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "pc-port"
+summary = "AI-assisted static recompilation toolkit with an MCP server"
+license = "GPL-3.0-or-later"
+assets = [
+    { source = "target/release/pc-port", dest = "/usr/bin/pc-port", mode = "755" },
+    { source = "LICENSE", dest = "/usr/share/licenses/pc-port/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/pc-port/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+clang = "*"

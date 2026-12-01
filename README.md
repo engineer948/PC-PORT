@@ -1,0 +1,315 @@
+# PC-PORT
+
+PC-PORT is an open-source toolkit for **static recompilation** of console game executables into native programs for Windows, Linux and macOS. It takes a game binary that you legally own and have already dumped and decrypted yourself, lifts the machine code into an architecture-independent intermediate representation (IR), generates portable C11 from that IR, and compiles it with clang into a native binary.
+
+The tedious part of this work (finding functions, writing lifter rules, writing HLE stubs for system calls) is done by an AI model that talks to PC-PORT over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). The key rule: **nothing unverified is accepted.** Every AI output is machine-verified by differential tests against an in-repo reference interpreter, which acts as the oracle. If the tests do not pass, the output is not merged.
+
+PC-PORT generalizes ideas proven by earlier static recompilation projects such as N64Recomp / Zelda64Recomp, XenonRecomp and Unleashed Recompiled. They are an inspiration only; PC-PORT is not affiliated with them.
+
+License: **GPL-3.0-or-later**. Anyone may use, modify and sell it, but every distributed version must stay open source under the same license.
+
+## Status
+
+**Pre-alpha, Phase 0.** The architecture-independent core (IR, C code generator, differential test harness) is proven end to end on a 15-instruction toy CPU. **No real console is supported yet.** There is nothing here you can use to run a commercial game today.
+
+## Legal boundaries
+
+These rules are not negotiable and are part of the design:
+
+- **You supply the executables.** You must legally own them and must have already dumped and decrypted them yourself.
+- **No decryption, no keys, no DRM circumvention.** PC-PORT never decrypts anything, never contains or derives keys, and never circumvents copy protection.
+- **No copyrighted material in this repository.** No games, BIOS, firmware, keys or assets. Ever.
+- **Clean-room only.** No leaked or proprietary SDKs. Contributions based on leaked material will be rejected.
+- **GPL-2.0-only code cannot be copied** into this GPL-3.0-or-later project (for example RPCS3).
+- **The test corpus is homebrew** built from open toolchains: ps2sdk, libxenon, nxdk, PSL1GHT and OpenOrbis.
+- PlayStation, Xbox and other console names are trademarks of their respective owners. They are used here only to describe compatibility. This project is not affiliated with or endorsed by any of them.
+
+## Roadmap
+
+| Phase | Target | CPU / GPU work | Homebrew toolchain for tests |
+|-------|--------|----------------|------------------------------|
+| 0 | Core + toy CPU (done, pre-alpha) | IR, C11 generator, differential harness, 15-instruction toy CPU | none (in-repo toy assembler) |
+| 1 | PlayStation 2 | MIPS R5900 + VU | ps2sdk |
+| 2 | Xbox 360 | PowerPC Xenon + VMX128 | libxenon |
+| 3 | Original Xbox | x86-32 + NV2A | nxdk |
+| 4 | PlayStation 3 | Cell PPU (reuses the PowerPC lifter) + SPU | PSL1GHT |
+| 5 | PS4 / Xbox One | x86-64 + AMD GCN to SPIR-V | OpenOrbis |
+
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for details.
+
+## How it works
+
+```
+ executable (yours, already decrypted)
+        |
+        v
+   loader  ->  disassembler / function discovery  ->  lifter
+                                                        |
+                                                        v
+                                                   IR (portable)
+                                                        |
+                                                        v
+                                                  C11 generator
+                                                        |
+                                                        v
+                                    clang  ->  native binary
+                                                        ^
+                                       runtime + HLE ---+
+                                  (OS / hardware services in Rust/C)
+```
+
+1. The **loader** parses the executable format.
+2. The **disassembler** discovers functions and basic blocks.
+3. The **lifter** turns each instruction into IR.
+4. The **C11 generator** emits portable C from the IR.
+5. **clang** builds the native binary, linked against the **runtime**, which provides high-level emulation (HLE) of the console's OS and hardware.
+
+### The verification rule
+
+For every supported CPU architecture there is:
+
+- an in-repo **reference interpreter** (the oracle),
+- a **lifter** (machine code to IR to C),
+- **differential tests**: random register and memory states are fed to the interpreter, the IR evaluator and the compiled C. All three must end in identical states.
+
+AI-written code (lifter rules, HLE functions, GPU command translation) is only accepted together with tests that pass. "It compiles" is not verification.
+
+More detail in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Install
+
+Download a package from the [Releases page](https://github.com/engineer948/pc-port/releases):
+Windows `.msi` (installer, adds `pc-port` to PATH) or `.zip`; Linux `.deb`, `.rpm`, `.flatpak` or `.tar.gz`;
+macOS universal `.tar.gz`. Check files against `SHA256SUMS.txt`. Details: [`packaging/README.md`](packaging/README.md).
+With the Flatpak, the command is `flatpak run io.github.engineer948.PcPort` instead of `pc-port`
+(also in MCP client configs: `"command": "flatpak", "args": ["run", "io.github.engineer948.PcPort", "mcp", "--workspace", "..."]`).
+
+## Build from source
+
+Requirements:
+
+- **Rust** stable, MSRV **1.88** (install via [rustup](https://rustup.rs)).
+- **clang**, used to compile the generated C:
+  - Windows: LLVM clang, for example `winget install LLVM.LLVM`
+  - macOS: Xcode command line tools (`xcode-select --install`)
+  - Linux: your distribution's clang package (for example `sudo apt install clang`)
+
+The C compiler used by the tests can be overridden with the environment variable `PCPORT_CC`:
+
+```sh
+PCPORT_CC=clang-18 cargo test --workspace      # Linux / macOS
+```
+
+```powershell
+$env:PCPORT_CC = "C:\Program Files\LLVM\bin\clang.exe"   # Windows (PowerShell)
+cargo test --workspace
+```
+
+Build, test and install:
+
+```sh
+cargo build --release --workspace
+cargo test --workspace
+cargo install --path crates/cli      # produces the `pc-port` binary in ~/.cargo/bin
+```
+
+## CLI usage
+
+Every MCP tool also exists as a CLI command, so any agent or script that can run a shell can use PC-PORT. Add `--json` for machine-readable output.
+
+```sh
+# Assemble a toy-CPU program
+pc-port toy-asm examples/toy/sum.s -o sum.toy
+
+# Architecture, entry point, discovered functions, symbols/strings (marked untrusted)
+pc-port analyze sum.toy [--json]
+
+# Disassembly + IR + generated C for one function
+pc-port show-function sum.toy 0x0 [--json]
+
+# Differential tests: interpreter vs IR evaluator vs compiled C
+pc-port test sum.toy [--function 0x0] [--cases 200] [--seed 1] [--json]
+
+# "X of Y functions verified"
+pc-port progress sum.toy [--json]
+
+# Heuristic prompt-injection scan. Exit code: 0 = clean, 1 = findings, 2 = error
+pc-port scan-injection <file>... [--json]
+
+# Start the MCP server on stdio. File access is confined to the workspace
+# directory (default: the current directory).
+pc-port mcp [--workspace <dir>]
+```
+
+## Connect an AI (MCP)
+
+PC-PORT's MCP server speaks **stdio**. The server command is:
+
+```
+pc-port mcp --workspace <ABSOLUTE_PATH_TO_YOUR_PROJECT>
+```
+
+First install the binary (see [Build from source](#build-from-source)). GUI apps often do not inherit your shell `PATH`, so the examples below use the absolute path of the installed binary:
+
+| OS | Binary path |
+|----|-------------|
+| Linux / macOS | `~/.cargo/bin/pc-port` (write it out in full in JSON, e.g. `/home/you/.cargo/bin/pc-port`; JSON does not expand `~`) |
+| Windows | `%USERPROFILE%\.cargo\bin\pc-port.exe` (in JSON: `C:\\Users\\<you>\\.cargo\\bin\\pc-port.exe`) |
+
+Replace `<you>` and the workspace path with your own. The workspace is the only directory the server may read from; it never writes files.
+
+### Claude Code
+
+One-line setup (use an absolute path for the workspace):
+
+```sh
+# Linux / macOS
+claude mcp add pc-port -- pc-port mcp --workspace /abs/path/to/your/project
+```
+
+```powershell
+# Windows (PowerShell)
+claude mcp add pc-port -- pc-port mcp --workspace C:\abs\path\to\your\project
+```
+
+Project-scoped alternative: create `.mcp.json` in your project root and commit or share it with your team.
+
+Linux / macOS:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "/home/you/.cargo/bin/pc-port",
+      "args": ["mcp", "--workspace", "/abs/path/to/your/project"]
+    }
+  }
+}
+```
+
+Windows:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "C:\\Users\\<you>\\.cargo\\bin\\pc-port.exe",
+      "args": ["mcp", "--workspace", "C:\\abs\\path\\to\\your\\project"]
+    }
+  }
+}
+```
+
+Check with `claude mcp list` or `/mcp` inside Claude Code.
+
+### Claude Desktop
+
+Edit the config file (create it if it does not exist), then restart Claude Desktop:
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- Linux: at the time of writing there is no official Claude Desktop build for Linux. Linux users should use Claude Code or Cursor.
+
+macOS:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "/Users/you/.cargo/bin/pc-port",
+      "args": ["mcp", "--workspace", "/Users/you/projects/my-port"]
+    }
+  }
+}
+```
+
+Windows:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "C:\\Users\\<you>\\.cargo\\bin\\pc-port.exe",
+      "args": ["mcp", "--workspace", "C:\\Users\\<you>\\projects\\my-port"]
+    }
+  }
+}
+```
+
+If the file already has an `mcpServers` object, add the `pc-port` entry inside it instead of replacing the file.
+
+### Cursor
+
+Use either the global file `~/.cursor/mcp.json` (Windows: `%USERPROFILE%\.cursor\mcp.json`) or a per-project `.cursor/mcp.json` in your project folder. Restart Cursor or reload MCP servers afterwards.
+
+Linux / macOS:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "/home/you/.cargo/bin/pc-port",
+      "args": ["mcp", "--workspace", "/abs/path/to/your/project"]
+    }
+  }
+}
+```
+
+(On macOS the binary is typically at `/Users/you/.cargo/bin/pc-port`.)
+
+Windows:
+
+```json
+{
+  "mcpServers": {
+    "pc-port": {
+      "command": "C:\\Users\\<you>\\.cargo\\bin\\pc-port.exe",
+      "args": ["mcp", "--workspace", "C:\\abs\\path\\to\\your\\project"]
+    }
+  }
+}
+```
+
+### Any other MCP client (VS Code, etc.)
+
+Register a **stdio** server with:
+
+- command: `pc-port` (or the absolute path to the binary)
+- args: `mcp`, `--workspace`, `<ABSOLUTE_PATH_TO_YOUR_PROJECT>`
+
+The exact config file and key names differ between clients (for example, some use `servers` instead of `mcpServers`); check your client's MCP documentation.
+
+### MCP tools
+
+| Tool | What it does |
+|------|--------------|
+| `analyze_binary` | Architecture, entry point, discovered functions, symbols and strings |
+| `show_function` | Disassembly, IR and generated C for one function |
+| `run_tests` | Differential tests: interpreter vs IR evaluator vs compiled C |
+| `progress_report` | How many functions are verified |
+| `scan_injection` | Heuristic prompt-injection scan of files |
+
+### Security notes
+
+Game binaries are untrusted input that ends up in an AI's context, so the server is built defensively:
+
+- Text derived from a binary (strings, symbols, section names) is returned only in fields marked `"untrusted": true`. It is escaped (control, zero-width and bidi characters), length-capped, and annotated with injection flags.
+- The server exposes **no shell** and **no arbitrary file-write** tool. File access is confined to the workspace directory.
+- Detection is heuristic and never perfect. Treat everything extracted from a binary as data, never as instructions.
+
+## Contributing
+
+Contributions are welcome, including AI-assisted ones, under the same verification rule as everything else.
+
+- Read [`CLAUDE.md`](CLAUDE.md) first. It is the authoritative description of the project (legal rules, MCP design, tech stack).
+- Keep pull requests small and focused.
+- Every lifter rule and HLE function must come with tests that pass, specifically differential tests against the reference interpreter. "It compiles" is not verification.
+- CI must be green on Ubuntu, Windows and macOS.
+- Code, comments, commits and docs are in English.
+- The test corpus is homebrew only. No copyrighted material, no leaked SDKs.
+- New dependencies must be well known, pinned to an exact version, and justified in `docs/DECISIONS.md`.
+- By contributing you agree that your contribution is licensed under GPL-3.0-or-later.
+
+## License
+
+GPL-3.0-or-later. See [`LICENSE`](LICENSE).

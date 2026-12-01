@@ -1,0 +1,5 @@
+/target/
+.quarantine/
+*.swp
+.DS_Store
+/.claude/worktrees/

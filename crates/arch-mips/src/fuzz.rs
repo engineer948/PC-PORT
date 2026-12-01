@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Random MIPS R5900 program generator for differential fuzzing.
+//!
+//! Covers all 97 step-1 mnemonics ([`all_kinds`]), weighted towards ordinary
+//! ALU/memory/branch code. Registers come mostly from a small set (including
+//! `r0` and `ra`) to create data dependencies; memory accesses use bases that
+//! are sometimes forced to alignment so both aligned and misaligned addresses
+//! occur. Branches go forward within the program or far away (exit), so most
+//! runs terminate; `jr` through a register holding a link address can still
+//! loop (the difftest skips such cases). Loops are covered by hand-written
+//! tests.
+
+use crate::isa::{
+    self, encode, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+};
+use crate::ARCH_NAME;
+use pc_port_core::{CodeImage, Segment, SplitMix64, Symbol};
+
+/// One instruction kind (= one mnemonic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Alu3(Alu3),
+    Shift(Shift),
+    ShiftV(ShiftV),
+    AluImm(AluImm),
+    Lui,
+    Mul(Mul),
+    Div(Div),
+    Mfhi,
+    Mflo,
+    Mthi,
+    Mtlo,
+    Mem(Mem),
+    Br2(Br2),
+    Br1(Br1),
+    J,
+    Jal,
+    Jr,
+    Jalr,
+    Syscall,
+    Break,
+    Sync,
+    TrapR(TrapR),
+    TrapI(TrapI),
+}
+
+/// All 97 instruction kinds of the step-1 scope.
+pub fn all_kinds() -> Vec<Kind> {
+    use Kind as K;
+    let mut v = Vec::with_capacity(97);
+    v.extend(
+        [
+            Alu3::Add,
+            Alu3::Addu,
+            Alu3::Sub,
+            Alu3::Subu,
+            Alu3::And,
+            Alu3::Or,
+            Alu3::Xor,
+            Alu3::Nor,
+            Alu3::Slt,
+            Alu3::Sltu,
+            Alu3::Dadd,
+            Alu3::Daddu,
+            Alu3::Dsub,
+            Alu3::Dsubu,
+            Alu3::Movz,
+            Alu3::Movn,
+        ]
+        .map(K::Alu3),
+    );
+    v.extend(
+        [
+            Shift::Sll,
+            Shift::Srl,
+            Shift::Sra,
+            Shift::Dsll,
+            Shift::Dsrl,
+            Shift::Dsra,
+            Shift::Dsll32,
+            Shift::Dsrl32,
+            Shift::Dsra32,
+        ]
+        .map(K::Shift),
+    );
+    v.extend(
+        [
+            ShiftV::Sllv,
+            ShiftV::Srlv,
+            ShiftV::Srav,
+            ShiftV::Dsllv,
+            ShiftV::Dsrlv,
+            ShiftV::Dsrav,
+        ]
+        .map(K::ShiftV),
+    );
+    v.extend(
+        [
+            AluImm::Addi,
+            AluImm::Addiu,
+            AluImm::Slti,
+            AluImm::Sltiu,
+            AluImm::Andi,
+            AluImm::Ori,
+            AluImm::Xori,
+            AluImm::Daddi,
+            AluImm::Daddiu,
+        ]
+        .map(K::AluImm),
+    );
+    v.push(K::Lui);
+    v.extend([Mul::Mult, Mul::Multu, Mul::Madd, Mul::Maddu].map(K::Mul));
+    v.extend([Div::Div, Div::Divu].map(K::Div));
+    v.extend([K::Mfhi, K::Mflo, K::Mthi, K::Mtlo]);
+    v.extend(
+        [
+            Mem::Lb,
+            Mem::Lbu,
+            Mem::Lh,
+            Mem::Lhu,
+            Mem::Lw,
+            Mem::Lwu,
+            Mem::Ld,
+            Mem::Sb,
+            Mem::Sh,
+            Mem::Sw,
+            Mem::Sd,
+        ]
+        .map(K::Mem),
+    );
+    v.extend([Br2::Beq, Br2::Bne, Br2::Beql, Br2::Bnel].map(K::Br2));
+    v.extend(
+        [
+            Br1::Blez,
+            Br1::Bgtz,
+            Br1::Bltz,
+            Br1::Bgez,
+            Br1::Bltzal,
+            Br1::Bgezal,
+            Br1::Blezl,
+            Br1::Bgtzl,
+            Br1::Bltzl,
+            Br1::Bgezl,
+            Br1::Bltzall,
+            Br1::Bgezall,
+        ]
+        .map(K::Br1),
+    );
+    v.extend([K::J, K::Jal, K::Jr, K::Jalr, K::Syscall, K::Break, K::Sync]);
+    v.extend(
+        [
+            TrapR::Tge,
+            TrapR::Tgeu,
+            TrapR::Tlt,
+            TrapR::Tltu,
+            TrapR::Teq,
+            TrapR::Tne,
+        ]
+        .map(K::TrapR),
+    );
+    v.extend(
+        [
+            TrapI::Tgei,
+            TrapI::Tgeiu,
+            TrapI::Tlti,
+            TrapI::Tltiu,
+            TrapI::Teqi,
+            TrapI::Tnei,
+        ]
+        .map(K::TrapI),
+    );
+    v
+}
+
+impl Kind {
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            Kind::Alu3(o) => isa::alu3_name(o),
+            Kind::Shift(o) => isa::shift_name(o),
+            Kind::ShiftV(o) => isa::shiftv_name(o),
+            Kind::AluImm(o) => isa::aluimm_name(o),
+            Kind::Lui => "lui",
+            Kind::Mul(o) => isa::mul_name(o),
+            Kind::Div(Div::Div) => "div",
+            Kind::Div(Div::Divu) => "divu",
+            Kind::Mfhi => "mfhi",
+            Kind::Mflo => "mflo",
+            Kind::Mthi => "mthi",
+            Kind::Mtlo => "mtlo",
+            Kind::Mem(o) => isa::mem_name(o),
+            Kind::Br2(o) => isa::br2_name(o),
+            Kind::Br1(o) => isa::br1_name(o),
+            Kind::J => "j",
+            Kind::Jal => "jal",
+            Kind::Jr => "jr",
+            Kind::Jalr => "jalr",
+            Kind::Syscall => "syscall",
+            Kind::Break => "break",
+            Kind::Sync => "sync",
+            Kind::TrapR(o) => isa::trapr_name(o),
+            Kind::TrapI(o) => isa::trapi_name(o),
+        }
+    }
+
+    /// True for branches and jumps.
+    pub fn is_branch(self) -> bool {
+        matches!(
+            self,
+            Kind::Br2(_) | Kind::Br1(_) | Kind::J | Kind::Jal | Kind::Jr | Kind::Jalr
+        )
+    }
+
+    /// Builds an instruction of this kind with random operands. `off` is the
+    /// branch offset (in words) and `jump_index` the 26-bit `j`/`jal` index.
+    pub fn build(self, rng: &mut SplitMix64, off: i16, jump_index: u32) -> Op {
+        let (rd, rs, rt) = (reg(rng), reg(rng), reg(rng));
+        match self {
+            Kind::Alu3(op) => Op::Alu3 { op, rd, rs, rt },
+            Kind::Shift(op) => Op::Shift {
+                op,
+                rd,
+                rt,
+                sa: rng.below(32) as u8,
+            },
+            Kind::ShiftV(op) => Op::ShiftV { op, rd, rt, rs },
+            Kind::AluImm(op) => Op::AluImm {
+                op,
+                rt,
+                rs,
+                imm: imm16(rng),
+            },
+            Kind::Lui => Op::Lui {
+                rt,
+                imm: imm16(rng),
+            },
+            Kind::Mul(op) => Op::Mul { op, rd, rs, rt },
+            Kind::Div(op) => Op::Div { op, rs, rt },
+            Kind::Mfhi => Op::Mfhi { rd },
+            Kind::Mflo => Op::Mflo { rd },
+            Kind::Mthi => Op::Mthi { rs },
+            Kind::Mtlo => Op::Mtlo { rs },
+            Kind::Mem(op) => Op::Mem {
+                op,
+                rt,
+                base: rs,
+                imm: mem_imm(rng),
+            },
+            Kind::Br2(op) => Op::Br2 { op, rs, rt, off },
+            Kind::Br1(op) => Op::Br1 { op, rs, off },
+            Kind::J => Op::J {
+                link: false,
+                index: jump_index,
+            },
+            Kind::Jal => Op::J {
+                link: true,
+                index: jump_index,
+            },
+            Kind::Jr => Op::Jr { rs },
+            Kind::Jalr => Op::Jalr { rd, rs },
+            Kind::Syscall => Op::Syscall {
+                code: rng.below(1 << 20) as u32,
+            },
+            Kind::Break => Op::Break {
+                code: rng.below(1 << 20) as u32,
+            },
+            Kind::Sync => Op::Sync {
+                stype: if rng.below(2) == 0 { 0 } else { 0x10 },
+            },
+            Kind::TrapR(op) => Op::TrapR {
+                op,
+                rs,
+                rt,
+                code: rng.below(1 << 10) as u16,
+            },
+            Kind::TrapI(op) => Op::TrapI {
+                op,
+                rs,
+                imm: imm16(rng) as i16,
+            },
+        }
+    }
+}
+
+/// Small register set (more data dependencies): zero, v0, a0, a1, t0, ra.
+const SMALL_REGS: [u8; 6] = [0, 2, 4, 5, 8, 31];
+
+fn reg(r: &mut SplitMix64) -> u8 {
+    if r.below(5) == 0 {
+        r.below(32) as u8
+    } else {
+        SMALL_REGS[r.below(SMALL_REGS.len() as u64) as usize]
+    }
+}
+
+fn imm16(r: &mut SplitMix64) -> u16 {
+    r.interesting(0xffff) as u16
+}
+
+/// Memory offsets: mostly multiples of 8 (aligned if the base is), sometimes any.
+fn mem_imm(r: &mut SplitMix64) -> i16 {
+    if r.below(2) == 0 {
+        (r.next_u64() as i16) & !7
+    } else {
+        imm16(r) as i16
+    }
+}
+
+/// Weighted category choice; every kind is reachable.
+fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
+    let in_cat = |rng: &mut SplitMix64, f: &dyn Fn(&Kind) -> bool| -> Kind {
+        let c: Vec<Kind> = kinds.iter().copied().filter(|k| f(k)).collect();
+        c[rng.below(c.len() as u64) as usize]
+    };
+    let trapping_alu = |k: &Kind| {
+        matches!(
+            k,
+            Kind::Alu3(Alu3::Add | Alu3::Sub | Alu3::Dadd | Alu3::Dsub)
+                | Kind::AluImm(AluImm::Addi | AluImm::Daddi)
+        )
+    };
+    match rng.below(100) {
+        0..=34 => in_cat(rng, &|k| {
+            matches!(
+                k,
+                Kind::Alu3(_) | Kind::Shift(_) | Kind::ShiftV(_) | Kind::AluImm(_) | Kind::Lui
+            ) && !trapping_alu(k)
+        }),
+        35..=38 => in_cat(rng, &trapping_alu),
+        39..=56 => in_cat(rng, &|k| matches!(k, Kind::Mem(_))),
+        57..=65 => in_cat(rng, &|k| {
+            matches!(
+                k,
+                Kind::Mul(_) | Kind::Div(_) | Kind::Mfhi | Kind::Mflo | Kind::Mthi | Kind::Mtlo
+            )
+        }),
+        66..=83 => in_cat(rng, &|k| matches!(k, Kind::Br1(_) | Kind::Br2(_))),
+        84..=88 => in_cat(rng, &|k| {
+            matches!(k, Kind::J | Kind::Jal | Kind::Jr | Kind::Jalr)
+        }),
+        89..=91 => in_cat(rng, &|k| matches!(k, Kind::TrapR(_) | Kind::TrapI(_))),
+        92 => in_cat(rng, &|k| {
+            matches!(k, Kind::Syscall | Kind::Break | Kind::Sync)
+        }),
+        // Uniform over all kinds.
+        _ => kinds[rng.below(kinds.len() as u64) as usize],
+    }
+}
+
+/// A reserved word (LQ, opcode 0x1E, is outside the step-1 scope).
+fn reserved_word(rng: &mut SplitMix64) -> u32 {
+    let w = (0x1E << 26) | rng.below(1 << 26) as u32;
+    debug_assert!(matches!(isa::decode(w), Op::Reserved(_)));
+    w
+}
+
+/// Generates `n` (>= 1) instruction words placed at `start`.
+fn random_code(rng: &mut SplitMix64, kinds: &[Kind], start: u32, n: usize) -> Vec<u32> {
+    let mut code: Vec<u32> = Vec::with_capacity(n + 2);
+    while code.len() < n {
+        let i = code.len();
+        // Occasionally: a reserved word.
+        if rng.below(100) == 0 {
+            code.push(reserved_word(rng));
+            continue;
+        }
+        let kind = pick_kind(rng, kinds);
+        // Forward within the program (target index i+1..=n), or far away (exit).
+        let off = if rng.below(8) == 0 {
+            (1000 + rng.below(1000)) as i16
+        } else {
+            rng.below((n - i) as u64) as i16
+        };
+        let jump_index = if rng.below(3) == 0 {
+            rng.below(1 << 26) as u32 // almost surely outside the program
+        } else {
+            let t = start.wrapping_add(4 * (i as u32 + 1 + rng.below((n - i) as u64) as u32));
+            (t >> 2) & 0x03FF_FFFF
+        };
+        let op = kind.build(rng, off, jump_index);
+        // Make roughly half of the memory accesses use an 8-aligned base.
+        if let Op::Mem { base, .. } = op {
+            if base != 0 && rng.below(2) == 0 && code.len() + 1 < n {
+                let src = reg(rng);
+                code.push(encode(&Op::AluImm {
+                    op: AluImm::Andi,
+                    rt: base,
+                    rs: src,
+                    imm: 0xFFF8,
+                }));
+            }
+        }
+        code.push(encode(&op));
+    }
+    // Often end with an indirect jump, so the last branch's delay slot
+    // exists. Through t9, not ra: `ra` often holds a link address inside the
+    // program (`bltzal` not taken), and `jr ra` would then loop forever.
+    if rng.below(4) != 0 {
+        code.push(encode(&Op::Jr { rs: 25 }));
+        code.push(0);
+    }
+    code
+}
+
+/// Base address of generated images (plus a random 4-aligned offset).
+pub const IMAGE_BASE: u32 = 0x0010_0000;
+
+/// Builds a code image from instruction words at `base` with extra function
+/// entries (symbols) at `entries`.
+pub fn image_from_words(base: u32, words: &[u32], entries: &[u32]) -> CodeImage {
+    CodeImage {
+        arch: ARCH_NAME.into(),
+        format: "fuzz".into(),
+        entry: base as u64,
+        segments: vec![Segment {
+            name: "code".into(),
+            addr: base as u64,
+            bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            executable: true,
+        }],
+        symbols: entries
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| Symbol {
+                addr: a as u64,
+                name: format!("f{i}"),
+            })
+            .collect(),
+        strings: vec![],
+    }
+}
+
+/// [`image_from_words`] for decoded instructions.
+pub fn image_from_ops(base: u32, ops: &[Op], entries: &[u32]) -> CodeImage {
+    let words: Vec<u32> = ops.iter().map(encode).collect();
+    image_from_words(base, &words, entries)
+}
+
+/// Generates a random image with one program of about `n` instructions.
+pub fn random_image(rng: &mut SplitMix64, n: usize) -> CodeImage {
+    random_multi_image(rng, 1, n)
+}
+
+/// Generates `k` independent random programs of about `n` instructions laid
+/// out back to back, each starting at a symbol (= function entry), plus a few
+/// random extra symbols. One image with many functions means one C compile
+/// for many functions in tests.
+pub fn random_multi_image(rng: &mut SplitMix64, k: usize, n: usize) -> CodeImage {
+    let kinds = all_kinds();
+    let base = IMAGE_BASE + 4 * rng.below(64) as u32;
+    let mut code: Vec<u32> = Vec::new();
+    let mut entries = Vec::new();
+    for j in 0..k.max(1) {
+        let at = base + 4 * code.len() as u32;
+        if j > 0 {
+            entries.push(at);
+        }
+        code.extend(random_code(rng, &kinds, at, n.max(1)));
+    }
+    for _ in 0..rng.below(3) {
+        entries.push(base + 4 * rng.below(code.len() as u64) as u32);
+    }
+    image_from_words(base, &code, &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_are_complete_and_distinct() {
+        let k = all_kinds();
+        assert_eq!(k.len(), 97);
+        let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 97);
+        // Built instructions decode back to the same kind's mnemonic.
+        let mut rng = SplitMix64::new(5);
+        for kind in k {
+            let op = kind.build(&mut rng, 1, 0x100);
+            assert_eq!(isa::decode(encode(&op)), op, "{kind:?}");
+            assert!(!matches!(op, Op::Reserved(_)));
+            assert_eq!(op.is_branch(), kind.is_branch());
+        }
+    }
+
+    #[test]
+    fn generator_reaches_every_kind() {
+        let kinds = all_kinds();
+        let mut seen = vec![false; kinds.len()];
+        let mut rng = SplitMix64::new(9);
+        for _ in 0..20_000 {
+            let k = pick_kind(&mut rng, &kinds);
+            seen[kinds.iter().position(|x| *x == k).unwrap()] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+}

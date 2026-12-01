@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! MIPS R5900 integer core: machine code → IR (`docs/ARCH_MIPS.md` §6).
+//!
+//! The lifted function must behave exactly like the reference interpreter
+//! ([`crate::interp`]) stepped while `pc` is inside the function's instruction
+//! set (the difftest contract). Key points:
+//!
+//! - `pc`/`npc`/`ds` are not tracked inside the function; every exit and every
+//!   trap materializes them (exit: `npc = pc + 4`, `ds = 0`; trap: the values
+//!   the oracle has *before* the trapping instruction).
+//! - A branch's condition (and a `jr`/`jalr` target) is computed before its
+//!   delay slot; the link register is written at the branch, before the slot.
+//!   The slot is lifted inline in every successor path where it executes
+//!   (taken path; not-taken path unless *likely*).
+//! - A dynamic target (`jr`/`jalr`) is kept in the `npc` register (which is
+//!   exactly the oracle's state while the slot executes) and dispatched after
+//!   the slot: an address inside the function continues there (the oracle keeps
+//!   stepping while `pc` is in the set), anything else exits. To make every
+//!   instruction a valid dispatch target, a function containing a dynamic jump
+//!   gets one block per instruction.
+//! - Static branch/jump targets inside the set are jumps; outside, exits. This
+//!   includes calls (`jal`, `bltzal`, ...): a call into the function's own
+//!   instruction set (e.g. direct recursion) is a jump, because the oracle
+//!   keeps stepping there.
+//! - Trap checks happen before any write of the instruction. Since IR values
+//!   are block-local, the instruction's result is recomputed (from unchanged
+//!   registers) in the continuation block after the check.
+
+use crate::isa::{self, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR};
+use crate::{
+    DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI, TRAP_SYSCALL, TRAP_TR,
+    TRAP_UNPREDICTABLE,
+};
+use pc_port_core::{CodeImage, FunctionInfo, LiftError};
+use pc_port_ir::{
+    BinOp, BlockId, CastOp, Cond, Function, FunctionBuilder, RegId, Terminator, Ty, UnOp, Value,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Deliberate lifter bugs, used only by mutation tests to prove the
+/// differential tests are not vacuous. Never use outside tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    None,
+    /// Do not lift the delay slot on the taken path.
+    DropTakenSlot,
+    /// Evaluate conditional-branch conditions after the delay slot.
+    CondAfterSlot,
+}
+
+/// Lifts one discovered function.
+pub fn lift(image: &CodeImage, f: &FunctionInfo) -> Result<Function, LiftError> {
+    lift_mutated(image, f, Mutation::None)
+}
+
+/// [`lift`] with an optional deliberate bug (mutation tests only).
+#[doc(hidden)]
+pub fn lift_mutated(
+    image: &CodeImage,
+    f: &FunctionInfo,
+    mutation: Mutation,
+) -> Result<Function, LiftError> {
+    if !f.contains(f.entry) {
+        return Err(LiftError::NoCode(f.entry));
+    }
+    let mut ops = BTreeMap::new();
+    for &a in &f.insn_addrs {
+        let a32 = u32::try_from(a)
+            .map_err(|_| LiftError::Other(format!("address {a:#x} is not 32-bit")))?;
+        let w = isa::fetch(image, a).ok_or(LiftError::NoCode(a))?;
+        ops.insert(a32, isa::decode(w));
+    }
+    let entry = f.entry as u32;
+    let leaders = leaders(&ops, entry);
+
+    let mut lf = Lifter {
+        b: FunctionBuilder::new(f.c_name(), f.entry),
+        ops,
+        leaders,
+        blocks: BTreeMap::new(),
+        exits: BTreeMap::new(),
+        deferred: Vec::new(),
+        dispatch: None,
+        mutation,
+    };
+    // Entry block must be block 0.
+    let order: Vec<u32> = std::iter::once(entry)
+        .chain(lf.leaders.iter().copied().filter(|&l| l != entry))
+        .collect();
+    for &l in &order {
+        let id = lf.b.new_block(Some(l as u64));
+        lf.blocks.insert(l, id);
+    }
+    for &l in &order {
+        lf.b.switch_to(lf.blocks[&l]);
+        let mut pc = l;
+        loop {
+            let op = lf.ops[&pc];
+            if !lf.lift_op(&op, At { pc, slot: None })? {
+                break;
+            }
+            let next = pc.wrapping_add(4);
+            if lf.ops.contains_key(&next) && !lf.leaders.contains(&next) {
+                pc = next;
+                continue;
+            }
+            let t = lf.goto(next)?;
+            lf.b.terminate(Terminator::Jump(t));
+            break;
+        }
+    }
+    lf.finish_deferred();
+    Ok(lf.b.finish())
+}
+
+/// Static target of a branch/jump (`None` for `jr`/`jalr`).
+fn static_target(op: &Op, pc: u32) -> Option<u32> {
+    match *op {
+        Op::Br2 { off, .. } | Op::Br1 { off, .. } => Some(isa::branch_target(pc, off)),
+        Op::J { index, .. } => Some(isa::jump_target(pc, index)),
+        _ => None,
+    }
+}
+
+/// Block leaders: the entry, in-function static targets, the address after a
+/// branch's delay slot, the address after an always-trapping instruction, and
+/// addresses not reachable by fall-through. With a dynamic jump in the
+/// function, every instruction is a leader (a possible dispatch target).
+fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
+    let mut l = BTreeSet::from([entry]);
+    let mut dynamic = false;
+    for (&a, op) in ops {
+        if op.is_branch() {
+            if let Some(t) = static_target(op, a) {
+                if ops.contains_key(&t) {
+                    l.insert(t);
+                }
+            }
+            let after = a.wrapping_add(8);
+            if ops.contains_key(&after) {
+                l.insert(after);
+            }
+            dynamic |= matches!(op, Op::Jr { .. } | Op::Jalr { .. });
+        }
+        let next = a.wrapping_add(4);
+        if matches!(op, Op::Reserved(_) | Op::Syscall { .. } | Op::Break { .. })
+            && ops.contains_key(&next)
+        {
+            l.insert(next);
+        }
+        if !ops.contains_key(&a.wrapping_sub(4)) {
+            l.insert(a);
+        }
+    }
+    if dynamic {
+        l.extend(ops.keys().copied());
+    }
+    l
+}
+
+/// Where the oracle's `npc` comes from while a delay slot executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Npc {
+    Const(u32),
+    /// Already in the `npc` register (dynamic `jr`/`jalr` target).
+    Reg,
+}
+
+/// Position of the instruction being lifted.
+#[derive(Clone, Copy, Debug)]
+struct At {
+    pc: u32,
+    /// `Some(npc)` = executing as a delay slot (oracle state `ds = 1`, `npc`).
+    slot: Option<Npc>,
+}
+
+/// Branch target: known address or the value in the `npc` register.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Static(u32),
+    Dynamic,
+}
+
+/// A block whose contents are emitted at the end.
+enum Deferred {
+    /// Set `pc`, `npc` (unless `Npc::Reg`) and `ds`, then exit to `pc`.
+    Exit {
+        bb: BlockId,
+        pc: u32,
+        npc: Npc,
+        ds: bool,
+    },
+    /// Set `pc`, `npc` (unless `Npc::Reg`) and `ds`, then trap.
+    Trap { bb: BlockId, at: At, code: u32 },
+}
+
+struct Lifter {
+    b: FunctionBuilder,
+    ops: BTreeMap<u32, Op>,
+    leaders: BTreeSet<u32>,
+    blocks: BTreeMap<u32, BlockId>,
+    /// Normal exits (`npc = pc + 4`, `ds = 0`) by target address.
+    exits: BTreeMap<u32, BlockId>,
+    deferred: Vec<Deferred>,
+    dispatch: Option<BlockId>,
+    mutation: Mutation,
+}
+
+impl Lifter {
+    // ---- small helpers -------------------------------------------------
+
+    fn k64(&mut self, v: u64) -> Value {
+        self.b.konst(Ty::I64, v)
+    }
+    fn k32(&mut self, v: u32) -> Value {
+        self.b.konst(Ty::I32, v as u64)
+    }
+    /// Reads GPR `r` (r0 reads 0).
+    fn gpr(&mut self, r: u8) -> Value {
+        if r == 0 {
+            self.k64(0)
+        } else {
+            self.b.get_reg(RegId(r as u32), Ty::I64)
+        }
+    }
+    /// Writes GPR `r` (writes to r0 are dropped).
+    fn set_gpr(&mut self, r: u8, v: Value) {
+        if r != 0 {
+            self.b.set_reg(RegId(r as u32), v);
+        }
+    }
+    fn lo32(&mut self, v: Value) -> Value {
+        self.b.cast(CastOp::Trunc, v, Ty::I32)
+    }
+    fn sx64(&mut self, v: Value) -> Value {
+        self.b.cast(CastOp::Sext, v, Ty::I64)
+    }
+    fn zx64(&mut self, v: Value) -> Value {
+        self.b.cast(CastOp::Zext, v, Ty::I64)
+    }
+    /// Low 32 bits of GPR `r`.
+    fn gpr32(&mut self, r: u8) -> Value {
+        let v = self.gpr(r);
+        self.lo32(v)
+    }
+    /// `v < 0` (signed), any width.
+    fn is_neg(&mut self, v: Value) -> Value {
+        let zero = self.b.konst(self.b.ty(v), 0);
+        self.b.cmp(Cond::Slt, v, zero)
+    }
+    fn bool64(&mut self, c: Value) -> Value {
+        self.zx64(c)
+    }
+
+    // ---- control flow helpers ----------------------------------------
+
+    /// Block that continues normally at `addr` (`npc = addr + 4`, `ds = 0`).
+    fn goto(&mut self, addr: u32) -> Result<BlockId, LiftError> {
+        if self.ops.contains_key(&addr) {
+            return self.blocks.get(&addr).copied().ok_or_else(|| {
+                LiftError::Other(format!("internal: {addr:#x} is not a block leader"))
+            });
+        }
+        if let Some(&b) = self.exits.get(&addr) {
+            return Ok(b);
+        }
+        let bb = self.b.new_block(None);
+        self.exits.insert(addr, bb);
+        self.deferred.push(Deferred::Exit {
+            bb,
+            pc: addr,
+            npc: Npc::Const(addr.wrapping_add(4)),
+            ds: false,
+        });
+        Ok(bb)
+    }
+
+    /// Exit block with an arbitrary oracle state (delay slot outside the set).
+    fn special_exit(&mut self, pc: u32, npc: Npc, ds: bool) -> BlockId {
+        let bb = self.b.new_block(None);
+        self.deferred.push(Deferred::Exit { bb, pc, npc, ds });
+        bb
+    }
+
+    /// Root of the dynamic-target dispatch (reads the target from `npc`).
+    fn dispatch(&mut self) -> BlockId {
+        if let Some(b) = self.dispatch {
+            return b;
+        }
+        let b = self.b.new_block(None);
+        self.dispatch = Some(b);
+        b
+    }
+
+    /// Ends the current block with `if cond { trap(code) }`, continuing in a
+    /// fresh block. Nothing of the instruction may be written before this.
+    fn trap_if(&mut self, cond: Value, code: u32, at: At) {
+        let tb = self.b.new_block(Some(at.pc as u64));
+        let cont = self.b.new_block(Some(at.pc as u64));
+        self.b.terminate(Terminator::Branch {
+            cond,
+            then_bb: tb,
+            else_bb: cont,
+        });
+        self.deferred.push(Deferred::Trap { bb: tb, at, code });
+        self.b.switch_to(cont);
+    }
+
+    /// Unconditional trap: ends the current block.
+    fn trap_now(&mut self, code: u32, at: At) {
+        self.emit_state(at.pc, at_npc(at), at.slot.is_some());
+        self.b.terminate(Terminator::Trap { code });
+    }
+
+    fn emit_state(&mut self, pc: u32, npc: Npc, ds: bool) -> Value {
+        let p = self.k32(pc);
+        self.b.set_reg(PC, p);
+        if let Npc::Const(n) = npc {
+            let n = self.k32(n);
+            self.b.set_reg(NPC, n);
+        }
+        let d = self.b.konst(Ty::I1, ds as u64);
+        self.b.set_reg(DS, d);
+        p
+    }
+
+    fn finish_deferred(&mut self) {
+        for d in std::mem::take(&mut self.deferred) {
+            match d {
+                Deferred::Exit { bb, pc, npc, ds } => {
+                    self.b.switch_to(bb);
+                    let p = self.emit_state(pc, npc, ds);
+                    self.b.terminate(Terminator::Exit { next_pc: p });
+                }
+                Deferred::Trap { bb, at, code } => {
+                    self.b.switch_to(bb);
+                    self.trap_now(code, at);
+                }
+            }
+        }
+        if let Some(root) = self.dispatch {
+            let addrs: Vec<u32> = self.ops.keys().copied().collect();
+            let dyn_exit = self.b.new_block(None);
+            self.build_dispatch(root, &addrs, dyn_exit);
+            // Dynamic exit: pc = npc (the target), npc = pc + 4, ds = 0.
+            self.b.switch_to(dyn_exit);
+            let t = self.b.get_reg(NPC, Ty::I32);
+            self.b.set_reg(PC, t);
+            let four = self.k32(4);
+            let n = self.b.bin(BinOp::Add, t, four);
+            self.b.set_reg(NPC, n);
+            let d = self.b.konst(Ty::I1, 0);
+            self.b.set_reg(DS, d);
+            self.b.terminate(Terminator::Exit { next_pc: t });
+        }
+    }
+
+    /// Binary search over the (sorted, non-empty) instruction addresses on the
+    /// target held in `npc`.
+    fn build_dispatch(&mut self, bb: BlockId, addrs: &[u32], miss: BlockId) {
+        self.b.switch_to(bb);
+        let t = self.b.get_reg(NPC, Ty::I32);
+        if let [a] = addrs {
+            let c = self.k32(*a);
+            let eq = self.b.cmp(Cond::Eq, t, c);
+            let hit = self.blocks[a];
+            self.b.terminate(Terminator::Branch {
+                cond: eq,
+                then_bb: hit,
+                else_bb: miss,
+            });
+            return;
+        }
+        let mid = addrs.len() / 2;
+        let c = self.k32(addrs[mid]);
+        let lt = self.b.cmp(Cond::Ult, t, c);
+        let l = self.b.new_block(None);
+        let r = self.b.new_block(None);
+        self.b.terminate(Terminator::Branch {
+            cond: lt,
+            then_bb: l,
+            else_bb: r,
+        });
+        self.build_dispatch(l, &addrs[..mid], miss);
+        self.build_dispatch(r, &addrs[mid..], miss);
+    }
+
+    // ---- instructions ------------------------------------------------
+
+    /// Lifts one instruction into the current block. Returns `false` if the
+    /// block was terminated (control flow handled completely).
+    fn lift_op(&mut self, op: &Op, at: At) -> Result<bool, LiftError> {
+        if op.is_branch() {
+            if at.slot.is_some() {
+                self.trap_now(TRAP_UNPREDICTABLE, at);
+            } else {
+                self.lift_branch(op, at.pc)?;
+            }
+            return Ok(false);
+        }
+        match *op {
+            Op::Alu3 { op, rd, rs, rt } => self.alu3(op, rd, rs, rt, at),
+            Op::Shift { op, rd, rt, sa } => self.shift(op, rd, rt, sa),
+            Op::ShiftV { op, rd, rt, rs } => self.shiftv(op, rd, rt, rs),
+            Op::AluImm { op, rt, rs, imm } => self.aluimm(op, rt, rs, imm, at),
+            Op::Lui { rt, imm } => {
+                let v = self.k64(crate::interp::sx32((imm as u64) << 16));
+                self.set_gpr(rt, v);
+            }
+            Op::Mul { op, rd, rs, rt } => self.mul(op, rd, rs, rt),
+            Op::Div { op, rs, rt } => self.div(op, rs, rt),
+            Op::Mfhi { rd } => {
+                let v = self.b.get_reg(HI, Ty::I64);
+                self.set_gpr(rd, v);
+            }
+            Op::Mflo { rd } => {
+                let v = self.b.get_reg(LO, Ty::I64);
+                self.set_gpr(rd, v);
+            }
+            Op::Mthi { rs } => {
+                let v = self.gpr(rs);
+                self.b.set_reg(HI, v);
+            }
+            Op::Mtlo { rs } => {
+                let v = self.gpr(rs);
+                self.b.set_reg(LO, v);
+            }
+            Op::Mem { op, rt, base, imm } => self.mem(op, rt, base, imm, at),
+            Op::Syscall { .. } => {
+                self.trap_now(TRAP_SYSCALL, at);
+                return Ok(false);
+            }
+            Op::Break { .. } => {
+                self.trap_now(TRAP_BREAK, at);
+                return Ok(false);
+            }
+            Op::Sync { .. } => {}
+            Op::TrapR { op, rs, rt, .. } => {
+                let a = self.gpr(rs);
+                let b = self.gpr(rt);
+                let cond = match op {
+                    TrapR::Tge => Cond::Sge,
+                    TrapR::Tgeu => Cond::Uge,
+                    TrapR::Tlt => Cond::Slt,
+                    TrapR::Tltu => Cond::Ult,
+                    TrapR::Teq => Cond::Eq,
+                    TrapR::Tne => Cond::Ne,
+                };
+                let hit = self.b.cmp(cond, a, b);
+                self.trap_if(hit, TRAP_TR, at);
+            }
+            Op::TrapI { op, rs, imm } => {
+                let a = self.gpr(rs);
+                let b = self.k64(imm as i64 as u64);
+                let cond = match op {
+                    TrapI::Tgei => Cond::Sge,
+                    TrapI::Tgeiu => Cond::Uge,
+                    TrapI::Tlti => Cond::Slt,
+                    TrapI::Tltiu => Cond::Ult,
+                    TrapI::Teqi => Cond::Eq,
+                    TrapI::Tnei => Cond::Ne,
+                };
+                let hit = self.b.cmp(cond, a, b);
+                self.trap_if(hit, TRAP_TR, at);
+            }
+            Op::Reserved(_) => {
+                self.trap_now(TRAP_RI, at);
+                return Ok(false);
+            }
+            Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. } => {
+                unreachable!("handled above")
+            }
+        }
+        Ok(true)
+    }
+
+    /// Signed-overflow condition of `a op b = r` (`op` = add or sub), any width.
+    fn overflow(&mut self, sub: bool, a: Value, b: Value, r: Value) -> Value {
+        // add: (a ^ r) & (b ^ r) < 0;  sub: (a ^ b) & (a ^ r) < 0.
+        let ar = self.b.bin(BinOp::Xor, a, r);
+        let other = if sub {
+            self.b.bin(BinOp::Xor, a, b)
+        } else {
+            self.b.bin(BinOp::Xor, b, r)
+        };
+        let m = self.b.bin(BinOp::And, ar, other);
+        self.is_neg(m)
+    }
+
+    /// Trapping 32-bit add/sub of GPR `rs` and `b()` into `rd`.
+    fn add32_trap(&mut self, sub: bool, rd: u8, rs: u8, rhs: Rhs, at: At) {
+        let op = if sub { BinOp::Sub } else { BinOp::Add };
+        let a = self.gpr32(rs);
+        let b = self.rhs32(rhs);
+        let r = self.b.bin(op, a, b);
+        let ov = self.overflow(sub, a, b, r);
+        self.trap_if(ov, TRAP_OV, at);
+        // Recompute in the continuation block (values are block-local).
+        let a = self.gpr32(rs);
+        let b = self.rhs32(rhs);
+        let r = self.b.bin(op, a, b);
+        let v = self.sx64(r);
+        self.set_gpr(rd, v);
+    }
+
+    /// Trapping 64-bit add/sub.
+    fn add64_trap(&mut self, sub: bool, rd: u8, rs: u8, rhs: Rhs, at: At) {
+        let op = if sub { BinOp::Sub } else { BinOp::Add };
+        let a = self.gpr(rs);
+        let b = self.rhs64(rhs);
+        let r = self.b.bin(op, a, b);
+        let ov = self.overflow(sub, a, b, r);
+        self.trap_if(ov, TRAP_OV, at);
+        let a = self.gpr(rs);
+        let b = self.rhs64(rhs);
+        let r = self.b.bin(op, a, b);
+        self.set_gpr(rd, r);
+    }
+
+    fn rhs64(&mut self, rhs: Rhs) -> Value {
+        match rhs {
+            Rhs::Reg(r) => self.gpr(r),
+            Rhs::Imm(i) => self.k64(i as i64 as u64),
+        }
+    }
+    fn rhs32(&mut self, rhs: Rhs) -> Value {
+        match rhs {
+            Rhs::Reg(r) => self.gpr32(r),
+            Rhs::Imm(i) => self.k32(i as i32 as u32),
+        }
+    }
+
+    fn alu3(&mut self, op: Alu3, rd: u8, rs: u8, rt: u8, at: At) {
+        match op {
+            Alu3::Add => return self.add32_trap(false, rd, rs, Rhs::Reg(rt), at),
+            Alu3::Sub => return self.add32_trap(true, rd, rs, Rhs::Reg(rt), at),
+            Alu3::Dadd => return self.add64_trap(false, rd, rs, Rhs::Reg(rt), at),
+            Alu3::Dsub => return self.add64_trap(true, rd, rs, Rhs::Reg(rt), at),
+            _ => {}
+        }
+        if rd == 0 {
+            return; // no trap possible, result discarded
+        }
+        let v = match op {
+            Alu3::Addu | Alu3::Subu => {
+                let a = self.gpr32(rs);
+                let b = self.gpr32(rt);
+                let o = if op == Alu3::Addu {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let r = self.b.bin(o, a, b);
+                self.sx64(r)
+            }
+            Alu3::Movz | Alu3::Movn => {
+                let a = self.gpr(rs);
+                let b = self.gpr(rt);
+                let zero = self.k64(0);
+                let c = if op == Alu3::Movz { Cond::Eq } else { Cond::Ne };
+                let take = self.b.cmp(c, b, zero);
+                let old = self.gpr(rd);
+                self.b.select(take, a, old)
+            }
+            _ => {
+                let a = self.gpr(rs);
+                let b = self.gpr(rt);
+                match op {
+                    Alu3::And => self.b.bin(BinOp::And, a, b),
+                    Alu3::Or => self.b.bin(BinOp::Or, a, b),
+                    Alu3::Xor => self.b.bin(BinOp::Xor, a, b),
+                    Alu3::Nor => {
+                        let o = self.b.bin(BinOp::Or, a, b);
+                        self.b.un(UnOp::Not, o)
+                    }
+                    Alu3::Slt => {
+                        let c = self.b.cmp(Cond::Slt, a, b);
+                        self.bool64(c)
+                    }
+                    Alu3::Sltu => {
+                        let c = self.b.cmp(Cond::Ult, a, b);
+                        self.bool64(c)
+                    }
+                    Alu3::Daddu => self.b.bin(BinOp::Add, a, b),
+                    Alu3::Dsubu => self.b.bin(BinOp::Sub, a, b),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        self.set_gpr(rd, v);
+    }
+
+    fn shift(&mut self, op: Shift, rd: u8, rt: u8, sa: u8) {
+        if rd == 0 {
+            return;
+        }
+        let sa = sa as u64;
+        let v = match op {
+            Shift::Sll | Shift::Srl | Shift::Sra => {
+                let x = self.gpr32(rt);
+                let s = self.k32(sa as u32);
+                let o = match op {
+                    Shift::Sll => BinOp::Shl,
+                    Shift::Srl => BinOp::LShr,
+                    _ => BinOp::AShr,
+                };
+                let r = self.b.bin(o, x, s);
+                self.sx64(r)
+            }
+            _ => {
+                let x = self.gpr(rt);
+                let (o, amt) = match op {
+                    Shift::Dsll => (BinOp::Shl, sa),
+                    Shift::Dsrl => (BinOp::LShr, sa),
+                    Shift::Dsra => (BinOp::AShr, sa),
+                    Shift::Dsll32 => (BinOp::Shl, sa + 32),
+                    Shift::Dsrl32 => (BinOp::LShr, sa + 32),
+                    _ => (BinOp::AShr, sa + 32),
+                };
+                let s = self.k64(amt);
+                self.b.bin(o, x, s)
+            }
+        };
+        self.set_gpr(rd, v);
+    }
+
+    fn shiftv(&mut self, op: ShiftV, rd: u8, rt: u8, rs: u8) {
+        if rd == 0 {
+            return;
+        }
+        let v = match op {
+            ShiftV::Sllv | ShiftV::Srlv | ShiftV::Srav => {
+                let x = self.gpr32(rt);
+                let s = self.gpr32(rs);
+                let m = self.k32(31);
+                let s = self.b.bin(BinOp::And, s, m);
+                let o = match op {
+                    ShiftV::Sllv => BinOp::Shl,
+                    ShiftV::Srlv => BinOp::LShr,
+                    _ => BinOp::AShr,
+                };
+                let r = self.b.bin(o, x, s);
+                self.sx64(r)
+            }
+            _ => {
+                let x = self.gpr(rt);
+                let s = self.gpr(rs);
+                let m = self.k64(63);
+                let s = self.b.bin(BinOp::And, s, m);
+                let o = match op {
+                    ShiftV::Dsllv => BinOp::Shl,
+                    ShiftV::Dsrlv => BinOp::LShr,
+                    _ => BinOp::AShr,
+                };
+                self.b.bin(o, x, s)
+            }
+        };
+        self.set_gpr(rd, v);
+    }
+
+    fn aluimm(&mut self, op: AluImm, rt: u8, rs: u8, imm: u16, at: At) {
+        let simm = imm as i16;
+        match op {
+            AluImm::Addi => return self.add32_trap(false, rt, rs, Rhs::Imm(simm), at),
+            AluImm::Daddi => return self.add64_trap(false, rt, rs, Rhs::Imm(simm), at),
+            _ => {}
+        }
+        if rt == 0 {
+            return;
+        }
+        let v = match op {
+            AluImm::Addiu => {
+                let a = self.gpr32(rs);
+                let b = self.k32(simm as i32 as u32);
+                let r = self.b.bin(BinOp::Add, a, b);
+                self.sx64(r)
+            }
+            _ => {
+                let a = self.gpr(rs);
+                let sext = simm as i64 as u64;
+                match op {
+                    AluImm::Slti | AluImm::Sltiu => {
+                        let b = self.k64(sext);
+                        let c = if op == AluImm::Slti {
+                            Cond::Slt
+                        } else {
+                            Cond::Ult
+                        };
+                        let c = self.b.cmp(c, a, b);
+                        self.bool64(c)
+                    }
+                    AluImm::Andi | AluImm::Ori | AluImm::Xori => {
+                        let b = self.k64(imm as u64);
+                        let o = match op {
+                            AluImm::Andi => BinOp::And,
+                            AluImm::Ori => BinOp::Or,
+                            _ => BinOp::Xor,
+                        };
+                        self.b.bin(o, a, b)
+                    }
+                    AluImm::Daddiu => {
+                        let b = self.k64(sext);
+                        self.b.bin(BinOp::Add, a, b)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        self.set_gpr(rt, v);
+    }
+
+    fn mul(&mut self, op: Mul, rd: u8, rs: u8, rt: u8) {
+        let a = self.gpr32(rs);
+        let b = self.gpr32(rt);
+        let signed = matches!(op, Mul::Mult | Mul::Madd);
+        let (a, b) = if signed {
+            (self.sx64(a), self.sx64(b))
+        } else {
+            (self.zx64(a), self.zx64(b))
+        };
+        let mut result = self.b.bin(BinOp::Mul, a, b);
+        if matches!(op, Mul::Madd | Mul::Maddu) {
+            let hi = self.b.get_reg(HI, Ty::I64);
+            let lo = self.b.get_reg(LO, Ty::I64);
+            let hi32 = self.lo32(hi);
+            let lo32 = self.lo32(lo);
+            let hi64 = self.zx64(hi32);
+            let lo64 = self.zx64(lo32);
+            let k32 = self.k64(32);
+            let hi_sh = self.b.bin(BinOp::Shl, hi64, k32);
+            let acc = self.b.bin(BinOp::Or, hi_sh, lo64);
+            result = self.b.bin(BinOp::Add, acc, result);
+        }
+        let r_lo = self.lo32(result);
+        let lo = self.sx64(r_lo);
+        let k32 = self.k64(32);
+        let sh = self.b.bin(BinOp::LShr, result, k32);
+        let r_hi = self.lo32(sh);
+        let hi = self.sx64(r_hi);
+        self.b.set_reg(LO, lo);
+        self.b.set_reg(HI, hi);
+        self.set_gpr(rd, lo);
+    }
+
+    fn div(&mut self, op: Div, rs: u8, rt: u8) {
+        let a = self.gpr32(rs);
+        let b = self.gpr32(rt);
+        let (q, r) = match op {
+            Div::Div => {
+                // IR sdiv/srem already give MIN/-1 = MIN rem 0 and x%0 = x;
+                // only the quotient on divide-by-zero differs (oracle:
+                // `a < 0 ? 1 : -1`, IR: -1).
+                let q = self.b.bin(BinOp::SDiv, a, b);
+                let r = self.b.bin(BinOp::SRem, a, b);
+                let zero = self.k32(0);
+                let bz = self.b.cmp(Cond::Eq, b, zero);
+                let an = self.is_neg(a);
+                let one = self.k32(1);
+                let m1 = self.k32(u32::MAX);
+                let qz = self.b.select(an, one, m1);
+                let q = self.b.select(bz, qz, q);
+                (q, r)
+            }
+            // IR udiv/urem by zero = all ones / dividend = the oracle's values.
+            Div::Divu => (self.b.bin(BinOp::UDiv, a, b), self.b.bin(BinOp::URem, a, b)),
+        };
+        let lo = self.sx64(q);
+        let hi = self.sx64(r);
+        self.b.set_reg(LO, lo);
+        self.b.set_reg(HI, hi);
+    }
+
+    /// Effective address (i32): low 32 bits of `base + sext(imm)`.
+    fn ea(&mut self, base: u8, imm: i16) -> Value {
+        let b = self.gpr32(base);
+        let o = self.k32(imm as i32 as u32);
+        self.b.bin(BinOp::Add, b, o)
+    }
+
+    fn mem(&mut self, op: Mem, rt: u8, base: u8, imm: i16, at: At) {
+        let (ty, store) = match op {
+            Mem::Lb | Mem::Lbu => (Ty::I8, false),
+            Mem::Lh | Mem::Lhu => (Ty::I16, false),
+            Mem::Lw | Mem::Lwu => (Ty::I32, false),
+            Mem::Ld => (Ty::I64, false),
+            Mem::Sb => (Ty::I8, true),
+            Mem::Sh => (Ty::I16, true),
+            Mem::Sw => (Ty::I32, true),
+            Mem::Sd => (Ty::I64, true),
+        };
+        let size = ty.bytes().expect("sized") as u64;
+        if size > 1 {
+            let ea = self.ea(base, imm);
+            let m = self.k32(size as u32 - 1);
+            let low = self.b.bin(BinOp::And, ea, m);
+            let zero = self.k32(0);
+            let mis = self.b.cmp(Cond::Ne, low, zero);
+            self.trap_if(mis, if store { TRAP_ADES } else { TRAP_ADEL }, at);
+        }
+        let ea = self.ea(base, imm);
+        if store {
+            let v = self.gpr(rt);
+            let v = if ty == Ty::I64 {
+                v
+            } else {
+                self.b.cast(CastOp::Trunc, v, ty)
+            };
+            self.b.store(ea, v);
+        } else {
+            if rt == 0 {
+                return; // the load has no other effect in this memory model
+            }
+            let raw = self.b.load(ty, ea);
+            let v = match op {
+                Mem::Lb | Mem::Lh | Mem::Lw => self.sx64(raw),
+                Mem::Ld => raw,
+                _ => self.zx64(raw),
+            };
+            self.set_gpr(rt, v);
+        }
+    }
+
+    // ---- branches ----------------------------------------------------
+
+    /// Condition of a conditional branch (`None` for jumps).
+    fn branch_cond(&mut self, op: &Op) -> Option<Value> {
+        match *op {
+            Op::Br2 { op, rs, rt, .. } => {
+                let a = self.gpr(rs);
+                let b = self.gpr(rt);
+                let c = match op {
+                    Br2::Beq | Br2::Beql => Cond::Eq,
+                    Br2::Bne | Br2::Bnel => Cond::Ne,
+                };
+                Some(self.b.cmp(c, a, b))
+            }
+            Op::Br1 { op, rs, .. } => {
+                let a = self.gpr(rs);
+                let zero = self.k64(0);
+                let c = match op {
+                    Br1::Blez | Br1::Blezl => Cond::Sle,
+                    Br1::Bgtz | Br1::Bgtzl => Cond::Sgt,
+                    Br1::Bltz | Br1::Bltzl | Br1::Bltzal | Br1::Bltzall => Cond::Slt,
+                    Br1::Bgez | Br1::Bgezl | Br1::Bgezal | Br1::Bgezall => Cond::Sge,
+                };
+                Some(self.b.cmp(c, a, zero))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lifts a branch/jump at `pc` (not in a delay slot) together with its
+    /// delay slot and successors. Terminates the current block.
+    fn lift_branch(&mut self, op: &Op, pc: u32) -> Result<(), LiftError> {
+        let slot = pc.wrapping_add(4);
+        let after = pc.wrapping_add(8);
+        let (likely, link) = match *op {
+            Op::Br2 { op, .. } => (matches!(op, Br2::Beql | Br2::Bnel), None),
+            Op::Br1 { op, .. } => (
+                matches!(
+                    op,
+                    Br1::Blezl | Br1::Bgtzl | Br1::Bltzl | Br1::Bgezl | Br1::Bltzall | Br1::Bgezall
+                ),
+                matches!(op, Br1::Bltzal | Br1::Bgezal | Br1::Bltzall | Br1::Bgezall)
+                    .then_some(31u8),
+            ),
+            Op::J { link, .. } => (false, link.then_some(31u8)),
+            Op::Jr { .. } => (false, None),
+            Op::Jalr { rd, .. } => (false, Some(rd)),
+            _ => unreachable!("not a branch"),
+        };
+
+        if self.mutation == Mutation::CondAfterSlot && matches!(op, Op::Br1 { .. } | Op::Br2 { .. })
+        {
+            return self.lift_branch_cond_after_slot(op, pc, link);
+        }
+
+        // 1. Everything the branch reads, before any write.
+        let cond = self.branch_cond(op);
+        let target = match *op {
+            Op::Jr { rs } | Op::Jalr { rs, .. } => {
+                // The oracle's npc while the slot executes = the target.
+                let t = self.gpr32(rs);
+                self.b.set_reg(NPC, t);
+                Target::Dynamic
+            }
+            _ => Target::Static(static_target(op, pc).expect("static branch")),
+        };
+        // 2. Link (at the branch step, before the slot).
+        if let Some(r) = link {
+            let v = self.k64(crate::interp::sx32(after as u64));
+            self.set_gpr(r, v);
+        }
+        let taken_npc = match target {
+            Target::Static(t) => Npc::Const(t),
+            Target::Dynamic => Npc::Reg,
+        };
+        // 3. Successor paths.
+        match cond {
+            None => self.taken_path(slot, taken_npc, target)?,
+            Some(cond) => {
+                let tb = self.b.new_block(Some(slot as u64));
+                let fb = if likely {
+                    self.goto(after)?
+                } else {
+                    self.b.new_block(Some(slot as u64))
+                };
+                self.b.terminate(Terminator::Branch {
+                    cond,
+                    then_bb: tb,
+                    else_bb: fb,
+                });
+                self.b.switch_to(tb);
+                self.taken_path(slot, taken_npc, target)?;
+                if !likely {
+                    self.b.switch_to(fb);
+                    self.slot_then(slot, Npc::Const(slot.wrapping_add(4)), |lf| lf.goto(after))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn taken_path(&mut self, slot: u32, npc: Npc, target: Target) -> Result<(), LiftError> {
+        let cont = |lf: &mut Lifter| match target {
+            Target::Static(t) => lf.goto(t),
+            Target::Dynamic => Ok(lf.dispatch()),
+        };
+        if self.mutation == Mutation::DropTakenSlot {
+            let t = cont(self)?;
+            self.b.terminate(Terminator::Jump(t));
+            return Ok(());
+        }
+        self.slot_then(slot, npc, cont)
+    }
+
+    /// Lifts the delay slot at `slot` (oracle state `npc`, `ds = 1`) into the
+    /// current block, then jumps to `cont`. If the slot is outside the
+    /// function, exits with the oracle's state at that point instead.
+    fn slot_then(
+        &mut self,
+        slot: u32,
+        npc: Npc,
+        cont: impl FnOnce(&mut Lifter) -> Result<BlockId, LiftError>,
+    ) -> Result<(), LiftError> {
+        let Some(&op) = self.ops.get(&slot) else {
+            let e = self.special_exit(slot, npc, true);
+            self.b.terminate(Terminator::Jump(e));
+            return Ok(());
+        };
+        let at = At {
+            pc: slot,
+            slot: Some(npc),
+        };
+        if self.lift_op(&op, at)? {
+            let t = cont(self)?;
+            self.b.terminate(Terminator::Jump(t));
+        }
+        Ok(())
+    }
+
+    /// Mutation `CondAfterSlot`: deliberately wrong.
+    fn lift_branch_cond_after_slot(
+        &mut self,
+        op: &Op,
+        pc: u32,
+        link: Option<u8>,
+    ) -> Result<(), LiftError> {
+        let slot = pc.wrapping_add(4);
+        let after = pc.wrapping_add(8);
+        let target = static_target(op, pc).expect("static");
+        if let Some(r) = link {
+            let v = self.k64(crate::interp::sx32(after as u64));
+            self.set_gpr(r, v);
+        }
+        let cont = self.b.new_block(None);
+        self.slot_then(slot, Npc::Const(slot.wrapping_add(4)), |_| Ok(cont))?;
+        self.b.switch_to(cont);
+        let cond = self.branch_cond(op).expect("conditional");
+        let t = self.goto(target)?;
+        let f = self.goto(after)?;
+        self.b.terminate(Terminator::Branch {
+            cond,
+            then_bb: t,
+            else_bb: f,
+        });
+        Ok(())
+    }
+}
+
+/// The oracle's `npc` before the instruction at `at`.
+fn at_npc(at: At) -> Npc {
+    at.slot.unwrap_or(Npc::Const(at.pc.wrapping_add(4)))
+}
+
+/// Right-hand operand of the trapping adds.
+#[derive(Clone, Copy)]
+enum Rhs {
+    Reg(u8),
+    Imm(i16),
+}

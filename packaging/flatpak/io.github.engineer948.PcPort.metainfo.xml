@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<component type="console-application">
+  <id>io.github.engineer948.PcPort</id>
+  <name>PC-PORT</name>
+  <summary>AI-assisted static recompilation toolkit with an MCP server</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>Recompiles executables into native C11 code with machine-verified differential tests. Pre-alpha: only the built-in toy CPU is supported.</p>
+  </description>
+  <url type="homepage">https://github.com/engineer948/pc-port</url>
+  <provides>
+    <binary>pc-port</binary>
+  </provides>
+  <releases>
+    <release version="0.0.1" date="2026-12-01" />
+  </releases>
+</component>

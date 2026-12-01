@@ -1,0 +1,75 @@
+# ARCHITECTURE
+
+Read only the sections relevant to your task. Keep this file accurate when module boundaries change.
+
+## 1. Pipeline
+```
+user-supplied, already-decrypted executable
+   │  Loader (per container format)            crates/core: trait Loader
+   ▼
+CodeImage {arch, entry, segments, symbols, strings}   (all text = UNTRUSTED)
+   │  Arch::discover_functions                 crates/arch-*: trait Arch
+   ▼
+FunctionInfo {entry, insn_addrs}
+   │  Arch::lift_function
+   ▼
+ir::Function (blocks, block-local SSA values)  crates/ir
+   │  codegen-c                                crates/codegen-c (+ runtime/c/pcport_rt.h)
+   ▼
+C11 source ──clang──► native code, linked with runtime + HLE (later phases)
+```
+Verification (crates/difftest): random `GuestState` → `Arch::step` (oracle) vs `ir::eval_function` vs compiled C harness; all must be identical.
+
+## 2. Directory layout
+```
+crates/
+  ir/          IR types, builder, validator, evaluator (no deps but serde)
+  runtime/     c/pcport_rt.h (helpers used by generated C); later: memory map, threads, HLE dispatch
+  codegen-c/   IR → C11; harness.rs = test harness main() + state file protocol
+  core/        Arch + Loader traits, CodeImage, FunctionInfo, SplitMix64 RNG
+  scan/        heuristic prompt-injection detector + UntrustedText sanitizer
+  difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
+  arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
+  arch-mips, arch-ppc, arch-x86, arch-spu          placeholders (phases 1–5)
+  platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
+  mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
+  cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`
+examples/toy/  toy assembly examples
+docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG)
+```
+Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `arch-*`; `scan` standalone; `mcp` uses all; `cli` uses `mcp`.
+
+## 3. Key interfaces
+- `pc_port_core::Arch` — `name, reg_file, mem_model, decode, discover_functions, lift_function, step, sanitize_state`.
+  **Contract:** stepping `step` while PC ∈ `FunctionInfo.insn_addrs` ≡ evaluating the lifted IR (same outcome, registers, memory).
+- `pc_port_core::Loader` — `probe(bytes)`, `load(bytes) -> CodeImage`. Must treat input as hostile (bounds-check everything).
+- `pc_port_ir`:
+  - `RegFile {regs: [RegDesc{name, ty}], pc}` — names are C identifiers from our code.
+  - `MemModel {size (pow2), endian}` — byte i of an access at `a` lives at `(a+i) & (size-1)`.
+  - `GuestState {regs: Vec<u64>, mem: Vec<u8>}` — register values always masked to their type.
+  - `Function {name, entry_addr, blocks, value_tys}`; `Inst` = Const, GetReg, SetReg, Load, Store, Bin, Un, Cmp, Cast, Select;
+    `Terminator` = Jump, Branch, Exit{next_pc} (writes PC, leaves function), Halt, Trap{code}.
+  - Semantics are normative in `crates/ir/src/func.rs` doc comment (div-by-zero, shifts ≥ width, etc.).
+- `pc_port_codegen_c` — `emit_function`, `emit_module`, `harness::{emit_harness, encode_cases, decode_results}`.
+  Generated function: `uint32_t pcp_fn_<name>(pcp_ctx *ctx)` returning `PCP_STATUS_{EXIT,HALT,TRAP}`;
+  `pcp_ctx` = `{mem, mem_mask, trap_code, r_<reg>...}`.
+- `pc_port_difftest::run(arch, image, funcs, DiffConfig) -> DiffReport` — per function `FnStatus`
+  (`verified` = oracle==IR==C; `ir_only`; `failed`; `lift_error`; `unchecked`) and the first `Mismatch` (layer, register diffs, memory diffs).
+- `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
+
+## 4. MCP layer (crates/mcp)
+- Tools: `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`. CLI: `analyze`, `show-function`, `test`, `progress`, `scan-injection` (+ `toy-asm`, `mcp`).
+- `Workspace::confined(root)`: every path canonicalized and required to be inside root (symlink escapes rejected), regular file, ≤ 256 MiB. CLI uses `Workspace::unconfined()`.
+- No shell tool, no write tool, no network. CPU-heavy tools run in `spawn_blocking`. List outputs capped (500 entries), `cases` capped (5000).
+- Binary-derived text only inside `UntrustedText`. IR/C output contains only address-derived names.
+
+## 5. Where each platform plugs in
+| Phase | Arch crate (CPU: oracle + lifter) | Platform crate (loader, runtime/HLE, GPU) |
+|---|---|---|
+| 1 PS2 | `arch-mips` (R5900 + VU) | `platform-ps2` (ELF, EE kernel HLE, GS→Vulkan) |
+| 2 360 | `arch-ppc` (+VMX128) | `platform-x360` (decrypted XEX, kernel HLE, Xenos) |
+| 3 Xbox | `arch-x86` (32-bit) | `platform-xbox` (XBE, kernel HLE, NV2A) |
+| 4 PS3 | `arch-ppc` (PPU) + `arch-spu` | `platform-ps3` (decrypted ELF, LV2 HLE, RSX) |
+| 5 PS4/XB1 | `arch-x86` (64-bit) | `platform-ps4`, `platform-xboxone` (HLE, GCN→SPIR-V) |
+Per-architecture design docs: `docs/ARCH_MIPS.md` (PS2 EE, Phase 1).
+To add an architecture: implement `Arch` + a `Loader`, register them in `crates/mcp/src/tools.rs::load`, add a fuzz generator and difftests like `crates/arch-toy/tests/difftest.rs`.

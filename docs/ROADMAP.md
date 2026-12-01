@@ -1,0 +1,72 @@
+# ROADMAP
+
+Each phase is done only when its acceptance criteria pass **in CI on Windows, Linux and macOS**.
+Test corpus = homebrew built from source with open toolchains (never commercial games).
+
+## Phase 0 — Architecture-independent core (current)
+- Cargo workspace, CI matrix, memory docs, README with MCP setup.
+- IR + validator + evaluator; IR → C11 generator; C runtime header.
+- Generic `Arch`/`Loader` traits; differential test harness (oracle ↔ IR ↔ compiled C).
+- Toy CPU end to end; `scan-injection`; MCP server with injection test suite.
+- **Accept:** `cargo test --workspace` green on 3 OSes; toy fuzz verified on all layers;
+  mutation test proves difftest catches lifter bugs; MCP injection tests green.
+
+## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
+1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
+- **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
+  first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
+
+## Phase 2 — Xbox 360 (PowerPC Xenon + VMX128), toolchain: libxenon
+XEX loader for **already decrypted/decompressed** executables only (no keys, no decryption in the tool).
+PowerPC 64 interpreter + lifter (CR/XER flags, rlwinm family, VMX128 with 128 registers), kernel HLE, Xenos GPU → Vulkan.
+XenonRecomp is prior art: study its approach, respect its license, record what we reuse in DECISIONS.
+- **Accept:** VMX128 difftests; libxenon homebrew runs natively.
+
+## Phase 3 — Original Xbox (x86-32 + NV2A), toolchain: nxdk
+XBE loader; x86-32 decoder/interpreter (EFLAGS, x87/SSE as used by nxdk output); kernel HLE; NV2A pushbuffer → Vulkan.
+- **Accept:** x86 flag difftests; nxdk samples run natively.
+
+## Phase 4 — PS3 (Cell PPU + SPU), toolchain: PSL1GHT
+Reuse the Phase-2 PowerPC lifter for the PPU; new SPU interpreter + lifter (128-bit SIMD, local store, DMA/MFC). Input: user-decrypted ELF (SELF decryption is never done by the tool). LV2 syscall HLE; RSX → Vulkan.
+**Never copy RPCS3 code (GPL-2.0-only).**
+- **Accept:** SPU difftests; PSL1GHT samples run natively.
+
+## Phase 5 — PS4 / Xbox One (x86-64 + AMD GCN), toolchain: OpenOrbis
+CPU code is already x86-64: focus on loading (user-decrypted ELF), kernel/library HLE, and GCN shader → SPIR-V translation.
+- **Accept:** OpenOrbis samples run natively; GCN shader translator has its own differential tests.
+
+## Cross-cutting (any phase)
+- `pc-port auto`: built-in agent loop with a model router (cheap model for easy functions, strong for hard, escalation after failures, budget limit; models user-configurable, API key from env var only).
+- MCP tools: HLE stub + test-template generator, missing-syscall listing, coverage reports.
+
+## Distribution (packages)
+Two different products — never confuse them:
+1. **The `pc-port` tool** (we distribute it). Built by a tag-triggered release workflow (`v*`) and attached to GitHub Releases:
+   Windows `.msi` + portable `.zip`; Linux `.rpm` (Fedora/RHEL/openSUSE), `.deb` (Ubuntu/Debian), `.tar.gz`, AppImage, **Flatpak**;
+   macOS universal (x86_64 + arm64) `.tar.gz` + Homebrew formula; `cargo install` for developers.
+   Packages declare `clang` as a dependency. First release: end of Phase 1 (first PS2 homebrew running).
+2. **Recompiled games** (we NEVER distribute them — they contain the game's code). Users build their own port locally from
+   their own executable. Later: a `pc-port package` command that packages the user's own build for their OS
+   (exe/zip, AppImage or Flatpak, .app).
+   Flatpak of the tool must solve: clang inside the sandbox (bundle it or use an SDK extension), workspace access
+   (`--filesystem` permission / portal), offline cargo build (generated cargo-sources list), and MCP clients launching it
+   as `flatpak run <app-id> mcp --workspace ...` (document in README). App id must not contain console trademarks.
+CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` container) besides ubuntu/windows/macos.
+
+## Quality features (owner request, 2026-12-01; generic, never per-game in the core)
+- **Shadow mode:** run recompiled code and the interpreter side by side at runtime, stop at the first divergence and
+  report it (feeds `pc-port auto`).
+- IR optimization passes (constant folding, dead flag elimination) for faster ports.
+- Generic enhancements: higher internal resolution, texture filtering.
+- Mod/patch system: community patches (widescreen, 60 FPS) in separate files, never in the core.
+- Memory card / save files on the PC; SDL (zlib license) for controllers and audio output.
+- Compatibility list (boots / stops at …) without any game data; a simple GUI ("pick dump → Port") later.
+- **Upscaling / frame generation:** AMD FidelityFX FSR (MIT license — verify), works on all GPUs; other options only if
+  fully open source. **No DLSS or any closed-source component, not even optional** (CLAUDE.md rule 8).
+- **Settings panel:** in-game overlay + config file; every enhancement (resolution, filtering, FSR/frame generation,
+  patches) individually switchable, all OFF by default (original look).
+- **Output layout:** one native executable containing recompiled code + embedded interpreter fallback + runtime/HLE/GPU
+  layers; game data is read from the user's own dump next to it (never bundled for distribution).
+- **Candidates for later (after the GS → Vulkan layer; verify licenses from their LICENSE files first):**
+  the open-source parts of NVIDIA RTX Remix / dxvk-remix (reported MIT/zlib) ONLY if usable without the proprietary RTX
+  SDK; OptiScaler (reported GPL-3.0) as a reference for switching between open upscalers. No closed-source parts.

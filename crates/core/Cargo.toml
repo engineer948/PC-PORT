@@ -1,0 +1,14 @@
+[package]
+name = "pc-port-core"
+description = "Architecture plug-in traits, code images, untrusted-text handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true

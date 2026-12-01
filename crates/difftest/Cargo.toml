@@ -1,0 +1,16 @@
+[package]
+name = "pc-port-difftest"
+description = "Generic differential testing: oracle vs IR evaluator vs compiled C"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-ir.workspace = true
+pc-port-core.workspace = true
+pc-port-codegen-c.workspace = true
+serde.workspace = true
+tempfile.workspace = true

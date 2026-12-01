@@ -1,0 +1,11 @@
+[package]
+name = "pc-port-platform-xboxone"
+description = "Xbox One-compatible platform layer (planned, phase 5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

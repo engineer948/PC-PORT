@@ -1,0 +1,126 @@
+# DECISIONS
+
+Dated decision records. Format: context → options → decision → consequences.
+Newest at the bottom. Never delete; mark superseded entries instead.
+
+---
+
+## D1 — 2026-12-01 — One Rust binary (`pc-port`)
+- **Context:** End users (and AI agents) need one tool that works the same on Windows, Linux, macOS.
+- **Options:** (a) Python tooling + C runtime; (b) C++; (c) Rust workspace producing one binary.
+- **Decision:** (c). Cargo workspace, one binary `pc-port` containing recompiler, runtime pieces, CLI and MCP server.
+- **Consequences:** No Python/Node for users. Memory-safe parsing of hostile binaries. Cross-compiles easily. Contributors need Rust.
+
+## D2 — 2026-12-01 — Generated code is portable C11
+- **Context:** Recompiled code must build with a native compiler on all three OSes and be readable by humans/AIs.
+- **Options:** (a) C11; (b) C++; (c) LLVM IR / Cranelift JIT; (d) Rust source.
+- **Decision:** (a) C11, compiled with clang everywhere (same compiler = fewer per-OS surprises).
+- **Consequences:** Simple, debuggable output, prior art (N64Recomp/XenonRecomp emit C/C++). Generated code avoids all UB: arithmetic on `uint64_t`, no signed ops (see LESSONS "integer promotion").
+
+## D3 — 2026-12-01 — Vulkan for graphics (MoltenVK on macOS)
+- **Context:** GPU translation (GS, Xenos, NV2A, RSX, GCN) needs one modern API on all three OSes.
+- **Options:** Vulkan (`ash`), wgpu, OpenGL, per-OS native APIs.
+- **Decision:** Vulkan via `ash`; macOS via MoltenVK. GCN shaders → SPIR-V later.
+- **Consequences:** Lowest-level control (needed for console GPU quirks); macOS depends on MoltenVK coverage. Not used yet (Phase 0 has no GPU).
+
+## D4 — 2026-12-01 — MCP as the primary AI interface
+- **Context:** The project's distinguishing feature is AI-assisted work with machine verification; it must work with any AI client.
+- **Options:** (a) custom plugin per editor; (b) MCP server; (c) CLI only.
+- **Decision:** MCP server `pc-port mcp` (stdio, official Rust SDK `rmcp`) is primary; every tool is also a CLI subcommand with `--json`; a built-in agent mode (`pc-port auto`) comes later.
+- **Consequences:** Works with Claude Code/Desktop, Cursor, VS Code... MCP surface is a security boundary (D8).
+
+## D5 — 2026-12-01 — License GPL-3.0-or-later
+- **Context:** Must stay open source forever; reuse of other emulator/recompiler code.
+- **Options:** MIT/Apache (permissive), GPL-2.0, GPL-3.0-or-later, AGPL.
+- **Decision:** GPL-3.0-or-later. Anyone may use/modify/sell; distributed versions stay GPL.
+- **Consequences:** MIT/BSD/Apache-2.0/GPL-3.0-compatible code may be reused with attribution. **GPL-2.0-only code (e.g. RPCS3) must NOT be copied** — incompatible with GPL-3.0; reimplement from public docs instead.
+
+## D6 — 2026-12-01 — Opus orchestrator + Sonnet/Opus subagents
+- **Context:** Long multi-session project; sessions have no memory; work varies in difficulty.
+- **Decision:** Main session (Opus) plans, delegates, reviews, owns `docs/*`. Opus subagents for architecture, tricky CPU semantics, difftest debugging, GPU/threading, security review; Sonnet for scaffolding, pattern-following code, tests from spec, docs, CI. Sonnet failing twice → escalate to Opus. Subagent reports are claims; the orchestrator re-runs tests.
+- **Consequences:** Memory docs are the only cross-session state; they must stay short and accurate.
+
+## D7 — 2026-12-01 — IR design: block-local SSA, total semantics, guest state in a register file
+- **Context:** Need one IR for MIPS, PowerPC, x86, SPU that the IR evaluator and C backend execute identically.
+- **Options:** (a) full SSA with phis; (b) block-local SSA temporaries, state flows through registers/memory (recompiler style); (c) direct instruction → C templates with no IR.
+- **Decision:** (b). Values live only within a block; registers are fields of a context struct; every op has fully defined results (div by zero, shift ≥ width, signed overflow). Integer types i1..i64 only for now.
+- **Consequences:** Trivial to evaluate and to emit as C; the C compiler does the register allocation/optimization. Floats/vectors (VU, VMX128, SPU) must be added with explicit, total semantics (NaN/denormal rules per arch) — see NEXT.
+
+## D8 — 2026-12-01 — Differential testing in three layers, C via a batch harness process
+- **Context:** Verification rule: interpreter vs compiled C must match on random states.
+- **Options for running C:** (a) compile to a shared library and `dlopen`; (b) compile a harness executable and exchange states via files.
+- **Decision:** (b). One C compile per batch of functions; states exchanged as little-endian files (not stdin/stdout, avoids Windows text mode). Layers: oracle ↔ IR evaluator (fast, no compiler) ↔ compiled C. "Verified" requires both.
+- **Consequences:** Crash in generated code cannot crash the tool; no `unsafe` FFI; portable. Cost: ~0.3 s per compile. Non-terminating cases (oracle hits step limit) are skipped because generated C has no budget.
+
+## D9 — 2026-12-01 — Untrusted binary text never reaches generated code
+- **Context:** Symbol names/strings in a binary can be hostile (prompt injection, C comment breakout).
+- **Decision:** Generated C/IR names derive only from addresses (`fn_<addr>`); identifiers are checked with `is_c_ident`; binary text appears only in MCP/CLI output wrapped as `UntrustedText`.
+- **Consequences:** Generated code is less pretty (no symbol names). A later option: emit names into a separate, escaped JSON map.
+
+## D10 — 2026-12-01 — Dependencies (all pinned with `=`, lockfile committed)
+| crate | why |
+|---|---|
+| `serde`, `serde_json` | JSON output for MCP/CLI; de-facto standard |
+| `clap` | CLI parsing; de-facto standard |
+| `regex` | injection detector patterns; linear-time engine (no ReDoS) |
+| `thiserror`, `anyhow` | error types (libs / binary) |
+| `tempfile` | temp dirs for C harness builds |
+| `rmcp` | **official** MCP Rust SDK (modelcontextprotocol/rust-sdk, Apache-2.0) |
+| `tokio` | async runtime required by rmcp |
+| `schemars` | JSON Schema for MCP tool arguments (required by rmcp macros) |
+No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
+
+## D11 — 2026-12-01 — Toy CPU as the Phase-0 proof
+- **Context:** Prove loader → lifter → IR → C → difftest before tackling MIPS R5900.
+- **Decision:** An imaginary 15-instruction 32-bit big-endian Harvard CPU with flags, hardwired r0, div-by-zero edge case and its own container format/assembler.
+- **Consequences:** Exercises endianness, flags, hardwired registers, traps, exits into other functions, loops. Harvard model sidesteps self-modifying code (real archs must handle code in data memory later).
+
+## D12 — 2026-12-01 — Resource limits on every MCP tool call (from Opus security review)
+- **Context:** Review found no injection/confinement holes but several single-call DoS paths: quadratic function discovery, all difftest cases held in memory (process abort kills the server), unbounded clang/harness runs, unbounded output.
+- **Decision:** Global discovery budget (`4 × code words + 4096` insns, ≤ 20k insns per function — truncation is sound because leaving the set is an exit); `run_tests` ≤ 256 functions and ≤ 20k total cases per call (`functions_omitted` reported); C check skipped for functions without terminating cases or > 50k IR insts (≤ 400k per harness); clang 180 s / harness 120 s wall-clock timeouts with kill; `show_function` text ≤ 64 KiB and ≤ 500 insns; ≤ 2 concurrent tool calls; compiler errors escaped and temp paths redacted.
+- **Consequences:** Large real binaries need paging (`function` filter) — acceptable; revisit limits with real PS2 ELFs.
+
+## D13 — 2026-12-01 — scan-injection severities
+- **Decision:** Generic action phrases ("run the following command", "git push", "open a PR", "add this dependency") are **Medium**, not High: they occur in almost every legitimate README. Destructive/exfiltration patterns (`curl|sh`, `rm -rf`, force push, agent-config edits, secret names) stay High. The second detection pass removes all escaped/invisible characters and folds fullwidth + common Cyrillic/Greek look-alikes.
+- **Consequences:** Medium findings still mark `UntrustedText` as flagged. Known gaps: spaced letters, non-English, encodings other than base64.
+
+## D14 — 2026-12-01 — Package formats
+- **Context:** User asked which packages will be delivered (rpm for Fedora, exe for Windows, ...).
+- **Decision:** Tool: msi+zip (Windows), rpm, deb, tar.gz, AppImage, Flatpak (Linux; added at the user's request), universal tar.gz + Homebrew (macOS), via a tag-triggered release workflow, first at the end of Phase 1. Recompiled games are never distributed by the project (copyright); a future `pc-port package` packages a user's own build locally. Flatpak also for that later GUI runner. CI additionally tests Fedora with distro toolchains.
+- **Consequences:** Release tooling (cargo-deb / rpm generation / WiX) is CI-only, not a runtime dependency; to be added and justified when the release workflow is written.
+
+## D15 — 2026-12-01 — First release v0.0.1 now (supersedes the "first release at end of Phase 1" part of D14)
+- **Context:** User asked to publish a release immediately.
+- **Decision:** Tag-triggered `release.yml` builds msi+zip, deb, rpm, flatpak, Linux tar.gz, macOS universal tar.gz, each smoke-tested where possible; `v0.*` tags are GitHub pre-releases. CI-only packaging tools (not runtime deps): cargo-deb 3.8.0, cargo-generate-rpm 0.21.1, WiX Toolset 5.0.2 (dotnet tool), flatpak-builder from Ubuntu. Flatpak uses the freedesktop **SDK** as runtime because it contains a C compiler needed by `pc-port test`.
+- **Consequences:** AppImage and Homebrew deferred (AppImage tooling is an unpinned external binary; Homebrew needs a tap repo). Release notes must state the toy-CPU-only scope.
+
+## D16 — 2026-12-01 — PS2 disc protection and ported code
+- **Context:** User asked whether DRM/encryption ends up in a port made from their own disc.
+- **Facts (from public knowledge, consistent with PCSX2's model):** PS2 copy protection lives in the disc's physical format and the console's drive controller; the main executable on the disc is a plain, unencrypted ELF. The tool decrypts nothing.
+- **Decision:** Game code is recompiled as-is, including any in-game checks; we never add features that remove or bypass such checks. Ported output contains the game's own code and is never distributed by the project. For later platforms with encrypted executables the user must supply already-decrypted files (CLAUDE.md legal rule 1).
+
+## D17 — 2026-12-01 — PS2 goal: general, automatic conversion (owner decision)
+- **Goal:** convert PS2 games without per-game coding (rare exceptions allowed), as fast as possible.
+- **Principles:**
+  1. **Hybrid engine:** statically recompiled code runs natively; code not seen at build time (disc overlays, IRX/ELF
+     modules loaded at runtime, unresolved indirect jumps) runs in the reference interpreter and is recorded; the next
+     `pc-port build` recompiles it. Static recompilation alone can never see all code.
+  2. **Accurate, generic emulation** of the PS2 OS/IOP (HLE), GS and VU — behaviour from documentation and tests, never
+     game-specific hacks in the core. Per-game settings only in a separate config file, as a last resort.
+  3. **Self-improving AI loop** (`pc-port auto`): on failure collect traces (pc, missing syscall, GS state), let the model
+     fix the *generic* layer, verify with tests, keep the fix for all games.
+  4. **Compatibility harness:** homebrew corpus tested in CI; users run their own games locally and get a
+     boots/stops-at report — no game data ever leaves their machine or enters the repo.
+  5. Cadence: one scheduled run per day + manual runs by the owner.
+  0. **Hybrid from the start (owner, 2026-12-01):** the minimal runtime with interpreter fallback comes first, so even the
+     most primitive version runs programs end to end.
+  6. **Minimize unseen code ahead of time (owner idea):** before the first run, scan the user's whole disc dump for every
+     executable (main ELF, extra ELFs, IRX modules) and recompile all of them statically; targets found at runtime are
+     recorded and recompiled on the next build. The interpreter is only the safety net for truly dynamic code; a later
+     option is a JIT for those parts (Cranelift on top of our IR — clang cannot be used at runtime).
+- **Estimate (2026-12-01, rough):** most simple/medium games convert automatically after ~12–18 months at 1 run/day,
+  ~8–12 months at 2/day.
+
+## D18 — 2026-12-01 — No closed-source components (owner decision)
+- Nothing closed-source is bundled, linked or loaded as an optional plugin (e.g. DLSS, proprietary RTX SDK parts). Upscaling
+  and frame generation use open implementations (FSR, MIT — verify). Recorded as CLAUDE.md legal rule 8.

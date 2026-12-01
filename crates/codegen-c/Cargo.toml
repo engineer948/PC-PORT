@@ -1,0 +1,13 @@
+[package]
+name = "pc-port-codegen-c"
+description = "IR to portable C11 code generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-ir.workspace = true
+pc-port-runtime.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "pc-port-arch-x86"
+description = "x86-32 / x86-64 (planned, phases 3 and 5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

@@ -1,0 +1,16 @@
+[package]
+name = "pc-port-scan"
+description = "Heuristic prompt-injection detector for untrusted text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

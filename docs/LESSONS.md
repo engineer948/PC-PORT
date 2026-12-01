@@ -1,0 +1,44 @@
+# LESSONS
+
+Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete obsolete entries.
+
+## Gotchas
+- **CI confirmed (2026-12-01):** `windows-latest` has LLVM clang on PATH and it links with the preinstalled MSVC toolchain; ubuntu/macos/windows + lint all green on first run.
+- **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
+- **Windows binary I/O:** stdin/stdout are text mode on Windows; the C harness exchanges state via files opened `rb`/`wb`.
+- **Harness executable name:** needs `.exe` on Windows (`cfg!(windows)` in `difftest/src/cc.rs`).
+- **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
+- **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
+- **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
+- **Agent worktrees** (Agent tool `isolation: worktree`) may be created from the default branch, not the current one; tell subagents which files exist, or copy back only the files they own.
+
+- **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
+- **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
+- **Detector gaps found by the MCP injection suite:** C0/C1 controls (ANSI escapes) were escaped but not *flagged*; the ASCII fast path skipped them. Fixed with rule `unicode.control`.
+
+- **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
+- **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
+
+- **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
+
+- **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
+
+- **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
+- **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
+- **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch) → a case near the step limit could be misreported as `Limit` on the IR side. TODO: make the IR budget a multiple of the step budget.
+
+## Past bugs
+- 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
+- 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
+
+## Don't do this
+- Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
+- Don't let generated C rely on implementation-defined behaviour (signed right shift, signed overflow, out-of-range signed conversion).
+- Don't mark a function verified without the compiled-C layer.
+- Don't copy GPL-2.0-only code (RPCS3).
+
+## Unverified assumptions (test before relying on them)
+- **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
+  DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
+  must-be-zero fields ignored (lenient decode). Verify with a hardware test homebrew before relying on them.
+- MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

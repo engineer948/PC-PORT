@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! MIPS R5900 (PS2 Emotion Engine) integer core, step 1 of Phase 1.
+//!
+//! Normative spec: `docs/ARCH_MIPS.md`. This crate provides the decoder
+//! ([`isa`]), the reference interpreter / oracle ([`interp`]), a simple
+//! recursive-descent function discovery ([`discover`]), the lifter
+//! ([`lift`], machine code → IR) and a random program generator for
+//! differential fuzzing ([`fuzz`]).
+//!
+//! Register file (order = [`RegId`] order): `r0..r31` (i64), `hi`, `lo` (i64),
+//! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot").
+
+pub mod discover;
+pub mod fuzz;
+pub mod interp;
+pub mod isa;
+pub mod lift;
+
+use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, StepResult};
+use pc_port_ir::{Endian, Function, GuestState, MemModel, RegDesc, RegFile, RegId, Ty};
+
+pub const ARCH_NAME: &str = "mips-r5900";
+/// Differential-test memory size (64 KiB, little-endian).
+pub const MEM_SIZE: u64 = 64 * 1024;
+
+/// Load/fetch address error (misaligned).
+pub const TRAP_ADEL: u32 = 4;
+/// Store address error (misaligned).
+pub const TRAP_ADES: u32 = 5;
+pub const TRAP_SYSCALL: u32 = 8;
+pub const TRAP_BREAK: u32 = 9;
+/// Reserved / unimplemented instruction.
+pub const TRAP_RI: u32 = 10;
+/// Signed integer overflow (ADD/SUB/ADDI/DADD/DSUB/DADDI).
+pub const TRAP_OV: u32 = 12;
+/// Trap instructions (TEQ, TGEI, ...).
+pub const TRAP_TR: u32 = 13;
+/// Branch/jump in a branch delay slot (our definition).
+pub const TRAP_UNPREDICTABLE: u32 = 0x100;
+/// Instruction fetch outside the code segments.
+pub const TRAP_FETCH: u32 = 0x101;
+
+/// GPR `i` (0..=31) has register id `i`.
+pub const fn gpr(i: u8) -> RegId {
+    RegId(i as u32)
+}
+pub const RA: RegId = RegId(31);
+pub const HI: RegId = RegId(32);
+pub const LO: RegId = RegId(33);
+pub const PC: RegId = RegId(34);
+pub const NPC: RegId = RegId(35);
+pub const DS: RegId = RegId(36);
+
+pub struct MipsArch {
+    rf: RegFile,
+    mm: MemModel,
+}
+
+impl Default for MipsArch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MipsArch {
+    pub fn new() -> Self {
+        let mut regs: Vec<RegDesc> = (0..32)
+            .map(|i| RegDesc {
+                name: format!("r{i}"),
+                ty: Ty::I64,
+            })
+            .collect();
+        for (name, ty) in [
+            ("hi", Ty::I64),
+            ("lo", Ty::I64),
+            ("pc", Ty::I32),
+            ("npc", Ty::I32),
+            ("ds", Ty::I1),
+        ] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty,
+            });
+        }
+        MipsArch {
+            rf: RegFile { regs, pc: PC },
+            mm: MemModel::new(MEM_SIZE, Endian::Little),
+        }
+    }
+}
+
+impl Arch for MipsArch {
+    fn name(&self) -> &'static str {
+        ARCH_NAME
+    }
+    fn reg_file(&self) -> &RegFile {
+        &self.rf
+    }
+    fn mem_model(&self) -> &MemModel {
+        &self.mm
+    }
+    fn decode(&self, image: &CodeImage, addr: u64) -> Option<Insn> {
+        let w = isa::fetch(image, addr)?;
+        Some(Insn {
+            addr,
+            size: 4,
+            bytes: w.to_le_bytes().to_vec(),
+            text: isa::disasm(&isa::decode(w), addr),
+        })
+    }
+    fn discover_functions(&self, image: &CodeImage) -> Vec<FunctionInfo> {
+        discover::discover(image)
+    }
+    fn lift_function(&self, image: &CodeImage, f: &FunctionInfo) -> Result<Function, LiftError> {
+        lift::lift(image, f)
+    }
+    fn step(&self, image: &CodeImage, state: &mut GuestState) -> StepResult {
+        interp::step(&self.mm, image, state)
+    }
+    /// `npc = pc + 4`, `ds = 0`; also clears `r0` (hardwired zero), which the
+    /// interpreter never reads or writes anyway.
+    fn sanitize_state(&self, state: &mut GuestState) {
+        let pc = state.reg(PC) as u32;
+        state.set_reg(&self.rf, NPC, pc.wrapping_add(4) as u64);
+        state.set_reg(&self.rf, DS, 0);
+        state.set_reg(&self.rf, gpr(0), 0);
+    }
+}
