@@ -426,6 +426,24 @@ impl Lifter {
                 };
                 self.set_vf(fd, lo, hi);
             }
+            Op::Mfhi1 { rd } => {
+                let v = self.b.get_reg(crate::HI1, Ty::I64);
+                self.set_gpr(rd, v);
+            }
+            Op::Mflo1 { rd } => {
+                let v = self.b.get_reg(crate::LO1, Ty::I64);
+                self.set_gpr(rd, v);
+            }
+            Op::Mthi1 { rs } => {
+                let v = self.gpr(rs);
+                self.b.set_reg(crate::HI1, v);
+            }
+            Op::Mtlo1 { rs } => {
+                let v = self.gpr(rs);
+                self.b.set_reg(crate::LO1, v);
+            }
+            Op::Pmfhl { rd, fmt } => self.pmfhl(rd, fmt),
+            Op::Pmthl { rs } => self.pmthl(rs),
             Op::Mfc1 { rt, fs } => {
                 let v = self.b.get_reg(crate::fpr(fs), Ty::I32);
                 let v = self.sx64(v);
@@ -983,6 +1001,84 @@ impl Lifter {
         if i != 0 {
             self.b.set_reg(crate::vf_lo(i), lo);
             self.b.set_reg(crate::vf_hi(i), hi);
+        }
+    }
+
+    fn and_k(&mut self, v: Value, k: u64) -> Value {
+        let k = self.k64(k);
+        self.b.bin(BinOp::And, v, k)
+    }
+    fn shl_k(&mut self, v: Value, n: u64) -> Value {
+        let n = self.k64(n);
+        self.b.bin(BinOp::Shl, v, n)
+    }
+    fn lshr_k(&mut self, v: Value, n: u64) -> Value {
+        let n = self.k64(n);
+        self.b.bin(BinOp::LShr, v, n)
+    }
+    fn or(&mut self, a: Value, b: Value) -> Value {
+        self.b.bin(BinOp::Or, a, b)
+    }
+
+    /// One 64-bit half of PMFHL from (l, h) = (LO, HI) or (LO1, HI1); same
+    /// formulas as `interp::pmfhl`.
+    fn pmfhl_pack(&mut self, fmt: u8, l: Value, h: Value) -> Value {
+        match fmt {
+            0 => {
+                let a = self.and_k(l, 0xFFFF_FFFF);
+                let b = self.shl_k(h, 32);
+                self.or(a, b)
+            }
+            1 => {
+                let a = self.lshr_k(l, 32);
+                let b = self.and_k(h, 0xFFFF_FFFF_0000_0000);
+                self.or(a, b)
+            }
+            _ => {
+                let a = self.and_k(l, 0xFFFF);
+                let b = self.lshr_k(l, 32);
+                let b = self.and_k(b, 0xFFFF);
+                let b = self.shl_k(b, 16);
+                let c = self.and_k(h, 0xFFFF);
+                let c = self.shl_k(c, 32);
+                let d = self.lshr_k(h, 32);
+                let d = self.and_k(d, 0xFFFF);
+                let d = self.shl_k(d, 48);
+                let ab = self.or(a, b);
+                let cd = self.or(c, d);
+                self.or(ab, cd)
+            }
+        }
+    }
+
+    fn pmfhl(&mut self, rd: u8, fmt: u8) {
+        if rd == 0 {
+            return;
+        }
+        let (lo, hi) = (self.b.get_reg(LO, Ty::I64), self.b.get_reg(HI, Ty::I64));
+        let lo1 = self.b.get_reg(crate::LO1, Ty::I64);
+        let hi1 = self.b.get_reg(crate::HI1, Ty::I64);
+        let l = self.pmfhl_pack(fmt, lo, hi);
+        let h = self.pmfhl_pack(fmt, lo1, hi1);
+        self.set_gpr(rd, l);
+        self.b.set_reg(crate::gpr_hi(rd), h);
+    }
+
+    fn pmthl(&mut self, rs: u8) {
+        let l = self.gpr(rs);
+        let h = if rs == 0 {
+            self.k64(0)
+        } else {
+            self.b.get_reg(crate::gpr_hi(rs), Ty::I64)
+        };
+        let lh = self.lshr_k(l, 32);
+        let hh = self.lshr_k(h, 32);
+        for (reg, w) in [(LO, l), (HI, lh), (crate::LO1, h), (crate::HI1, hh)] {
+            let old = self.b.get_reg(reg, Ty::I64);
+            let keep = self.and_k(old, 0xFFFF_FFFF_0000_0000);
+            let low = self.and_k(w, 0xFFFF_FFFF);
+            let v = self.or(keep, low);
+            self.b.set_reg(reg, v);
         }
     }
 

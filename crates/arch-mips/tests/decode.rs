@@ -76,6 +76,10 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         0x4482_0800,
         0x4822_0800,
         0x48A2_0801,
+        0x7000_1030,
+        0x7000_1070,
+        0x7000_10F0,
+        0x7080_0031,
     ] {
         let op = decode(w);
         assert_eq!(encode(&op), w);
@@ -85,8 +89,8 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
     // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
-    // + lqc2/sqc2/qmfc2/qmtc2 = 121.
-    assert_eq!(names.len(), 121, "{names:?}");
+    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129.
+    assert_eq!(names.len(), 129, "{names:?}");
 }
 
 #[test]

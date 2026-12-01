@@ -20,12 +20,14 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
       DONE → SIF register HLE 121/122 (D32) DONE; numbers verified vs ps2sdk `syscallnr.h` → now polls
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
-      → HLE IOP step 1 (D32/D33) → FPU + VU0 moves (D34/D35) → now **stops on MMI `PMFHL.LW` at 0x0027b96c
-      (1.48M instructions)**. **Next, in order:** (a) HI1/LO1 registers + PMFHL/PMTHL, then other MMI ops as they
-      stop the run (Opus: lane/saturation semantics; follow the Ghidra EE spec idea, accelerator A); (b) thread model
+      → HLE IOP (D32/D33) → FPU/VU0 moves (D34/D35) → PMFHL (D36) → IOP reboot (D37) → now **polls DMAC ch2 (GIF)
+      CHCR at 0x1000A000 forever** (hardware registers alias RAM!). **Next, in order:** (a) **MMIO layer** (Opus
+      design + D-entry): interp + native memory accesses to 0x1000_0000–0x1FFF_FFFF go to device handlers (DMAC,
+      GIF, INTC, timers, GS privileged regs 0x1200_0000); GIF DMA hands packets to a GS command log → later the GS
+      software renderer (step 2); (b) more MMI ops as the run demands (accelerator A); (c) thread model
       (CreateThread/StartThread/…: TyraCraft starts threads — design D-entry first; replaces D33 placeholders);
       (c) FPU/VU0 arithmetic per D34 plan when the run reaches it; (d) HLE FILEIO server 0x80000001 (functions 0/1/2,
-      verify names) reading files next to the ELF, workspace-confined; (e) AddIntcHandler (16), GetOsdConfigParam.
+      verify names) reading files next to the ELF, workspace-confined; (e) SIF_CMD_RPC_RDATA (0x8000000c), AddIntcHandler (16), SetGsCrt (2), GetOsdConfigParam.
       Tools: `pc-port disasm`, `run --json` (stop `pc`, unimplemented IOP RPC calls/commands).
       ELF: owner uploads it per session (sha256 f4f62a54…7b1eb; quarantine per D29, never committed).
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
@@ -50,12 +52,10 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
      MMI/FPU decoder + disassembler tables from the spec instead of hand-writing them (do before ORDER step 4 CPU work).
 - B. **Automatic divergence finder**: run a program interpreter-only and recompiled side by side, report the first
      diverging function/instruction (`pc-port diverge <elf>` + MCP tool `diverge`); basis of the MCP fix workflow (D20).
-- C. **PS2 syscall table**: syscall numbers/names (facts) → generated table + "unimplemented" stubs; behaviour adapted
-     from Play! (BSD) with CREDITS; report missing syscalls per program (with the hybrid runtime's HLE hook).
+- C. **PS2 syscall table**: generate names from ps2sdk `syscallnr.h` facts (numbers verified 2026-12-01) + stubs.
 - D. **Incremental rebuild cache**: hash each lifted function's IR; only re-emit/re-compile changed ones.
-- E. **ps2sdk sample corpus in CI**: build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
+- E./F. **ps2sdk sample corpus in CI** (+ GS tests from homebrew command streams, never commercial games): build ps2sdk's samples from source (AFL-2.0: CI only, never copy code), run them
      daily, publish "N of M samples work" in STATUS and on the website.
-- F. **GS tests from homebrew command streams** (never commercial games) in addition to synthetic packets.
 - G. **Frequency-based priorities**: `missing_report` (CLI + MCP) counts missing syscalls / GS features / instructions
      per program (from the user's own local runs; reports contain no game data); work on the most frequent first.
 - H. **MCP fix workflow** (D20): MCP prompt that drives diverge → missing_report → fix → run_tests → rebuild.

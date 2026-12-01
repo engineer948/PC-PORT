@@ -13,7 +13,7 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
 
 ## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
 1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
-- Progress (2026-12-01): 1, 3, 4 done; 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves done (121 ops), MMI/FPU+VU0 arithmetic open;
+- Progress (2026-12-01): 1, 3, 4 done; 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves + PMFHL done (129 ops), MMI/FPU+VU0 arithmetic open;
   7 = first crt0 kernel calls (SetupThread/SetupHeap/EndOfHeap/FlushCache) + SIF registers + HLE IOP SIF/RPC channel (D32); next: FPU, RPC servers.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.

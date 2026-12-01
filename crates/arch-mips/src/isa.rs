@@ -316,6 +316,28 @@ pub enum Op {
         fd: u8,
         il: bool,
     },
+    /// MMI `MFHI1/MFLO1 rd`, `MTHI1/MTLO1 rs`: moves of HI1/LO1 (D36).
+    Mfhi1 {
+        rd: u8,
+    },
+    Mflo1 {
+        rd: u8,
+    },
+    Mthi1 {
+        rs: u8,
+    },
+    Mtlo1 {
+        rs: u8,
+    },
+    /// MMI `PMFHL.fmt rd` (fmt 0 = LW, 1 = UW, 3 = LH; the saturating
+    /// forms 2/4 are not implemented) and `PMTHL.LW rs`.
+    Pmfhl {
+        rd: u8,
+        fmt: u8,
+    },
+    Pmthl {
+        rs: u8,
+    },
     /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
     /// modelled (DECISIONS D27).
     Ei,
@@ -677,6 +699,12 @@ pub fn decode(w: u32) -> Op {
                 rs,
                 rt,
             },
+            0x10 => Op::Mfhi1 { rd },
+            0x11 => Op::Mthi1 { rs },
+            0x12 => Op::Mflo1 { rd },
+            0x13 => Op::Mtlo1 { rs },
+            0x30 if matches!(sa, 0 | 1 | 3) => Op::Pmfhl { rd, fmt: sa },
+            0x31 if sa == 0 => Op::Pmthl { rs },
             _ => Op::Reserved(w),
         },
         0x20 => mem(Mem::Lb),
@@ -763,6 +791,12 @@ pub fn encode(op: &Op) -> u32 {
         }
         Op::Div { op, rs, rt } => r_type(OP_SPECIAL, rs, rt, 0, 0, div_funct(op)),
         Op::Mfhi { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x10),
+        Op::Mfhi1 { rd } => r_type(OP_MMI, 0, 0, rd, 0, 0x10),
+        Op::Mthi1 { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x11),
+        Op::Mflo1 { rd } => r_type(OP_MMI, 0, 0, rd, 0, 0x12),
+        Op::Mtlo1 { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x13),
+        Op::Pmfhl { rd, fmt } => r_type(OP_MMI, 0, 0, rd, fmt as u32, 0x30),
+        Op::Pmthl { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x31),
         Op::Mthi { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x11),
         Op::Mflo { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x12),
         Op::Mtlo { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x13),
@@ -1025,6 +1059,15 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             format!("{m} {}, {}", rn(rs), rn(rt))
         }
         Op::Mfhi { rd } => format!("mfhi {}", rn(rd)),
+        Op::Mfhi1 { rd } => format!("mfhi1 {}", rn(rd)),
+        Op::Mflo1 { rd } => format!("mflo1 {}", rn(rd)),
+        Op::Mthi1 { rs } => format!("mthi1 {}", rn(rs)),
+        Op::Mtlo1 { rs } => format!("mtlo1 {}", rn(rs)),
+        Op::Pmfhl { rd, fmt } => {
+            let f = ["lw", "uw", "slw", "lh", "sh"][fmt as usize % 5];
+            format!("pmfhl.{f} {}", rn(rd))
+        }
+        Op::Pmthl { rs } => format!("pmthl.lw {}", rn(rs)),
         Op::Mflo { rd } => format!("mflo {}", rn(rd)),
         Op::Mthi { rs } => format!("mthi {}", rn(rs)),
         Op::Mtlo { rs } => format!("mtlo {}", rn(rs)),
@@ -1178,7 +1221,10 @@ mod tests {
         // The fourth TyraCraft stop: lqc2 $vf1, 0(a1).
         assert_eq!(disasm(&decode(0xD8A1_0000), 0), "lqc2 $vf1, 0(a1)");
         assert_eq!(disasm(&decode(0x48A2_0801), 0), "qmtc2.i v0, $vf1");
-        // MFPS-style variants (low bits set) stay reserved.
+        // The fifth TyraCraft stop: pmfhl.lw v0.
+        assert_eq!(disasm(&decode(0x7000_1030), 0), "pmfhl.lw v0");
+        assert_eq!(decode(0x7000_10B0), Op::Reserved(0x7000_10B0)); // pmfhl.slw: not yet
+                                                                    // MFPS-style variants (low bits set) stay reserved.
         assert_eq!(decode(0x4002_C801), Op::Reserved(0x4002_C801));
     }
 
