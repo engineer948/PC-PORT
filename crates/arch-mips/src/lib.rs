@@ -10,7 +10,8 @@
 //! Register file (order = [`RegId`] order): `r0..r31` (i64), `hi`, `lo` (i64),
 //! `pc`, `npc` (i32), `ds` (i1, "instruction at `pc` is in a delay slot"), then
 //! `r0h..r31h` (i64): the upper halves of the 128-bit R5900 GPRs, then
-//! `c0r0..c0r31` (i32): the COP0 (system control) registers (DECISIONS D31).
+//! `c0r0..c0r31` (i32): the COP0 (system control) registers (DECISIONS D31), then
+//! `f0..f31` (i32 bit patterns): the COP1 (FPU) registers (DECISIONS D34).
 
 pub mod discover;
 pub mod fuzz;
@@ -64,6 +65,10 @@ pub const fn gpr_hi(i: u8) -> RegId {
 pub const fn cop0(i: u8) -> RegId {
     RegId(69 + i as u32)
 }
+/// FPU register `i` (0..=31), kept as its 32-bit pattern (D34).
+pub const fn fpr(i: u8) -> RegId {
+    RegId(101 + i as u32)
+}
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
 
@@ -107,6 +112,12 @@ impl MipsArch {
         for i in 0..32 {
             regs.push(RegDesc {
                 name: format!("c0r{i}"),
+                ty: Ty::I32,
+            });
+        }
+        for i in 0..32 {
+            regs.push(RegDesc {
+                name: format!("f{i}"),
                 ty: Ty::I32,
             });
         }

@@ -772,7 +772,7 @@ fn reserved_traps_ri() {
         0x0000_0028u32,
         0x4800_0000, // COP2 (VU0 macro, not yet implemented)
         0x4002_C801, // COP0 MFC0-form with low bits (perf counters, not implemented)
-        0x4400_0000,
+        0x4600_0000, // COP1 ADD.S (not yet)
         0x7000_0018,
     ] {
         trap1(Op::Reserved(w), &[], TRAP_RI);
@@ -977,4 +977,31 @@ fn mfc0_mtc0_status_and_count() {
     assert_eq!(c.r(ZERO), 0);
     c.ok();
     assert_eq!(c.st.regs[cop0(COP0_COUNT).0 as usize], 0);
+}
+
+/// LWC1/SWC1 move raw 32-bit patterns between memory and the FPU registers
+/// (alignment-checked like LW/SW); MTC1 keeps rt's low word, MFC1 sign-extends
+/// (D34: no float semantics on moves).
+#[test]
+fn fpu_moves_are_bit_exact() {
+    use pc_port_arch_mips::fpr;
+    let mut c = Cpu::new(&[
+        mem_op(Mem::Lwc1, 3, 0x10), // f3 = mem[a0 + 0x10]
+        mem_op(Mem::Swc1, 3, 0x20), // mem[a0 + 0x20] = f3
+        Op::Mfc1 { rt: V0, fs: 3 },
+        Op::Mtc1 { rt: A1, fs: 7 },
+        mem_op(Mem::Lwc1, 1, 0x12), // misaligned → AdEL
+    ]);
+    c.set(A0, 0x100).set(A1, 0x1234_5678_0000_0001);
+    // A signalling-NaN-like pattern must survive untouched.
+    c.st.mem[0x110..0x114].copy_from_slice(&0xFF80_0001u32.to_le_bytes());
+    c.ok();
+    assert_eq!(c.st.regs[fpr(3).0 as usize], 0xFF80_0001);
+    c.ok();
+    assert_eq!(&c.st.mem[0x120..0x124], &0xFF80_0001u32.to_le_bytes());
+    c.ok();
+    assert_eq!(c.r(V0), 0xFFFF_FFFF_FF80_0001);
+    c.ok();
+    assert_eq!(c.st.regs[fpr(7).0 as usize], 1);
+    c.traps(TRAP_ADEL);
 }

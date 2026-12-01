@@ -219,6 +219,14 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             set(st, LO, lo as i64 as u64);
             set(st, HI, hi as i64 as u64);
         }
+        Op::Mfc1 { rt, fs } => {
+            let v = st.reg(crate::fpr(fs));
+            set_gpr(st, rt, sx32(v));
+        }
+        Op::Mtc1 { rt, fs } => {
+            let v = gpr(st, rt) as u32 as u64;
+            st.regs[crate::fpr(fs).0 as usize] = v;
+        }
         Op::Mfc0 { rt, rd } => {
             let v = st.reg(crate::cop0(rd));
             set_gpr(st, rt, sx32(v));
@@ -358,12 +366,20 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 | Mem::Sq => {
                     unreachable!("handled above")
                 }
+                Mem::Lwc1 => (4, false),
+                Mem::Swc1 => (4, true),
             };
             if !ea.is_multiple_of(size) {
                 return Err(if store { TRAP_ADES } else { TRAP_ADEL });
             }
             let addr = ea as u64;
-            if store {
+            if op == Mem::Swc1 {
+                let v = st.reg(crate::fpr(rt));
+                st.write(mm, addr, 4, v);
+            } else if op == Mem::Lwc1 {
+                let v = st.read(mm, addr, 4);
+                st.regs[crate::fpr(rt).0 as usize] = v;
+            } else if store {
                 let v = gpr(st, rt);
                 st.write(mm, addr, size, v);
             } else {

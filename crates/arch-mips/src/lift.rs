@@ -410,6 +410,15 @@ impl Lifter {
             }
             Op::Mul { op, rd, rs, rt } => self.mul(op, rd, rs, rt),
             Op::Div { op, rs, rt } => self.div(op, rs, rt),
+            Op::Mfc1 { rt, fs } => {
+                let v = self.b.get_reg(crate::fpr(fs), Ty::I32);
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Mtc1 { rt, fs } => {
+                let v = self.gpr32(rt);
+                self.b.set_reg(crate::fpr(fs), v);
+            }
             Op::Mfc0 { rt, rd } => {
                 let v = self.b.get_reg(crate::cop0(rd), Ty::I32);
                 let v = self.sx64(v);
@@ -974,6 +983,8 @@ impl Lifter {
             | Mem::Sq => {
                 unreachable!("handled above")
             }
+            Mem::Lwc1 => (Ty::I32, false),
+            Mem::Swc1 => (Ty::I32, true),
         };
         let size = ty.bytes().expect("sized") as u64;
         if size > 1 {
@@ -985,7 +996,13 @@ impl Lifter {
             self.trap_if(mis, if store { TRAP_ADES } else { TRAP_ADEL }, at);
         }
         let ea = self.ea(base, imm);
-        if store {
+        if op == Mem::Swc1 {
+            let v = self.b.get_reg(crate::fpr(rt), Ty::I32);
+            self.b.store(ea, v);
+        } else if op == Mem::Lwc1 {
+            let v = self.b.load(Ty::I32, ea);
+            self.b.set_reg(crate::fpr(rt), v);
+        } else if store {
             let v = self.gpr(rt);
             let v = if ty == Ty::I64 {
                 v
