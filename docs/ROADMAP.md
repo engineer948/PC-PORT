@@ -86,6 +86,11 @@ Settings live in an in-game overlay (hotkey) of every port, saved next to it; al
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
 
+## Test ladder (owner, 2026-12-01, DECISIONS D28)
+ps2sdk samples → PS2 Doom port with Freedoom data (2D, audio, pad) → Tyra engine demos (3D via VU1) → **TyraCraft**
+(north star: built in CI early; its first stop point is always the next task) → the owner's own commercial 3D game,
+tested locally on the owner's machine (never in CI or the repo).
+
 ## PS2 accelerators (owner, 2026-12-01)
 Ghidra EE specs → verified encodings + generated MMI/FPU tables; automatic divergence finder (`pc-port diverge`);
 generated PS2 syscall table + stubs (behaviour from Play!, BSD); incremental rebuild cache; ps2sdk sample corpus in CI

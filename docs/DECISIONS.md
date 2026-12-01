@@ -246,3 +246,14 @@ specific file's header before copying (projects can contain differently licensed
 - CACHE is privileged in user mode on MIPS; PS2 programs run in kernel mode, so no trap.
 - EI/DI must become real (COP0 Status.EIE) when interrupts/threads are modelled; until then a program that relies on
   DI to block an interrupt cannot observe a difference because nothing interrupts it.
+
+## D28 — 2026-12-01 — TyraCraft is the "north star" test program (owner decision)
+- First real 3D target: **TyraCraft** (open-source voxel game on the open-source **Tyra** PS2 engine, which renders
+  3D through VU1). It needs almost everything (EE CPU, kernel HLE, IOP pad/file I/O, DMA/VIF/VU1, GS), so it is not
+  the first program to *run*, but the program that *steers* the work: build it from source in CI early (ps2dev
+  toolchain), run it with `pc-port run`, and make the first point where it stops the next task.
+- Test ladder before it: ps2sdk samples → a PS2 Doom port with Freedoom data (2D/audio/pad) → Tyra demos → TyraCraft.
+  The first commercial 3D game is tried only after that, with the owner's own legal copy on the owner's machine.
+- Legal: we never copy their code into this repo; CI clones and builds them (like ps2sdk, D19). Before adding each
+  one: read the license from its own repository (Tyra was listed as Apache-2.0 — verify), quarantine + scan-injection
+  per docs/AUTOMATION.md §4. Search results (2026-12-01) are only leads, not verified facts.

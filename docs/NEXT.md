@@ -14,7 +14,11 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
    a. DONE: `pcport_rt` ships in every package; `pc-port self-test` runs in each package job (release.yml).
       Leftover: AppImage still not produced (packaging/README.md); rpm has no install smoke test.
    b. DONE: fallback feedback loop (`<port>.fallback.txt` → next `pc-port build`, D26).
-   c. Then: real ps2sdk ELFs (accelerator E) → many unimplemented syscalls → accelerator C (generated syscall table).
+   c. **TyraCraft north star (D28, owner):** CI job that builds TyraCraft (+ Tyra, ps2sdk) from source with the ps2dev
+      toolchain Docker image (verify each license from its repo first; quarantine + scan), uploads the ELF as artifact,
+      and runs `pc-port run --max-steps N` on it; report the first stop (instruction / syscall / hardware access).
+      That stop is always the next task. Same job later builds ps2sdk samples and a PS2 Doom port (Freedoom data).
+   d. Then accelerator C (generated syscall table) as the TyraCraft run demands it.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),
