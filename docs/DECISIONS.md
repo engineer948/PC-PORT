@@ -86,5 +86,5 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 
 ## D14 — 2026-12-01 — Package formats
 - **Context:** User asked which packages will be delivered (rpm for Fedora, exe for Windows, ...).
-- **Decision:** Tool: msi+zip (Windows), rpm, deb, tar.gz, AppImage (Linux), universal tar.gz + Homebrew (macOS), via a tag-triggered release workflow, first at the end of Phase 1. Recompiled games are never distributed by the project (copyright); a future `pc-port package` packages a user's own build locally. Flatpak only for that later GUI runner. CI additionally tests Fedora with distro toolchains.
+- **Decision:** Tool: msi+zip (Windows), rpm, deb, tar.gz, AppImage, Flatpak (Linux; added at the user's request), universal tar.gz + Homebrew (macOS), via a tag-triggered release workflow, first at the end of Phase 1. Recompiled games are never distributed by the project (copyright); a future `pc-port package` packages a user's own build locally. Flatpak also for that later GUI runner. CI additionally tests Fedora with distro toolchains.
 - **Consequences:** Release tooling (cargo-deb / rpm generation / WiX) is CI-only, not a runtime dependency; to be added and justified when the release workflow is written.

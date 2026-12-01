@@ -17,7 +17,7 @@ Order (small commits, difftests per step):
 5. ps2sdk homebrew built in CI from source (needs a CI job installing the ps2dev toolchain — check its license and scan its install script before running it).
 
 ## 3. Packaging (end of Phase 1, see ROADMAP "Distribution")
-- Release workflow on `v*` tags: msi/zip, rpm, deb, tar.gz, AppImage, macOS universal tar.gz.
+- Release workflow on `v*` tags: msi/zip, rpm, deb, tar.gz, AppImage, Flatpak, macOS universal tar.gz.
 
 ## 4. MCP backlog
 - `list_failing` (failed functions + diffs), `hle_skeleton` (stub + test template), `missing_hle` once syscalls exist.

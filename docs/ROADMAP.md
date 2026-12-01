@@ -42,10 +42,13 @@ CPU code is already x86-64: focus on loading (user-decrypted ELF), kernel/librar
 ## Distribution (packages)
 Two different products — never confuse them:
 1. **The `pc-port` tool** (we distribute it). Built by a tag-triggered release workflow (`v*`) and attached to GitHub Releases:
-   Windows `.msi` + portable `.zip`; Linux `.rpm` (Fedora/RHEL/openSUSE), `.deb` (Ubuntu/Debian), `.tar.gz`, AppImage;
+   Windows `.msi` + portable `.zip`; Linux `.rpm` (Fedora/RHEL/openSUSE), `.deb` (Ubuntu/Debian), `.tar.gz`, AppImage, **Flatpak**;
    macOS universal (x86_64 + arm64) `.tar.gz` + Homebrew formula; `cargo install` for developers.
    Packages declare `clang` as a dependency. First release: end of Phase 1 (first PS2 homebrew running).
 2. **Recompiled games** (we NEVER distribute them — they contain the game's code). Users build their own port locally from
    their own executable. Later: a `pc-port package` command that packages the user's own build for their OS
-   (exe/zip, AppImage or Flatpak, .app). Flatpak fits here (GUI runner), not for the CLI/MCP tool.
+   (exe/zip, AppImage or Flatpak, .app).
+   Flatpak of the tool must solve: clang inside the sandbox (bundle it or use an SDK extension), workspace access
+   (`--filesystem` permission / portal), offline cargo build (generated cargo-sources list), and MCP clients launching it
+   as `flatpak run <app-id> mcp --workspace ...` (document in README). App id must not contain console trademarks.
 CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` container) besides ubuntu/windows/macos.
