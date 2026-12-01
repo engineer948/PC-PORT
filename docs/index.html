@@ -276,7 +276,7 @@ const substrateTex = canvasTex(1024, (g, S) => {
   for (let i = 0; i < 260; i++) { g.beginPath(); g.arc(r() * S, r() * S, 2.2, 0, 7); g.fill(); } // vias
   g.fillStyle = 'rgba(255,255,255,.75)'; g.font = 'bold 34px ui-monospace, monospace';
   g.fillText('PC-PORT', S * 0.06, S * 0.95); g.font = '22px ui-monospace, monospace';
-  g.fillText('GPL-3.0  REV A', S * 0.66, S * 0.95);
+  g.fillText('REV A  2026', S * 0.70, S * 0.95);
   g.beginPath(); g.arc(S * 0.07, S * 0.07, 12, 0, 7); g.fill(); // pin-1 marker
 });
 
@@ -342,7 +342,7 @@ const lidTex = canvasTex(512, (g, S) => {
   const grd = g.createLinearGradient(0, 0, S, S); grd.addColorStop(0, '#c9d2e3'); grd.addColorStop(1, '#8590a8');
   g.fillStyle = grd; g.fillRect(0, 0, S, S);
   g.fillStyle = 'rgba(20,26,40,.75)'; g.font = 'bold 54px ui-monospace, monospace'; g.fillText('PC-PORT', 40, S / 2);
-  g.font = '26px ui-monospace, monospace'; g.fillText('VERIFIED  ·  GPL-3.0', 40, S / 2 + 46);
+  g.font = '26px ui-monospace, monospace'; g.fillText('PCP-1   4C  ·  X0A7-2612', 40, S / 2 + 46);
 });
 const lidMat = std({ map: lidTex, roughness: 0.25, metalness: 0.95, transparent: true, opacity: 0 });
 const lidSide = std({ color: 0xaab3c6, roughness: 0.3, metalness: 1, transparent: true, opacity: 0 });
