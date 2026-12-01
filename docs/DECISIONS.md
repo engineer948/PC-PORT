@@ -112,6 +112,8 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
   4. **Compatibility harness:** homebrew corpus tested in CI; users run their own games locally and get a
      boots/stops-at report — no game data ever leaves their machine or enters the repo.
   5. Cadence: one scheduled run per day + manual runs by the owner.
+  0. **Hybrid from the start (owner, 2026-12-01):** the minimal runtime with interpreter fallback comes first, so even the
+     most primitive version runs programs end to end.
   6. **Minimize unseen code ahead of time (owner idea):** before the first run, scan the user's whole disc dump for every
      executable (main ELF, extra ELFs, IRX modules) and recompile all of them statically; targets found at runtime are
      recorded and recompiled on the next build. The interpreter is only the safety net for truly dynamic code; a later

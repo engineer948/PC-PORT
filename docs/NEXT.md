@@ -42,6 +42,11 @@ pad, CDVD, IPU), following the principles in DECISIONS D17: hybrid engine (inter
 → recompile), accurate generic hardware/OS behaviour (no game hacks in core; per-game config file only as last resort),
 self-improving `pc-port auto` loop (fixes go into the generic tool), compatibility harness (homebrew corpus in CI;
 local user-game reports without game data). Finish PS2, then decide PS3 vs PS4.
+**FIRST (owner, 2026-12-01): hybrid runtime from the start** — before finishing the remaining CPU steps, build the minimal
+runtime that runs ANY PS2 ELF: load segments into 32 MiB guest RAM, dispatcher (pc → lifted fn table; anything not
+lifted — missing instructions, unknown pc — runs in the reference interpreter), SYSCALL → HLE hook with an "unimplemented
+syscall" log. Even the most primitive version must run a program end to end; every later layer moves work from the
+interpreter fallback to native code. Then continue the layers.
   **ps2sdk: approved by the owner on condition it is safe** — verify its license from its own files (must allow use in
   CI to build test binaries we never distribute), read every install/build script BEFORE running it, quarantine +
   scan-injection everything. All clean → add a CI job that builds homebrew test ELFs from source (pin versions/commits,

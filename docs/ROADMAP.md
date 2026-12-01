@@ -52,3 +52,12 @@ Two different products — never confuse them:
    (`--filesystem` permission / portal), offline cargo build (generated cargo-sources list), and MCP clients launching it
    as `flatpak run <app-id> mcp --workspace ...` (document in README). App id must not contain console trademarks.
 CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` container) besides ubuntu/windows/macos.
+
+## Quality features (owner request, 2026-12-01; generic, never per-game in the core)
+- **Shadow mode:** run recompiled code and the interpreter side by side at runtime, stop at the first divergence and
+  report it (feeds `pc-port auto`).
+- IR optimization passes (constant folding, dead flag elimination) for faster ports.
+- Generic enhancements: higher internal resolution, texture filtering.
+- Mod/patch system: community patches (widescreen, 60 FPS) in separate files, never in the core.
+- Memory card / save files on the PC; SDL (zlib license) for controllers and audio output.
+- Compatibility list (boots / stops at …) without any game data; a simple GUI ("pick dump → Port") later.
