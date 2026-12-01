@@ -274,3 +274,15 @@ specific file's header before copying (projects can contain differently licensed
 - Why: no new IR type, so the evaluator, C generator, difftest and native ports handle it unchanged; MMI lanes are
   ≤ 64-bit operations on the halves anyway. Alternative (IR `i128`) rejected for now: touches every IR layer.
 - LQ/SQ: address `(base + imm) & !15`, never traps (the low 4 bits are ignored).
+
+## D31 — 2026-12-01 — COP0 registers as plain storage in the CPU core; time belongs to the runtime
+- Register file gains `c0r0..c0r31` (i32, ids 69..100). MFC0 sign-extends, MTC0 stores the low word. Only these two
+  instructions touch them; EI/DI stay no-ops (D27) until interrupts are modelled.
+- Count (9) does **not** advance per instruction. Alternative (increment Count in the interpreter and in every lifted
+  instruction) rejected: costs native speed and couples CPU difftests to a timing model. Plan: the runtime advances
+  Count (and raises timer interrupts) at block/syscall boundaries once programs need it — a program that busy-waits
+  on Count will show up as a step-limit stop in the north-star run.
+- MF0/MT0 words with non-zero low 11 bits (R5900 debug / performance-counter forms) stay reserved (trap RI), so they
+  surface as a visible stop instead of silently wrong values.
+- Kernel syscalls 60/61/62/100 (SetupThread/SetupHeap/EndOfHeap/FlushCache) got minimal HLE (stack at the top of RAM
+  for `stack == -1`, heap up to the stack bottom); numbers UNVERIFIED until the generated syscall table (accel. C).

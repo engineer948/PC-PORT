@@ -4,9 +4,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs), `docs/STATUS.md`, `docs
 Goal and principles: `docs/DECISIONS.md` D17 (general, automatic PS2 conversion; hybrid engine; no per-game hacks),
 D18 (no closed-source components), D19 (license survey of reusable projects). Feature plan: `docs/ROADMAP.md`.
 
-## Pacing
-- 2–3 small tasks per run, batched into one PR (owner 2026-12-01; AUTOMATION §3), at most 1 subagent (Sonnet by default, Opus for CPU semantics / failing difftests / security).
-- Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
+Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR → CI green → merge).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
 1. **Hybrid runtime** — parts 1–3 DONE (`pc-port run`, `pc-port build`, interpreter fallback via `pcport_rt`;
@@ -20,10 +18,12 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
       That stop is always the next task. Same job later builds ps2sdk samples and a PS2 Doom port (Freedoom data).
       **First north-star run (2026-12-01, owner's prebuilt ELF, D29):** `pc-port run` stops after 8 instructions at
       0x0010001c on `SQ` → LQ/SQ + 128-bit GPRs DONE (D30) → now **1,400,342 instructions**, stops at 0x002a6ba0 on
-      `0x40026000` = `MFC0 v0, $12` (COP0 Status) → **next tasks: MFC0/MTC0 basics (Status, Count, …), then the kernel
-      syscalls it calls: 60, 61, 62, 100** (numbers from the run; names to be verified with the syscall table, accel. C).
-      Measure after every step: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf>`. The ELF is not in the repo: ask the
-      owner to upload it again (sha256 f4f62a54…7b1eb).
+      `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
+      (SetupThread/SetupHeap/EndOfHeap/FlushCache) DONE → **next task: re-measure** (`PCPORT_FROM_SOURCE=1
+      scripts/northstar.sh <elf>`) and fix the new stop. The ELF is not in the repo and was NOT available in the
+      2026-12-01 scheduled run: the owner must upload it again (sha256 f4f62a54…7b1eb; quarantine + scan per D29).
+      Without it, continue with accelerator C (syscall table: verify the UNVERIFIED numbers 4/60/61/62/100) and
+      likely next stops: MFSA/MTSA, ERET/COP0 BC0x, `SetupThread` args (argc/argv) if a program reads them.
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
       TyraCraft = Apache-2.0 (verified from its LICENSE, commit 7641cbe); Tyra (b4be27a) has no top-level LICENSE —
@@ -38,7 +38,7 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
    docs/AUTOMATION.md §4 with per-file license check + CREDITS entry.
 3. **In-game settings overlay** (hotkey, e.g. F1; settings file next to the port) + internal resolution scaling + FSR 1.
 4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR + PREF/CACHE/EI/DI DONE;
-   LQ/SQ + 128-bit GPRs DONE (D30); next: MFC0/MTC0 basics (Count, Status), MFSA/MTSA, then, MMI, FPU via an IR f32
+   LQ/SQ + 128-bit GPRs DONE (D30); MFC0/MTC0 DONE (D31; Count does not advance yet); next: MFSA/MTSA, then MMI, FPU via an IR f32
    design, COP0), EE kernel HLE + **hybrid IOP** (DECISIONS D21), VU, audio, pad, CDVD; whole-disc pre-scan.
 5. Later: motion-vector generation for FSR 2/3 + frame generation (ROADMAP), MCP fix workflow (DECISIONS D20), compatibility harness.
 
@@ -76,4 +76,5 @@ cargo run -p pc-port -- run <file.elf> [--max-steps N]   # interpreter-only PS2 
 ```
 
 ## Open questions for the owner
-- None right now. ps2sdk is approved for CI use (AFL-2.0: never copy its code — DECISIONS D19).
+- Please upload the TyraCraft ELF again so the north-star run can be re-measured (it is never committed).
+- ps2sdk is approved for CI use (AFL-2.0: never copy its code — DECISIONS D19).

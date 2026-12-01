@@ -49,6 +49,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Differential tests cannot catch a shared misreading of the spec** (interpreter and lifter written from the same
   formulas). For new instructions also add an independent semantics test, e.g. a known idiom (`lwl 3(a)/lwr 0(a)` =
   unaligned load) checked against plain byte arithmetic (`arch-mips/tests/semantics.rs`).
+- The decode slot scan randomizes rs/rd/sa, so encodings with a fixed rs *and* fixed low bits (EI/DI, MFC0/MTC0)
+  must be added to its exact-word list in `tests/decode.rs`.
 - Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
   semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
 - **CI waiting:** use `scripts/ci-wait.sh` (required checks only). Hand-written loops that waited for *all* checks
