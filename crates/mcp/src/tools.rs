@@ -113,18 +113,21 @@ impl Workspace {
 
 /// Loads a binary with the first loader that recognizes it.
 pub fn load(bytes: &[u8]) -> Result<(Box<dyn Arch>, CodeImage), ToolError> {
-    let loaders: [&dyn Loader; 1] = [&ToyLoader];
+    let loaders: [&dyn Loader; 2] = [&ToyLoader, &pc_port_platform_ps2::Elf32Loader];
     for l in loaders {
         if l.probe(bytes) {
             let img = l.load(bytes).map_err(|e| terr(e.to_string()))?;
             let arch: Box<dyn Arch> = match img.arch.as_str() {
                 pc_port_arch_toy::ARCH_NAME => Box::new(ToyArch::new()),
+                "mips-r5900" => Box::new(pc_port_arch_mips::MipsArch::new()),
                 _ => return Err(terr("unsupported architecture")),
             };
             return Ok((arch, img));
         }
     }
-    Err(terr("unrecognized file format (supported: toy)"))
+    Err(terr(
+        "unrecognized file format (supported: toy, ELF32 MIPS little-endian)",
+    ))
 }
 
 pub fn parse_addr(s: &str) -> Result<u64, ToolError> {

@@ -34,4 +34,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Don't copy GPL-2.0-only code (RPCS3).
 
 ## Unverified assumptions (test before relying on them)
+- **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
+  DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
+  must-be-zero fields ignored (lenient decode). Verify with a hardware test homebrew before relying on them.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! MIPS R5900 integer-core instruction decoding, encoding and disassembly
+//! (scope: `docs/ARCH_MIPS.md` §4).
+//!
+//! Decoding is *lenient* about fields the architecture defines as "must be
+//! zero" (e.g. `rs` of `SLL`, `rt` of `BLEZ`, `rd` of `DIV`): they are ignored,
+//! as hardware is assumed to ignore them. Consequently [`encode`] produces the
+//! canonical word (unused fields zero) and `decode(encode(op)) == op` holds for
+//! every op, while `encode(decode(w)) == w` holds only for canonical words.
+//! Code fields (`SYSCALL`/`BREAK` code, trap code, `SYNC` stype) are kept.
+
+use pc_port_core::CodeImage;
+
+/// Three-register ALU ops: `op rd, rs, rt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alu3 {
+    Add,
+    Addu,
+    Sub,
+    Subu,
+    And,
+    Or,
+    Xor,
+    Nor,
+    Slt,
+    Sltu,
+    Dadd,
+    Daddu,
+    Dsub,
+    Dsubu,
+    Movz,
+    Movn,
+}
+
+/// Immediate shifts: `op rd, rt, sa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Sll,
+    Srl,
+    Sra,
+    Dsll,
+    Dsrl,
+    Dsra,
+    Dsll32,
+    Dsrl32,
+    Dsra32,
+}
+
+/// Variable shifts: `op rd, rt, rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShiftV {
+    Sllv,
+    Srlv,
+    Srav,
+    Dsllv,
+    Dsrlv,
+    Dsrav,
+}
+
+/// Immediate ALU ops: `op rt, rs, imm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AluImm {
+    Addi,
+    Addiu,
+    Slti,
+    Sltiu,
+    Andi,
+    Ori,
+    Xori,
+    Daddi,
+    Daddiu,
+}
+
+/// R5900 three-operand multiplies: `op rd, rs, rt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mul {
+    Mult,
+    Multu,
+    Madd,
+    Maddu,
+}
+
+/// Divides: `op rs, rt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Div {
+    Div,
+    Divu,
+}
+
+/// Loads and stores: `op rt, imm(base)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mem {
+    Lb,
+    Lbu,
+    Lh,
+    Lhu,
+    Lw,
+    Lwu,
+    Ld,
+    Sb,
+    Sh,
+    Sw,
+    Sd,
+}
+
+/// Two-register branches: `op rs, rt, target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Br2 {
+    Beq,
+    Bne,
+    Beql,
+    Bnel,
+}
+
+/// One-register branches: `op rs, target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Br1 {
+    Blez,
+    Bgtz,
+    Bltz,
+    Bgez,
+    Bltzal,
+    Bgezal,
+    Blezl,
+    Bgtzl,
+    Bltzl,
+    Bgezl,
+    Bltzall,
+    Bgezall,
+}
+
+/// Register trap ops: `op rs, rt` (10-bit code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapR {
+    Tge,
+    Tgeu,
+    Tlt,
+    Tltu,
+    Teq,
+    Tne,
+}
+
+/// Immediate trap ops: `op rs, imm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapI {
+    Tgei,
+    Tgeiu,
+    Tlti,
+    Tltiu,
+    Teqi,
+    Tnei,
+}
+
+/// A decoded instruction. Register fields are 0..=31.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Alu3 {
+        op: Alu3,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    Shift {
+        op: Shift,
+        rd: u8,
+        rt: u8,
+        sa: u8,
+    },
+    ShiftV {
+        op: ShiftV,
+        rd: u8,
+        rt: u8,
+        rs: u8,
+    },
+    AluImm {
+        op: AluImm,
+        rt: u8,
+        rs: u8,
+        imm: u16,
+    },
+    Lui {
+        rt: u8,
+        imm: u16,
+    },
+    Mul {
+        op: Mul,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    Div {
+        op: Div,
+        rs: u8,
+        rt: u8,
+    },
+    Mfhi {
+        rd: u8,
+    },
+    Mflo {
+        rd: u8,
+    },
+    Mthi {
+        rs: u8,
+    },
+    Mtlo {
+        rs: u8,
+    },
+    Mem {
+        op: Mem,
+        rt: u8,
+        base: u8,
+        imm: i16,
+    },
+    Br2 {
+        op: Br2,
+        rs: u8,
+        rt: u8,
+        off: i16,
+    },
+    Br1 {
+        op: Br1,
+        rs: u8,
+        off: i16,
+    },
+    /// `J` (`link = false`) / `JAL` (`link = true`); `index` is 26 bits.
+    J {
+        link: bool,
+        index: u32,
+    },
+    Jr {
+        rs: u8,
+    },
+    Jalr {
+        rd: u8,
+        rs: u8,
+    },
+    /// 20-bit code.
+    Syscall {
+        code: u32,
+    },
+    /// 20-bit code.
+    Break {
+        code: u32,
+    },
+    /// 5-bit stype (R5900: 0 = `sync.l`, 0x10 = `sync.p`).
+    Sync {
+        stype: u8,
+    },
+    TrapR {
+        op: TrapR,
+        rs: u8,
+        rt: u8,
+        code: u16,
+    },
+    TrapI {
+        op: TrapI,
+        rs: u8,
+        imm: i16,
+    },
+    /// Anything outside the step-1 scope → `Trap(RI)`.
+    Reserved(u32),
+}
+
+impl Op {
+    /// True for every branch and jump (instructions with a delay slot).
+    pub fn is_branch(&self) -> bool {
+        matches!(
+            self,
+            Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. }
+        )
+    }
+}
+
+// Primary opcodes.
+const OP_SPECIAL: u32 = 0x00;
+const OP_REGIMM: u32 = 0x01;
+const OP_J: u32 = 0x02;
+const OP_JAL: u32 = 0x03;
+const OP_LUI: u32 = 0x0F;
+const OP_MMI: u32 = 0x1C;
+
+fn alu3_funct(op: Alu3) -> u32 {
+    match op {
+        Alu3::Movz => 0x0A,
+        Alu3::Movn => 0x0B,
+        Alu3::Add => 0x20,
+        Alu3::Addu => 0x21,
+        Alu3::Sub => 0x22,
+        Alu3::Subu => 0x23,
+        Alu3::And => 0x24,
+        Alu3::Or => 0x25,
+        Alu3::Xor => 0x26,
+        Alu3::Nor => 0x27,
+        Alu3::Slt => 0x2A,
+        Alu3::Sltu => 0x2B,
+        Alu3::Dadd => 0x2C,
+        Alu3::Daddu => 0x2D,
+        Alu3::Dsub => 0x2E,
+        Alu3::Dsubu => 0x2F,
+    }
+}
+
+fn shift_funct(op: Shift) -> u32 {
+    match op {
+        Shift::Sll => 0x00,
+        Shift::Srl => 0x02,
+        Shift::Sra => 0x03,
+        Shift::Dsll => 0x38,
+        Shift::Dsrl => 0x3A,
+        Shift::Dsra => 0x3B,
+        Shift::Dsll32 => 0x3C,
+        Shift::Dsrl32 => 0x3E,
+        Shift::Dsra32 => 0x3F,
+    }
+}
+
+fn shiftv_funct(op: ShiftV) -> u32 {
+    match op {
+        ShiftV::Sllv => 0x04,
+        ShiftV::Srlv => 0x06,
+        ShiftV::Srav => 0x07,
+        ShiftV::Dsllv => 0x14,
+        ShiftV::Dsrlv => 0x16,
+        ShiftV::Dsrav => 0x17,
+    }
+}
+
+fn aluimm_opcode(op: AluImm) -> u32 {
+    match op {
+        AluImm::Addi => 0x08,
+        AluImm::Addiu => 0x09,
+        AluImm::Slti => 0x0A,
+        AluImm::Sltiu => 0x0B,
+        AluImm::Andi => 0x0C,
+        AluImm::Ori => 0x0D,
+        AluImm::Xori => 0x0E,
+        AluImm::Daddi => 0x18,
+        AluImm::Daddiu => 0x19,
+    }
+}
+
+/// (primary opcode, funct) of a multiply.
+fn mul_enc(op: Mul) -> (u32, u32) {
+    match op {
+        Mul::Mult => (OP_SPECIAL, 0x18),
+        Mul::Multu => (OP_SPECIAL, 0x19),
+        Mul::Madd => (OP_MMI, 0x00),
+        Mul::Maddu => (OP_MMI, 0x01),
+    }
+}
+
+fn div_funct(op: Div) -> u32 {
+    match op {
+        Div::Div => 0x1A,
+        Div::Divu => 0x1B,
+    }
+}
+
+fn mem_opcode(op: Mem) -> u32 {
+    match op {
+        Mem::Lb => 0x20,
+        Mem::Lh => 0x21,
+        Mem::Lw => 0x23,
+        Mem::Lbu => 0x24,
+        Mem::Lhu => 0x25,
+        Mem::Lwu => 0x27,
+        Mem::Sb => 0x28,
+        Mem::Sh => 0x29,
+        Mem::Sw => 0x2B,
+        Mem::Ld => 0x37,
+        Mem::Sd => 0x3F,
+    }
+}
+
+fn br2_opcode(op: Br2) -> u32 {
+    match op {
+        Br2::Beq => 0x04,
+        Br2::Bne => 0x05,
+        Br2::Beql => 0x14,
+        Br2::Bnel => 0x15,
+    }
+}
+
+/// (primary opcode, rt field) of a one-register branch.
+fn br1_enc(op: Br1) -> (u32, u32) {
+    match op {
+        Br1::Blez => (0x06, 0),
+        Br1::Bgtz => (0x07, 0),
+        Br1::Blezl => (0x16, 0),
+        Br1::Bgtzl => (0x17, 0),
+        Br1::Bltz => (OP_REGIMM, 0x00),
+        Br1::Bgez => (OP_REGIMM, 0x01),
+        Br1::Bltzl => (OP_REGIMM, 0x02),
+        Br1::Bgezl => (OP_REGIMM, 0x03),
+        Br1::Bltzal => (OP_REGIMM, 0x10),
+        Br1::Bgezal => (OP_REGIMM, 0x11),
+        Br1::Bltzall => (OP_REGIMM, 0x12),
+        Br1::Bgezall => (OP_REGIMM, 0x13),
+    }
+}
+
+fn trapr_funct(op: TrapR) -> u32 {
+    match op {
+        TrapR::Tge => 0x30,
+        TrapR::Tgeu => 0x31,
+        TrapR::Tlt => 0x32,
+        TrapR::Tltu => 0x33,
+        TrapR::Teq => 0x34,
+        TrapR::Tne => 0x36,
+    }
+}
+
+fn trapi_rt(op: TrapI) -> u32 {
+    match op {
+        TrapI::Tgei => 0x08,
+        TrapI::Tgeiu => 0x09,
+        TrapI::Tlti => 0x0A,
+        TrapI::Tltiu => 0x0B,
+        TrapI::Teqi => 0x0C,
+        TrapI::Tnei => 0x0E,
+    }
+}
+
+pub fn decode(w: u32) -> Op {
+    let opc = w >> 26;
+    let rs = ((w >> 21) & 31) as u8;
+    let rt = ((w >> 16) & 31) as u8;
+    let rd = ((w >> 11) & 31) as u8;
+    let sa = ((w >> 6) & 31) as u8;
+    let funct = w & 0x3F;
+    let imm = w as u16;
+    let simm = imm as i16;
+    let alu3 = |op| Op::Alu3 { op, rd, rs, rt };
+    let shift = |op| Op::Shift { op, rd, rt, sa };
+    let shiftv = |op| Op::ShiftV { op, rd, rt, rs };
+    let aluimm = |op| Op::AluImm { op, rt, rs, imm };
+    let mem = |op| Op::Mem {
+        op,
+        rt,
+        base: rs,
+        imm: simm,
+    };
+    let br1 = |op| Op::Br1 { op, rs, off: simm };
+    let br2 = |op| Op::Br2 {
+        op,
+        rs,
+        rt,
+        off: simm,
+    };
+    let trapr = |op| Op::TrapR {
+        op,
+        rs,
+        rt,
+        code: ((w >> 6) & 0x3FF) as u16,
+    };
+    let trapi = |op| Op::TrapI { op, rs, imm: simm };
+    match opc {
+        OP_SPECIAL => match funct {
+            0x00 => shift(Shift::Sll),
+            0x02 => shift(Shift::Srl),
+            0x03 => shift(Shift::Sra),
+            0x04 => shiftv(ShiftV::Sllv),
+            0x06 => shiftv(ShiftV::Srlv),
+            0x07 => shiftv(ShiftV::Srav),
+            0x08 => Op::Jr { rs },
+            0x09 => Op::Jalr { rd, rs },
+            0x0A => alu3(Alu3::Movz),
+            0x0B => alu3(Alu3::Movn),
+            0x0C => Op::Syscall {
+                code: (w >> 6) & 0xF_FFFF,
+            },
+            0x0D => Op::Break {
+                code: (w >> 6) & 0xF_FFFF,
+            },
+            0x0F => Op::Sync { stype: sa },
+            0x10 => Op::Mfhi { rd },
+            0x11 => Op::Mthi { rs },
+            0x12 => Op::Mflo { rd },
+            0x13 => Op::Mtlo { rs },
+            0x14 => shiftv(ShiftV::Dsllv),
+            0x16 => shiftv(ShiftV::Dsrlv),
+            0x17 => shiftv(ShiftV::Dsrav),
+            0x18 => Op::Mul {
+                op: Mul::Mult,
+                rd,
+                rs,
+                rt,
+            },
+            0x19 => Op::Mul {
+                op: Mul::Multu,
+                rd,
+                rs,
+                rt,
+            },
+            0x1A => Op::Div {
+                op: Div::Div,
+                rs,
+                rt,
+            },
+            0x1B => Op::Div {
+                op: Div::Divu,
+                rs,
+                rt,
+            },
+            0x20 => alu3(Alu3::Add),
+            0x21 => alu3(Alu3::Addu),
+            0x22 => alu3(Alu3::Sub),
+            0x23 => alu3(Alu3::Subu),
+            0x24 => alu3(Alu3::And),
+            0x25 => alu3(Alu3::Or),
+            0x26 => alu3(Alu3::Xor),
+            0x27 => alu3(Alu3::Nor),
+            0x2A => alu3(Alu3::Slt),
+            0x2B => alu3(Alu3::Sltu),
+            0x2C => alu3(Alu3::Dadd),
+            0x2D => alu3(Alu3::Daddu),
+            0x2E => alu3(Alu3::Dsub),
+            0x2F => alu3(Alu3::Dsubu),
+            0x30 => trapr(TrapR::Tge),
+            0x31 => trapr(TrapR::Tgeu),
+            0x32 => trapr(TrapR::Tlt),
+            0x33 => trapr(TrapR::Tltu),
+            0x34 => trapr(TrapR::Teq),
+            0x36 => trapr(TrapR::Tne),
+            0x38 => shift(Shift::Dsll),
+            0x3A => shift(Shift::Dsrl),
+            0x3B => shift(Shift::Dsra),
+            0x3C => shift(Shift::Dsll32),
+            0x3E => shift(Shift::Dsrl32),
+            0x3F => shift(Shift::Dsra32),
+            _ => Op::Reserved(w),
+        },
+        OP_REGIMM => match rt {
+            0x00 => br1(Br1::Bltz),
+            0x01 => br1(Br1::Bgez),
+            0x02 => br1(Br1::Bltzl),
+            0x03 => br1(Br1::Bgezl),
+            0x08 => trapi(TrapI::Tgei),
+            0x09 => trapi(TrapI::Tgeiu),
+            0x0A => trapi(TrapI::Tlti),
+            0x0B => trapi(TrapI::Tltiu),
+            0x0C => trapi(TrapI::Teqi),
+            0x0E => trapi(TrapI::Tnei),
+            0x10 => br1(Br1::Bltzal),
+            0x11 => br1(Br1::Bgezal),
+            0x12 => br1(Br1::Bltzall),
+            0x13 => br1(Br1::Bgezall),
+            _ => Op::Reserved(w),
+        },
+        OP_J => Op::J {
+            link: false,
+            index: w & 0x03FF_FFFF,
+        },
+        OP_JAL => Op::J {
+            link: true,
+            index: w & 0x03FF_FFFF,
+        },
+        0x04 => br2(Br2::Beq),
+        0x05 => br2(Br2::Bne),
+        0x06 => br1(Br1::Blez),
+        0x07 => br1(Br1::Bgtz),
+        0x08 => aluimm(AluImm::Addi),
+        0x09 => aluimm(AluImm::Addiu),
+        0x0A => aluimm(AluImm::Slti),
+        0x0B => aluimm(AluImm::Sltiu),
+        0x0C => aluimm(AluImm::Andi),
+        0x0D => aluimm(AluImm::Ori),
+        0x0E => aluimm(AluImm::Xori),
+        OP_LUI => Op::Lui { rt, imm },
+        0x14 => br2(Br2::Beql),
+        0x15 => br2(Br2::Bnel),
+        0x16 => br1(Br1::Blezl),
+        0x17 => br1(Br1::Bgtzl),
+        0x18 => aluimm(AluImm::Daddi),
+        0x19 => aluimm(AluImm::Daddiu),
+        OP_MMI => match funct {
+            0x00 => Op::Mul {
+                op: Mul::Madd,
+                rd,
+                rs,
+                rt,
+            },
+            0x01 => Op::Mul {
+                op: Mul::Maddu,
+                rd,
+                rs,
+                rt,
+            },
+            _ => Op::Reserved(w),
+        },
+        0x20 => mem(Mem::Lb),
+        0x21 => mem(Mem::Lh),
+        0x23 => mem(Mem::Lw),
+        0x24 => mem(Mem::Lbu),
+        0x25 => mem(Mem::Lhu),
+        0x27 => mem(Mem::Lwu),
+        0x28 => mem(Mem::Sb),
+        0x29 => mem(Mem::Sh),
+        0x2B => mem(Mem::Sw),
+        0x37 => mem(Mem::Ld),
+        0x3F => mem(Mem::Sd),
+        _ => Op::Reserved(w),
+    }
+}
+
+fn r_type(opc: u32, rs: u8, rt: u8, rd: u8, sa: u32, funct: u32) -> u32 {
+    (opc << 26)
+        | ((rs as u32 & 31) << 21)
+        | ((rt as u32 & 31) << 16)
+        | ((rd as u32 & 31) << 11)
+        | ((sa & 31) << 6)
+        | (funct & 0x3F)
+}
+
+fn i_type(opc: u32, rs: u8, rt: u32, imm: u16) -> u32 {
+    (opc << 26) | ((rs as u32 & 31) << 21) | ((rt & 31) << 16) | imm as u32
+}
+
+/// Canonical encoding of `op` (unused fields zero). `Reserved(w)` encodes as `w`.
+pub fn encode(op: &Op) -> u32 {
+    match *op {
+        Op::Alu3 { op, rd, rs, rt } => r_type(OP_SPECIAL, rs, rt, rd, 0, alu3_funct(op)),
+        Op::Shift { op, rd, rt, sa } => r_type(OP_SPECIAL, 0, rt, rd, sa as u32, shift_funct(op)),
+        Op::ShiftV { op, rd, rt, rs } => r_type(OP_SPECIAL, rs, rt, rd, 0, shiftv_funct(op)),
+        Op::AluImm { op, rt, rs, imm } => i_type(aluimm_opcode(op), rs, rt as u32, imm),
+        Op::Lui { rt, imm } => i_type(OP_LUI, 0, rt as u32, imm),
+        Op::Mul { op, rd, rs, rt } => {
+            let (opc, f) = mul_enc(op);
+            r_type(opc, rs, rt, rd, 0, f)
+        }
+        Op::Div { op, rs, rt } => r_type(OP_SPECIAL, rs, rt, 0, 0, div_funct(op)),
+        Op::Mfhi { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x10),
+        Op::Mthi { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x11),
+        Op::Mflo { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x12),
+        Op::Mtlo { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x13),
+        Op::Mem { op, rt, base, imm } => i_type(mem_opcode(op), base, rt as u32, imm as u16),
+        Op::Br2 { op, rs, rt, off } => i_type(br2_opcode(op), rs, rt as u32, off as u16),
+        Op::Br1 { op, rs, off } => {
+            let (opc, rt) = br1_enc(op);
+            i_type(opc, rs, rt, off as u16)
+        }
+        Op::J { link, index } => {
+            let opc = if link { OP_JAL } else { OP_J };
+            (opc << 26) | (index & 0x03FF_FFFF)
+        }
+        Op::Jr { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x08),
+        Op::Jalr { rd, rs } => r_type(OP_SPECIAL, rs, 0, rd, 0, 0x09),
+        Op::Syscall { code } => ((code & 0xF_FFFF) << 6) | 0x0C,
+        Op::Break { code } => ((code & 0xF_FFFF) << 6) | 0x0D,
+        Op::Sync { stype } => r_type(OP_SPECIAL, 0, 0, 0, stype as u32, 0x0F),
+        Op::TrapR { op, rs, rt, code } => {
+            (OP_SPECIAL << 26)
+                | ((rs as u32 & 31) << 21)
+                | ((rt as u32 & 31) << 16)
+                | ((code as u32 & 0x3FF) << 6)
+                | trapr_funct(op)
+        }
+        Op::TrapI { op, rs, imm } => i_type(OP_REGIMM, rs, trapi_rt(op), imm as u16),
+        Op::Reserved(w) => w,
+    }
+}
+
+/// Target of a conditional branch at `pc`: `pc + 4 + (sext(off) << 2)` (32-bit).
+pub fn branch_target(pc: u32, off: i16) -> u32 {
+    pc.wrapping_add(4)
+        .wrapping_add((off as i32 as u32).wrapping_shl(2))
+}
+
+/// Target of `J`/`JAL` at `pc`: `((pc + 4) & 0xF000_0000) | (index << 2)`.
+pub fn jump_target(pc: u32, index: u32) -> u32 {
+    (pc.wrapping_add(4) & 0xF000_0000) | ((index & 0x03FF_FFFF) << 2)
+}
+
+/// Fetches the little-endian instruction word at `addr` (must be 4-aligned and
+/// fully inside an executable segment).
+pub fn fetch(image: &CodeImage, addr: u64) -> Option<u32> {
+    if !addr.is_multiple_of(4) {
+        return None;
+    }
+    image
+        .code_bytes(addr, 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub const REG_NAMES: [&str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6",
+    "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
+    "ra",
+];
+
+fn rn(r: u8) -> &'static str {
+    REG_NAMES[(r & 31) as usize]
+}
+
+pub fn alu3_name(op: Alu3) -> &'static str {
+    match op {
+        Alu3::Add => "add",
+        Alu3::Addu => "addu",
+        Alu3::Sub => "sub",
+        Alu3::Subu => "subu",
+        Alu3::And => "and",
+        Alu3::Or => "or",
+        Alu3::Xor => "xor",
+        Alu3::Nor => "nor",
+        Alu3::Slt => "slt",
+        Alu3::Sltu => "sltu",
+        Alu3::Dadd => "dadd",
+        Alu3::Daddu => "daddu",
+        Alu3::Dsub => "dsub",
+        Alu3::Dsubu => "dsubu",
+        Alu3::Movz => "movz",
+        Alu3::Movn => "movn",
+    }
+}
+
+pub fn shift_name(op: Shift) -> &'static str {
+    match op {
+        Shift::Sll => "sll",
+        Shift::Srl => "srl",
+        Shift::Sra => "sra",
+        Shift::Dsll => "dsll",
+        Shift::Dsrl => "dsrl",
+        Shift::Dsra => "dsra",
+        Shift::Dsll32 => "dsll32",
+        Shift::Dsrl32 => "dsrl32",
+        Shift::Dsra32 => "dsra32",
+    }
+}
+
+pub fn shiftv_name(op: ShiftV) -> &'static str {
+    match op {
+        ShiftV::Sllv => "sllv",
+        ShiftV::Srlv => "srlv",
+        ShiftV::Srav => "srav",
+        ShiftV::Dsllv => "dsllv",
+        ShiftV::Dsrlv => "dsrlv",
+        ShiftV::Dsrav => "dsrav",
+    }
+}
+
+pub fn aluimm_name(op: AluImm) -> &'static str {
+    match op {
+        AluImm::Addi => "addi",
+        AluImm::Addiu => "addiu",
+        AluImm::Slti => "slti",
+        AluImm::Sltiu => "sltiu",
+        AluImm::Andi => "andi",
+        AluImm::Ori => "ori",
+        AluImm::Xori => "xori",
+        AluImm::Daddi => "daddi",
+        AluImm::Daddiu => "daddiu",
+    }
+}
+
+pub fn mul_name(op: Mul) -> &'static str {
+    match op {
+        Mul::Mult => "mult",
+        Mul::Multu => "multu",
+        Mul::Madd => "madd",
+        Mul::Maddu => "maddu",
+    }
+}
+
+pub fn mem_name(op: Mem) -> &'static str {
+    match op {
+        Mem::Lb => "lb",
+        Mem::Lbu => "lbu",
+        Mem::Lh => "lh",
+        Mem::Lhu => "lhu",
+        Mem::Lw => "lw",
+        Mem::Lwu => "lwu",
+        Mem::Ld => "ld",
+        Mem::Sb => "sb",
+        Mem::Sh => "sh",
+        Mem::Sw => "sw",
+        Mem::Sd => "sd",
+    }
+}
+
+pub fn br2_name(op: Br2) -> &'static str {
+    match op {
+        Br2::Beq => "beq",
+        Br2::Bne => "bne",
+        Br2::Beql => "beql",
+        Br2::Bnel => "bnel",
+    }
+}
+
+pub fn br1_name(op: Br1) -> &'static str {
+    match op {
+        Br1::Blez => "blez",
+        Br1::Bgtz => "bgtz",
+        Br1::Bltz => "bltz",
+        Br1::Bgez => "bgez",
+        Br1::Bltzal => "bltzal",
+        Br1::Bgezal => "bgezal",
+        Br1::Blezl => "blezl",
+        Br1::Bgtzl => "bgtzl",
+        Br1::Bltzl => "bltzl",
+        Br1::Bgezl => "bgezl",
+        Br1::Bltzall => "bltzall",
+        Br1::Bgezall => "bgezall",
+    }
+}
+
+pub fn trapr_name(op: TrapR) -> &'static str {
+    match op {
+        TrapR::Tge => "tge",
+        TrapR::Tgeu => "tgeu",
+        TrapR::Tlt => "tlt",
+        TrapR::Tltu => "tltu",
+        TrapR::Teq => "teq",
+        TrapR::Tne => "tne",
+    }
+}
+
+pub fn trapi_name(op: TrapI) -> &'static str {
+    match op {
+        TrapI::Tgei => "tgei",
+        TrapI::Tgeiu => "tgeiu",
+        TrapI::Tlti => "tlti",
+        TrapI::Tltiu => "tltiu",
+        TrapI::Teqi => "teqi",
+        TrapI::Tnei => "tnei",
+    }
+}
+
+/// Disassembles `op` located at `pc`. Register names are ABI names; branch and
+/// jump targets are absolute hex addresses.
+pub fn disasm(op: &Op, pc: u64) -> String {
+    let pc32 = pc as u32;
+    match *op {
+        Op::Shift {
+            op: Shift::Sll,
+            rd: 0,
+            rt: 0,
+            sa: 0,
+        } => "nop".into(),
+        Op::Alu3 { op, rd, rs, rt } => {
+            format!("{} {}, {}, {}", alu3_name(op), rn(rd), rn(rs), rn(rt))
+        }
+        Op::Shift { op, rd, rt, sa } => {
+            format!("{} {}, {}, {}", shift_name(op), rn(rd), rn(rt), sa)
+        }
+        Op::ShiftV { op, rd, rt, rs } => {
+            format!("{} {}, {}, {}", shiftv_name(op), rn(rd), rn(rt), rn(rs))
+        }
+        Op::AluImm { op, rt, rs, imm } => match op {
+            AluImm::Andi | AluImm::Ori | AluImm::Xori => {
+                format!("{} {}, {}, {:#x}", aluimm_name(op), rn(rt), rn(rs), imm)
+            }
+            _ => format!("{} {}, {}, {}", aluimm_name(op), rn(rt), rn(rs), imm as i16),
+        },
+        Op::Lui { rt, imm } => format!("lui {}, {:#x}", rn(rt), imm),
+        Op::Mul { op, rd, rs, rt } => {
+            format!("{} {}, {}, {}", mul_name(op), rn(rd), rn(rs), rn(rt))
+        }
+        Op::Div { op, rs, rt } => {
+            let m = match op {
+                Div::Div => "div",
+                Div::Divu => "divu",
+            };
+            format!("{m} {}, {}", rn(rs), rn(rt))
+        }
+        Op::Mfhi { rd } => format!("mfhi {}", rn(rd)),
+        Op::Mflo { rd } => format!("mflo {}", rn(rd)),
+        Op::Mthi { rs } => format!("mthi {}", rn(rs)),
+        Op::Mtlo { rs } => format!("mtlo {}", rn(rs)),
+        Op::Mem { op, rt, base, imm } => {
+            format!("{} {}, {}({})", mem_name(op), rn(rt), imm, rn(base))
+        }
+        Op::Br2 { op, rs, rt, off } => format!(
+            "{} {}, {}, {:#x}",
+            br2_name(op),
+            rn(rs),
+            rn(rt),
+            branch_target(pc32, off)
+        ),
+        Op::Br1 { op, rs, off } => format!(
+            "{} {}, {:#x}",
+            br1_name(op),
+            rn(rs),
+            branch_target(pc32, off)
+        ),
+        Op::J { link, index } => format!(
+            "{} {:#x}",
+            if link { "jal" } else { "j" },
+            jump_target(pc32, index)
+        ),
+        Op::Jr { rs } => format!("jr {}", rn(rs)),
+        Op::Jalr { rd: 31, rs } => format!("jalr {}", rn(rs)),
+        Op::Jalr { rd, rs } => format!("jalr {}, {}", rn(rd), rn(rs)),
+        Op::Syscall { code: 0 } => "syscall".into(),
+        Op::Syscall { code } => format!("syscall {code:#x}"),
+        Op::Break { code: 0 } => "break".into(),
+        Op::Break { code } => format!("break {code:#x}"),
+        Op::Sync { stype: 0 } => "sync".into(),
+        Op::Sync { stype: 0x10 } => "sync.p".into(),
+        Op::Sync { stype } => format!("sync {stype:#x}"),
+        Op::TrapR {
+            op,
+            rs,
+            rt,
+            code: 0,
+        } => format!("{} {}, {}", trapr_name(op), rn(rs), rn(rt)),
+        Op::TrapR { op, rs, rt, code } => {
+            format!("{} {}, {}, {:#x}", trapr_name(op), rn(rs), rn(rt), code)
+        }
+        Op::TrapI { op, rs, imm } => format!("{} {}, {}", trapi_name(op), rn(rs), imm),
+        Op::Reserved(w) => format!(".word {w:#010x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_encodings() {
+        // Canonical words, checked by hand against the MIPS/R5900 opcode maps.
+        assert_eq!(
+            decode(0),
+            Op::Shift {
+                op: Shift::Sll,
+                rd: 0,
+                rt: 0,
+                sa: 0
+            }
+        );
+        assert_eq!(disasm(&decode(0), 0), "nop");
+        // addiu sp, sp, -16: 001001 11101 11101 0xFFF0 = 0x27BDFFF0
+        assert_eq!(
+            decode(0x27BD_FFF0),
+            Op::AluImm {
+                op: AluImm::Addiu,
+                rt: 29,
+                rs: 29,
+                imm: 0xFFF0
+            }
+        );
+        assert_eq!(disasm(&decode(0x27BD_FFF0), 0), "addiu sp, sp, -16");
+        // jr ra: rs=31, funct 8 = 0x03E00008
+        assert_eq!(decode(0x03E0_0008), Op::Jr { rs: 31 });
+        assert_eq!(disasm(&decode(0x03E0_0008), 0), "jr ra");
+        // lw v0, 4(sp): 100011 11101 00010 0x0004 = 0x8FA20004
+        assert_eq!(disasm(&decode(0x8FA2_0004), 0), "lw v0, 4(sp)");
+        // jal 0x00100000 at pc 0x1000: index = 0x40000 → 0x0C040000
+        assert_eq!(disasm(&decode(0x0C04_0000), 0x1000), "jal 0x100000");
+        // beq zero, zero, -1 at 0x100: target 0x100 + 4 - 4 = 0x100
+        assert_eq!(disasm(&decode(0x1000_FFFF), 0x100), "beq zero, zero, 0x100");
+        // madd a0, a1, a2 (MMI): 011100 00101 00110 00100 00000 000000 = 0x70A62000
+        assert_eq!(
+            decode(0x70A6_2000),
+            Op::Mul {
+                op: Mul::Madd,
+                rd: 4,
+                rs: 5,
+                rt: 6
+            }
+        );
+        assert_eq!(disasm(&decode(0x70A6_2001), 0), "maddu a0, a1, a2");
+        // mult v0, a0, a1: SPECIAL rs=4 rt=5 rd=2 funct 0x18 = 0x00851018
+        assert_eq!(disasm(&decode(0x0085_1018), 0), "mult v0, a0, a1");
+        // jalr ra, t9 = 0x0320F809
+        assert_eq!(disasm(&decode(0x0320_F809), 0), "jalr t9");
+        assert_eq!(disasm(&decode(0x0000_000C), 0), "syscall");
+        // LQ (0x1E) is out of scope for step 1.
+        assert_eq!(decode(0x7800_0000), Op::Reserved(0x7800_0000));
+    }
+
+    #[test]
+    fn targets() {
+        assert_eq!(branch_target(0x10, -1), 0x10);
+        assert_eq!(branch_target(0x10, 0), 0x14);
+        assert_eq!(branch_target(0x0, -2), 0xFFFF_FFFC);
+        assert_eq!(jump_target(0x8FFF_FFFC, 1), 0x9000_0004);
+        assert_eq!(jump_target(0x1000, 0x03FF_FFFF), 0x0FFF_FFFC);
+    }
+}

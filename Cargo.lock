@@ -542,6 +542,10 @@ dependencies = [
 [[package]]
 name = "pc-port-arch-mips"
 version = "0.0.1"
+dependencies = [
+ "pc-port-core",
+ "pc-port-ir",
+]
 
 [[package]]
 name = "pc-port-arch-ppc"
@@ -604,11 +608,13 @@ name = "pc-port-mcp"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "pc-port-arch-mips",
  "pc-port-arch-toy",
  "pc-port-codegen-c",
  "pc-port-core",
  "pc-port-difftest",
  "pc-port-ir",
+ "pc-port-platform-ps2",
  "pc-port-scan",
  "rmcp",
  "schemars",

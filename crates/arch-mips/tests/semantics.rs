@@ -1,0 +1,780 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Hand-computed expected values for every non-branch instruction of
+//! `docs/ARCH_MIPS.md` §4. The arithmetic is written out in the comments.
+
+mod common;
+
+use common::*;
+use pc_port_arch_mips::isa::*;
+use pc_port_arch_mips::{
+    TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI, TRAP_SYSCALL, TRAP_TR,
+};
+
+const NEG1: u64 = u64::MAX;
+
+fn alu3(op: Alu3, a: u64, b: u64) -> u64 {
+    run1(
+        Op::Alu3 {
+            op,
+            rd: V0,
+            rs: A0,
+            rt: A1,
+        },
+        &[(A0, a), (A1, b)],
+    )
+    .r(V0)
+}
+fn alu3_trap(op: Alu3, a: u64, b: u64) {
+    trap1(
+        Op::Alu3 {
+            op,
+            rd: V0,
+            rs: A0,
+            rt: A1,
+        },
+        &[(A0, a), (A1, b), (V0, 0x5555)],
+        TRAP_OV,
+    );
+}
+fn shift(op: Shift, x: u64, sa: u8) -> u64 {
+    run1(
+        Op::Shift {
+            op,
+            rd: V0,
+            rt: A0,
+            sa,
+        },
+        &[(A0, x)],
+    )
+    .r(V0)
+}
+fn shiftv(op: ShiftV, x: u64, s: u64) -> u64 {
+    run1(
+        Op::ShiftV {
+            op,
+            rd: V0,
+            rt: A0,
+            rs: A1,
+        },
+        &[(A0, x), (A1, s)],
+    )
+    .r(V0)
+}
+fn imm(op: AluImm, a: u64, imm: u16) -> u64 {
+    run1(
+        Op::AluImm {
+            op,
+            rt: V0,
+            rs: A0,
+            imm,
+        },
+        &[(A0, a)],
+    )
+    .r(V0)
+}
+fn imm_trap(op: AluImm, a: u64, imm: u16) {
+    trap1(
+        Op::AluImm {
+            op,
+            rt: V0,
+            rs: A0,
+            imm,
+        },
+        &[(A0, a), (V0, 7)],
+        TRAP_OV,
+    );
+}
+
+#[test]
+fn add_addu_sub_subu() {
+    // 3 + 4 = 7
+    assert_eq!(alu3(Alu3::Add, 3, 4), 7);
+    // ADDU: 0x7FFFFFFF + 1 = 0x80000000 (32-bit) → sx32 = 0xFFFFFFFF_80000000
+    assert_eq!(alu3(Alu3::Addu, 0x7FFF_FFFF, 1), 0xFFFF_FFFF_8000_0000);
+    // ADDU ignores the upper halves: (0x12345678_00000001 + 0xFFFFFFFF_00000002) low32 = 3
+    assert_eq!(
+        alu3(Alu3::Addu, 0x1234_5678_0000_0001, 0xFFFF_FFFF_0000_0002),
+        3
+    );
+    // ADD: 0x7FFFFFFF + 1 overflows signed 32 → Trap(OV), state unchanged
+    alu3_trap(Alu3::Add, 0x7FFF_FFFF, 1);
+    // ADD: -0x80000000 + -1 overflows
+    alu3_trap(Alu3::Add, 0xFFFF_FFFF_8000_0000, NEG1);
+    // ADD: -1 + -1 = -2 (no overflow) → 0xFFFF...FFFE
+    assert_eq!(alu3(Alu3::Add, NEG1, NEG1), 0xFFFF_FFFF_FFFF_FFFE);
+    // SUBU: 0 - 1 = 0xFFFFFFFF → sx32 = -1
+    assert_eq!(alu3(Alu3::Subu, 0, 1), NEG1);
+    // SUBU: 0x80000000 - 1 = 0x7FFFFFFF (positive, zero upper half)
+    assert_eq!(alu3(Alu3::Subu, 0x8000_0000, 1), 0x7FFF_FFFF);
+    // SUB: 10 - 3 = 7
+    assert_eq!(alu3(Alu3::Sub, 10, 3), 7);
+    // SUB: -0x80000000 - 1 overflows
+    alu3_trap(Alu3::Sub, 0xFFFF_FFFF_8000_0000, 1);
+    // SUB: 0x7FFFFFFF - (-1) overflows
+    alu3_trap(Alu3::Sub, 0x7FFF_FFFF, NEG1);
+}
+
+#[test]
+fn dadd_daddu_dsub_dsubu() {
+    // 0x7FFFFFFF + 1 in 64 bits = 0x80000000 (no sign extension)
+    assert_eq!(alu3(Alu3::Dadd, 0x7FFF_FFFF, 1), 0x8000_0000);
+    assert_eq!(alu3(Alu3::Daddu, 0x7FFF_FFFF, 1), 0x8000_0000);
+    // DADDU wraps: 0xFFFF...FFFF + 2 = 1
+    assert_eq!(alu3(Alu3::Daddu, NEG1, 2), 1);
+    // DADD: i64::MAX + 1 → Trap(OV)
+    alu3_trap(Alu3::Dadd, i64::MAX as u64, 1);
+    // DADDU: i64::MAX + 1 = 0x8000_0000_0000_0000 (wrap, no trap)
+    assert_eq!(alu3(Alu3::Daddu, i64::MAX as u64, 1), 0x8000_0000_0000_0000);
+    // DSUB: 5 - 7 = -2
+    assert_eq!(alu3(Alu3::Dsub, 5, 7), (-2i64) as u64);
+    // DSUB: i64::MIN - 1 → Trap(OV)
+    alu3_trap(Alu3::Dsub, i64::MIN as u64, 1);
+    // DSUBU: i64::MIN - 1 = i64::MAX (wrap)
+    assert_eq!(alu3(Alu3::Dsubu, i64::MIN as u64, 1), i64::MAX as u64);
+}
+
+#[test]
+fn logic_ops() {
+    let a = 0xF0F0_F0F0_0000_FFFF;
+    let b = 0x0FF0_0FF0_FFFF_0F0F;
+    // AND: F0F0&0FF0=00F0, F0F0&0FF0=00F0, 0000&FFFF=0, FFFF&0F0F=0F0F
+    assert_eq!(alu3(Alu3::And, a, b), 0x00F0_00F0_0000_0F0F);
+    // OR: FFF0 FFF0 FFFF FFFF
+    assert_eq!(alu3(Alu3::Or, a, b), 0xFFF0_FFF0_FFFF_FFFF);
+    // XOR: FF00 FF00 FFFF F0F0
+    assert_eq!(alu3(Alu3::Xor, a, b), 0xFF00_FF00_FFFF_F0F0);
+    // NOR = !OR: 000F 000F 0000 0000
+    assert_eq!(alu3(Alu3::Nor, a, b), 0x000F_000F_0000_0000);
+}
+
+#[test]
+fn set_less_than() {
+    // SLT signed 64: -1 < 1 → 1; SLTU: 0xFFFF... < 1 → 0
+    assert_eq!(alu3(Alu3::Slt, NEG1, 1), 1);
+    assert_eq!(alu3(Alu3::Sltu, NEG1, 1), 0);
+    assert_eq!(alu3(Alu3::Slt, 1, NEG1), 0);
+    assert_eq!(alu3(Alu3::Sltu, 1, NEG1), 1);
+    // 64-bit compare: 0x1_00000000 vs 0xFFFFFFFF → not less (would be "less" on 32 bits)
+    assert_eq!(alu3(Alu3::Slt, 0x1_0000_0000, 0xFFFF_FFFF), 0);
+    assert_eq!(alu3(Alu3::Sltu, 0x1_0000_0000, 0xFFFF_FFFF), 0);
+    assert_eq!(alu3(Alu3::Slt, 5, 5), 0);
+    // SLTI: -2 < -1 → 1 (imm 0xFFFF = -1)
+    assert_eq!(imm(AluImm::Slti, (-2i64) as u64, 0xFFFF), 1);
+    assert_eq!(imm(AluImm::Slti, 0, 0xFFFF), 0);
+    // SLTIU with negative imm: imm -1 → sext 0xFFFF_FFFF_FFFF_FFFF, compared unsigned:
+    // 5 < 0xFFFF...FFFF → 1; 0xFFFF...FFFF < 0xFFFF...FFFF → 0
+    assert_eq!(imm(AluImm::Sltiu, 5, 0xFFFF), 1);
+    assert_eq!(imm(AluImm::Sltiu, NEG1, 0xFFFF), 0);
+    // SLTIU imm 0x8000 → 0xFFFF_FFFF_FFFF_8000; 0xFFFF_FFFF_FFFF_7FFF < it → 1
+    assert_eq!(imm(AluImm::Sltiu, 0xFFFF_FFFF_FFFF_7FFF, 0x8000), 1);
+    // SLTIU 3 < 3 → 0; 2 < 3 → 1
+    assert_eq!(imm(AluImm::Sltiu, 3, 3), 0);
+    assert_eq!(imm(AluImm::Sltiu, 2, 3), 1);
+}
+
+#[test]
+fn immediate_alu() {
+    // ADDIU: 0x7FFFFFFF + 1 = 0x80000000 → sx32 0xFFFFFFFF_80000000
+    assert_eq!(imm(AluImm::Addiu, 0x7FFF_FFFF, 1), 0xFFFF_FFFF_8000_0000);
+    // ADDIU: 0 + (-16) = 0xFFFFFFF0 → sx32 = -16
+    assert_eq!(imm(AluImm::Addiu, 0, 0xFFF0), (-16i64) as u64);
+    // ADDI: 0x7FFFFFFF + 1 → Trap(OV)
+    imm_trap(AluImm::Addi, 0x7FFF_FFFF, 1);
+    // ADDI: 0x80000000(sx) + (-1) → Trap(OV)
+    imm_trap(AluImm::Addi, 0xFFFF_FFFF_8000_0000, 0xFFFF);
+    // ADDI: 100 + (-1) = 99
+    assert_eq!(imm(AluImm::Addi, 100, 0xFFFF), 99);
+    // DADDIU: 0xFFFFFFFF + 1 = 0x1_00000000 (64-bit, no sx32)
+    assert_eq!(imm(AluImm::Daddiu, 0xFFFF_FFFF, 1), 0x1_0000_0000);
+    // DADDIU: i64::MAX + 1 wraps to i64::MIN
+    assert_eq!(imm(AluImm::Daddiu, i64::MAX as u64, 1), i64::MIN as u64);
+    // DADDI: i64::MAX + 1 → Trap(OV); 0xFFFFFFFF + 1 = 0x1_00000000
+    imm_trap(AluImm::Daddi, i64::MAX as u64, 1);
+    assert_eq!(imm(AluImm::Daddi, 0xFFFF_FFFF, 1), 0x1_0000_0000);
+    // ANDI zero-extends: NEG1 & 0x8000 = 0x8000 (not 0xFFFF...8000)
+    assert_eq!(imm(AluImm::Andi, NEG1, 0x8000), 0x8000);
+    // ORI: 0xFFFF_0000_0000_0000 | 0x8001 = 0xFFFF_0000_0000_8001
+    assert_eq!(
+        imm(AluImm::Ori, 0xFFFF_0000_0000_0000, 0x8001),
+        0xFFFF_0000_0000_8001
+    );
+    // XORI: NEG1 ^ 0xFFFF = 0xFFFF_FFFF_FFFF_0000
+    assert_eq!(imm(AluImm::Xori, NEG1, 0xFFFF), 0xFFFF_FFFF_FFFF_0000);
+}
+
+#[test]
+fn lui() {
+    // LUI 0x8000: 0x80000000 → sx32 = 0xFFFFFFFF_80000000
+    assert_eq!(
+        run1(
+            Op::Lui {
+                rt: V0,
+                imm: 0x8000
+            },
+            &[(V0, 0x1234)]
+        )
+        .r(V0),
+        0xFFFF_FFFF_8000_0000
+    );
+    // LUI 0x1234 → 0x12340000
+    assert_eq!(
+        run1(
+            Op::Lui {
+                rt: V0,
+                imm: 0x1234
+            },
+            &[]
+        )
+        .r(V0),
+        0x1234_0000
+    );
+}
+
+#[test]
+fn shifts_immediate() {
+    let neg = 0xFFFF_FFFF_8000_0010u64; // low 32 = 0x80000010
+                                        // SLL 4: 0x80000010 << 4 = 0x00000100 (32-bit) → 0x100
+    assert_eq!(shift(Shift::Sll, neg, 4), 0x100);
+    // SLL 31: 0x1 << 31 = 0x80000000 → sx32
+    assert_eq!(shift(Shift::Sll, 1, 31), 0xFFFF_FFFF_8000_0000);
+    // SLL ignores the upper half: 0x12345678_00000001 << 1 = 2
+    assert_eq!(shift(Shift::Sll, 0x1234_5678_0000_0001, 1), 2);
+    // SRL of a negative 64-bit value: low32 0x80000010 >> 4 = 0x08000001 (logical), sx32 = 0x08000001
+    assert_eq!(shift(Shift::Srl, neg, 4), 0x0800_0001);
+    // SRL 0: 0x80000010 >> 0 = 0x80000010 → sx32 0xFFFFFFFF_80000010
+    assert_eq!(shift(Shift::Srl, neg, 0), 0xFFFF_FFFF_8000_0010);
+    // SRA 4: 0x80000010 >>a 4 = 0xF8000001 → sx32
+    assert_eq!(shift(Shift::Sra, neg, 4), 0xFFFF_FFFF_F800_0001);
+    // SRA uses the low 32 bits only: 0x00000001_7FFFFFFF >>a 1 = 0x3FFFFFFF
+    assert_eq!(shift(Shift::Sra, 0x0000_0001_7FFF_FFFF, 1), 0x3FFF_FFFF);
+    // DSLL 4: 0x0F00_0000_0000_0001 << 4 = 0xF000_0000_0000_0010
+    assert_eq!(
+        shift(Shift::Dsll, 0x0F00_0000_0000_0001, 4),
+        0xF000_0000_0000_0010
+    );
+    // DSRL 4: 0x8000_0000_0000_0000 >> 4 = 0x0800_0000_0000_0000
+    assert_eq!(
+        shift(Shift::Dsrl, 0x8000_0000_0000_0000, 4),
+        0x0800_0000_0000_0000
+    );
+    // DSRA 4: 0x8000_0000_0000_0000 >>a 4 = 0xF800_0000_0000_0000
+    assert_eq!(
+        shift(Shift::Dsra, 0x8000_0000_0000_0000, 4),
+        0xF800_0000_0000_0000
+    );
+    // DSLL32 sa=0: 0x1234 << 32 = 0x1234_0000_0000
+    assert_eq!(shift(Shift::Dsll32, 0x1234, 0), 0x1234_0000_0000);
+    // DSLL32 sa=31: 1 << 63
+    assert_eq!(shift(Shift::Dsll32, 1, 31), 0x8000_0000_0000_0000);
+    // DSRL32 sa=4: 0x8000_0000_0000_0000 >> 36 = 0x0800_0000
+    assert_eq!(shift(Shift::Dsrl32, 0x8000_0000_0000_0000, 4), 0x0800_0000);
+    // DSRA32 sa=0: 0x8000_0000_1234_5678 >>a 32 = 0xFFFF_FFFF_8000_0000
+    assert_eq!(
+        shift(Shift::Dsra32, 0x8000_0000_1234_5678, 0),
+        0xFFFF_FFFF_8000_0000
+    );
+    // DSRA32 sa=31: >>a 63 of a negative = -1; of a positive = 0
+    assert_eq!(shift(Shift::Dsra32, 0x8000_0000_0000_0000, 31), NEG1);
+    assert_eq!(shift(Shift::Dsra32, 0x7FFF_FFFF_FFFF_FFFF, 31), 0);
+}
+
+#[test]
+fn shifts_variable() {
+    // SLLV amount = rs & 31: 33 & 31 = 1 → 3 << 1 = 6
+    assert_eq!(shiftv(ShiftV::Sllv, 3, 33), 6);
+    // SRLV: 0x80000000 >> (36 & 31 = 4) = 0x08000000
+    assert_eq!(shiftv(ShiftV::Srlv, 0x8000_0000, 36), 0x0800_0000);
+    // SRAV: amount 0xFFFF_FFFF_FFFF_FFE4 & 31 = 4 → 0x80000000 >>a 4 = 0xF8000000 → sx32
+    assert_eq!(
+        shiftv(ShiftV::Srav, 0x8000_0000, 0xFFFF_FFFF_FFFF_FFE4),
+        0xFFFF_FFFF_F800_0000
+    );
+    // SRA vs SRAV masking: SRA sa is a 5-bit field (max 31); SRAV with rs = 32 → 32 & 31 = 0
+    // → result is sx32(0x80000000) unshifted.
+    assert_eq!(shiftv(ShiftV::Srav, 0x8000_0000, 32), 0xFFFF_FFFF_8000_0000);
+    assert_eq!(shift(Shift::Sra, 0x8000_0000, 31), NEG1);
+    // DSLLV amount = rs & 63: 65 & 63 = 1 → 1 << 1 = 2; 63 → 1 << 63
+    assert_eq!(shiftv(ShiftV::Dsllv, 1, 65), 2);
+    assert_eq!(shiftv(ShiftV::Dsllv, 1, 63), 0x8000_0000_0000_0000);
+    // DSRLV: 0x8000_0000_0000_0000 >> 63 = 1
+    assert_eq!(shiftv(ShiftV::Dsrlv, 0x8000_0000_0000_0000, 63), 1);
+    // DSRAV: amount 64 & 63 = 0 → unchanged; 63 → -1
+    assert_eq!(
+        shiftv(ShiftV::Dsrav, 0x8000_0000_0000_0000, 64),
+        0x8000_0000_0000_0000
+    );
+    assert_eq!(shiftv(ShiftV::Dsrav, 0x8000_0000_0000_0000, 63), NEG1);
+}
+
+#[test]
+fn hi_lo_moves_and_conditional_moves() {
+    let mut c = Cpu::new(&[
+        Op::Mthi { rs: A0 },
+        Op::Mtlo { rs: A1 },
+        Op::Mfhi { rd: T0 },
+        Op::Mflo { rd: T1 },
+    ]);
+    c.set(A0, 0x1111_2222_3333_4444)
+        .set(A1, 0x5555_6666_7777_8888);
+    for _ in 0..4 {
+        c.ok();
+    }
+    assert_eq!(c.hi(), 0x1111_2222_3333_4444);
+    assert_eq!(c.lo(), 0x5555_6666_7777_8888);
+    assert_eq!(c.r(T0), 0x1111_2222_3333_4444);
+    assert_eq!(c.r(T1), 0x5555_6666_7777_8888);
+
+    // MOVZ: rt == 0 → rd = rs; rt != 0 → unchanged
+    let movz = |rt_val| {
+        run1(
+            Op::Alu3 {
+                op: Alu3::Movz,
+                rd: V0,
+                rs: A0,
+                rt: A1,
+            },
+            &[(A0, 42), (A1, rt_val), (V0, 7)],
+        )
+        .r(V0)
+    };
+    assert_eq!(movz(0), 42);
+    assert_eq!(movz(1), 7);
+    // Full 64-bit test: rt = 0x1_00000000 is nonzero
+    assert_eq!(movz(0x1_0000_0000), 7);
+    let movn = |rt_val| {
+        run1(
+            Op::Alu3 {
+                op: Alu3::Movn,
+                rd: V0,
+                rs: A0,
+                rt: A1,
+            },
+            &[(A0, 42), (A1, rt_val), (V0, 7)],
+        )
+        .r(V0)
+    };
+    assert_eq!(movn(0), 7);
+    assert_eq!(movn(0x1_0000_0000), 42);
+}
+
+fn mul(op: Mul, rd: u8, a: u64, b: u64, hi: u64, lo: u64) -> Cpu {
+    let mut c = Cpu::new(&[Op::Mul {
+        op,
+        rd,
+        rs: A0,
+        rt: A1,
+    }]);
+    c.set(A0, a).set(A1, b);
+    c.set_hilo(hi, lo);
+    c.ok();
+    c
+}
+
+#[test]
+fn mult_multu() {
+    // MULT -3 * 5 = -15 = 0xFFFFFFFF_FFFFFFF1 (64-bit product)
+    // lo = sx32(0xFFFFFFF1) = -15, hi = sx32(0xFFFFFFFF) = -1, rd = lo
+    let c = mul(Mul::Mult, V0, (-3i64) as u64, 5, 0, 0);
+    assert_eq!(c.lo(), (-15i64) as u64);
+    assert_eq!(c.hi(), NEG1);
+    assert_eq!(c.r(V0), (-15i64) as u64);
+    // MULTU 0xFFFFFFFD * 5 = 0x4_FFFFFFF1: lo = sx32(0xFFFFFFF1) = -15, hi = 4
+    let c = mul(Mul::Multu, V0, (-3i64) as u64, 5, 0, 0);
+    assert_eq!(c.lo(), (-15i64) as u64);
+    assert_eq!(c.hi(), 4);
+    assert_eq!(c.r(V0), (-15i64) as u64);
+    // MULT 0x40000000 * 4 = 0x1_00000000: lo = 0, hi = 1
+    let c = mul(Mul::Mult, V0, 0x4000_0000, 4, 0, 0);
+    assert_eq!((c.lo(), c.hi(), c.r(V0)), (0, 1, 0));
+    // MULT uses only the low 32 bits: 0xFFFF_FFFF_0000_0002 * 0x7_00000003 → 2 * 3 = 6
+    let c = mul(Mul::Mult, V0, 0xFFFF_FFFF_0000_0002, 0x7_0000_0003, 0, 0);
+    assert_eq!((c.lo(), c.hi()), (6, 0));
+    // MULT 0x7FFFFFFF * 0x7FFFFFFF = 0x3FFFFFFF_00000001: lo = 1, hi = 0x3FFFFFFF
+    let c = mul(Mul::Mult, V0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0, 0);
+    assert_eq!((c.lo(), c.hi()), (1, 0x3FFF_FFFF));
+    // MULT -0x80000000 * -0x80000000 = 0x40000000_00000000: lo = 0, hi = 0x40000000
+    let c = mul(
+        Mul::Mult,
+        V0,
+        0xFFFF_FFFF_8000_0000,
+        0xFFFF_FFFF_8000_0000,
+        0,
+        0,
+    );
+    assert_eq!((c.lo(), c.hi()), (0, 0x4000_0000));
+    // MULTU 0xFFFFFFFF * 0xFFFFFFFF = 0xFFFFFFFE_00000001: lo = 1, hi = sx32(0xFFFFFFFE) = -2
+    let c = mul(Mul::Multu, V0, NEG1, NEG1, 0, 0);
+    assert_eq!((c.lo(), c.hi()), (1, (-2i64) as u64));
+    // MULT with lo result having bit 31 set: 0x10000 * 0x8000 = 0x80000000 → lo = sx32 = 0xFFFFFFFF_80000000
+    let c = mul(Mul::Mult, V0, 0x1_0000, 0x8000, 0, 0);
+    assert_eq!((c.lo(), c.hi()), (0xFFFF_FFFF_8000_0000, 0));
+    // rd == 0: hi/lo written, r0 stays 0
+    let c = mul(Mul::Mult, ZERO, (-3i64) as u64, 5, 0, 0);
+    assert_eq!(c.lo(), (-15i64) as u64);
+    assert_eq!(c.hi(), NEG1);
+    assert_eq!(c.r(ZERO), 0);
+    let c = mul(Mul::Multu, ZERO, 2, 3, 0, 0);
+    assert_eq!((c.lo(), c.hi(), c.r(ZERO)), (6, 0, 0));
+}
+
+#[test]
+fn madd_maddu() {
+    // MADD: acc = (hi32:lo32) = 0x00000001_00000005 + (2 * 3 = 6) = 0x00000001_0000000B
+    let c = mul(Mul::Madd, V0, 2, 3, 1, 5);
+    assert_eq!((c.hi(), c.lo(), c.r(V0)), (1, 0xB, 0xB));
+    // MADD with negative product: acc 0 + (-1 * 1) = 0xFFFFFFFF_FFFFFFFF → hi = -1, lo = -1
+    let c = mul(Mul::Madd, V0, NEG1, 1, 0, 0);
+    assert_eq!((c.hi(), c.lo()), (NEG1, NEG1));
+    // MADD uses only the low 32 bits of hi/lo: hi = 0xAAAA_AAAA_0000_0000 (low32 0),
+    // lo = 0xBBBB_BBBB_0000_0001 (low32 1) → acc = 1; + 1*1 = 2
+    let c = mul(
+        Mul::Madd,
+        V0,
+        1,
+        1,
+        0xAAAA_AAAA_0000_0000,
+        0xBBBB_BBBB_0000_0001,
+    );
+    assert_eq!((c.hi(), c.lo()), (0, 2));
+    // Accumulation wrap: acc = 0xFFFFFFFF_FFFFFFFF + 2*1 = 0x1_00000000_00000001 → wraps to 1
+    // → hi = 0, lo = 1
+    let c = mul(Mul::Madd, V0, 2, 1, NEG1, NEG1);
+    assert_eq!((c.hi(), c.lo(), c.r(V0)), (0, 1, 1));
+    // Carry from lo into hi: acc = 0x00000000_FFFFFFFF + 1 = 0x00000001_00000000
+    let c = mul(Mul::Madd, V0, 1, 1, 0, 0xFFFF_FFFF);
+    assert_eq!((c.hi(), c.lo()), (1, 0));
+    // MADDU: acc 0 + 0xFFFFFFFF * 2 = 0x1_FFFFFFFE → hi = 1, lo = sx32(0xFFFFFFFE) = -2
+    let c = mul(Mul::Maddu, V0, NEG1, 2, 0, 0);
+    assert_eq!(
+        (c.hi(), c.lo(), c.r(V0)),
+        (1, (-2i64) as u64, (-2i64) as u64)
+    );
+    // MADD (signed) same operands: -1 * 2 = -2 → hi = -1, lo = -2
+    let c = mul(Mul::Madd, V0, NEG1, 2, 0, 0);
+    assert_eq!((c.hi(), c.lo()), (NEG1, (-2i64) as u64));
+    // MADDU accumulation wrap: acc 0xFFFFFFFF_00000000 + 0xFFFFFFFF*0xFFFFFFFF (0xFFFFFFFE_00000001)
+    // = 0x1_FFFFFFFD_00000001 → wraps to 0xFFFFFFFD_00000001: hi = sx32(0xFFFFFFFD) = -3, lo = 1
+    let c = mul(Mul::Maddu, ZERO, NEG1, NEG1, 0xFFFF_FFFF, 0);
+    assert_eq!((c.hi(), c.lo(), c.r(ZERO)), ((-3i64) as u64, 1, 0));
+}
+
+fn div(op: Div, a: u64, b: u64) -> (u64, u64) {
+    let mut c = Cpu::new(&[Op::Div { op, rs: A0, rt: A1 }]);
+    c.set(A0, a).set(A1, b);
+    c.ok();
+    (c.lo(), c.hi())
+}
+
+#[test]
+fn div_divu() {
+    // 7 / 2 = 3 rem 1
+    assert_eq!(div(Div::Div, 7, 2), (3, 1));
+    // -7 / 2 = -3 rem -1 (truncation toward zero, remainder has dividend's sign)
+    assert_eq!(div(Div::Div, (-7i64) as u64, 2), ((-3i64) as u64, NEG1));
+    // 7 / -2 = -3 rem 1
+    assert_eq!(div(Div::Div, 7, (-2i64) as u64), ((-3i64) as u64, 1));
+    // DIV uses low 32 bits: 0x1_00000007 / 0x5_00000002 → 7 / 2
+    assert_eq!(div(Div::Div, 0x1_0000_0007, 0x5_0000_0002), (3, 1));
+    // INT_MIN / -1: lo = sx32(0x80000000), hi = 0
+    assert_eq!(
+        div(Div::Div, 0xFFFF_FFFF_8000_0000, NEG1),
+        (0xFFFF_FFFF_8000_0000, 0)
+    );
+    // DIV by zero (UNVERIFIED): rs >= 0 → lo = -1, hi = rs; rs < 0 → lo = 1, hi = rs
+    assert_eq!(div(Div::Div, 5, 0), (NEG1, 5));
+    assert_eq!(div(Div::Div, 0, 0), (NEG1, 0));
+    assert_eq!(div(Div::Div, (-5i64) as u64, 0), (1, (-5i64) as u64));
+    // ... rs taken as low 32 bits sign-extended: 0x1_80000000 → rs32 = 0x80000000 < 0
+    assert_eq!(
+        div(Div::Div, 0x1_8000_0000, 0x7_0000_0000),
+        (1, 0xFFFF_FFFF_8000_0000)
+    );
+    // DIVU 0xFFFFFFFF / 2 = 0x7FFFFFFF rem 1
+    assert_eq!(div(Div::Divu, NEG1, 2), (0x7FFF_FFFF, 1));
+    // DIVU 0x80000000 / 1 = 0x80000000 → lo = sx32 → 0xFFFFFFFF_80000000
+    assert_eq!(div(Div::Divu, 0x8000_0000, 1), (0xFFFF_FFFF_8000_0000, 0));
+    // DIVU 0xFFFFFFFF / 0x10 = 0x0FFFFFFF rem 0xF
+    assert_eq!(div(Div::Divu, 0xFFFF_FFFF, 0x10), (0x0FFF_FFFF, 0xF));
+    // DIVU by zero (UNVERIFIED): lo = -1, hi = sx32(rs)
+    assert_eq!(
+        div(Div::Divu, 0x8000_0001, 0),
+        (NEG1, 0xFFFF_FFFF_8000_0001)
+    );
+    assert_eq!(div(Div::Divu, 3, 0), (NEG1, 3));
+}
+
+fn mem_cpu(op: Op, init: &[(u8, u64)], mem: &[(u64, u8)]) -> Cpu {
+    let mut c = Cpu::new(&[op]);
+    for &(r, v) in init {
+        c.set(r, v);
+    }
+    for &(a, b) in mem {
+        c.st.mem[a as usize] = b;
+    }
+    c
+}
+
+fn load(op: Mem, addr_base: u64, imm: i16, bytes: &[u8]) -> u64 {
+    let mem: Vec<(u64, u8)> = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (0x200 + i as u64, b))
+        .collect();
+    let mut c = mem_cpu(
+        Op::Mem {
+            op,
+            rt: V0,
+            base: A0,
+            imm,
+        },
+        &[(A0, addr_base), (V0, 0x5A5A)],
+        &mem,
+    );
+    c.ok();
+    c.r(V0)
+}
+
+#[test]
+fn loads() {
+    // Memory at 0x200: 80 FF 34 12 F0 DE BC 9A (little-endian)
+    let m = [0x80, 0xFF, 0x34, 0x12, 0xF0, 0xDE, 0xBC, 0x9A];
+    // LB 0x80 → sext = -128
+    assert_eq!(load(Mem::Lb, 0x200, 0, &m), 0xFFFF_FFFF_FFFF_FF80);
+    // LBU 0x80 → 0x80
+    assert_eq!(load(Mem::Lbu, 0x200, 0, &m), 0x80);
+    // LB at 0x202 = 0x34 (positive)
+    assert_eq!(load(Mem::Lb, 0x201, 1, &m), 0x34);
+    // LH at 0x200 = 0xFF80 → sext
+    assert_eq!(load(Mem::Lh, 0x200, 0, &m), 0xFFFF_FFFF_FFFF_FF80);
+    // LHU = 0xFF80
+    assert_eq!(load(Mem::Lhu, 0x200, 0, &m), 0xFF80);
+    // LH at 0x202 = 0x1234 (positive)
+    assert_eq!(load(Mem::Lh, 0x204, -2, &m), 0x1234);
+    // LW at 0x200 = 0x1234FF80 (positive)
+    assert_eq!(load(Mem::Lw, 0x200, 0, &m), 0x1234_FF80);
+    // LW at 0x204 = 0x9ABCDEF0 → sext
+    assert_eq!(load(Mem::Lw, 0x200, 4, &m), 0xFFFF_FFFF_9ABC_DEF0);
+    // LWU at 0x204 → zext
+    assert_eq!(load(Mem::Lwu, 0x200, 4, &m), 0x9ABC_DEF0);
+    // LD at 0x200 = 0x9ABCDEF0_1234FF80
+    assert_eq!(load(Mem::Ld, 0x200, 0, &m), 0x9ABC_DEF0_1234_FF80);
+    // Effective address = low 32 bits of base + sext(imm): base 0xFFFF_FFFF_0000_0208, imm -8
+    // → 0x00000200 (then wrapped into the 64 KiB model)
+    assert_eq!(
+        load(Mem::Ld, 0xFFFF_FFFF_0000_0208, -8, &m),
+        0x9ABC_DEF0_1234_FF80
+    );
+    // Address 0x8001_0200 wraps to 0x200 in the 64 KiB model
+    assert_eq!(load(Mem::Lw, 0x8001_0200, 0, &m), 0x1234_FF80);
+}
+
+#[test]
+fn load_to_r0_is_ignored() {
+    let mut c = mem_cpu(
+        Op::Mem {
+            op: Mem::Lw,
+            rt: ZERO,
+            base: A0,
+            imm: 0,
+        },
+        &[(A0, 0x200)],
+        &[(0x200, 0x11)],
+    );
+    c.ok();
+    assert_eq!(c.r(ZERO), 0);
+}
+
+#[test]
+fn stores() {
+    let v = 0x8877_6655_4433_2211u64;
+    let store = |op, imm: i16| {
+        let mut c = mem_cpu(
+            Op::Mem {
+                op,
+                rt: V0,
+                base: A0,
+                imm,
+            },
+            &[(A0, 0x300), (V0, v)],
+            &[],
+        );
+        c.ok();
+        c.st.mem[0x300..0x310].to_vec()
+    };
+    // SB at 0x301: 0x11
+    let m = store(Mem::Sb, 1);
+    assert_eq!(&m[0..4], &[0, 0x11, 0, 0]);
+    // SH at 0x302: 11 22
+    let m = store(Mem::Sh, 2);
+    assert_eq!(&m[0..5], &[0, 0, 0x11, 0x22, 0]);
+    // SW at 0x304: 11 22 33 44
+    let m = store(Mem::Sw, 4);
+    assert_eq!(&m[3..9], &[0, 0x11, 0x22, 0x33, 0x44, 0]);
+    // SD at 0x308: 11 .. 88
+    let m = store(Mem::Sd, 8);
+    assert_eq!(&m[8..16], &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    assert_eq!(&m[0..8], &[0; 8]);
+}
+
+#[test]
+fn misaligned_accesses_trap() {
+    for (op, off, code) in [
+        (Mem::Lh, 1i16, TRAP_ADEL),
+        (Mem::Lhu, 1, TRAP_ADEL),
+        (Mem::Lw, 2, TRAP_ADEL),
+        (Mem::Lwu, 1, TRAP_ADEL),
+        (Mem::Ld, 4, TRAP_ADEL),
+        (Mem::Sh, 1, TRAP_ADES),
+        (Mem::Sw, 2, TRAP_ADES),
+        (Mem::Sd, 4, TRAP_ADES),
+    ] {
+        trap1(
+            Op::Mem {
+                op,
+                rt: V0,
+                base: A0,
+                imm: off,
+            },
+            &[(A0, 0x400), (V0, 0x1234)],
+            code,
+        );
+    }
+    // Byte accesses never trap.
+    run1(
+        Op::Mem {
+            op: Mem::Lb,
+            rt: V0,
+            base: A0,
+            imm: 1,
+        },
+        &[(A0, 0x400)],
+    );
+    run1(
+        Op::Mem {
+            op: Mem::Sb,
+            rt: V0,
+            base: A0,
+            imm: 3,
+        },
+        &[(A0, 0x400)],
+    );
+    // Store trap does not write memory (trap1 checks the full state, memory included).
+}
+
+#[test]
+fn r0_writes_ignored() {
+    let c = run1(
+        Op::Alu3 {
+            op: Alu3::Addu,
+            rd: ZERO,
+            rs: A0,
+            rt: A1,
+        },
+        &[(A0, 1), (A1, 2)],
+    );
+    assert_eq!(c.r(ZERO), 0);
+    let c = run1(
+        Op::Lui {
+            rt: ZERO,
+            imm: 0x1234,
+        },
+        &[],
+    );
+    assert_eq!(c.r(ZERO), 0);
+    let c = run1(Op::Mfhi { rd: ZERO }, &[]);
+    assert_eq!(c.r(ZERO), 0);
+    // Reading r0 yields 0 even if the state slot were dirty.
+    let mut c = Cpu::new(&[Op::Alu3 {
+        op: Alu3::Or,
+        rd: V0,
+        rs: ZERO,
+        rt: ZERO,
+    }]);
+    c.st.regs[0] = 0xDEAD;
+    c.set(V0, 9);
+    c.ok();
+    assert_eq!(c.r(V0), 0);
+}
+
+#[test]
+fn syscall_break_sync() {
+    trap1(Op::Syscall { code: 0 }, &[], TRAP_SYSCALL);
+    trap1(Op::Syscall { code: 0x123 }, &[], TRAP_SYSCALL);
+    trap1(Op::Break { code: 7 }, &[], TRAP_BREAK);
+    // SYNC / SYNC.P = no-op
+    let c = run1(Op::Sync { stype: 0 }, &[(V0, 3)]);
+    assert_eq!(c.r(V0), 3);
+    run1(Op::Sync { stype: 0x10 }, &[]);
+}
+
+#[test]
+fn trap_instructions() {
+    let tr = |op: TrapR, a: u64, b: u64| -> bool {
+        let mut c = Cpu::new(&[Op::TrapR {
+            op,
+            rs: A0,
+            rt: A1,
+            code: 0,
+        }]);
+        c.set(A0, a).set(A1, b);
+        let before = c.st.clone();
+        match c.step() {
+            pc_port_core::StepResult::Trap(code) => {
+                assert_eq!(code, TRAP_TR);
+                assert_eq!(c.st, before);
+                true
+            }
+            pc_port_core::StepResult::Continue => false,
+            r => panic!("{r:?}"),
+        }
+    };
+    // Signed 64-bit: -1 >= 1 false; unsigned: 0xFFFF... >= 1 true
+    assert!(!tr(TrapR::Tge, NEG1, 1));
+    assert!(tr(TrapR::Tgeu, NEG1, 1));
+    assert!(tr(TrapR::Tge, 5, 5));
+    assert!(tr(TrapR::Tlt, NEG1, 1));
+    assert!(!tr(TrapR::Tltu, NEG1, 1));
+    assert!(!tr(TrapR::Tlt, 5, 5));
+    assert!(tr(TrapR::Teq, 5, 5));
+    // 64-bit: 0x1_00000005 != 5
+    assert!(!tr(TrapR::Teq, 0x1_0000_0005, 5));
+    assert!(tr(TrapR::Tne, 0x1_0000_0005, 5));
+    assert!(!tr(TrapR::Tne, 5, 5));
+
+    let ti = |op: TrapI, a: u64, imm: i16| -> bool {
+        let mut c = Cpu::new(&[Op::TrapI { op, rs: A0, imm }]);
+        c.set(A0, a);
+        let before = c.st.clone();
+        match c.step() {
+            pc_port_core::StepResult::Trap(code) => {
+                assert_eq!(code, TRAP_TR);
+                assert_eq!(c.st, before);
+                true
+            }
+            pc_port_core::StepResult::Continue => false,
+            r => panic!("{r:?}"),
+        }
+    };
+    // imm -1 → 0xFFFF...FFFF
+    assert!(ti(TrapI::Tgei, 0, -1)); // 0 >= -1
+    assert!(!ti(TrapI::Tgeiu, 0, -1)); // 0 >=u 0xFFFF... false
+    assert!(!ti(TrapI::Tlti, 0, -1));
+    assert!(ti(TrapI::Tltiu, 0, -1)); // 0 <u 0xFFFF... true
+    assert!(ti(TrapI::Teqi, NEG1, -1));
+    assert!(!ti(TrapI::Teqi, 0xFFFF_FFFF, -1)); // 64-bit compare
+    assert!(ti(TrapI::Tnei, 0xFFFF_FFFF, -1));
+    assert!(!ti(TrapI::Tnei, 3, 3));
+}
+
+#[test]
+fn reserved_traps_ri() {
+    for w in [
+        0x0000_0028u32,
+        0x7800_0000,
+        0x8800_0000,
+        0x4400_0000,
+        0x7000_0018,
+    ] {
+        trap1(Op::Reserved(w), &[], TRAP_RI);
+    }
+}
