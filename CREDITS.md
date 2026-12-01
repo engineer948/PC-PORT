@@ -8,6 +8,5 @@ header comment naming its source.
 |---|---|---|---|---|
 | Model Context Protocol Rust SDK (`rmcp`) | https://github.com/modelcontextprotocol/rust-sdk | Apache-2.0 | MCP server library (dependency) | `crates/mcp` |
 
-## Inspiration (ideas, no code taken)
-- N64Recomp / Zelda64Recomp, XenonRecomp, Unleashed Recompiled — the static-recompilation approach PC-PORT generalizes.
-- PCSX2, Xenia, xemu, RPCS3, shadPS4 — the "user supplies decrypted executables" legal model.
+Rule: a project is listed here **only** when something from it is actually used and its license has been verified
+from its own LICENSE file. Planned or merely surveyed projects are not listed.
