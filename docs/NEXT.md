@@ -19,11 +19,12 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       **First north-star run (2026-12-01, owner's prebuilt ELF, D29):** `pc-port run` stops after 8 instructions at
       0x0010001c on `SQ` → LQ/SQ + 128-bit GPRs DONE (D30) → now **1,400,342 instructions**, stops at 0x002a6ba0 on
       `0x40026000` = `MFC0 v0, $12` (COP0 Status) → MFC0/MTC0 DONE (D31) + HLE for syscalls 60/61/62/100
-      (SetupThread/SetupHeap/EndOfHeap/FlushCache) DONE → **next task: re-measure** (`PCPORT_FROM_SOURCE=1
-      scripts/northstar.sh <elf>`) and fix the new stop. The ELF is not in the repo and was NOT available in the
-      2026-12-01 scheduled run: the owner must upload it again (sha256 f4f62a54…7b1eb; quarantine + scan per D29).
-      Without it, continue with accelerator C (syscall table: verify the UNVERIFIED numbers 4/60/61/62/100) and
-      likely next stops: MFSA/MTSA, ERET/COP0 BC0x, `SetupThread` args (argc/argv) if a program reads them.
+      (SetupThread/SetupHeap/EndOfHeap/FlushCache) DONE → re-measured: **200M-step limit**, polling syscall 122
+      (22M×, from 0x002a7544); 18, 22, 120 once each. From memory of the public list (UNVERIFIED): 122 = SifGetReg,
+      120 = SifSetDChain, 18 = AddDmacHandler, 22 = _EnableDmac → the EE waits for the IOP over SIF. **Next task:**
+      verify these numbers (accelerator C syscall table), disassemble the loop around 0x002a7544 to see which SIF
+      register/bit it waits for, then design the minimal SIF/IOP HLE answer (DECISIONS D21 hybrid IOP; add a D-entry).
+      ELF: owner uploads it per session (sha256 f4f62a54…7b1eb; quarantine per D29, never committed).
       Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
       TyraCraft = Apache-2.0 (verified from its LICENSE, commit 7641cbe); Tyra (b4be27a) has no top-level LICENSE —
@@ -76,5 +77,4 @@ cargo run -p pc-port -- run <file.elf> [--max-steps N]   # interpreter-only PS2 
 ```
 
 ## Open questions for the owner
-- Please upload the TyraCraft ELF again so the north-star run can be re-measured (it is never committed).
 - ps2sdk is approved for CI use (AFL-2.0: never copy its code — DECISIONS D19).
