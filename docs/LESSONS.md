@@ -21,6 +21,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
 
+- **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

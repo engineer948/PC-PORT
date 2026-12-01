@@ -361,8 +361,9 @@ fn load_symbols(b: &[u8], shdrs: &[Shdr]) -> Result<Vec<Symbol>, LoadError> {
     }
     let strtab = strsec.data(b);
     let mut out = Vec::new();
-    for e in tab.data(b).chunks_exact(SYM_SIZE as usize) {
-        let w = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
+    let (entries, _) = tab.data(b).as_chunks::<{ SYM_SIZE as usize }>();
+    for e in entries {
+        let w = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]);
         let (name, value, info) = (w(0), w(4), e[12]);
         if info & 0xf != STT_FUNC || value == 0 {
             continue;
