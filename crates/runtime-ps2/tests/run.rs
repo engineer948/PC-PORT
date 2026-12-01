@@ -307,3 +307,51 @@ fn setup_thread_and_heap_with_explicit_sizes() {
     assert_eq!(m.state.regs[T0 as usize], 0x0040_1000);
     assert_eq!(m.state.regs[V0 as usize], 0x0030_0100);
 }
+
+/// sceSifGetReg answers "IOP booted" by default; sceSifSetReg values are read back
+/// (hardware and system register banks are separate).
+#[test]
+fn sif_registers_report_a_booted_iop() {
+    use pc_port_runtime_ps2::hle::{
+        HleState, HLE_IOP_CMD_BUFFER, SIF_REG_SMFLAG, SIF_REG_SUBADDR, SIF_REG_SYSTEM,
+        SIF_STAT_CMDINIT, SYS_SIF_GET_REG, SYS_SIF_SET_REG,
+    };
+    let mut hs = HleState::default();
+    assert_ne!(hs.sif_get(SIF_REG_SMFLAG) & SIF_STAT_CMDINIT, 0);
+    assert_eq!(hs.sif_get(SIF_REG_SUBADDR), HLE_IOP_CMD_BUFFER);
+    assert_eq!(hs.sif_get(SIF_REG_SYSTEM), 0); // EE side not initialised yet
+    hs.sif_set(SIF_REG_SYSTEM, 0x1234);
+    assert_eq!(hs.sif_get(SIF_REG_SYSTEM), 0x1234);
+    assert_eq!(hs.sif_get(SIF_REG_SUBADDR), HLE_IOP_CMD_BUFFER); // other bank
+    hs.sif_set(0x7FFF_FFFF, 1); // out of range: ignored, no panic
+    assert_eq!(hs.sif_get(0x7FFF_FFFF), 0);
+
+    // Through the syscall interface: SetReg(0x80000001, 0xABCD), GetReg back.
+    const V0: u8 = 2;
+    let ops = vec![
+        Op::Lui {
+            rt: A0,
+            imm: 0x8000,
+        },
+        imm(AluImm::Ori, A0, A0, 1),
+        imm(AluImm::Ori, A1, ZERO, 0xABCDu16 as i16),
+        li(V1, SYS_SIF_SET_REG as i16),
+        SYSCALL,
+        li(V1, SYS_SIF_GET_REG as i16),
+        SYSCALL,
+        addu(T0, V0, ZERO),
+        li(A0, SIF_REG_SMFLAG as i16),
+        li(V1, SYS_SIF_GET_REG as i16),
+        SYSCALL,
+        addu(T1, V0, ZERO),
+        li(A0, 0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[]);
+    let r = m.run_interp(1_000);
+    assert_eq!(r.outcome, Outcome::Exited(0));
+    assert!(r.unimplemented.is_empty());
+    assert_eq!(m.state.regs[T0 as usize], 0xABCD);
+    assert_ne!(m.state.regs[T1 as usize] & u64::from(SIF_STAT_CMDINIT), 0);
+}

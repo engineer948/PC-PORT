@@ -6,6 +6,7 @@ header comment naming its source.
 
 | Project | URL | License | What we used | Where in our tree |
 |---|---|---|---|---|
+| ps2sdk | https://github.com/ps2dev/ps2sdk | AFL-2.0 (file headers; GPL-incompatible → facts only, no code copied, D19) | Facts only: EE syscall numbers (`ee/kernel/include/syscallnr.h`), SIF register/status/command numbers (`ee/kernel/include/sifdma.h`, `common/include/sifcmd-common.h`), commit b5d7430 | `crates/runtime-ps2/src/hle.rs` |
 | Model Context Protocol Rust SDK (`rmcp`) | https://github.com/modelcontextprotocol/rust-sdk | Apache-2.0 | MCP server library (dependency) | `crates/mcp` |
 
 Rule: a project is listed here **only** when something from it is actually used and its license has been verified
