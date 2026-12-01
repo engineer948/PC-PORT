@@ -16,6 +16,11 @@ Read `docs/STATUS.md` and `docs/LESSONS.md` first.
 ## 2. Phase 1 — PS2 EE (MIPS R5900) CPU, in `crates/arch-mips` — spec: `docs/ARCH_MIPS.md` (IN PROGRESS, session 1)
 Done: ELF32 loader (`crates/platform-ps2`), R5900 integer oracle (`crates/arch-mips`), MCP wiring.
 Next (small commits, difftests per step):
+0. **License survey of reusable code (user request, 2026-12-01; do this first, no code copying yet):** read the LICENSE files
+   (quarantine + scan-injection) of PCSX2, Play!, XenonRecomp, N64Recomp, Xenia, xemu, Cxbx-Reloaded, shadPS4 and the
+   `iced-x86` crate; record per project: license, whether compatible with GPL-3.0-or-later, which parts are worth reusing
+   (GS/VU, HLE tables, NV2A, GCN→SPIR-V, x86 decoder) in a DECISIONS entry. RPCS3 is GPL-2.0-only → excluded.
+   Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
 1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
 3. Step 3: MMI + MULT1/DIV1 (hi1/lo1). Step 4: IR f32 design (PS2 FPU: no NaN/Inf, clamping) then COP1.
