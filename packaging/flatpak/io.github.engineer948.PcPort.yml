@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Flatpak manifest for the pc-port CLI / MCP server.
-# The release workflow copies the prebuilt Linux binary next to this file as
-# `pc-port` before running flatpak-builder (no network access needed in the build).
+# The release workflow copies the prebuilt Linux binary (`pc-port`) and the
+# runtime library for native ports (`libpcport_rt.a`) next to this file before
+# running flatpak-builder (no network access needed in the build).
 #
 # Runtime = the freedesktop *SDK* (not Platform) on purpose: it ships a C
-# compiler (gcc as `cc`), which `pc-port test` needs to compile generated C.
+# compiler (gcc as `cc`), which `pc-port test`/`build` need to compile generated C.
 app-id: io.github.engineer948.PcPort
 runtime: org.freedesktop.Sdk
 runtime-version: '25.08'
@@ -19,11 +20,14 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 pc-port /app/bin/pc-port
+      - install -Dm644 libpcport_rt.a /app/lib/pc-port/libpcport_rt.a
       - install -Dm644 LICENSE /app/share/licenses/io.github.engineer948.PcPort/LICENSE
       - install -Dm644 io.github.engineer948.PcPort.metainfo.xml /app/share/metainfo/io.github.engineer948.PcPort.metainfo.xml
     sources:
       - type: file
         path: pc-port
+      - type: file
+        path: libpcport_rt.a
       - type: file
         path: ../../LICENSE
       - type: file

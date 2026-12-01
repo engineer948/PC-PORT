@@ -12,6 +12,11 @@ Release packages of the `pc-port` tool are built by `.github/workflows/release.y
 | `.msi` / `.zip` | `windows/pc-port.wxs` (WiX Toolset v5) | windows-latest |
 | universal `.tar.gz` (macOS) | workflow (`lipo` of x86_64 + arm64) | macos-latest |
 
+Every package also ships the **runtime library for native ports** (`crates/port-rt`, DECISIONS D25):
+`libpcport_rt.a` / `pcport_rt.lib` next to the binary (tar.gz, zip, msi, macOS universal via `lipo`) or in
+`/usr/lib/pc-port/` (deb, rpm) and `/app/lib/pc-port/` (Flatpak). `pc-port build` finds it there (or via `--rt-lib` /
+`PCPORT_RT_LIB`). Each package job's smoke test runs `pc-port self-test` (build + run a tiny native port).
+
 Release notes: `release-notes/<tag>.md` (required; the publish job fails without it).
 
 Release checklist:

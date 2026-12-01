@@ -11,12 +11,8 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
 1. **Hybrid runtime** — parts 1–3 DONE (`pc-port run`, `pc-port build`, interpreter fallback via `pcport_rt`;
    DECISIONS D23–D25). **Next small tasks, in order:**
-   a. **Ship `pcport_rt` in every release package** (`.github/workflows/release.yml`): build `-p pc-port-port-rt` next to
-      `-p pc-port`; tar.gz/zip/AppImage: next to the binary; deb/rpm (`crates/cli/Cargo.toml` metadata assets): install
-      to `/usr/lib/pc-port/` and extend `find_rt_lib` (`crates/cli/src/main.rs`) to also look in `<exe>/../lib/pc-port/`;
-      msi: next to `pc-port.exe`; macOS: `lipo` both arches of the `.a`; Flatpak: `/app/lib/pc-port/`. Smoke test in
-      each package job: `pc-port build` a tiny ELF and run it (needs a test ELF writer: add `pc-port` hidden subcommand
-      or commit a tiny homebrew ELF built from our own source).
+   a. DONE: `pcport_rt` ships in every package; `pc-port self-test` runs in each package job (release.yml).
+      Leftover: AppImage still not produced (packaging/README.md); rpm has no install smoke test.
    b. **Fallback feedback loop:** write the fallback pcs to a file next to the port; `pc-port build --entries <file>`
       adds them as discovery entries (code reachable only via computed jumps gets lifted on the next build).
    c. Then: real ps2sdk ELFs (accelerator E) → many unimplemented syscalls → accelerator C (generated syscall table).

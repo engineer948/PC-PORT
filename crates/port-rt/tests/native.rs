@@ -285,3 +285,11 @@ fn fatal_trap_is_reported() {
         n.stderr
     );
 }
+
+#[test]
+fn self_test_program_matches_natively() {
+    use pc_port_runtime_ps2::native::{self_test_image, SELF_TEST_OUTPUT, SELF_TEST_STATUS};
+    let n = assert_same(self_test_image(), SELF_TEST_STATUS);
+    assert_eq!(n.stdout, SELF_TEST_OUTPUT);
+    assert!(n.stderr.contains("interpreter fallback"), "{}", n.stderr);
+}

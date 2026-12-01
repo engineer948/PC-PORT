@@ -81,6 +81,14 @@ enum Cmd {
         #[arg(long)]
         rt_lib: Option<PathBuf>,
     },
+    /// Check that native ports can be built here: compile a tiny built-in
+    /// program with the C compiler + runtime library, run it, check its output.
+    SelfTest {
+        #[arg(long)]
+        cc: Option<String>,
+        #[arg(long)]
+        rt_lib: Option<PathBuf>,
+    },
     /// Assemble a toy-CPU source file into a `.toy` binary.
     ToyAsm {
         input: PathBuf,
@@ -299,6 +307,43 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
         }
+        Cmd::SelfTest { cc, rt_lib } => {
+            use pc_port_runtime_ps2::native::{self, SELF_TEST_OUTPUT, SELF_TEST_STATUS};
+            let rt_lib = find_rt_lib(rt_lib)?;
+            let dir = tempfile::tempdir()?;
+            let (exe, _) = native::build_executable(
+                &native::self_test_image(),
+                dir.path(),
+                "self-test",
+                cc.as_deref(),
+                &rt_lib,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let o = std::process::Command::new(&exe)
+                .output()
+                .context("running the self-test port")?;
+            let ok = o.status.code() == Some(SELF_TEST_STATUS) && o.stdout == SELF_TEST_OUTPUT;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "ok": ok,
+                    "runtime_library": rt_lib.display().to_string(),
+                    "exit_code": o.status.code(),
+                }))?;
+            } else if ok {
+                println!("self-test ok (runtime library: {})", rt_lib.display());
+            } else {
+                eprintln!(
+                    "self-test FAILED: exit code {:?} (want {SELF_TEST_STATUS}), output {:?}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout)
+                );
+            }
+            return Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
         Cmd::ToyAsm { input, output } => {
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("reading {}", input.display()))?;
@@ -371,25 +416,38 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
     })
 }
 
-/// The `pcport_rt` static library linked into native ports.
+/// The `pcport_rt` static library linked into native ports. Order:
+/// `--rt-lib`, `$PCPORT_RT_LIB`, next to the pc-port executable (zip/tar.gz,
+/// msi, developer builds), `<exe dir>/../lib/pc-port/` (deb, rpm, Flatpak).
 fn find_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let name = pc_port_runtime_ps2::native::rt_lib_name();
-    let candidate = explicit
-        .or_else(|| {
-            std::env::var_os("PCPORT_RT_LIB")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+    if let Some(p) = explicit.or_else(|| {
+        std::env::var_os("PCPORT_RT_LIB")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }) {
+        anyhow::ensure!(p.is_file(), "runtime library {} not found", p.display());
+        return Ok(p);
+    }
+    let exe = std::env::current_exe().context("cannot locate the pc-port executable")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let dir = exe
+        .parent()
+        .context("pc-port executable has no directory")?;
+    let candidates = [
+        dir.join(name),
+        dir.join("..").join("lib").join("pc-port").join(name),
+    ];
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .with_context(|| {
+            format!(
+                "runtime library {name} not found (looked in {} and {}); developers: \
+                 `cargo build -p pc-port-port-rt`; or pass --rt-lib / set PCPORT_RT_LIB",
+                candidates[0].display(),
+                candidates[1].display()
+            )
         })
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join(name)))
-        })
-        .context("cannot locate the runtime library")?;
-    anyhow::ensure!(
-        candidate.is_file(),
-        "runtime library {} not found (developers: `cargo build -p pc-port-port-rt`; or pass --rt-lib / set PCPORT_RT_LIB)",
-        candidate.display()
-    );
-    Ok(candidate)
 }

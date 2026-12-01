@@ -135,3 +135,16 @@ fn build_produces_a_native_port_with_the_same_behaviour() {
     assert_eq!(n.stdout, b"hi\x1b[2J\n");
     assert!(String::from_utf8_lossy(&n.stderr).contains("unimplemented syscall 64"));
 }
+
+#[test]
+fn self_test_passes() {
+    let rt_lib = build_rt_lib();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("self-test")
+        .arg("--rt-lib")
+        .arg(&rt_lib)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("self-test ok"));
+}

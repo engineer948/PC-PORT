@@ -202,3 +202,11 @@ fn non_mips_image_is_rejected() {
     img.arch = "toy".into();
     assert!(matches!(Machine::new(img), Err(RuntimeError::WrongArch(_))));
 }
+
+#[test]
+fn self_test_program_runs_in_the_interpreter() {
+    use pc_port_runtime_ps2::native::{self_test_image, SELF_TEST_OUTPUT, SELF_TEST_STATUS};
+    let r = Machine::new(self_test_image()).unwrap().run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(SELF_TEST_STATUS));
+    assert_eq!(r.stdout, SELF_TEST_OUTPUT);
+}
