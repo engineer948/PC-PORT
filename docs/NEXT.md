@@ -26,13 +26,19 @@ Next (small commits, difftests per step):
    remill, Cranelift, yaxpeax/capstone. Rank by value: (1) independent verification of the oracle, (2) x86 decoder,
    (3) GPU/HLE knowledge. Present the table to the owner and wait for approval.
    More candidates: PPSSPP (MIPS JIT), Dolphin, Cemu (PowerPC recompiler), FEX-Emu, Box64, Rellume (x86), fpPS4, GPCS4,
-   Kyty, RetDec, rev.ng, angr, Dynarmic, SPIRV-Cross, glslang, DobieStation. Flag non-reusable licenses (e.g.
+   Kyty, RetDec, rev.ng, angr, Dynarmic, SPIRV-Cross, glslang, DobieStation. PS2-specific, high value: Play! (HLE of the
+   PS2 OS/BIOS — we cannot use a real BIOS), parallel-GS (GS → Vulkan), PCSX2 (GS/VU/SPU2/IPU), ps2sdk (syscall numbers
+   and semantics), public community PS2 hardware docs (check their license). Flag non-reusable licenses (e.g.
    non-commercial/no-derivatives, GPL-2.0-only). Also verify the licenses of the homebrew SDKs named in README/ROADMAP
    (ps2sdk, libxenon, nxdk, PSL1GHT, OpenOrbis): may we use them in CI to build (never distribute) test binaries? Every reuse → CREDITS.md entry + file header (CLAUDE.md rule 7).
    Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
 **STRATEGY (user decision, 2026-12-01): layer by layer** (not a vertical slice). Finish each layer completely:
-  L1 full EE CPU (steps below) → L2 runtime + EE kernel syscalls (first ps2sdk homebrew; ask the owner before
-  downloading the ps2sdk toolchain) → L3 GS → Vulkan + VU0/VU1 → L4 audio, pad, file I/O.
+  L1 full EE CPU (steps below) → L2 runtime + EE kernel syscalls (first ps2sdk homebrew) → L3 GS → Vulkan + VU0/VU1
+  → L4 audio, pad, file I/O. Owner (2026-12-01): finish PS2 completely, then decide PS3 vs PS4.
+  **ps2sdk: approved by the owner on condition it is safe** — verify its license from its own files (must allow use in
+  CI to build test binaries we never distribute), read every install/build script BEFORE running it, quarantine +
+  scan-injection everything. All clean → add a CI job that builds homebrew test ELFs from source (pin versions/commits,
+  record in DECISIONS + CREDITS). Anything suspicious → do not add; ask the owner under "ONAY GEREKİYOR".
 1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
 3. Step 3: MMI + MULT1/DIV1 (hi1/lo1). Step 4: IR f32 design (PS2 FPU: no NaN/Inf, clamping) then COP1.
