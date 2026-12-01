@@ -63,10 +63,16 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
             }
         }
     }
+    // Exact-word encodings (COP0 EI / DI) are not hit by the slot scan.
+    for w in [EI_WORD, DI_WORD] {
+        let op = decode(w);
+        assert_eq!(encode(&op), w);
+        names.insert(mnemonic(&op));
+    }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
-    // + j/jal + jr/jalr + syscall/break/sync + 6 trap-reg + 6 trap-imm = 105.
-    assert_eq!(names.len(), 105, "{names:?}");
+    // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm = 109.
+    assert_eq!(names.len(), 109, "{names:?}");
 }
 
 #[test]

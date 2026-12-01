@@ -113,6 +113,16 @@ pub enum Mem {
     Sdr,
 }
 
+/// Instructions without architectural effect in our model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoEffect {
+    Pref,
+    Cache,
+}
+
+pub const EI_WORD: u32 = 0x4200_0038;
+pub const DI_WORD: u32 = 0x4200_0039;
+
 /// Two-register branches: `op rs, rt, target`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Br2 {
@@ -256,6 +266,18 @@ pub enum Op {
     Sync {
         stype: u8,
     },
+    /// `PREF hint, imm(base)` / `CACHE op, imm(base)`: no architectural
+    /// effect in our model (no caches; `rt` = hint / cache op).
+    NoEffect {
+        op: NoEffect,
+        rt: u8,
+        base: u8,
+        imm: i16,
+    },
+    /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
+    /// modelled (DECISIONS D27).
+    Ei,
+    Di,
     TrapR {
         op: TrapR,
         rs: u8,
@@ -625,6 +647,18 @@ pub fn decode(w: u32) -> Op {
         0x1B => mem(Mem::Ldr),
         0x2C => mem(Mem::Sdl),
         0x2D => mem(Mem::Sdr),
+        0x33 | 0x2F => Op::NoEffect {
+            op: if opc == 0x33 {
+                NoEffect::Pref
+            } else {
+                NoEffect::Cache
+            },
+            rt,
+            base: rs,
+            imm: w as u16 as i16,
+        },
+        0x10 if w == EI_WORD => Op::Ei,
+        0x10 if w == DI_WORD => Op::Di,
         _ => Op::Reserved(w),
     }
 }
@@ -674,6 +708,15 @@ pub fn encode(op: &Op) -> u32 {
         Op::Syscall { code } => ((code & 0xF_FFFF) << 6) | 0x0C,
         Op::Break { code } => ((code & 0xF_FFFF) << 6) | 0x0D,
         Op::Sync { stype } => r_type(OP_SPECIAL, 0, 0, 0, stype as u32, 0x0F),
+        Op::NoEffect { op, rt, base, imm } => {
+            let opc = match op {
+                NoEffect::Pref => 0x33,
+                NoEffect::Cache => 0x2F,
+            };
+            i_type(opc, base, rt as u32, imm as u16)
+        }
+        Op::Ei => EI_WORD,
+        Op::Di => DI_WORD,
         Op::TrapR { op, rs, rt, code } => {
             (OP_SPECIAL << 26)
                 | ((rs as u32 & 31) << 21)
@@ -931,6 +974,15 @@ pub fn disasm(op: &Op, pc: u64) -> String {
         Op::Sync { stype: 0 } => "sync".into(),
         Op::Sync { stype: 0x10 } => "sync.p".into(),
         Op::Sync { stype } => format!("sync {stype:#x}"),
+        Op::NoEffect { op, rt, base, imm } => {
+            let m = match op {
+                NoEffect::Pref => "pref",
+                NoEffect::Cache => "cache",
+            };
+            format!("{m} {rt:#x}, {imm}({})", REG_NAMES[base as usize])
+        }
+        Op::Ei => "ei".into(),
+        Op::Di => "di".into(),
         Op::TrapR {
             op,
             rs,

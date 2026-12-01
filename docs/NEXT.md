@@ -21,7 +21,8 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
    `ash` for Vulkan (add to DECISIONS when introduced); reuse GS knowledge from PCSX2 (GPL-3.0) / Play! (BSD) per
    docs/AUTOMATION.md §4 with per-file license check + CREDITS entry.
 3. **In-game settings overlay** (hotkey, e.g. F1; settings file next to the port) + internal resolution scaling + FSR 1.
-4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR DONE; next
+4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR + PREF/CACHE/EI/DI DONE;
+   next: MFC0/MTC0 basics (Count, Status), MFSA/MTSA, then
    LQ/SQ + 128-bit GPRs (needs an IR i128 or 2×i64 design → DECISIONS), MMI, FPU via an IR f32
    design, COP0), EE kernel HLE + **hybrid IOP** (DECISIONS D21), VU, audio, pad, CDVD; whole-disc pre-scan.
 5. Later: motion-vector generation for FSR 2/3 + frame generation (ROADMAP), MCP fix workflow (DECISIONS D20), compatibility harness.

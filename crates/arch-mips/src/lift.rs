@@ -435,7 +435,7 @@ impl Lifter {
                 self.trap_now(TRAP_BREAK, at);
                 return Ok(false);
             }
-            Op::Sync { .. } => {}
+            Op::Sync { .. } | Op::NoEffect { .. } | Op::Ei | Op::Di => {}
             Op::TrapR { op, rs, rt, .. } => {
                 let a = self.gpr(rs);
                 let b = self.gpr(rt);

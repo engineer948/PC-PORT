@@ -341,7 +341,8 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         }
         Op::Syscall { .. } => return Err(TRAP_SYSCALL),
         Op::Break { .. } => return Err(TRAP_BREAK),
-        Op::Sync { .. } => {}
+        // No caches and no interrupts are modelled yet (DECISIONS D27).
+        Op::Sync { .. } | Op::NoEffect { .. } | Op::Ei | Op::Di => {}
         Op::TrapR { op, rs, rt, .. } => {
             let a = gpr(st, rs);
             let b = gpr(st, rt);

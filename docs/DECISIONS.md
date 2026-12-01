@@ -239,3 +239,10 @@ specific file's header before copying (projects can contain differently licensed
 - The log is untrusted input (anyone can edit it): strict parser (`native::parse_entry_list`: one 32-bit address per
   line, `#` comments), capped at 65 536 entries; malformed lines fail the build with the line number.
 - Alternative rejected for now: the port rewriting/rebuilding itself (needs the compiler at play time).
+
+## D27 — 2026-12-01 — PREF, CACHE, EI, DI decoded as "no effect" for now
+- ps2sdk code uses them (PREF in memcpy, CACHE in cache flushes, EI/DI around critical sections). Our model has no
+  caches and no interrupts yet, so all four are architectural no-ops in the oracle and the lifter (109 ops).
+- CACHE is privileged in user mode on MIPS; PS2 programs run in kernel mode, so no trap.
+- EI/DI must become real (COP0 Status.EIE) when interrupts/threads are modelled; until then a program that relies on
+  DI to block an interrupt cannot observe a difference because nothing interrupts it.

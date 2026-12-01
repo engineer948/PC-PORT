@@ -73,7 +73,8 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),
   `JR rs` (target = low 32 bits of rs; a misaligned target only faults when fetched — for a lifted function that is
   simply an exit to that address), `JALR rd, rs` (rd = pc + 8; target read before the link write).
-- Misc: `SYSCALL` → `Trap(SYSCALL)`, `BREAK` → `Trap(BREAK)`, `SYNC` = no-op, `TGE TGEU TLT TLTU TEQ TNE` and immediate
+- Misc: `SYSCALL` → `Trap(SYSCALL)`, `BREAK` → `Trap(BREAK)`, `SYNC` = no-op, `PREF`/`CACHE` (opcodes 0x33/0x2F) and
+  `EI`/`DI` (exact words 0x42000038/0x42000039) = no-op for now (D27), `TGE TGEU TLT TLTU TEQ TNE` and immediate
   forms → `Trap(TR)` when the condition holds; any other encoding → `Trap(RI)`.
 
 ## 5. Function discovery

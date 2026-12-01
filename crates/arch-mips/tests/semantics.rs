@@ -771,7 +771,7 @@ fn reserved_traps_ri() {
     for w in [
         0x0000_0028u32,
         0x7800_0000,
-        0xBC00_0000, // CACHE (not yet implemented)
+        0x4000_0000, // COP0 MFC0 (not yet implemented)
         0x4400_0000,
         0x7000_0018,
     ] {
