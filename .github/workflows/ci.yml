@@ -1,9 +1,13 @@
 name: CI
 
-# Run on every push (all branches) and on every pull request.
+# Run on pull requests and on pushes to main; skip docs-only changes
+# (saves Actions minutes — macOS/Windows minutes are expensive on private repos).
 on:
   push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
 
 permissions:
   contents: read
