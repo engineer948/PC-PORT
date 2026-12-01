@@ -71,3 +71,26 @@ fn run_prints_escaped_output_and_exit_code() {
     assert_eq!(v["stdout"]["untrusted"], true);
     assert_eq!(v["unimplemented_syscalls"][0]["syscall"], 64);
 }
+
+#[test]
+fn build_produces_a_native_port_with_the_same_behaviour() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("t.elf");
+    std::fs::write(&elf_path, elf(5)).unwrap();
+    let out = dir.path().join("t-port");
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .args(["--json", "build"])
+        .arg(&elf_path)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let exe = v["executable"].as_str().unwrap().to_string();
+    assert!(v["functions"].as_u64().unwrap() >= 1);
+    let n = Command::new(&exe).output().unwrap();
+    assert_eq!(n.status.code(), Some(5));
+    assert_eq!(n.stdout, b"hi\x1b[2J\n");
+    assert!(String::from_utf8_lossy(&n.stderr).contains("unimplemented syscall 64"));
+}

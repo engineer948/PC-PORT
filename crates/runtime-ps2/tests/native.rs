@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native build vs interpreter: the same hand-built ELFs must give the same
+//! debug output and exit status when lifted to C, compiled and run natively.
+
+use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br2, Mem, Op, Shift};
+use pc_port_core::{CodeImage, Loader};
+use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
+use pc_port_platform_ps2::Elf32Loader;
+use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
+use pc_port_runtime_ps2::native::{build_executable, EXIT_NEEDS_INTERP, EXIT_TRAP};
+use pc_port_runtime_ps2::{Machine, Outcome};
+use std::process::Command;
+
+const CODE: u32 = 0x0010_0000;
+const DATA: u32 = 0x0020_0000;
+const ZERO: u8 = 0;
+const V0: u8 = 2;
+const V1: u8 = 3;
+const A0: u8 = 4;
+const A1: u8 = 5;
+const T0: u8 = 8;
+const T1: u8 = 9;
+const T9: u8 = 25;
+const RA: u8 = 31;
+
+fn imm(op: AluImm, rt: u8, rs: u8, imm: i16) -> Op {
+    Op::AluImm {
+        op,
+        rt,
+        rs,
+        imm: imm as u16,
+    }
+}
+fn li(rt: u8, v: i16) -> Op {
+    imm(AluImm::Addiu, rt, ZERO, v)
+}
+fn addu(rd: u8, rs: u8, rt: u8) -> Op {
+    Op::Alu3 {
+        op: Alu3::Addu,
+        rd,
+        rs,
+        rt,
+    }
+}
+fn beq0(off: i16) -> Op {
+    Op::Br2 {
+        op: Br2::Beq,
+        rs: ZERO,
+        rt: ZERO,
+        off,
+    }
+}
+fn jal(addr: u32) -> Op {
+    Op::J {
+        link: true,
+        index: (addr >> 2) & 0x03ff_ffff,
+    }
+}
+const NOP: Op = Op::Shift {
+    op: Shift::Sll,
+    rd: 0,
+    rt: 0,
+    sa: 0,
+};
+const SYSCALL: Op = Op::Syscall { code: 0 };
+
+fn set_v1(num: i32) -> [Op; 2] {
+    [
+        Op::Lui {
+            rt: V1,
+            imm: (num as u32 >> 16) as u16,
+        },
+        imm(AluImm::Ori, V1, V1, (num as u32 & 0xffff) as u16 as i16),
+    ]
+}
+fn exit_with(reg: u8) -> [Op; 3] {
+    [addu(A0, reg, ZERO), li(V1, SYS_EXIT as i16), SYSCALL]
+}
+
+fn image(ops: &[Op], data: &[u8]) -> CodeImage {
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    let mut segs: Vec<(u32, &[u8], u32)> = vec![(CODE, &code, PF_R | PF_X)];
+    if !data.is_empty() {
+        segs.push((DATA, data, PF_R | PF_W));
+    }
+    Elf32Loader
+        .load(&build_elf32(CODE, &segs, &[]))
+        .expect("load")
+}
+
+struct Native {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn run_native(img: &CodeImage) -> Native {
+    let dir = tempfile::tempdir().unwrap();
+    let (exe, _) = build_executable(img, dir.path(), "port", None).expect("build");
+    let o = Command::new(&exe).output().expect("run native");
+    Native {
+        code: o.status.code().expect("exit code"),
+        stdout: o.stdout,
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+/// Native and interpreter agree on output and exit status.
+fn assert_same(img: CodeImage, want_status: i32) -> Native {
+    let n = run_native(&img);
+    let r = Machine::new(img).unwrap().run_interp(1_000_000);
+    assert_eq!(r.outcome, Outcome::Exited(want_status));
+    assert_eq!(n.code, want_status & 0xff, "native stderr: {}", n.stderr);
+    assert_eq!(n.stdout, r.stdout);
+    n
+}
+
+#[test]
+fn loop_print_store_and_exit() {
+    let mut ops = vec![
+        li(T0, 0),
+        li(T1, 10),
+        addu(T0, T0, T1),
+        imm(AluImm::Addiu, T1, T1, -1),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: T1,
+            rt: ZERO,
+            off: -3,
+        },
+        NOP,
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T0,
+            base: A0,
+            imm: 0x10,
+        },
+        li(A1, 7),
+    ];
+    ops.extend(set_v1(SYS_PCPORT_DEBUG_PRINT));
+    ops.extend([SYSCALL, li(V1, 0x40), SYSCALL]);
+    ops.extend(exit_with(T0));
+    let n = assert_same(image(&ops, b"hello\r\n"), 55);
+    assert_eq!(n.stdout, b"hello\r\n");
+    assert!(
+        n.stderr.contains("unimplemented syscall 64"),
+        "{}",
+        n.stderr
+    );
+}
+
+/// Calls and returns: main calls f twice (`jal`, `jr ra`), sums the results.
+#[test]
+fn calls_and_returns() {
+    let f = CODE + 4 * 9;
+    let ops = vec![
+        jal(f), // 0
+        NOP,
+        addu(T0, V0, ZERO), // 2: return site
+        jal(f),
+        NOP,
+        addu(T0, T0, V0), // 5: return site
+        addu(A0, T0, ZERO),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+        li(V0, 42), // 9: f
+        Op::Jr { rs: RA },
+        NOP,
+    ];
+    assert_same(image(&ops, &[]), 84);
+}
+
+/// A syscall in a taken branch's delay slot resumes at the branch target.
+#[test]
+fn syscall_in_delay_slot() {
+    let ops = vec![
+        li(V1, 0x41),
+        beq0(2), // → index 4
+        SYSCALL,
+        Op::Break { code: 0 },
+        li(T0, 7),
+        li(V1, SYS_EXIT as i16),
+        addu(A0, T0, ZERO),
+        SYSCALL,
+    ];
+    assert_same(image(&ops, &[]), 7);
+}
+
+/// A computed jump to an address that is no function entry cannot run
+/// natively yet (part 3: interpreter fallback); the pc is reported.
+#[test]
+fn computed_jump_needs_interpreter() {
+    let target = CODE + 4 * 5;
+    let mut ops = vec![
+        Op::Lui {
+            rt: T9,
+            imm: (target >> 16) as u16,
+        },
+        imm(AluImm::Ori, T9, T9, (target & 0xffff) as i16),
+        Op::Jr { rs: T9 },
+        NOP,
+        Op::Break { code: 0 },
+        li(T0, 9), // index 5
+    ];
+    ops.extend(exit_with(T0));
+    let img = image(&ops, &[]);
+    let r = Machine::new(img.clone()).unwrap().run_interp(1000);
+    assert_eq!(r.outcome, Outcome::Exited(9));
+    let n = run_native(&img);
+    assert_eq!(n.code, EXIT_NEEDS_INTERP);
+    assert!(
+        n.stderr.contains("needs interpreter at pc 0x00100014"),
+        "{}",
+        n.stderr
+    );
+}
+
+#[test]
+fn fatal_trap_is_reported() {
+    let n = run_native(&image(&[NOP, Op::Break { code: 0 }], &[]));
+    assert_eq!(n.code, EXIT_TRAP);
+    assert!(
+        n.stderr.contains("trap 0x9 at pc 0x00100004"),
+        "{}",
+        n.stderr
+    );
+}

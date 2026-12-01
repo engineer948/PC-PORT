@@ -9,19 +9,16 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 - Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
-1. **Hybrid runtime skeleton** — part 1 DONE (`crates/runtime-ps2`: ELF → 32 MiB RAM, `Machine::run_interp`,
-   SYSCALL HLE hook with `Exit`(4) + private debug print `0x50435054` + unimplemented log; `pc-port run <elf>`).
-   **Next small task (part 2): native build.**
-   - `pc-port build <elf> -o <exe>`: discover + lift every function (`arch-mips` `discover`/`lift`), emit ONE C file
-     (`codegen-c::emit_module`) + a generated `main` with a dispatch table `entry pc → pcp_fn_*`; compile with clang
-     (`difftest::cc` finds it). Unlifted pc / lift error → the native program exits with a "needs interpreter at pc X"
-     status for now (embedding the interpreter in the C program, or calling back into Rust, is part 3 — decide in
-     DECISIONS: C-side interpreter vs. Rust runtime library linked into the port).
-   - SYSCALL in native code: lifted code returns `PCP_STATUS_TRAP` with trap code 8 → C `main` handles Exit/print the
-     same way as `runtime-ps2/src/hle.rs` (keep both in sync; one shared test list).
-   - Test: the hand-built ELFs in `crates/runtime-ps2/tests/run.rs` give identical stdout/exit status native vs
-     `run_interp` (needs clang, which every CI OS has — like the existing C-layer difftests).
-   - Part 3 later: interpreter fallback inside the native program + fallback pc log; run real ps2sdk ELFs.
+1. **Hybrid runtime skeleton** — part 1 (interpreter run loop, `pc-port run`) and part 2 (native build, `pc-port build`,
+   DECISIONS D24) DONE. **Next small task (part 3): interpreter fallback inside the native port.**
+   - Decide (DECISIONS): (a) a C port of the reference interpreter generated/kept in sync with `arch-mips/src/interp.rs`,
+     or (b) link the Rust runtime (`runtime-ps2` as a `staticlib`) into the port and call `interp::step` from the
+     dispatcher. (b) reuses the verified oracle and keeps one HLE; needs cargo at port-build time → check packaging.
+   - Dispatcher: unknown pc or `ds = 1` → step the interpreter until pc is a table entry again; log each fallback pc
+     once (stderr / a `fallback.log` next to the port) for recompilation.
+   - Test: `computed_jump_needs_interpreter` in `crates/runtime-ps2/tests/native.rs` must then exit 9 natively.
+   - Then: real ps2sdk ELFs (accelerator E builds them in CI) → expect many unimplemented syscalls → accelerator C
+     (generated syscall table) next.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),

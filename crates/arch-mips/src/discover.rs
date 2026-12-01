@@ -97,7 +97,20 @@ pub fn discover_from(
 /// Discovers all functions. Total work is bounded by a global budget of
 /// `4 * code words + 4096` instructions.
 pub fn discover(image: &CodeImage) -> Vec<FunctionInfo> {
-    let all = entries(image);
+    discover_with_entries(image, &BTreeSet::new())
+}
+
+/// [`discover`] with additional entry addresses (e.g. call return sites for
+/// a native build). Extra entries that are not instruction addresses are
+/// ignored. Every entry also bounds the other functions (paths stop there).
+pub fn discover_with_entries(image: &CodeImage, extra: &BTreeSet<u64>) -> Vec<FunctionInfo> {
+    let mut all = entries(image);
+    all.extend(
+        extra
+            .iter()
+            .copied()
+            .filter(|&a| isa::fetch(image, a).is_some()),
+    );
     let words: usize = image
         .segments
         .iter()

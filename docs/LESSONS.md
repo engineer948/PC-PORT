@@ -34,6 +34,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   up first (scratchpad) or commit before mutating.
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
   runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
+- **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
+  The native build adds them as resume points (`runtime-ps2/src/native.rs`); stripped ELFs depend on that.
+- **Native ports need resume points:** a function-entry-only dispatcher cannot resume after a `SYSCALL` or at a call's
+  return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.

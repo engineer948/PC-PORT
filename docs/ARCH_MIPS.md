@@ -70,7 +70,7 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
   forms → `Trap(TR)` when the condition holds; any other encoding → `Trap(RI)`.
 
 ## 5. Function discovery
-Entries: ELF entry, `jal` targets, and function symbols (`STT_FUNC`). Recursive descent following branches and fall-through;
+Entries: ELF entry and function symbols (`STT_FUNC`); `jal` targets are NOT added by `discover` (the native build adds them, D24). Recursive descent following branches and fall-through;
 `jal`/`jalr` are calls: the function continues after the delay slot (the callee is a separate function). A call in the
 difftest model is an **exit**: the lifted function exits to the callee (`pc = target, npc = target + 4`) after linking —
 the dispatcher/runtime handles returns later. `jr` = exit with a dynamic target (`jr ra` is the return). The delay slot
