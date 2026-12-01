@@ -18,7 +18,11 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
       toolchain Docker image (verify each license from its repo first; quarantine + scan), uploads the ELF as artifact,
       and runs `pc-port run --max-steps N` on it; report the first stop (instruction / syscall / hardware access).
       That stop is always the next task. Same job later builds ps2sdk samples and a PS2 Doom port (Freedoom data).
-      **BLOCKED — owner decision needed (2026-12-01):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
+      **First north-star run (2026-12-01, owner's prebuilt ELF, D29):** `pc-port run` stops after 8 instructions at
+      0x0010001c on `0x7c400000` = `SQ zero, 0(v0)` (ps2sdk crt0 clears BSS 16 bytes at a time) → **next task: LQ/SQ +
+      128-bit GPRs** (IR design first: i128 type or 2×i64 halves → DECISIONS; then MMI). The ELF is not in the repo:
+      ask the owner to upload it again (sha256 f4f62a54…7b1eb) and re-run after each CPU step.
+      Source build in CI: **blocked (owner question):** Tyra's Dockerfile downloads a prebuilt `vcl` binary (VU
       assembler, believed closed-source) → conflicts with CLAUDE.md rules 4 (open toolchains) and 8 (no closed-source).
       TyraCraft = Apache-2.0 (verified from its LICENSE, commit 7641cbe); Tyra (b4be27a) has no top-level LICENSE —
       stage 1 now searches deeper and prints README*. Options for the owner: (1) find/verify an open-source VCL
