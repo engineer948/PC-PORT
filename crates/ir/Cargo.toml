@@ -1,0 +1,11 @@
+[package]
+name = "pc-port-ir"
+description = "Architecture-independent intermediate representation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

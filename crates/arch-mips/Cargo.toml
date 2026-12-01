@@ -1,0 +1,11 @@
+[package]
+name = "pc-port-arch-mips"
+description = "MIPS R5900 + VU (planned, phase 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

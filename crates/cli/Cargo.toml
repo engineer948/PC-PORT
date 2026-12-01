@@ -1,0 +1,21 @@
+[package]
+name = "pc-port"
+description = "PC-PORT command line and MCP server binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-core.workspace = true
+pc-port-scan.workspace = true
+pc-port-mcp.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "pc-port"
+path = "src/main.rs"
