@@ -70,3 +70,16 @@ CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` contain
 - **Candidates for later (after the GS → Vulkan layer; verify licenses from their LICENSE files first):**
   the open-source parts of NVIDIA RTX Remix / dxvk-remix (reported MIT/zlib) ONLY if usable without the proprietary RTX
   SDK; OptiScaler (reported GPL-3.0) as a reference for switching between open upscalers. No closed-source parts.
+
+## PS2 image & performance enhancements (generic, open source, all switchable, OFF by default)
+Image: internal resolution scaling (2x–8x); MSAA/FXAA/SMAA; bilinear/trilinear/anisotropic filtering; texture dumping +
+user/community HD texture packs; widescreen (generic aspect handling, per-game fixes only as separate patch files);
+FSR 1 spatial upscaling + CAS sharpening; de-interlacing, colour correction, optional CRT filter; high-precision
+rendering fixes for upscaling artefacts.
+Performance: slowdown removal (native code + EE speed-up option); community 60 FPS patch files; frame pacing / VSync;
+fast loading (skip disc-seek delays).
+Technical limit: temporal upscalers (FSR 2/3) and frame generation need per-frame motion vectors and depth, which PS2
+games do not produce. Research item (after GS → Vulkan): derive motion vectors in our GS layer by tracking primitives
+across frames. Until then: resolution scaling, FSR 1, AA, 60 FPS patches.
+"Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
+enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
