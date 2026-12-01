@@ -89,26 +89,45 @@ pub(crate) fn needs_escape(c: char) -> bool {
     )
 }
 
+/// Combining diacritical marks (the blocks used for "Zalgo" stacking).
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+/// Combining marks allowed in a row before the rest of the run is escaped
+/// (real scripts rarely stack more; long stacks can hide or overdraw text).
+pub const MAX_COMBINING_RUN: usize = 2;
+
 /// Escapes untrusted text and caps it at `max_chars` output chars.
 ///
 /// Every character for which escaping is required (ASCII and C1 controls,
 /// zero-width and invisible characters, bidi controls, Unicode tag chars,
 /// variation selectors, private use, noncharacters and a few unassigned
 /// ranges) becomes `\u{XXXX}`; `\n`, `\r` and `\t` become `\n`, `\r` and
-/// `\t`; a backslash becomes `\\`. The output never splits an escape
-/// sequence. Returns `(escaped, truncated)`.
+/// `\t`; a backslash becomes `\\`. In a run of combining marks, marks after
+/// the first [`MAX_COMBINING_RUN`] are escaped too. The output never splits an
+/// escape sequence. Returns `(escaped, truncated)`.
 pub fn escape_untrusted(s: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut out_chars = 0usize;
     let mut token = String::with_capacity(12);
+    let mut combining_run = 0usize;
     for c in s.chars() {
         token.clear();
+        combining_run = if is_combining_mark(c) {
+            combining_run + 1
+        } else {
+            0
+        };
         match c {
             '\\' => token.push_str("\\\\"),
             '\n' => token.push_str("\\n"),
             '\r' => token.push_str("\\r"),
             '\t' => token.push_str("\\t"),
-            c if needs_escape(c) => {
+            c if needs_escape(c) || combining_run > MAX_COMBINING_RUN => {
                 use std::fmt::Write;
                 // Writing to a String cannot fail.
                 let _ = write!(token, "\\u{{{:04X}}}", c as u32);
@@ -173,6 +192,13 @@ mod tests {
             .chain(0xE0000..=0xE01EF)
             .chain(0xF0000..=0xF0100)
             .filter_map(char::from_u32)
+    }
+
+    #[test]
+    fn long_combining_runs_are_escaped() {
+        // Two marks stay (real scripts), the third and later are escaped.
+        let (e, _) = escape_untrusted("e\u{301}\u{302}\u{303}\u{304}x\u{301}", 100);
+        assert_eq!(e, "e\u{301}\u{302}\\u{0303}\\u{0304}x\u{301}");
     }
 
     #[test]

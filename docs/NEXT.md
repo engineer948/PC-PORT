@@ -5,28 +5,29 @@ Goal and principles: `docs/DECISIONS.md` D17 (general, automatic PS2 conversion;
 D18 (no closed-source components), D19 (license survey of reusable projects). Feature plan: `docs/ROADMAP.md`.
 
 ## Pacing
-- One small task per run, at most 1 subagent (Sonnet by default, Opus for CPU semantics / failing difftests / security).
+- 2–3 small tasks per run, batched into one PR (owner 2026-12-01; AUTOMATION §3), at most 1 subagent (Sonnet by default, Opus for CPU semantics / failing difftests / security).
 - Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
 1. **Hybrid runtime** — parts 1–3 DONE (`pc-port run`, `pc-port build`, interpreter fallback via `pcport_rt`;
    DECISIONS D23–D25). **Next small tasks, in order:**
-   a. **Ship `pcport_rt` in every release package** (`.github/workflows/release.yml`): build `-p pc-port-port-rt` next to
-      `-p pc-port`; tar.gz/zip/AppImage: next to the binary; deb/rpm (`crates/cli/Cargo.toml` metadata assets): install
-      to `/usr/lib/pc-port/` and extend `find_rt_lib` (`crates/cli/src/main.rs`) to also look in `<exe>/../lib/pc-port/`;
-      msi: next to `pc-port.exe`; macOS: `lipo` both arches of the `.a`; Flatpak: `/app/lib/pc-port/`. Smoke test in
-      each package job: `pc-port build` a tiny ELF and run it (needs a test ELF writer: add `pc-port` hidden subcommand
-      or commit a tiny homebrew ELF built from our own source).
-   b. **Fallback feedback loop:** write the fallback pcs to a file next to the port; `pc-port build --entries <file>`
-      adds them as discovery entries (code reachable only via computed jumps gets lifted on the next build).
-   c. Then: real ps2sdk ELFs (accelerator E) → many unimplemented syscalls → accelerator C (generated syscall table).
+   a. DONE: `pcport_rt` ships in every package; `pc-port self-test` runs in each package job (release.yml).
+      Leftover: AppImage still not produced (packaging/README.md); rpm has no install smoke test.
+   b. DONE: fallback feedback loop (`<port>.fallback.txt` → next `pc-port build`, D26).
+   c. **TyraCraft north star (D28, owner):** CI job that builds TyraCraft (+ Tyra, ps2sdk) from source with the ps2dev
+      toolchain Docker image (verify each license from its repo first; quarantine + scan), uploads the ELF as artifact,
+      and runs `pc-port run --max-steps N` on it; report the first stop (instruction / syscall / hardware access).
+      That stop is always the next task. Same job later builds ps2sdk samples and a PS2 Doom port (Freedoom data).
+   d. Then accelerator C (generated syscall table) as the TyraCraft run demands it.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),
    `ash` for Vulkan (add to DECISIONS when introduced); reuse GS knowledge from PCSX2 (GPL-3.0) / Play! (BSD) per
    docs/AUTOMATION.md §4 with per-file license check + CREDITS entry.
 3. **In-game settings overlay** (hotkey, e.g. F1; settings file next to the port) + internal resolution scaling + FSR 1.
-4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR…, LQ/SQ + 128-bit GPRs, MMI, FPU via an IR f32
+4. Then back to: rest of EE CPU (docs/ARCH_MIPS.md steps 2–5: LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR + PREF/CACHE/EI/DI DONE;
+   next: MFC0/MTC0 basics (Count, Status), MFSA/MTSA, then
+   LQ/SQ + 128-bit GPRs (needs an IR i128 or 2×i64 design → DECISIONS), MMI, FPU via an IR f32
    design, COP0), EE kernel HLE + **hybrid IOP** (DECISIONS D21), VU, audio, pad, CDVD; whole-disc pre-scan.
 5. Later: motion-vector generation for FSR 2/3 + frame generation (ROADMAP), MCP fix workflow (DECISIONS D20), compatibility harness.
 
@@ -46,8 +47,8 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 - H. **MCP fix workflow** (D20): MCP prompt that drives diverge → missing_report → fix → run_tests → rebuild.
 
 ## Smaller open items (pick when a run has spare budget)
-- IR: `Switch`/indirect-jump terminator, `TrapIf`, IR eval budget = k × oracle steps (from the MIPS lifter report).
-- Security leftovers: open-once + fstat in `Workspace::read` (L2); escape runs of >2 combining marks (L3).
+- IR: `Switch`/indirect-jump terminator, `TrapIf` (from the MIPS lifter report).
+- Security leftovers: spaced-letter detector bypass; L2 rest (per-component O_NOFOLLOW/openat; local attacker only).
 - Verify README MCP config paths (Claude Code / Desktop / Cursor) against official docs (quarantine + scan first).
 - Re-check licenses not found in the survey: parallel-GS, nxdk, libxenon, FidelityFX-SDK.
 - v0.0.1 release notes say "toy CPU only" — next release notes must mention the PS2 integer core.

@@ -226,6 +226,77 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let v = gpr(st, rs);
             set(st, LO, v);
         }
+        Op::Mem {
+            op: op @ (Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr),
+            rt,
+            base,
+            imm,
+        } => {
+            // Unaligned word access on the aligned word containing `ea`;
+            // never traps. `b` = byte offset in the word (little-endian).
+            let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
+            let aligned = (ea & !3) as u64;
+            let b = ea & 3;
+            let w = st.read(mm, aligned, 4) as u32;
+            let r = gpr(st, rt);
+            let r32 = r as u32;
+            match op {
+                Mem::Lwl => {
+                    // Bytes ea..=aligned become the high end of rt.
+                    let sh = (3 - b) * 8;
+                    let keep = ((1u64 << sh) - 1) as u32;
+                    set_gpr(st, rt, sx32(((r32 & keep) | (w << sh)) as u64));
+                }
+                Mem::Lwr => {
+                    // Bytes ea..=aligned+3 become the low end of rt.
+                    let sh = b * 8;
+                    let keep = !(u32::MAX >> sh);
+                    let merged = (r32 & keep) | (w >> sh);
+                    // Full word: sign-extend; partial: upper half unchanged
+                    // (R5900 as observed by PCSX2; UNVERIFIED on hardware).
+                    let v = if b == 0 {
+                        sx32(merged as u64)
+                    } else {
+                        (r & 0xFFFF_FFFF_0000_0000) | merged as u64
+                    };
+                    set_gpr(st, rt, v);
+                }
+                Mem::Swl => {
+                    let sh = (3 - b) * 8;
+                    let keep = !(u32::MAX >> sh);
+                    st.write(mm, aligned, 4, ((w & keep) | (r32 >> sh)) as u64);
+                }
+                _ => {
+                    // SWR
+                    let sh = b * 8;
+                    let keep = ((1u64 << sh) - 1) as u32;
+                    st.write(mm, aligned, 4, ((w & keep) | (r32 << sh)) as u64);
+                }
+            }
+        }
+        Op::Mem {
+            op: op @ (Mem::Ldl | Mem::Ldr | Mem::Sdl | Mem::Sdr),
+            rt,
+            base,
+            imm,
+        } => {
+            // Unaligned doubleword access on the aligned doubleword
+            // containing `ea`; never traps. Same formulas as LWL/LWR/SWL/SWR
+            // with 8 bytes (no sign extension: the result is 64-bit).
+            let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
+            let aligned = (ea & !7) as u64;
+            let b = (ea & 7) as u64;
+            let d = st.read(mm, aligned, 8);
+            let r = gpr(st, rt);
+            let hi_sh = (7 - b) * 8; // bytes ea..=aligned → top of rt
+            let lo_sh = b * 8; // bytes ea..=aligned+7 → bottom of rt
+            match op {
+                Mem::Ldl => set_gpr(st, rt, (r & ((1u64 << hi_sh) - 1)) | (d << hi_sh)),
+                Mem::Ldr => set_gpr(st, rt, (r & !(u64::MAX >> lo_sh)) | (d >> lo_sh)),
+                Mem::Sdl => st.write(mm, aligned, 8, (d & !(u64::MAX >> hi_sh)) | (r >> hi_sh)),
+                _ => st.write(mm, aligned, 8, (d & ((1u64 << lo_sh) - 1)) | (r << lo_sh)),
+            }
+        }
         Op::Mem { op, rt, base, imm } => {
             // Effective address: low 32 bits of base + sext(imm).
             let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
@@ -238,6 +309,16 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 Mem::Sh => (2, true),
                 Mem::Sw => (4, true),
                 Mem::Sd => (8, true),
+                Mem::Lwl
+                | Mem::Lwr
+                | Mem::Swl
+                | Mem::Swr
+                | Mem::Ldl
+                | Mem::Ldr
+                | Mem::Sdl
+                | Mem::Sdr => {
+                    unreachable!("handled above")
+                }
             };
             if !ea.is_multiple_of(size) {
                 return Err(if store { TRAP_ADES } else { TRAP_ADEL });
@@ -260,7 +341,8 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         }
         Op::Syscall { .. } => return Err(TRAP_SYSCALL),
         Op::Break { .. } => return Err(TRAP_BREAK),
-        Op::Sync { .. } => {}
+        // No caches and no interrupts are modelled yet (DECISIONS D27).
+        Op::Sync { .. } | Op::NoEffect { .. } | Op::Ei | Op::Di => {}
         Op::TrapR { op, rs, rt, .. } => {
             let a = gpr(st, rs);
             let b = gpr(st, rt);

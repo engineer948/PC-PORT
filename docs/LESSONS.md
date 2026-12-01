@@ -25,7 +25,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
-- **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch) → a case near the step limit could be misreported as `Limit` on the IR side. TODO: make the IR budget a multiple of the step budget.
+- **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch). Fixed: IR budget = `max_steps × IR_BLOCKS_PER_STEP` (64).
 
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
 - **Form feed in license texts:** GPL texts contain \f page breaks; `unicode.control` no longer flags 0x0C (still escaped on output).
@@ -46,6 +46,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   it runs interpreted (logged as fallback pcs). Plan: feed the fallback log back into discovery (NEXT).
 - **A fallback test must prove control returns to native code**: with `is_entry` stubbed to 0 everything still
   produces the right output; only counting separate fallbacks caught it.
+- **Differential tests cannot catch a shared misreading of the spec** (interpreter and lifter written from the same
+  formulas). For new instructions also add an independent semantics test, e.g. a known idiom (`lwl 3(a)/lwr 0(a)` =
+  unaligned load) checked against plain byte arithmetic (`arch-mips/tests/semantics.rs`).
+- Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
+  semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
@@ -60,5 +65,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 ## Unverified assumptions (test before relying on them)
 - **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
-  must-be-zero fields ignored (lenient decode); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
+  must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

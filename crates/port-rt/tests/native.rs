@@ -141,7 +141,8 @@ fn rt_lib() -> &'static PathBuf {
 
 fn run_native(img: &CodeImage) -> Native {
     let dir = tempfile::tempdir().unwrap();
-    let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib()).expect("build");
+    let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib(), &Default::default())
+        .expect("build");
     let o = Command::new(&exe).output().expect("run native");
     Native {
         code: o.status.code().expect("exit code"),
@@ -284,4 +285,12 @@ fn fatal_trap_is_reported() {
         "{}",
         n.stderr
     );
+}
+
+#[test]
+fn self_test_program_matches_natively() {
+    use pc_port_runtime_ps2::native::{self_test_image, SELF_TEST_OUTPUT, SELF_TEST_STATUS};
+    let n = assert_same(self_test_image(), SELF_TEST_STATUS);
+    assert_eq!(n.stdout, SELF_TEST_OUTPUT);
+    assert!(n.stderr.contains("interpreter fallback"), "{}", n.stderr);
 }

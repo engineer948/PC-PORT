@@ -36,6 +36,8 @@ pub struct PortRt {
     m: Machine,
     hs: hle::HleState,
     fallback_seen: BTreeSet<u32>,
+    /// `<exe stem>.fallback.txt` next to the port (input for the next build).
+    fallback_log: Option<std::path::PathBuf>,
 }
 
 fn write_stdout(b: &[u8]) {
@@ -60,6 +62,10 @@ impl PortRt {
             m,
             hs: hle::HleState::default(),
             fallback_seen: BTreeSet::new(),
+            fallback_log: std::env::current_exe().ok().and_then(|e| {
+                let stem = e.file_stem()?.to_string_lossy().into_owned();
+                Some(e.with_file_name(crate::native::fallback_log_name(&stem)))
+            }),
         }
     }
 
@@ -112,6 +118,7 @@ impl PortRt {
         let pc = self.m.state.reg(pc_port_arch_mips::PC) as u32;
         if self.fallback_seen.len() < MAX_FALLBACK_LOG && self.fallback_seen.insert(pc) {
             eprintln!("[pc-port] interpreter fallback at pc {pc:#010x}");
+            self.log_fallback(pc);
         }
         let unimpl_before = self.hs.unimplemented.len();
         let (end, _) = interp_loop(
@@ -137,6 +144,29 @@ impl PortRt {
             LoopEnd::Done(Outcome::Exited(s)) => PortAction::Exit(s),
             LoopEnd::Done(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
             LoopEnd::Done(Outcome::StepLimit) => unreachable!("u64::MAX steps"),
+        }
+    }
+
+    /// Appends `pc` to the fallback log unless it is already listed (the
+    /// log accumulates across runs). Errors are ignored: logging must never
+    /// stop the port.
+    fn log_fallback(&self, pc: u32) {
+        let Some(path) = &self.fallback_log else {
+            return;
+        };
+        let known = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| crate::native::parse_entry_list(&t).ok())
+            .unwrap_or_default();
+        if known.contains(&(pc as u64)) {
+            return;
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{pc:#010x}");
         }
     }
 

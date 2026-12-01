@@ -771,10 +771,122 @@ fn reserved_traps_ri() {
     for w in [
         0x0000_0028u32,
         0x7800_0000,
-        0x8800_0000,
+        0x4000_0000, // COP0 MFC0 (not yet implemented)
         0x4400_0000,
         0x7000_0018,
     ] {
         trap1(Op::Reserved(w), &[], TRAP_RI);
     }
+}
+
+fn mem_op(op: Mem, rt: u8, imm: i16) -> Op {
+    Op::Mem {
+        op,
+        rt,
+        base: A0,
+        imm,
+    }
+}
+
+/// The standard little-endian idiom `lwl rt, 3(a); lwr rt, 0(a)` loads the
+/// 4 bytes at any (unaligned) address `a`; `swl/swr` store them. Checked
+/// against plain byte arithmetic for every offset 0..=3, independent of the
+/// merge formulas in the interpreter and the lifter.
+#[test]
+fn unaligned_word_idioms() {
+    let bytes: Vec<u8> = (0x11..=0x1A).collect(); // at 0x100..=0x109
+    for off in 0..4u64 {
+        let a = 0x100 + off;
+        let want = u32::from_le_bytes(bytes[off as usize..off as usize + 4].try_into().unwrap());
+        let mut c = Cpu::new(&[mem_op(Mem::Lwl, T0, 3), mem_op(Mem::Lwr, T0, 0)]);
+        c.st.mem[0x100..0x10A].copy_from_slice(&bytes);
+        c.set(A0, a).set(T0, 0xDEAD_BEEF_CAFE_F00D);
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(T0), want as i32 as i64 as u64, "load at {a:#x}");
+
+        let mut c = Cpu::new(&[mem_op(Mem::Swl, T0, 3), mem_op(Mem::Swr, T0, 0)]);
+        c.set(A0, a).set(T0, 0xFFFF_FFFF_A1B2_C3D4);
+        c.ok();
+        c.ok();
+        let mut expect = [0u8; 12];
+        expect[off as usize..off as usize + 4].copy_from_slice(&0xA1B2_C3D4u32.to_le_bytes());
+        assert_eq!(&c.st.mem[0x100..0x10C], &expect[..], "store at {a:#x}");
+    }
+}
+
+/// Single-instruction cases written out by hand (word at 0x200 = 0x44332211).
+#[test]
+fn lwl_lwr_swl_swr_single() {
+    let run = |op: Mem, ea_off: i16, rt_val: u64| {
+        let mut c = Cpu::new(&[mem_op(op, T0, ea_off)]);
+        c.st.mem[0x200..0x204].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        c.set(A0, 0x200).set(T0, rt_val);
+        c.ok();
+        (
+            c.r(T0),
+            u32::from_le_bytes(c.st.mem[0x200..0x204].try_into().unwrap()),
+        )
+    };
+    let r = 0x1234_5678_8899_AABB;
+    // LWL at byte 1: bytes 1..=0 (0x22,0x11) -> top half; low half of rt kept.
+    assert_eq!(run(Mem::Lwl, 1, r).0, 0x2211_AABB);
+    // LWL at byte 3: whole word, sign-extended.
+    assert_eq!(run(Mem::Lwl, 3, r).0, 0x4433_2211);
+    // LWR at byte 2: bytes 2..=3 (0x33,0x44) -> low half; rt bits 63..16 kept.
+    assert_eq!(run(Mem::Lwr, 2, r).0, 0x1234_5678_8899_4433);
+    // LWR at byte 0: whole word, sign-extended (upper half replaced).
+    assert_eq!(run(Mem::Lwr, 0, r).0, 0x4433_2211);
+    // SWL at byte 1: rt's top 2 bytes (0x88,0x99) -> bytes 0..=1.
+    assert_eq!(run(Mem::Swl, 1, r).1, 0x4433_8899);
+    // SWR at byte 2: rt's low 2 bytes (0xBB,0xAA) -> bytes 2..=3.
+    assert_eq!(run(Mem::Swr, 2, r).1, 0xAABB_2211);
+}
+
+/// 64-bit idiom: `ldl rt, 7(a); ldr rt, 0(a)` loads the 8 bytes at any
+/// address `a`; `sdl/sdr` store them. Checked against byte arithmetic for
+/// every offset 0..=7, plus hand-computed single-instruction cases.
+#[test]
+fn unaligned_doubleword_idioms() {
+    let bytes: Vec<u8> = (0x11..=0x28).collect(); // at 0x100..
+    for off in 0..8u64 {
+        let a = 0x100 + off;
+        let o = off as usize;
+        let want = u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        let mut c = Cpu::new(&[mem_op(Mem::Ldl, T0, 7), mem_op(Mem::Ldr, T0, 0)]);
+        c.st.mem[0x100..0x100 + bytes.len()].copy_from_slice(&bytes);
+        c.set(A0, a).set(T0, 0xDEAD_BEEF_CAFE_F00D);
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(T0), want, "load at {a:#x}");
+
+        let v = 0x0102_0304_0506_0708u64;
+        let mut c = Cpu::new(&[mem_op(Mem::Sdl, T0, 7), mem_op(Mem::Sdr, T0, 0)]);
+        c.set(A0, a).set(T0, v);
+        c.ok();
+        c.ok();
+        let mut expect = [0u8; 24];
+        expect[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        assert_eq!(&c.st.mem[0x100..0x118], &expect[..], "store at {a:#x}");
+    }
+    // Single instructions on the doubleword 0x8877665544332211 at 0x200.
+    let run = |op: Mem, ea_off: i16, rt_val: u64| {
+        let mut c = Cpu::new(&[mem_op(op, T0, ea_off)]);
+        c.st.mem[0x200..0x208].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes());
+        c.set(A0, 0x200).set(T0, rt_val);
+        c.ok();
+        (
+            c.r(T0),
+            u64::from_le_bytes(c.st.mem[0x200..0x208].try_into().unwrap()),
+        )
+    };
+    let r = 0xAAAA_BBBB_CCCC_DDDD;
+    // LDL at byte 2: bytes 2..=0 → top 3 bytes of rt; low 5 bytes kept.
+    assert_eq!(run(Mem::Ldl, 2, r).0, 0x3322_11BB_CCCC_DDDD);
+    // LDR at byte 5: bytes 5..=7 → low 3 bytes of rt; high 5 bytes kept.
+    assert_eq!(run(Mem::Ldr, 5, r).0, 0xAAAA_BBBB_CC88_7766);
+    // SDL at byte 1: rt's top 2 bytes → bytes 0..=1.
+    assert_eq!(run(Mem::Sdl, 1, r).1, 0x8877_6655_4433_AAAA);
+    // SDR at byte 6: rt's low 2 bytes → bytes 6..=7.
+    assert_eq!(run(Mem::Sdr, 6, r).1, 0xDDDD_6655_4433_2211);
 }

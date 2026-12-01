@@ -80,6 +80,18 @@ enum Cmd {
         /// the pc-port executable).
         #[arg(long)]
         rt_lib: Option<PathBuf>,
+        /// Extra function entries (one address per line). The port's own
+        /// fallback log `<output>.fallback.txt` is always read when present.
+        #[arg(long)]
+        entries: Option<PathBuf>,
+    },
+    /// Check that native ports can be built here: compile a tiny built-in
+    /// program with the C compiler + runtime library, run it, check its output.
+    SelfTest {
+        #[arg(long)]
+        cc: Option<String>,
+        #[arg(long)]
+        rt_lib: Option<PathBuf>,
     },
     /// Assemble a toy-CPU source file into a `.toy` binary.
     ToyAsm {
@@ -251,6 +263,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             output,
             cc,
             rt_lib,
+            entries,
         } => {
             let rt_lib = find_rt_lib(rt_lib)?;
             let bytes = ws.read(&file)?;
@@ -271,12 +284,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .context("output path has no file name")?
                 .to_string_lossy()
                 .into_owned();
+            let known = read_entries(entries.as_deref(), &dir, &stem)?;
             let (exe, prog) = pc_port_runtime_ps2::native::build_executable(
                 &img,
                 &dir,
                 &stem,
                 cc.as_deref(),
                 &rt_lib,
+                &known,
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             let failures: Vec<String> = prog
@@ -287,6 +302,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if cli.json {
                 print_json(&serde_json::json!({
                     "executable": exe.display().to_string(),
+                    "known_entries": known.len(),
                     "functions": prog.functions,
                     "lift_failures": failures,
                 }))?;
@@ -298,6 +314,44 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     failures.len()
                 );
             }
+        }
+        Cmd::SelfTest { cc, rt_lib } => {
+            use pc_port_runtime_ps2::native::{self, SELF_TEST_OUTPUT, SELF_TEST_STATUS};
+            let rt_lib = find_rt_lib(rt_lib)?;
+            let dir = tempfile::tempdir()?;
+            let (exe, _) = native::build_executable(
+                &native::self_test_image(),
+                dir.path(),
+                "self-test",
+                cc.as_deref(),
+                &rt_lib,
+                &Default::default(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let o = std::process::Command::new(&exe)
+                .output()
+                .context("running the self-test port")?;
+            let ok = o.status.code() == Some(SELF_TEST_STATUS) && o.stdout == SELF_TEST_OUTPUT;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "ok": ok,
+                    "runtime_library": rt_lib.display().to_string(),
+                    "exit_code": o.status.code(),
+                }))?;
+            } else if ok {
+                println!("self-test ok (runtime library: {})", rt_lib.display());
+            } else {
+                eprintln!(
+                    "self-test FAILED: exit code {:?} (want {SELF_TEST_STATUS}), output {:?}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout)
+                );
+            }
+            return Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
         }
         Cmd::ToyAsm { input, output } => {
             let src = std::fs::read_to_string(&input)
@@ -371,25 +425,62 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
     })
 }
 
-/// The `pcport_rt` static library linked into native ports.
+/// The `pcport_rt` static library linked into native ports. Order:
+/// `--rt-lib`, `$PCPORT_RT_LIB`, next to the pc-port executable (zip/tar.gz,
+/// msi, developer builds), `<exe dir>/../lib/pc-port/` (deb, rpm, Flatpak).
 fn find_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf> {
     let name = pc_port_runtime_ps2::native::rt_lib_name();
-    let candidate = explicit
-        .or_else(|| {
-            std::env::var_os("PCPORT_RT_LIB")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+    if let Some(p) = explicit.or_else(|| {
+        std::env::var_os("PCPORT_RT_LIB")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }) {
+        anyhow::ensure!(p.is_file(), "runtime library {} not found", p.display());
+        return Ok(p);
+    }
+    let exe = std::env::current_exe().context("cannot locate the pc-port executable")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let dir = exe
+        .parent()
+        .context("pc-port executable has no directory")?;
+    let candidates = [
+        dir.join(name),
+        dir.join("..").join("lib").join("pc-port").join(name),
+    ];
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .with_context(|| {
+            format!(
+                "runtime library {name} not found (looked in {} and {}); developers: \
+                 `cargo build -p pc-port-port-rt`; or pass --rt-lib / set PCPORT_RT_LIB",
+                candidates[0].display(),
+                candidates[1].display()
+            )
         })
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join(name)))
-        })
-        .context("cannot locate the runtime library")?;
-    anyhow::ensure!(
-        candidate.is_file(),
-        "runtime library {} not found (developers: `cargo build -p pc-port-port-rt`; or pass --rt-lib / set PCPORT_RT_LIB)",
-        candidate.display()
-    );
-    Ok(candidate)
+}
+
+/// Extra discovery entries: `--entries` file plus the port's fallback log
+/// (`<dir>/<stem>.fallback.txt`) from earlier runs, if it exists.
+fn read_entries(
+    explicit: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    stem: &str,
+) -> Result<std::collections::BTreeSet<u64>> {
+    use pc_port_runtime_ps2::native::{fallback_log_name, parse_entry_list};
+    let mut out = std::collections::BTreeSet::new();
+    let log = dir.join(fallback_log_name(stem));
+    for (path, required) in [(explicit.map(PathBuf::from), true), (Some(log), false)] {
+        let Some(path) = path else { continue };
+        if !required && !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let set =
+            parse_entry_list(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        out.extend(set);
+    }
+    Ok(out)
 }

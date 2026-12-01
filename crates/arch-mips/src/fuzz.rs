@@ -10,6 +10,7 @@
 //! loop (the difftest skips such cases). Loops are covered by hand-written
 //! tests.
 
+use crate::isa::NoEffect;
 use crate::isa::{
     self, encode, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
 };
@@ -40,6 +41,9 @@ pub enum Kind {
     Syscall,
     Break,
     Sync,
+    NoEffect(NoEffect),
+    Ei,
+    Di,
     TrapR(TrapR),
     TrapI(TrapI),
 }
@@ -124,6 +128,14 @@ pub fn all_kinds() -> Vec<Kind> {
             Mem::Sb,
             Mem::Sh,
             Mem::Sw,
+            Mem::Lwl,
+            Mem::Lwr,
+            Mem::Swl,
+            Mem::Swr,
+            Mem::Ldl,
+            Mem::Ldr,
+            Mem::Sdl,
+            Mem::Sdr,
             Mem::Sd,
         ]
         .map(K::Mem),
@@ -147,6 +159,12 @@ pub fn all_kinds() -> Vec<Kind> {
         .map(K::Br1),
     );
     v.extend([K::J, K::Jal, K::Jr, K::Jalr, K::Syscall, K::Break, K::Sync]);
+    v.extend([
+        K::NoEffect(NoEffect::Pref),
+        K::NoEffect(NoEffect::Cache),
+        K::Ei,
+        K::Di,
+    ]);
     v.extend(
         [
             TrapR::Tge,
@@ -197,6 +215,10 @@ impl Kind {
             Kind::Syscall => "syscall",
             Kind::Break => "break",
             Kind::Sync => "sync",
+            Kind::NoEffect(NoEffect::Pref) => "pref",
+            Kind::NoEffect(NoEffect::Cache) => "cache",
+            Kind::Ei => "ei",
+            Kind::Di => "di",
             Kind::TrapR(o) => isa::trapr_name(o),
             Kind::TrapI(o) => isa::trapi_name(o),
         }
@@ -266,6 +288,14 @@ impl Kind {
             Kind::Sync => Op::Sync {
                 stype: if rng.below(2) == 0 { 0 } else { 0x10 },
             },
+            Kind::NoEffect(op) => Op::NoEffect {
+                op,
+                rt: rng.below(32) as u8,
+                base: rs,
+                imm: mem_imm(rng),
+            },
+            Kind::Ei => Op::Ei,
+            Kind::Di => Op::Di,
             Kind::TrapR(op) => Op::TrapR {
                 op,
                 rs,
@@ -339,7 +369,10 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
         }),
         89..=91 => in_cat(rng, &|k| matches!(k, Kind::TrapR(_) | Kind::TrapI(_))),
         92 => in_cat(rng, &|k| {
-            matches!(k, Kind::Syscall | Kind::Break | Kind::Sync)
+            matches!(
+                k,
+                Kind::Syscall | Kind::Break | Kind::Sync | Kind::NoEffect(_) | Kind::Ei | Kind::Di
+            )
         }),
         // Uniform over all kinds.
         _ => kinds[rng.below(kinds.len() as u64) as usize],
@@ -469,11 +502,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 97);
+        assert_eq!(k.len(), 109);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 97);
+        assert_eq!(names.len(), 109);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

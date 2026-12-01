@@ -106,8 +106,9 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
 }
 
 /// Discovery with resume points, iterated to a fixpoint (bounded).
-pub fn discover_native(image: &CodeImage) -> Vec<FunctionInfo> {
-    let mut extra = BTreeSet::new();
+/// `known` = extra entries from earlier runs (the port's fallback log).
+pub fn discover_native(image: &CodeImage, known: &BTreeSet<u64>) -> Vec<FunctionInfo> {
+    let mut extra = known.clone();
     let mut funcs = discover::discover_with_entries(image, &extra);
     for _ in 0..MAX_ROUNDS {
         let more = resume_points(image, &funcs);
@@ -121,7 +122,10 @@ pub fn discover_native(image: &CodeImage) -> Vec<FunctionInfo> {
 }
 
 /// Lifts everything and emits the complete C program.
-pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildError> {
+pub fn emit_native_program(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> Result<NativeProgram, BuildError> {
     if image.arch != pc_port_arch_mips::ARCH_NAME {
         return Err(BuildError::WrongArch(image.arch.clone()));
     }
@@ -133,7 +137,7 @@ pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildErro
     let mm = MemModel::new(RAM_SIZE, Endian::Little);
     let mut lifted: Vec<Function> = Vec::new();
     let mut lift_failures = Vec::new();
-    for f in discover_native(image) {
+    for f in discover_native(image, known) {
         match lift::lift(image, &f) {
             Ok(func) => lifted.push(func),
             Err(_) => lift_failures.push(f.entry),
@@ -342,12 +346,161 @@ pub fn build_executable(
     stem: &str,
     cc: Option<&str>,
     rt_lib: &std::path::Path,
+    known: &BTreeSet<u64>,
 ) -> Result<(std::path::PathBuf, NativeProgram), String> {
-    let prog = emit_native_program(image).map_err(|e| e.to_string())?;
+    let prog = emit_native_program(image, known).map_err(|e| e.to_string())?;
     let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
     let mut extra: Vec<std::ffi::OsString> = vec![rt_lib.as_os_str().to_owned()];
     extra.extend(rt_link_args().into_iter().map(Into::into));
     let exe =
         pc_port_difftest::cc::compile_executable_with(&cc, &prog.c_source, dir, stem, &extra)?;
     Ok((exe, prog))
+}
+
+/// Output of the [`self_test_image`] program.
+pub const SELF_TEST_OUTPUT: &[u8] = b"pc-port self-test ok\n";
+/// Exit status of the [`self_test_image`] program (sum 1..=10 + 2 * 3).
+pub const SELF_TEST_STATUS: i32 = 61;
+
+/// A tiny built-in program for `pc-port self-test`: a loop, a call/return,
+/// a computed jump (interpreter fallback), a debug print and `Exit`.
+/// Checks that the C compiler and the runtime library work together.
+pub fn self_test_image() -> CodeImage {
+    use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br2, Shift};
+    const CODE: u32 = 0x0010_0000;
+    const DATA: u32 = 0x0020_0000;
+    let li = |rt: u8, v: u16| Op::AluImm {
+        op: AluImm::Addiu,
+        rt,
+        rs: 0,
+        imm: v,
+    };
+    let addu = |rd: u8, rs: u8, rt: u8| Op::Alu3 {
+        op: Alu3::Addu,
+        rd,
+        rs,
+        rt,
+    };
+    let nop = Op::Shift {
+        op: Shift::Sll,
+        rd: 0,
+        rt: 0,
+        sa: 0,
+    };
+    let f = CODE + 4 * 24;
+    let jal_f = Op::J {
+        link: true,
+        index: (f >> 2) & 0x03ff_ffff,
+    };
+    let interp_target = CODE + 4 * 16;
+    let ops = [
+        li(8, 0),      // 0: t0 = 0
+        li(9, 10),     // 1: t1 = 10
+        addu(8, 8, 9), // 2: loop
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt: 9,
+            rs: 9,
+            imm: 0xffff,
+        },
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: 9,
+            rt: 0,
+            off: -3,
+        },
+        nop,
+        jal_f, // 6
+        nop,
+        addu(8, 8, 2), // 8: t0 += f()
+        Op::Lui {
+            rt: 25,
+            imm: (interp_target >> 16) as u16,
+        },
+        Op::AluImm {
+            op: AluImm::Ori,
+            rt: 25,
+            rs: 25,
+            imm: (interp_target & 0xffff) as u16,
+        },
+        Op::Jr { rs: 25 }, // 11: computed jump → interpreter
+        nop,
+        Op::Break { code: 0 },
+        nop,
+        nop,
+        addu(8, 8, 2), // 16: (interpreted) t0 += 3
+        Op::Lui { rt: 4, imm: 0x0020 },
+        li(5, SELF_TEST_OUTPUT.len() as u16),
+        Op::Lui {
+            rt: 3,
+            imm: (crate::hle::SYS_PCPORT_DEBUG_PRINT as u32 >> 16) as u16,
+        },
+        Op::AluImm {
+            op: AluImm::Ori,
+            rt: 3,
+            rs: 3,
+            imm: (crate::hle::SYS_PCPORT_DEBUG_PRINT as u32 & 0xffff) as u16,
+        },
+        Op::Syscall { code: 0 }, // 21
+        addu(4, 8, 0),
+        Op::J {
+            link: false,
+            index: ((CODE + 4 * 27) >> 2) & 0x03ff_ffff,
+        }, // 23 → exit
+        li(2, 3), // 24: f — v0 = 3 (delay-slot-free body)
+        Op::Jr { rs: 31 },
+        nop,
+        li(3, crate::hle::SYS_EXIT as u16), // 27
+        Op::Syscall { code: 0 },
+    ];
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    let seg = |addr: u32, bytes: Vec<u8>, executable: bool| pc_port_core::Segment {
+        name: String::new(),
+        addr: addr as u64,
+        bytes,
+        executable,
+    };
+    CodeImage {
+        arch: pc_port_arch_mips::ARCH_NAME.into(),
+        format: "self-test".into(),
+        entry: CODE as u64,
+        segments: vec![
+            seg(CODE, code, true),
+            seg(DATA, SELF_TEST_OUTPUT.to_vec(), false),
+        ],
+        symbols: Vec::new(),
+        strings: Vec::new(),
+    }
+}
+
+/// File name of a port's fallback log, next to the executable:
+/// `<exe stem>.fallback.txt`, one `0x%08x` pc per line.
+pub fn fallback_log_name(exe_stem: &str) -> String {
+    format!("{exe_stem}.fallback.txt")
+}
+
+/// Maximum entries read from a fallback log.
+pub const MAX_KNOWN_ENTRIES: usize = 65_536;
+
+/// Parses a fallback log / entry list: one hex (`0x…`) or decimal address per
+/// line; blank lines and `#` comments are ignored. The file is untrusted
+/// input: malformed lines are errors, the count is capped.
+pub fn parse_entry_list(text: &str) -> Result<BTreeSet<u64>, String> {
+    let mut out = BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            Some(h) => u32::from_str_radix(h, 16),
+            None => t.parse::<u32>(),
+        }
+        .map_err(|_| format!("line {}: not a 32-bit address", i + 1))?;
+        if out.len() >= MAX_KNOWN_ENTRIES {
+            return Err(format!("more than {MAX_KNOWN_ENTRIES} entries"));
+        }
+        out.insert(v as u64);
+    }
+    Ok(out)
 }

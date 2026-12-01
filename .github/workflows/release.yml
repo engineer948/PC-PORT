@@ -15,6 +15,7 @@ on:
       - ".github/workflows/release.yml"
       - "packaging/**"
       - "crates/cli/Cargo.toml"
+      - "crates/port-rt/**"
   workflow_dispatch:
 
 permissions:
@@ -45,7 +46,7 @@ jobs:
         shell: bash
         run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
       - name: Build
-        run: cargo build --release --locked -p pc-port
+        run: cargo build --release --locked -p pc-port -p pc-port-port-rt
       - name: Install packaging tools
         run: |
           cargo install cargo-deb --version "=${CARGO_DEB_VERSION}" --locked
@@ -56,11 +57,13 @@ jobs:
           set -euo pipefail
           V=${{ steps.v.outputs.version }}
           mkdir -p dist stage/pc-port-$V
-          cp target/release/pc-port README.md LICENSE stage/pc-port-$V/
+          # The runtime library sits next to the binary (found there by `pc-port build`).
+          cp target/release/pc-port target/release/libpcport_rt.a README.md LICENSE stage/pc-port-$V/
           tar -C stage -czf dist/pc-port-$V-x86_64-linux.tar.gz pc-port-$V
           cargo deb -p pc-port --no-build -o dist/
           cargo generate-rpm -p crates/cli -o dist/
           cp target/release/pc-port dist/pc-port-linux-binary
+          cp target/release/libpcport_rt.a dist/pcport-rt-linux.a
           ls -la dist
       - name: Smoke test (deb)
         run: |
@@ -68,6 +71,8 @@ jobs:
           pc-port --version
           pc-port toy-asm examples/toy/sum.s -o /tmp/sum.toy
           pc-port test /tmp/sum.toy --cases 20
+          # Native port build with the packaged runtime library (/usr/lib/pc-port).
+          pc-port self-test
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -95,6 +100,7 @@ jobs:
           V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           M=packaging/flatpak/io.github.engineer948.PcPort.yml
           install -m755 dist/pc-port-linux-binary packaging/flatpak/pc-port
+          install -m644 dist/pcport-rt-linux.a packaging/flatpak/libpcport_rt.a
           flatpak-builder --user --install-deps-from=flathub --repo=repo --force-clean build-dir "$M"
           mkdir -p out
           flatpak build-bundle repo out/pc-port-$V.flatpak io.github.engineer948.PcPort \
@@ -109,6 +115,7 @@ jobs:
           cp examples/toy/sum.s "$HOME/pcport-smoke/"
           flatpak run io.github.engineer948.PcPort toy-asm "$HOME/pcport-smoke/sum.s" -o "$HOME/pcport-smoke/sum.toy"
           flatpak run io.github.engineer948.PcPort test "$HOME/pcport-smoke/sum.toy" --cases 20
+          flatpak run io.github.engineer948.PcPort self-test
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak
@@ -121,14 +128,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
-        run: cargo build --release --locked -p pc-port
+        run: cargo build --release --locked -p pc-port -p pc-port-port-rt
       - name: Package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $V = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force dist, "stage/pc-port-$V" | Out-Null
-          Copy-Item target/release/pc-port.exe, README.md, LICENSE "stage/pc-port-$V/"
+          Copy-Item target/release/pc-port.exe, target/release/pcport_rt.lib, README.md, LICENSE "stage/pc-port-$V/"
           Compress-Archive -Path "stage/pc-port-$V" -DestinationPath "dist/pc-port-$V-x86_64-windows.zip"
           dotnet tool install --global wix --version $env:WIX_VERSION
           wix build packaging/windows/pc-port.wxs -arch x64 -d Version=$V -d BinDir=target\release -o "dist/pc-port-$V-x86_64-windows.msi"
@@ -142,6 +149,9 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "msiexec failed: $($p.ExitCode)" }
           & "$env:ProgramFiles\PC-PORT\pc-port.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "pc-port did not run" }
+          # Native port build with the installed runtime library (next to pc-port.exe).
+          & "$env:ProgramFiles\PC-PORT\pc-port.exe" self-test
+          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -159,8 +169,8 @@ jobs:
           targets: x86_64-apple-darwin, aarch64-apple-darwin
       - name: Build both architectures
         run: |
-          cargo build --release --locked -p pc-port --target x86_64-apple-darwin
-          cargo build --release --locked -p pc-port --target aarch64-apple-darwin
+          cargo build --release --locked -p pc-port -p pc-port-port-rt --target x86_64-apple-darwin
+          cargo build --release --locked -p pc-port -p pc-port-port-rt --target aarch64-apple-darwin
       - name: Package
         shell: bash
         run: |
@@ -170,7 +180,12 @@ jobs:
           lipo -create -output stage/pc-port-$V/pc-port \
             target/x86_64-apple-darwin/release/pc-port target/aarch64-apple-darwin/release/pc-port
           lipo -info stage/pc-port-$V/pc-port
+          lipo -create -output stage/pc-port-$V/libpcport_rt.a \
+            target/x86_64-apple-darwin/release/libpcport_rt.a target/aarch64-apple-darwin/release/libpcport_rt.a
+          lipo -info stage/pc-port-$V/libpcport_rt.a
           stage/pc-port-$V/pc-port --version
+          # Native port build with the bundled runtime library (next to the binary).
+          stage/pc-port-$V/pc-port self-test
           cp README.md LICENSE stage/pc-port-$V/
           tar -C stage -czf dist/pc-port-$V-universal-macos.tar.gz pc-port-$V
       - uses: actions/upload-artifact@v4
@@ -199,7 +214,7 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
-          rm -f pc-port-linux-binary
+          rm -f pc-port-linux-binary pcport-rt-linux.a
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           NOTES="../packaging/release-notes/${TAG}.md"

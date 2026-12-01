@@ -231,3 +231,29 @@ specific file's header before copying (projects can contain differently licensed
 - Cost: the tool must ship the prebuilt library per OS (`libpcport_rt.a` / `pcport_rt.lib`); users still need only
   clang. Link flags per OS in `native::rt_link_args` (Linux from `rustc --print native-static-libs`; macOS/Windows
   lists verified by CI). Windows uses `-fms-runtime-lib=dll` to match Rust's dynamic CRT.
+
+## D26 — 2026-12-01 — Fallback feedback loop through a log file next to the port
+- A port appends each new interpreter-fallback pc to `<exe stem>.fallback.txt` next to itself (deduplicated across
+  runs, errors ignored). `pc-port build` reads `<output>.fallback.txt` automatically (and `--entries <file>`) and adds
+  the pcs as discovery entries, so code reachable only via computed jumps is lifted on the next build.
+- The log is untrusted input (anyone can edit it): strict parser (`native::parse_entry_list`: one 32-bit address per
+  line, `#` comments), capped at 65 536 entries; malformed lines fail the build with the line number.
+- Alternative rejected for now: the port rewriting/rebuilding itself (needs the compiler at play time).
+
+## D27 — 2026-12-01 — PREF, CACHE, EI, DI decoded as "no effect" for now
+- ps2sdk code uses them (PREF in memcpy, CACHE in cache flushes, EI/DI around critical sections). Our model has no
+  caches and no interrupts yet, so all four are architectural no-ops in the oracle and the lifter (109 ops).
+- CACHE is privileged in user mode on MIPS; PS2 programs run in kernel mode, so no trap.
+- EI/DI must become real (COP0 Status.EIE) when interrupts/threads are modelled; until then a program that relies on
+  DI to block an interrupt cannot observe a difference because nothing interrupts it.
+
+## D28 — 2026-12-01 — TyraCraft is the "north star" test program (owner decision)
+- First real 3D target: **TyraCraft** (open-source voxel game on the open-source **Tyra** PS2 engine, which renders
+  3D through VU1). It needs almost everything (EE CPU, kernel HLE, IOP pad/file I/O, DMA/VIF/VU1, GS), so it is not
+  the first program to *run*, but the program that *steers* the work: build it from source in CI early (ps2dev
+  toolchain), run it with `pc-port run`, and make the first point where it stops the next task.
+- Test ladder before it: ps2sdk samples → a PS2 Doom port with Freedoom data (2D/audio/pad) → Tyra demos → TyraCraft.
+  The first commercial 3D game is tried only after that, with the owner's own legal copy on the owner's machine.
+- Legal: we never copy their code into this repo; CI clones and builds them (like ps2sdk, D19). Before adding each
+  one: read the license from its own repository (Tyra was listed as Apache-2.0 — verify), quarantine + scan-injection
+  per docs/AUTOMATION.md §4. Search results (2026-12-01) are only leads, not verified facts.

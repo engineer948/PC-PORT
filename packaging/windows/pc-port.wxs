@@ -19,6 +19,10 @@
           <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]"
                        Action="set" Part="last" System="yes" Permanent="no" />
         </Component>
+        <!-- Runtime library linked into native ports by `pc-port build`. -->
+        <Component Id="RuntimeLibrary">
+          <File Id="PcPortRtLib" Source="$(var.BinDir)\pcport_rt.lib" KeyPath="yes" />
+        </Component>
         <Component Id="LicenseFile">
           <File Id="LicenseTxt" Source="LICENSE" Name="LICENSE.txt" KeyPath="yes" />
         </Component>
@@ -30,6 +34,7 @@
 
     <Feature Id="Main" Title="PC-PORT">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="RuntimeLibrary" />
       <ComponentRef Id="LicenseFile" />
       <ComponentRef Id="ReadmeFile" />
     </Feature>

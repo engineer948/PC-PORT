@@ -86,11 +86,18 @@ Settings live in an in-game overlay (hotkey) of every port, saved next to it; al
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
 
+## Test ladder (owner, 2026-12-01, DECISIONS D28)
+ps2sdk samples → PS2 Doom port with Freedoom data (2D, audio, pad) → Tyra engine demos (3D via VU1) → **TyraCraft**
+(north star: built in CI early; its first stop point is always the next task) → the owner's own commercial 3D game,
+tested locally on the owner's machine (never in CI or the repo).
+
 ## PS2 accelerators (owner, 2026-12-01)
 Ghidra EE specs → verified encodings + generated MMI/FPU tables; automatic divergence finder (`pc-port diverge`);
 generated PS2 syscall table + stubs (behaviour from Play!, BSD); incremental rebuild cache; ps2sdk sample corpus in CI
-with a daily "N of M samples work" number; GS tests from homebrew command streams. Estimate with these (rough):
-most simple/medium PS2 games convert automatically after ~9–14 months at 1 run/day, ~6–9 months at 2 runs/day.
+with a daily "N of M samples work" number; GS tests from homebrew command streams.
+Estimate (re-measured 2026-12-01 from git history: ~2.5 small tasks per run; ~195 small tasks left for the general PS2
+part, +50–80 % debugging against real programs ≈ 300–350): most simple/medium PS2 programs convert automatically after
+~5–6 months at 1 run/day, ~3–4 months at 2 runs/day. Re-measure once the ps2sdk sample corpus gives "N of M".
 
 ## ARM targets (owner request, 2026-12-01) — after the first commercial-game-class PS2 program is playable on PC
 - macOS Apple Silicon: already covered (universal packages).
