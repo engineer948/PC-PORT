@@ -40,6 +40,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
 - **`cargo test` does not produce `staticlib` artifacts.** Tests that link `pcport_rt` run `$CARGO build -p
   pc-port-port-rt` themselves (same profile); this does not deadlock because cargo releases its lock before running tests.
+  Take the artifact path from `--message-format=json` (`compiler-artifact.filenames`): newer cargo puts test binaries
+  under `target/<profile>/build/...`, so paths derived from `current_exe()` broke in CI (local cargo was older).
 - **Code reachable only through computed jumps is never discovered**, so calls inside it add no entries/resume points;
   it runs interpreted (logged as fallback pcs). Plan: feed the fallback log back into discovery (NEXT).
 - **A fallback test must prove control returns to native code**: with `is_entry` stubbed to 0 everything still

@@ -663,6 +663,7 @@ dependencies = [
  "pc-port-core",
  "pc-port-platform-ps2",
  "pc-port-runtime-ps2",
+ "serde_json",
  "tempfile",
 ]
 

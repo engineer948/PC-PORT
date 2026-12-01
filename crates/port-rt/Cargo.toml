@@ -20,3 +20,4 @@ pc-port-core.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
 tempfile.workspace = true
+serde_json.workspace = true

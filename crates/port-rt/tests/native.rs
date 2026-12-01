@@ -8,7 +8,7 @@ use pc_port_core::{CodeImage, Loader};
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
-use pc_port_runtime_ps2::native::{build_executable, rt_lib_name, EXIT_TRAP};
+use pc_port_runtime_ps2::native::{build_executable, EXIT_TRAP};
 use pc_port_runtime_ps2::{Machine, Outcome};
 use std::path::PathBuf;
 use std::process::Command;
@@ -97,24 +97,46 @@ struct Native {
     stderr: String,
 }
 
-/// `cargo test` does not produce staticlib artifacts, so build ours once with
-/// the same profile (cargo releases its lock before running tests).
+/// `cargo test` does not produce staticlib artifacts, so build `pcport_rt`
+/// with cargo (same profile; cargo releases its lock before running tests)
+/// and take the library path from cargo's JSON messages — never derive it
+/// from the test binary's location (cargo's directory layout changes).
+fn build_rt_lib() -> PathBuf {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args([
+        "build",
+        "-p",
+        "pc-port-port-rt",
+        "--message-format=json-render-diagnostics",
+    ])
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .stderr(std::process::Stdio::inherit());
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "building pcport_rt failed");
+    let name = pc_port_runtime_ps2::native::rt_lib_name();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["reason"] != "compiler-artifact" {
+            continue;
+        }
+        for f in v["filenames"].as_array().into_iter().flatten() {
+            let p = PathBuf::from(f.as_str().unwrap_or_default());
+            if p.file_name().is_some_and(|n| n == name) {
+                return p;
+            }
+        }
+    }
+    panic!("cargo reported no {name} artifact");
+}
+
 fn rt_lib() -> &'static PathBuf {
     static LIB: OnceLock<PathBuf> = OnceLock::new();
-    LIB.get_or_init(|| {
-        let exe = std::env::current_exe().unwrap();
-        let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-        let mut cmd = Command::new(env!("CARGO"));
-        cmd.args(["build", "-p", "pc-port-port-rt"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"));
-        if profile_dir.file_name().is_some_and(|n| n == "release") {
-            cmd.arg("--release");
-        }
-        assert!(cmd.status().unwrap().success(), "building pcport_rt failed");
-        let lib = profile_dir.join(rt_lib_name());
-        assert!(lib.exists(), "{} missing", lib.display());
-        lib
-    })
+    LIB.get_or_init(build_rt_lib)
 }
 
 fn run_native(img: &CodeImage) -> Native {

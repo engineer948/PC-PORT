@@ -4,6 +4,7 @@
 
 use pc_port_arch_mips::isa::{encode, AluImm, Op};
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn li(rt: u8, v: u16) -> Op {
@@ -72,27 +73,46 @@ fn run_prints_escaped_output_and_exit_code() {
     assert_eq!(v["unimplemented_syscalls"][0]["syscall"], 64);
 }
 
-/// `cargo test` does not build staticlibs; build `pcport_rt` next to the
-/// pc-port binary (where `pc-port build` looks for it).
-fn ensure_rt_lib() {
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pc-port"));
+/// `cargo test` does not produce staticlib artifacts, so build `pcport_rt`
+/// with cargo (same profile; cargo releases its lock before running tests)
+/// and take the library path from cargo's JSON messages — never derive it
+/// from the test binary's location (cargo's directory layout changes).
+fn build_rt_lib() -> PathBuf {
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "-p", "pc-port-port-rt"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
-    if bin
-        .parent()
-        .unwrap()
-        .file_name()
-        .is_some_and(|n| n == "release")
-    {
+    cmd.args([
+        "build",
+        "-p",
+        "pc-port-port-rt",
+        "--message-format=json-render-diagnostics",
+    ])
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .stderr(std::process::Stdio::inherit());
+    if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }
-    assert!(cmd.status().unwrap().success());
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "building pcport_rt failed");
+    let name = pc_port_runtime_ps2::native::rt_lib_name();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["reason"] != "compiler-artifact" {
+            continue;
+        }
+        for f in v["filenames"].as_array().into_iter().flatten() {
+            let p = PathBuf::from(f.as_str().unwrap_or_default());
+            if p.file_name().is_some_and(|n| n == name) {
+                return p;
+            }
+        }
+    }
+    panic!("cargo reported no {name} artifact");
 }
 
 #[test]
 fn build_produces_a_native_port_with_the_same_behaviour() {
-    ensure_rt_lib();
+    let rt_lib = build_rt_lib();
     let dir = tempfile::tempdir().unwrap();
     let elf_path = dir.path().join("t.elf");
     std::fs::write(&elf_path, elf(5)).unwrap();
@@ -102,6 +122,8 @@ fn build_produces_a_native_port_with_the_same_behaviour() {
         .arg(&elf_path)
         .arg("-o")
         .arg(&out)
+        .arg("--rt-lib")
+        .arg(&rt_lib)
         .output()
         .unwrap();
     assert!(o.status.success(), "{o:?}");
