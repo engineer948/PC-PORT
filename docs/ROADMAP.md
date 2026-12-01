@@ -38,3 +38,14 @@ CPU code is already x86-64: focus on loading (user-decrypted ELF), kernel/librar
 ## Cross-cutting (any phase)
 - `pc-port auto`: built-in agent loop with a model router (cheap model for easy functions, strong for hard, escalation after failures, budget limit; models user-configurable, API key from env var only).
 - MCP tools: HLE stub + test-template generator, missing-syscall listing, coverage reports.
+
+## Distribution (packages)
+Two different products — never confuse them:
+1. **The `pc-port` tool** (we distribute it). Built by a tag-triggered release workflow (`v*`) and attached to GitHub Releases:
+   Windows `.msi` + portable `.zip`; Linux `.rpm` (Fedora/RHEL/openSUSE), `.deb` (Ubuntu/Debian), `.tar.gz`, AppImage;
+   macOS universal (x86_64 + arm64) `.tar.gz` + Homebrew formula; `cargo install` for developers.
+   Packages declare `clang` as a dependency. First release: end of Phase 1 (first PS2 homebrew running).
+2. **Recompiled games** (we NEVER distribute them — they contain the game's code). Users build their own port locally from
+   their own executable. Later: a `pc-port package` command that packages the user's own build for their OS
+   (exe/zip, AppImage or Flatpak, .app). Flatpak fits here (GUI runner), not for the CLI/MCP tool.
+CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` container) besides ubuntu/windows/macos.

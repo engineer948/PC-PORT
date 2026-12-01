@@ -83,3 +83,8 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 ## D13 — 2026-12-01 — scan-injection severities
 - **Decision:** Generic action phrases ("run the following command", "git push", "open a PR", "add this dependency") are **Medium**, not High: they occur in almost every legitimate README. Destructive/exfiltration patterns (`curl|sh`, `rm -rf`, force push, agent-config edits, secret names) stay High. The second detection pass removes all escaped/invisible characters and folds fullwidth + common Cyrillic/Greek look-alikes.
 - **Consequences:** Medium findings still mark `UntrustedText` as flagged. Known gaps: spaced letters, non-English, encodings other than base64.
+
+## D14 — 2026-12-01 — Package formats
+- **Context:** User asked which packages will be delivered (rpm for Fedora, exe for Windows, ...).
+- **Decision:** Tool: msi+zip (Windows), rpm, deb, tar.gz, AppImage (Linux), universal tar.gz + Homebrew (macOS), via a tag-triggered release workflow, first at the end of Phase 1. Recompiled games are never distributed by the project (copyright); a future `pc-port package` packages a user's own build locally. Flatpak only for that later GUI runner. CI additionally tests Fedora with distro toolchains.
+- **Consequences:** Release tooling (cargo-deb / rpm generation / WiX) is CI-only, not a runtime dependency; to be added and justified when the release workflow is written.
