@@ -80,7 +80,7 @@ fn body(b: &mut FunctionBuilder, rf: &RegFile, r: &mut SplitMix64, n: usize) -> 
         let x = pick(r, &cands);
         let y = pick(r, &cands);
         let v = match r.below(7) {
-            0 | 1 | 2 => b.bin(pick(r, &BINOPS), x, y),
+            0..=2 => b.bin(pick(r, &BINOPS), x, y),
             3 => b.un(
                 if r.below(2) == 0 {
                     UnOp::Not

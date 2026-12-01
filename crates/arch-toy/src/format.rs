@@ -60,7 +60,7 @@ impl Loader for ToyLoader {
         let entry = r.u32()? as u64;
         let code_addr = r.u32()?;
         let code_len = r.u32()? as usize;
-        if code_addr % 4 != 0 || code_len % 4 != 0 || code_len > MAX_CODE {
+        if code_addr % 4 != 0 || !code_len.is_multiple_of(4) || code_len > MAX_CODE {
             return Err(LoadError::Malformed("bad code segment header".into()));
         }
         if (code_addr as u64) + (code_len as u64) > u32::MAX as u64 + 1 {

@@ -528,10 +528,15 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "pc-port-arch-toy",
  "pc-port-core",
+ "pc-port-difftest",
  "pc-port-mcp",
  "pc-port-scan",
+ "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -609,6 +614,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -646,6 +652,7 @@ version = "0.0.1"
 dependencies = [
  "regex",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

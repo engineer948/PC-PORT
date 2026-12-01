@@ -1,0 +1,40 @@
+# ROADMAP
+
+Each phase is done only when its acceptance criteria pass **in CI on Windows, Linux and macOS**.
+Test corpus = homebrew built from source with open toolchains (never commercial games).
+
+## Phase 0 — Architecture-independent core (current)
+- Cargo workspace, CI matrix, memory docs, README with MCP setup.
+- IR + validator + evaluator; IR → C11 generator; C runtime header.
+- Generic `Arch`/`Loader` traits; differential test harness (oracle ↔ IR ↔ compiled C).
+- Toy CPU end to end; `scan-injection`; MCP server with injection test suite.
+- **Accept:** `cargo test --workspace` green on 3 OSes; toy fuzz verified on all layers;
+  mutation test proves difftest catches lifter bugs; MCP injection tests green.
+
+## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
+1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
+- **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
+  first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
+
+## Phase 2 — Xbox 360 (PowerPC Xenon + VMX128), toolchain: libxenon
+XEX loader for **already decrypted/decompressed** executables only (no keys, no decryption in the tool).
+PowerPC 64 interpreter + lifter (CR/XER flags, rlwinm family, VMX128 with 128 registers), kernel HLE, Xenos GPU → Vulkan.
+XenonRecomp is prior art: study its approach, respect its license, record what we reuse in DECISIONS.
+- **Accept:** VMX128 difftests; libxenon homebrew runs natively.
+
+## Phase 3 — Original Xbox (x86-32 + NV2A), toolchain: nxdk
+XBE loader; x86-32 decoder/interpreter (EFLAGS, x87/SSE as used by nxdk output); kernel HLE; NV2A pushbuffer → Vulkan.
+- **Accept:** x86 flag difftests; nxdk samples run natively.
+
+## Phase 4 — PS3 (Cell PPU + SPU), toolchain: PSL1GHT
+Reuse the Phase-2 PowerPC lifter for the PPU; new SPU interpreter + lifter (128-bit SIMD, local store, DMA/MFC). Input: user-decrypted ELF (SELF decryption is never done by the tool). LV2 syscall HLE; RSX → Vulkan.
+**Never copy RPCS3 code (GPL-2.0-only).**
+- **Accept:** SPU difftests; PSL1GHT samples run natively.
+
+## Phase 5 — PS4 / Xbox One (x86-64 + AMD GCN), toolchain: OpenOrbis
+CPU code is already x86-64: focus on loading (user-decrypted ELF), kernel/library HLE, and GCN shader → SPIR-V translation.
+- **Accept:** OpenOrbis samples run natively; GCN shader translator has its own differential tests.
+
+## Cross-cutting (any phase)
+- `pc-port auto`: built-in agent loop with a model router (cheap model for easy functions, strong for hard, escalation after failures, budget limit; models user-configurable, API key from env var only).
+- MCP tools: HLE stub + test-template generator, missing-syscall listing, coverage reports.

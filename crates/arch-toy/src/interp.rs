@@ -74,7 +74,7 @@ pub fn step(rf: &RegFile, mm: &MemModel, image: &CodeImage, st: &mut GuestState)
         }
         Op::Divu { rd, ra, rb } => {
             let b = r(st, rb);
-            w(st, rd, if b == 0 { 0 } else { r(st, ra) / b })
+            w(st, rd, r(st, ra).checked_div(b).unwrap_or(0)) // divu by zero = 0
         }
     }
     st.regs[PC.0 as usize] = next as u64;

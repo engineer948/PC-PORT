@@ -1,0 +1,29 @@
+# LESSONS
+
+Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete obsolete entries.
+
+## Gotchas
+- **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
+- **Windows binary I/O:** stdin/stdout are text mode on Windows; the C harness exchanges state via files opened `rb`/`wb`.
+- **Harness executable name:** needs `.exe` on Windows (`cfg!(windows)` in `difftest/src/cc.rs`).
+- **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
+- **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
+- **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
+- **Agent worktrees** (Agent tool `isolation: worktree`) may be created from the default branch, not the current one; tell subagents which files exist, or copy back only the files they own.
+
+- **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
+- **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
+- **Detector gaps found by the MCP injection suite:** C0/C1 controls (ANSI escapes) were escaped but not *flagged*; the ASCII fast path skipped them. Fixed with rule `unicode.control`.
+
+## Past bugs
+- 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
+
+## Don't do this
+- Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
+- Don't let generated C rely on implementation-defined behaviour (signed right shift, signed overflow, out-of-range signed conversion).
+- Don't mark a function verified without the compiled-C layer.
+- Don't copy GPL-2.0-only code (RPCS3).
+
+## Unverified assumptions (test before relying on them)
+- GitHub `windows-latest` runners have LLVM `clang` on PATH and it can link with the preinstalled MSVC toolchain (CI prints `clang --version`).
+- MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

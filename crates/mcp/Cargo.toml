@@ -21,3 +21,6 @@ rmcp.workspace = true
 tokio.workspace = true
 schemars.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

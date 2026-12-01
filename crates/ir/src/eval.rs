@@ -124,20 +124,8 @@ pub fn bin_op(op: BinOp, t: Ty, a: u64, b: u64) -> u64 {
         BinOp::Add => a.wrapping_add(b),
         BinOp::Sub => a.wrapping_sub(b),
         BinOp::Mul => a.wrapping_mul(b),
-        BinOp::UDiv => {
-            if b == 0 {
-                m
-            } else {
-                a / b
-            }
-        }
-        BinOp::URem => {
-            if b == 0 {
-                a
-            } else {
-                a % b
-            }
-        }
+        BinOp::UDiv => a.checked_div(b).unwrap_or(m),
+        BinOp::URem => a.checked_rem(b).unwrap_or(a),
         BinOp::SDiv => {
             if b == 0 {
                 m

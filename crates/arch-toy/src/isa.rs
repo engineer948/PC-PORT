@@ -120,7 +120,7 @@ pub fn branch_target(pc: u64, off: i16) -> u64 {
 
 /// Fetches the instruction word at `addr` (must be 4-aligned and inside code).
 pub fn fetch(image: &CodeImage, addr: u64) -> Option<u32> {
-    if addr % 4 != 0 {
+    if !addr.is_multiple_of(4) {
         return None;
     }
     image
