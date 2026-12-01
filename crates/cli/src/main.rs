@@ -58,6 +58,14 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<String>,
     },
+    /// Run a PS2 ELF with the reference interpreter (hybrid runtime skeleton).
+    /// Exit code: 0 if the program called Exit(0), 1 otherwise.
+    Run {
+        file: String,
+        /// Stop after this many guest instructions.
+        #[arg(long, default_value_t = 50_000_000)]
+        max_steps: u64,
+    },
     /// Assemble a toy-CPU source file into a `.toy` binary.
     ToyAsm {
         input: PathBuf,
@@ -222,6 +230,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
+        Cmd::Run { file, max_steps } => return run_ps2(&ws, &file, max_steps, cli.json),
         Cmd::ToyAsm { input, output } => {
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("reading {}", input.display()))?;
@@ -239,4 +248,57 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Guest output is untrusted: escape everything except printable ASCII,
+/// newline and tab, so a program cannot send terminal control sequences.
+fn escape_guest_output(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\n' | b'\t' | 0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
+}
+
+fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<ExitCode> {
+    use pc_port_runtime_ps2::{Machine, Outcome};
+    let bytes = ws.read(file)?;
+    let (_, img) = tools::load(&bytes)?;
+    let mut m = Machine::new(img)?;
+    let r = m.run_interp(max_steps);
+    let outcome = match r.outcome {
+        Outcome::Exited(s) => format!("exited with status {s}"),
+        Outcome::Trap { code, pc } => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
+        Outcome::StepLimit => format!("stopped: step limit ({max_steps}) reached"),
+    };
+    let unimplemented: Vec<_> = r
+        .unimplemented
+        .iter()
+        .map(|u| serde_json::json!({"syscall": u.num, "first_pc": format!("{:#010x}", u.first_pc), "count": u.count}))
+        .collect();
+    if json {
+        print_json(&serde_json::json!({
+            "outcome": outcome,
+            "steps": r.steps,
+            "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
+            "unimplemented_syscalls": unimplemented,
+        }))?;
+    } else {
+        print!("{}", escape_guest_output(&r.stdout));
+        eprintln!("[pc-port] {outcome} after {} instructions", r.steps);
+        for u in &r.unimplemented {
+            eprintln!(
+                "[pc-port] unimplemented syscall {} (first at {:#010x}, {} calls)",
+                u.num, u.first_pc, u.count
+            );
+        }
+    }
+    Ok(if r.outcome == Outcome::Exited(0) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }

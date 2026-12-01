@@ -194,3 +194,13 @@ specific file's header before copying (projects can contain differently licensed
 - **Names:** no console trademarks in repo/binary names (CLAUDE.md rule 5) — the planned names use numbers only.
 - **Platform order:** PS2 first (proof + first video), then PS3 (largest user benefit: RPCS3 needs a strong PC),
   then the others; PS4/PS5 last (crowded field: shadPS4, fpPS4, Kyty).
+
+## D23 — 2026-12-01 — PS2 runtime skeleton: interpreter-first, syscall HLE hook, private debug-print number
+- New crate `crates/runtime-ps2`: guest state = MIPS register file + 32 MiB RAM (addresses masked, like main-RAM
+  mirrors); `Machine::run_interp` steps the reference interpreter under a step budget. Lifted native code + dispatcher
+  are added on top later; the interpreter stays the fallback for any pc that is not lifted (D17 hybrid engine).
+- `SYSCALL` → HLE hook: number in `v1`, args `a0..a3`, result `v0` (public ps2sdk ABI). Unknown numbers are logged
+  (deduplicated, capped) and return 0 so programs keep running — the log feeds `missing_report` later.
+- Debug print uses a **PC-PORT private number `0x50435054`** ("PCPT"), far outside the kernel's range, instead of
+  guessing a real kernel call. Alternative rejected: reusing a real syscall number (could collide with real programs).
+- Guest output is untrusted: the CLI escapes everything but printable ASCII/newline/tab; JSON marks it `untrusted`.

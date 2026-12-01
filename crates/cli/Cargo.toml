@@ -18,6 +18,7 @@ pc-port-scan.workspace = true
 pc-port-mcp.workspace = true
 pc-port-arch-toy.workspace = true
 pc-port-difftest.workspace = true
+pc-port-runtime-ps2 = { path = "../runtime-ps2" }
 clap.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -26,6 +27,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+pc-port-arch-mips = { path = "../arch-mips" }
+pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
 
 # --- Packaging metadata (see packaging/README.md) ---
 [package.metadata.deb]

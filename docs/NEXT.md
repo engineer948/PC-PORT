@@ -9,14 +9,19 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 - Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
-1. **Hybrid runtime skeleton** — runs ANY PS2 ELF end to end, even in its most primitive form:
-   - new crate `crates/runtime-ps2` (or extend `crates/runtime`): load ELF segments into 32 MiB guest RAM;
-   - `pc-port build <elf>`: lift every discovered function into one C file + `main`, compile with clang;
-   - dispatcher: pc → lifted function table; any pc not lifted, or any instruction the lifter rejects, runs in the
-     reference interpreter (`crates/arch-mips/src/interp.rs`); log every interpreter fallback (pc) for recompilation;
-   - SYSCALL → HLE hook with an "unimplemented syscall N" log; first syscalls: exit, a debug print.
-   - Tests: a hand-built ELF (via `pc-port-platform-ps2` testutil) that computes and prints a value runs identically
-     native vs interpreter-only.
+1. **Hybrid runtime skeleton** — part 1 DONE (`crates/runtime-ps2`: ELF → 32 MiB RAM, `Machine::run_interp`,
+   SYSCALL HLE hook with `Exit`(4) + private debug print `0x50435054` + unimplemented log; `pc-port run <elf>`).
+   **Next small task (part 2): native build.**
+   - `pc-port build <elf> -o <exe>`: discover + lift every function (`arch-mips` `discover`/`lift`), emit ONE C file
+     (`codegen-c::emit_module`) + a generated `main` with a dispatch table `entry pc → pcp_fn_*`; compile with clang
+     (`difftest::cc` finds it). Unlifted pc / lift error → the native program exits with a "needs interpreter at pc X"
+     status for now (embedding the interpreter in the C program, or calling back into Rust, is part 3 — decide in
+     DECISIONS: C-side interpreter vs. Rust runtime library linked into the port).
+   - SYSCALL in native code: lifted code returns `PCP_STATUS_TRAP` with trap code 8 → C `main` handles Exit/print the
+     same way as `runtime-ps2/src/hle.rs` (keep both in sync; one shared test list).
+   - Test: the hand-built ELFs in `crates/runtime-ps2/tests/run.rs` give identical stdout/exit status native vs
+     `run_interp` (needs clang, which every CI OS has — like the existing C-layer difftests).
+   - Part 3 later: interpreter fallback inside the native program + fallback pc log; run real ps2sdk ELFs.
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),
@@ -57,6 +62,7 @@ cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --ch
 cargo run -p pc-port -- analyze <file.elf>     # ELF32 MIPS (PS2) or .toy
 cargo run -p pc-port -- test <file> --cases 100
 cargo run -p pc-port -- scan-injection <file>
+cargo run -p pc-port -- run <file.elf> [--max-steps N]   # interpreter-only PS2 run
 ```
 
 ## Open questions for the owner

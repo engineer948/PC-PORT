@@ -1,0 +1,18 @@
+[package]
+name = "pc-port-runtime-ps2"
+description = "PS2-compatible hybrid runtime (skeleton): guest RAM, interpreter execution, EE syscall HLE hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-ir.workspace = true
+pc-port-core.workspace = true
+pc-port-arch-mips = { path = "../arch-mips" }
+thiserror.workspace = true
+
+[dev-dependencies]
+pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }

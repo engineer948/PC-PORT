@@ -30,6 +30,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
 - **Form feed in license texts:** GPL texts contain \f page breaks; `unicode.control` no longer flags 0x0C (still escaped on output).
 
+- **Mutation-testing an untracked file:** `git checkout -- f` cannot restore a file that was never committed; back it
+  up first (scratchpad) or commit before mutating.
+- **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
+  runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
@@ -43,5 +48,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 ## Unverified assumptions (test before relying on them)
 - **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
-  must-be-zero fields ignored (lenient decode). Verify with a hardware test homebrew before relying on them.
+  must-be-zero fields ignored (lenient decode); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

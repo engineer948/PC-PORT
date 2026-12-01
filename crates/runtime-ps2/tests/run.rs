@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! End-to-end tests of the interpreter-only runtime on hand-built ELF files.
+
+use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br2, Mem, Op};
+use pc_port_arch_mips::{TRAP_BREAK, TRAP_FETCH};
+use pc_port_core::Loader;
+use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
+use pc_port_platform_ps2::Elf32Loader;
+use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
+use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
+
+const CODE: u32 = 0x0010_0000;
+const DATA: u32 = 0x0020_0000;
+const ZERO: u8 = 0;
+const V1: u8 = 3;
+const A0: u8 = 4;
+const A1: u8 = 5;
+const T0: u8 = 8;
+const T1: u8 = 9;
+
+fn imm(op: AluImm, rt: u8, rs: u8, imm: i16) -> Op {
+    Op::AluImm {
+        op,
+        rt,
+        rs,
+        imm: imm as u16,
+    }
+}
+fn li(rt: u8, v: i16) -> Op {
+    imm(AluImm::Addiu, rt, ZERO, v)
+}
+fn addu(rd: u8, rs: u8, rt: u8) -> Op {
+    Op::Alu3 {
+        op: Alu3::Addu,
+        rd,
+        rs,
+        rt,
+    }
+}
+const NOP: Op = Op::Shift {
+    op: pc_port_arch_mips::isa::Shift::Sll,
+    rd: 0,
+    rt: 0,
+    sa: 0,
+};
+const SYSCALL: Op = Op::Syscall { code: 0 };
+
+/// `v1 = num` (any 32-bit value).
+fn set_v1(num: i32) -> [Op; 2] {
+    [
+        Op::Lui {
+            rt: V1,
+            imm: (num as u32 >> 16) as u16,
+        },
+        imm(AluImm::Ori, V1, V1, (num as u32 & 0xffff) as u16 as i16),
+    ]
+}
+
+fn machine(ops: &[Op], data: &[u8]) -> Machine {
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    let mut segs: Vec<(u32, &[u8], u32)> = vec![(CODE, &code, PF_R | PF_X)];
+    if !data.is_empty() {
+        segs.push((DATA, data, PF_R | PF_W));
+    }
+    let elf = build_elf32(CODE, &segs, &[]);
+    assert!(Elf32Loader.probe(&elf));
+    Machine::new(Elf32Loader.load(&elf).expect("load")).expect("machine")
+}
+
+/// Sum 1..=10 in a loop, store it to RAM, print a string from the data
+/// segment, call one unimplemented syscall (twice), exit with the sum.
+#[test]
+fn loop_print_store_and_exit() {
+    let mut ops = vec![
+        li(T0, 0),
+        li(T1, 10),
+        addu(T0, T0, T1), // index 2: loop
+        imm(AluImm::Addiu, T1, T1, -1),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: T1,
+            rt: ZERO,
+            off: -3,
+        },
+        NOP,
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T0,
+            base: A0,
+            imm: 0x10,
+        },
+        li(A1, 6),
+    ];
+    ops.extend(set_v1(SYS_PCPORT_DEBUG_PRINT));
+    ops.push(SYSCALL);
+    ops.extend([li(V1, 0x40), SYSCALL, li(V1, 0x40), SYSCALL]);
+    ops.extend([addu(A0, T0, ZERO), li(V1, SYS_EXIT as i16), SYSCALL]);
+    let mut m = machine(&ops, b"hello\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    let r = m.run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(55));
+    assert_eq!(r.stdout, b"hello\n");
+    assert_eq!(r.unimplemented.len(), 1);
+    assert_eq!(r.unimplemented[0].num, 0x40);
+    assert_eq!(r.unimplemented[0].count, 2);
+    let a = (DATA + 0x10) as usize;
+    assert_eq!(&m.state.mem[a..a + 4], &55u32.to_le_bytes());
+    // 2 setup + 10 × 4 loop + the rest.
+    assert_eq!(r.steps, 2 + 40 + (ops.len() as u64 - 6));
+}
+
+/// A syscall in a branch delay slot resumes at the branch target.
+#[test]
+fn syscall_in_delay_slot_resumes_at_target() {
+    let ops = vec![
+        li(V1, 0x41),
+        Op::Br2 {
+            op: Br2::Beq,
+            rs: ZERO,
+            rt: ZERO,
+            off: 2, // → index 4
+        },
+        SYSCALL, // delay slot (unimplemented → v0 = 0, continue)
+        Op::Break { code: 0 },
+        li(A0, 7), // index 4
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let r = machine(&ops, &[]).run_interp(100);
+    assert_eq!(r.outcome, Outcome::Exited(7));
+    assert_eq!(r.unimplemented[0].first_pc, CODE + 8);
+}
+
+#[test]
+fn traps_and_step_limit_are_reported() {
+    let r = machine(&[NOP, Op::Break { code: 0 }], &[]).run_interp(100);
+    assert_eq!(
+        r.outcome,
+        Outcome::Trap {
+            code: TRAP_BREAK,
+            pc: CODE + 4
+        }
+    );
+    // Running off the end of the code segment.
+    let r = machine(&[NOP], &[]).run_interp(100);
+    assert_eq!(
+        r.outcome,
+        Outcome::Trap {
+            code: TRAP_FETCH,
+            pc: CODE + 4
+        }
+    );
+    // Infinite loop.
+    let spin = [
+        Op::Br2 {
+            op: Br2::Beq,
+            rs: ZERO,
+            rt: ZERO,
+            off: -1,
+        },
+        NOP,
+    ];
+    let r = machine(&spin, &[]).run_interp(1000);
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    assert_eq!(r.steps, 1000);
+}
+
+#[test]
+fn debug_print_output_is_capped() {
+    // Print 4096 bytes forever; stdout must stop at MAX_STDOUT.
+    let mut ops = vec![
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        li(A1, 0x7fff),
+    ];
+    ops.extend(set_v1(SYS_PCPORT_DEBUG_PRINT));
+    ops.extend([
+        SYSCALL, // index 4
+        Op::Br2 {
+            op: Br2::Beq,
+            rs: ZERO,
+            rt: ZERO,
+            off: -2,
+        },
+        NOP,
+    ]);
+    let r = machine(&ops, b"x").run_interp(3 * (MAX_STDOUT as u64 / 4096 + 4));
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    assert_eq!(r.stdout.len(), MAX_STDOUT);
+}
+
+#[test]
+fn non_mips_image_is_rejected() {
+    let code: Vec<u8> = encode(&NOP).to_le_bytes().to_vec();
+    let elf = build_elf32(CODE, &[(CODE, &code, PF_R | PF_X)], &[]);
+    let mut img = Elf32Loader.load(&elf).unwrap();
+    img.arch = "toy".into();
+    assert!(matches!(Machine::new(img), Err(RuntimeError::WrongArch(_))));
+}

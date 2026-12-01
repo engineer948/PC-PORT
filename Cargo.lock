@@ -528,10 +528,13 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "pc-port-arch-mips",
  "pc-port-arch-toy",
  "pc-port-core",
  "pc-port-difftest",
  "pc-port-mcp",
+ "pc-port-platform-ps2",
+ "pc-port-runtime-ps2",
  "pc-port-scan",
  "serde",
  "serde_json",
@@ -655,6 +658,17 @@ version = "0.0.1"
 [[package]]
 name = "pc-port-runtime"
 version = "0.0.1"
+
+[[package]]
+name = "pc-port-runtime-ps2"
+version = "0.0.1"
+dependencies = [
+ "pc-port-arch-mips",
+ "pc-port-core",
+ "pc-port-ir",
+ "pc-port-platform-ps2",
+ "thiserror",
+]
 
 [[package]]
 name = "pc-port-scan"

@@ -30,7 +30,9 @@ crates/
   scan/        heuristic prompt-injection detector + UntrustedText sanitizer
   difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
-  arch-mips, arch-ppc, arch-x86, arch-spu          placeholders (phases 1–5)
+  arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
+  runtime-ps2/ PS2 hybrid runtime skeleton: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook)
+  arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
   mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
   cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`
@@ -55,6 +57,8 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   `pcp_ctx` = `{mem, mem_mask, trap_code, r_<reg>...}`.
 - `pc_port_difftest::run(arch, image, funcs, DiffConfig) -> DiffReport` — per function `FnStatus`
   (`verified` = oracle==IR==C; `ir_only`; `failed`; `lift_error`; `unchecked`) and the first `Mismatch` (layer, register diffs, memory diffs).
+- `pc_port_runtime_ps2::Machine` — `new(CodeImage)` loads segments into RAM, sets pc/npc/sp;
+  `run_interp(max_steps) -> RunReport {outcome: Exited|Trap|StepLimit, steps, stdout, unimplemented}`. CLI: `pc-port run <elf>`.
 - `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
 
 ## 4. MCP layer (crates/mcp)
