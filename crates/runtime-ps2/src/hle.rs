@@ -118,6 +118,8 @@ pub struct HleState {
     pub dma_id: u32,
     /// DMAC interrupt handlers: (channel, handler address, enabled).
     pub dmac_handlers: Vec<(u32, u32, bool)>,
+    /// Memory-mapped devices (D38).
+    pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
 }

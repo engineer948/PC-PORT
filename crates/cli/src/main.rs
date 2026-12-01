@@ -72,6 +72,9 @@ enum Cmd {
         /// Stop after this many guest instructions.
         #[arg(long, default_value_t = 50_000_000)]
         max_steps: u64,
+        /// Debugging aid: record a0..a3 each time the pc reaches this address.
+        #[arg(long)]
+        trace_pc: Option<String>,
     },
     /// Build a native executable from a PS2 ELF: lift every function to C and
     /// compile it with clang (writes `<output>.c` next to the executable).
@@ -296,7 +299,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
-        Cmd::Run { file, max_steps } => return run_ps2(&ws, &file, max_steps, cli.json),
+        Cmd::Run {
+            file,
+            max_steps,
+            trace_pc,
+        } => {
+            let t = trace_pc.map(|a| tools::parse_addr(&a)).transpose()?;
+            return run_ps2(&ws, &file, max_steps, t.map(|a| a as u32), cli.json);
+        }
         Cmd::Build {
             file,
             output,
@@ -424,12 +434,19 @@ fn escape_guest_output(bytes: &[u8]) -> String {
     out
 }
 
-fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<ExitCode> {
+fn run_ps2(
+    ws: &Workspace,
+    file: &str,
+    max_steps: u64,
+    trace_pc: Option<u32>,
+    json: bool,
+) -> Result<ExitCode> {
     use pc_port_runtime_ps2::{Machine, Outcome};
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
-    let r = m.run_interp(max_steps);
+    let (r, trace) = m.run_interp_traced(max_steps, trace_pc);
+    let trace: Vec<_> = trace.iter().map(|a| a.map(|v| format!("{v:#x}"))).collect();
     let outcome = match r.outcome {
         Outcome::Exited(s) => format!("exited with status {s}"),
         Outcome::Trap { code, pc } => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
@@ -447,7 +464,9 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
             "pc": format!("{:#010x}", m.state.reg(pc_port_arch_mips::PC) as u32),
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
+            "trace": trace,
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
+            "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
             "unknown_iop_commands": r.unknown_iop_commands.iter().map(|c| serde_json::json!({"cid": format!("{:#010x}", c.cid), "count": c.count})).collect::<Vec<_>>(),
         }))?;
     } else {

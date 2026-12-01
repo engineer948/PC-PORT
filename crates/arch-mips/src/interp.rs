@@ -92,7 +92,59 @@ fn advance(st: &mut GuestState) {
 }
 
 /// Executes one instruction at `pc`.
+/// Memory-mapped devices (e.g. PS2 hardware registers, scratchpad). The
+/// interpreter asks the bus first for every data access; addresses it does not
+/// claim go to guest RAM. Device accesses are not part of the differential
+/// tests (the IR/C layers have no bus), see DECISIONS D38.
+pub trait Bus {
+    /// `Some(value)` if `addr` (a 32-bit guest address) belongs to a device.
+    fn read(&mut self, mem: &mut [u8], addr: u32, bytes: u32) -> Option<u64>;
+    /// `true` if `addr` belongs to a device (the write was handled). `mem` is
+    /// guest RAM, e.g. for DMA.
+    fn write(&mut self, mem: &mut [u8], addr: u32, bytes: u32, v: u64) -> bool;
+}
+
+/// A bus without devices: every access goes to RAM.
+pub struct NoBus;
+impl Bus for NoBus {
+    fn read(&mut self, _: &mut [u8], _: u32, _: u32) -> Option<u64> {
+        None
+    }
+    fn write(&mut self, _: &mut [u8], _: u32, _: u32, _: u64) -> bool {
+        false
+    }
+}
+
+struct MemBus<'a> {
+    mm: &'a MemModel,
+    bus: &'a mut dyn Bus,
+}
+
+impl MemBus<'_> {
+    fn read(&mut self, st: &mut GuestState, a: u64, n: u32) -> u64 {
+        match self.bus.read(&mut st.mem, a as u32, n) {
+            Some(v) => v,
+            None => st.read(self.mm, a, n),
+        }
+    }
+    fn write(&mut self, st: &mut GuestState, a: u64, n: u32, v: u64) {
+        if !self.bus.write(&mut st.mem, a as u32, n, v) {
+            st.write(self.mm, a, n, v);
+        }
+    }
+}
+
 pub fn step(mm: &MemModel, image: &CodeImage, st: &mut GuestState) -> StepResult {
+    step_bus(mm, image, st, &mut NoBus)
+}
+
+/// [`step`] with memory-mapped devices.
+pub fn step_bus(
+    mm: &MemModel,
+    image: &CodeImage,
+    st: &mut GuestState,
+    bus: &mut dyn Bus,
+) -> StepResult {
     let pc = st.reg(PC) as u32;
     if !pc.is_multiple_of(4) {
         return StepResult::Trap(TRAP_ADEL);
@@ -107,7 +159,7 @@ pub fn step(mm: &MemModel, image: &CodeImage, st: &mut GuestState) -> StepResult
         }
         return branch(st, pc, &op);
     }
-    match exec(mm, st, &op) {
+    match exec(&mut MemBus { mm, bus }, st, &op) {
         Ok(()) => {
             advance(st);
             StepResult::Continue
@@ -117,7 +169,7 @@ pub fn step(mm: &MemModel, image: &CodeImage, st: &mut GuestState) -> StepResult
 }
 
 /// Executes a non-branch instruction. `Err(code)` = trap, nothing written.
-fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
+fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
     match *op {
         Op::Alu3 { op, rd, rs, rt } => {
             let a = gpr(st, rs);
@@ -318,7 +370,7 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
             let aligned = (ea & !3) as u64;
             let b = ea & 3;
-            let w = st.read(mm, aligned, 4) as u32;
+            let w = m.read(st, aligned, 4) as u32;
             let r = gpr(st, rt);
             let r32 = r as u32;
             match op {
@@ -345,13 +397,13 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 Mem::Swl => {
                     let sh = (3 - b) * 8;
                     let keep = !(u32::MAX >> sh);
-                    st.write(mm, aligned, 4, ((w & keep) | (r32 >> sh)) as u64);
+                    m.write(st, aligned, 4, ((w & keep) | (r32 >> sh)) as u64);
                 }
                 _ => {
                     // SWR
                     let sh = b * 8;
                     let keep = ((1u64 << sh) - 1) as u32;
-                    st.write(mm, aligned, 4, ((w & keep) | (r32 << sh)) as u64);
+                    m.write(st, aligned, 4, ((w & keep) | (r32 << sh)) as u64);
                 }
             }
         }
@@ -364,10 +416,10 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let a = ((gpr(st, base) as u32).wrapping_add(imm as i32 as u32) & !15) as u64;
             if op == Mem::Sqc2 {
                 let (lo, hi) = vf(st, rt);
-                st.write(mm, a, 8, lo);
-                st.write(mm, a + 8, 8, hi);
+                m.write(st, a, 8, lo);
+                m.write(st, a + 8, 8, hi);
             } else {
-                let (lo, hi) = (st.read(mm, a, 8), st.read(mm, a + 8, 8));
+                let (lo, hi) = (m.read(st, a, 8), m.read(st, a + 8, 8));
                 set_vf(st, rt, lo, hi);
             }
         }
@@ -393,11 +445,11 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let a = ea as u64;
             if op == Mem::Sq {
                 let (lo, hi) = (gpr(st, rt), gpr_hi(st, rt));
-                st.write(mm, a, 8, lo);
-                st.write(mm, a + 8, 8, hi);
+                m.write(st, a, 8, lo);
+                m.write(st, a + 8, 8, hi);
             } else if rt != 0 {
-                let lo = st.read(mm, a, 8);
-                let hi = st.read(mm, a + 8, 8);
+                let lo = m.read(st, a, 8);
+                let hi = m.read(st, a + 8, 8);
                 set_gpr(st, rt, lo);
                 st.regs[crate::gpr_hi(rt).0 as usize] = hi;
             }
@@ -414,15 +466,15 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
             let aligned = (ea & !7) as u64;
             let b = (ea & 7) as u64;
-            let d = st.read(mm, aligned, 8);
+            let d = m.read(st, aligned, 8);
             let r = gpr(st, rt);
             let hi_sh = (7 - b) * 8; // bytes ea..=aligned → top of rt
             let lo_sh = b * 8; // bytes ea..=aligned+7 → bottom of rt
             match op {
                 Mem::Ldl => set_gpr(st, rt, (r & ((1u64 << hi_sh) - 1)) | (d << hi_sh)),
                 Mem::Ldr => set_gpr(st, rt, (r & !(u64::MAX >> lo_sh)) | (d >> lo_sh)),
-                Mem::Sdl => st.write(mm, aligned, 8, (d & !(u64::MAX >> hi_sh)) | (r >> hi_sh)),
-                _ => st.write(mm, aligned, 8, (d & ((1u64 << lo_sh) - 1)) | (r << lo_sh)),
+                Mem::Sdl => m.write(st, aligned, 8, (d & !(u64::MAX >> hi_sh)) | (r >> hi_sh)),
+                _ => m.write(st, aligned, 8, (d & ((1u64 << lo_sh) - 1)) | (r << lo_sh)),
             }
         }
         Op::Mem { op, rt, base, imm } => {
@@ -460,15 +512,15 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let addr = ea as u64;
             if op == Mem::Swc1 {
                 let v = st.reg(crate::fpr(rt));
-                st.write(mm, addr, 4, v);
+                m.write(st, addr, 4, v);
             } else if op == Mem::Lwc1 {
-                let v = st.read(mm, addr, 4);
+                let v = m.read(st, addr, 4);
                 st.regs[crate::fpr(rt).0 as usize] = v;
             } else if store {
                 let v = gpr(st, rt);
-                st.write(mm, addr, size, v);
+                m.write(st, addr, size, v);
             } else {
-                let raw = st.read(mm, addr, size);
+                let raw = m.read(st, addr, size);
                 let v = match op {
                     Mem::Lb => raw as u8 as i8 as i64 as u64,
                     Mem::Lh => raw as u16 as i16 as i64 as u64,

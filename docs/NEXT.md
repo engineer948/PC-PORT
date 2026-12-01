@@ -21,10 +21,10 @@ Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR
       DONE → SIF register HLE 121/122 (D32) DONE; numbers verified vs ps2sdk `syscallnr.h` → now polls
       `SIF_SREG_RPCINIT` at 0x002a57a8 after sending SIF_CMD_INIT_CMD via sceSifSetDma (119); 18/22 (DMAC handler)
       → HLE IOP (D32/D33) → FPU/VU0 moves (D34/D35) → PMFHL (D36) → IOP reboot (D37) → now **polls DMAC ch2 (GIF)
-      CHCR at 0x1000A000 forever** (hardware registers alias RAM!). **Next, in order:** (a) **MMIO layer** (Opus
-      design + D-entry): interp + native memory accesses to 0x1000_0000–0x1FFF_FFFF go to device handlers (DMAC,
-      GIF, INTC, timers, GS privileged regs 0x1200_0000); GIF DMA hands packets to a GS command log → later the GS
-      software renderer (step 2); (b) more MMI ops as the run demands (accelerator A); (c) thread model
+      CHCR** → MMIO + DMAC/GIF (D38) → **draws its assertion screen ("Failed to load … sbv_patch_enable_lmb")**.
+      **Next (owner to pick, D38):** (a) **GS software renderer** over the GIF log (GIFtag PACKED/REGLIST/IMAGE,
+      PRIM/XYZ/RGBAQ/TEX, BITBLT/TRXDIR) → PNG of the frame = first image (it shows that screen); (b) IOP RAM model +
+      RPC_RDATA + HLE kernel/loadfile tables so ps2sdk's SBV patch succeeds; then MMI ops as needed; (c) thread model
       (CreateThread/StartThread/…: TyraCraft starts threads — design D-entry first; replaces D33 placeholders);
       (c) FPU/VU0 arithmetic per D34 plan when the run reaches it; (d) HLE FILEIO server 0x80000001 (functions 0/1/2,
       verify names) reading files next to the ELF, workspace-confined; (e) SIF_CMD_RPC_RDATA (0x8000000c), AddIntcHandler (16), SetGsCrt (2), GetOsdConfigParam.

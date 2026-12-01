@@ -19,6 +19,7 @@
 //! [`CodeImage`], not from guest RAM, so self-modifying / runtime-loaded code
 //! is not executed correctly yet (stores to code only change data reads).
 
+pub mod devices;
 pub mod hle;
 pub mod iop;
 pub mod native;
@@ -33,6 +34,8 @@ pub const RAM_SIZE: u64 = 32 << 20;
 /// Initial stack pointer (top of RAM minus a small red zone). Real ps2sdk
 /// programs set their own stack through the kernel; this is only a default.
 pub const INITIAL_SP: u64 = RAM_SIZE - 0x100;
+/// Maximum recorded hits of [`Machine::run_interp_traced`].
+pub const MAX_TRACE: usize = 100_000;
 pub use hle::{MAX_STDOUT, MAX_UNIMPLEMENTED};
 
 const SP: u8 = 29;
@@ -71,6 +74,9 @@ pub struct RunReport {
     pub rpc_calls: Vec<iop::RpcCall>,
     /// IOP commands the HLE IOP does not understand.
     pub unknown_iop_commands: Vec<iop::UnknownCommand>,
+    /// Qwords sent per DMA channel / completed transfers (D38).
+    pub dma_qwords: [u64; 10],
+    pub dma_transfers: [u64; 10],
 }
 
 pub struct Machine {
@@ -122,6 +128,18 @@ impl Machine {
     /// Runs with the reference interpreter until exit, a fatal trap, or
     /// `max_steps` instructions.
     pub fn run_interp(&mut self, max_steps: u64) -> RunReport {
+        self.run_interp_traced(max_steps, None).0
+    }
+
+    /// [`Machine::run_interp`], also recording `a0..a3` each time the pc
+    /// reaches `trace_pc` (at most [`MAX_TRACE`] hits) — a debugging aid for
+    /// finding out what a program does at a stop point.
+    pub fn run_interp_traced(
+        &mut self,
+        max_steps: u64,
+        trace_pc: Option<u32>,
+    ) -> (RunReport, Vec<[u64; 4]>) {
+        let mut trace = Vec::new();
         let mut hs = hle::HleState::default();
         let mut stdout = Vec::new();
         let (end, steps) = interp_loop(
@@ -132,9 +150,14 @@ impl Machine {
             &mut hs,
             &mut |b| stdout.extend_from_slice(b),
             max_steps,
-            &mut |_| false,
+            &mut |st| {
+                if Some(st.reg(PC) as u32) == trace_pc && trace.len() < MAX_TRACE {
+                    trace.push([4, 5, 6, 7].map(|r| st.reg(gpr(r))));
+                }
+                false
+            },
         );
-        RunReport {
+        let report = RunReport {
             outcome: match end {
                 LoopEnd::Done(o) => o,
                 LoopEnd::Stopped => unreachable!("stop predicate is always false"),
@@ -144,7 +167,10 @@ impl Machine {
             unimplemented: hs.unimplemented,
             rpc_calls: hs.iop.rpc_calls,
             unknown_iop_commands: hs.iop.unknown,
-        }
+            dma_qwords: hs.devices.dma_qwords,
+            dma_transfers: hs.devices.dma_transfers,
+        };
+        (report, trace)
     }
 }
 
@@ -175,7 +201,7 @@ pub fn interp_loop(
     let mut steps = 0;
     while steps < max_steps {
         steps += 1;
-        match interp::step(mm, image, st) {
+        match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Halt => {
                 // The MIPS oracle never halts; treat it like a trap.
@@ -286,7 +312,7 @@ fn call_handler(
             });
         }
         steps += 1;
-        match interp::step(mm, image, st) {
+        match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Trap(TRAP_SYSCALL) => {
                 if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
