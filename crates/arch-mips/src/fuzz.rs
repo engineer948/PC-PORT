@@ -136,6 +136,8 @@ pub fn all_kinds() -> Vec<Kind> {
             Mem::Ldr,
             Mem::Sdl,
             Mem::Sdr,
+            Mem::Lq,
+            Mem::Sq,
             Mem::Sd,
         ]
         .map(K::Mem),
@@ -379,9 +381,9 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
     }
 }
 
-/// A reserved word (LQ, opcode 0x1E, is outside the step-1 scope).
+/// A reserved word (COP2 / VU0 macro mode, opcode 0x12, is not implemented yet).
 fn reserved_word(rng: &mut SplitMix64) -> u32 {
-    let w = (0x1E << 26) | rng.below(1 << 26) as u32;
+    let w = (0x12 << 26) | rng.below(1 << 26) as u32;
     debug_assert!(matches!(isa::decode(w), Op::Reserved(_)));
     w
 }
@@ -502,11 +504,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 109);
+        assert_eq!(k.len(), 111);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 109);
+        assert_eq!(names.len(), 111);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

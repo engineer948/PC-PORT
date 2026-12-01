@@ -909,7 +909,35 @@ impl Lifter {
         }
     }
 
+    /// LQ/SQ: 16 bytes at `ea & !15` (no trap); the upper half lives in
+    /// the `r{n}h` registers.
+    fn mem128(&mut self, op: Mem, rt: u8, base: u8, imm: i16) {
+        let ea = self.ea(base, imm);
+        let m = self.k32(!15);
+        let a = self.b.bin(BinOp::And, ea, m);
+        let eight = self.k32(8);
+        let a_hi = self.b.bin(BinOp::Add, a, eight);
+        if op == Mem::Sq {
+            let lo = self.gpr(rt);
+            let hi = if rt == 0 {
+                self.k64(0)
+            } else {
+                self.b.get_reg(crate::gpr_hi(rt), Ty::I64)
+            };
+            self.b.store(a, lo);
+            self.b.store(a_hi, hi);
+        } else if rt != 0 {
+            let lo = self.b.load(Ty::I64, a);
+            let hi = self.b.load(Ty::I64, a_hi);
+            self.set_gpr(rt, lo);
+            self.b.set_reg(crate::gpr_hi(rt), hi);
+        }
+    }
+
     fn mem(&mut self, op: Mem, rt: u8, base: u8, imm: i16, at: At) {
+        if matches!(op, Mem::Lq | Mem::Sq) {
+            return self.mem128(op, rt, base, imm);
+        }
         if matches!(op, Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr) {
             return self.mem_unaligned(op, rt, base, imm);
         }
@@ -932,7 +960,9 @@ impl Lifter {
             | Mem::Ldl
             | Mem::Ldr
             | Mem::Sdl
-            | Mem::Sdr => {
+            | Mem::Sdr
+            | Mem::Lq
+            | Mem::Sq => {
                 unreachable!("handled above")
             }
         };

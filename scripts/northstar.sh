@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# North-star progress test (DECISIONS D28/D29): run a PS2 ELF with the
+# reference interpreter and report how far it gets and why it stopped.
+# The stop point is the next task. Works with an installed pc-port (rpm/deb/msi/...)
+# or, inside the repo, with `cargo run --release`.
+#
+# Usage: scripts/northstar.sh <file.elf> [MAX_STEPS]   (default 200000000)
+set -euo pipefail
+ELF="$1"; MAX="${2:-200000000}"
+if command -v pc-port >/dev/null 2>&1 && [ -z "${PCPORT_FROM_SOURCE:-}" ]; then PCP=(pc-port)
+else PCP=(cargo run -q --release -p pc-port --); fi
+OUT=$("${PCP[@]}" --json run "$ELF" --max-steps "$MAX" 2>/dev/null || true)
+python3 -I - "$ELF" "$OUT" <<'PY'
+import json, struct, sys
+elf, out = sys.argv[1], sys.argv[2]
+r = json.loads(out)
+print(f"instructions executed : {r['steps']:,}")
+print(f"outcome               : {r['outcome']}")
+for u in r["unimplemented_syscalls"][:20]:
+    print(f"unimplemented syscall : {u['syscall']} (first at {u['first_pc']}, {u['count']}x)")
+# Show the instruction word at the stop pc (ELF32 LE, first PT_LOAD segments).
+if "at pc " in r["outcome"]:
+    pc = int(r["outcome"].split("at pc ")[1], 16)
+    b = open(elf, "rb").read()
+    phoff, = struct.unpack_from("<I", b, 28); phnum, = struct.unpack_from("<H", b, 44)
+    for i in range(phnum):
+        t, off, va, _, fs = struct.unpack_from("<IIIII", b, phoff + 32 * i)
+        if t == 1 and va <= pc < va + fs:
+            w, = struct.unpack_from("<I", b, off + pc - va)
+            print(f"stop instruction      : {w:#010x} (opcode {w >> 26:#04x})")
+PY

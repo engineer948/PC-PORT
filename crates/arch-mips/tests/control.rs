@@ -418,12 +418,17 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 37);
+    assert_eq!(rf.len(), 69);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
     }
-    let tail: Vec<(&str, Ty)> = rf.regs[32..]
+    // r0h..r31h: upper halves of the 128-bit GPRs.
+    for (i, r) in rf.regs[37..].iter().enumerate() {
+        assert_eq!(r.name, format!("r{i}h"));
+        assert_eq!(r.ty, Ty::I64);
+    }
+    let tail: Vec<(&str, Ty)> = rf.regs[32..37]
         .iter()
         .map(|r| (r.name.as_str(), r.ty))
         .collect();
