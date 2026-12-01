@@ -45,7 +45,8 @@ pub(crate) fn invisible_kind(c: char) -> Option<Invisible> {
         0xE0000..=0xE007F => Some(Invisible::Tag),
         0xFE00..=0xFE0F | 0xE0100..=0xE01EF => Some(Invisible::VariationSelector),
         0xFEFF => Some(Invisible::Bom),
-        0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F..=0x9F => Some(Invisible::Control),
+        // Form feed (0x0C) is excluded: it is a normal page break in licence texts (still escaped on output).
+        0x00..=0x08 | 0x0B | 0x0E..=0x1F | 0x7F..=0x9F => Some(Invisible::Control),
         _ => None,
     }
 }

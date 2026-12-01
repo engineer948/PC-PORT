@@ -27,6 +27,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
 - **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch) → a case near the step limit could be misreported as `Limit` on the IR side. TODO: make the IR budget a multiple of the step budget.
 
+- **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
+- **Form feed in license texts:** GPL texts contain \f page breaks; `unicode.control` no longer flags 0x0C (still escaped on output).
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

@@ -35,6 +35,12 @@ LGPL-2.1/3.0-or-later); (2) downloaded into `.quarantine/` and `pc-port scan-inj
 install/build script read and understood before running; (4) adapted to our design and passing our tests;
 (5) `CREDITS.md` entry + header comment in each derived file. Never: GPL-2.0-only (e.g. RPCS3), non-commercial,
 no-derivatives, unclear licenses, closed-source or leaked material (CLAUDE.md rules 3, 7, 8). Suspicious → skip and ask.
+Extra safeguards (owner question 2026-12-01, "what if a project mislabels its license?"):
+- **Check every file you copy from**: its own header must state a compatible license (projects can mix licenses, e.g.
+  QEMU-based code contains some GPL-2.0-only files). "GPL-2.0-or-later" is fine; "GPL-2.0" without "or later" is not.
+- **Record provenance** in `CREDITS.md`: project, URL, license, **source file path and commit hash**, what was taken,
+  where it lives — so any problem can be traced and the code removed or rewritten quickly.
+- **Prefer permissive sources** (MIT/BSD/Apache) when several projects solve the same problem; adapt, don't paste.
 
 ## 5. Releases and the owner summary
 - After a meaningful milestone (at most once per week of progress): bump `version` in the root `Cargo.toml` and the
