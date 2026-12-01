@@ -9,16 +9,17 @@ D18 (no closed-source components), D19 (license survey of reusable projects). Fe
 - Batch commits; push once or twice per run; PR → CI green → merge (docs/AUTOMATION.md §2).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
-1. **Hybrid runtime skeleton** — part 1 (interpreter run loop, `pc-port run`) and part 2 (native build, `pc-port build`,
-   DECISIONS D24) DONE. **Next small task (part 3): interpreter fallback inside the native port.**
-   - Decide (DECISIONS): (a) a C port of the reference interpreter generated/kept in sync with `arch-mips/src/interp.rs`,
-     or (b) link the Rust runtime (`runtime-ps2` as a `staticlib`) into the port and call `interp::step` from the
-     dispatcher. (b) reuses the verified oracle and keeps one HLE; needs cargo at port-build time → check packaging.
-   - Dispatcher: unknown pc or `ds = 1` → step the interpreter until pc is a table entry again; log each fallback pc
-     once (stderr / a `fallback.log` next to the port) for recompilation.
-   - Test: `computed_jump_needs_interpreter` in `crates/runtime-ps2/tests/native.rs` must then exit 9 natively.
-   - Then: real ps2sdk ELFs (accelerator E builds them in CI) → expect many unimplemented syscalls → accelerator C
-     (generated syscall table) next.
+1. **Hybrid runtime** — parts 1–3 DONE (`pc-port run`, `pc-port build`, interpreter fallback via `pcport_rt`;
+   DECISIONS D23–D25). **Next small tasks, in order:**
+   a. **Ship `pcport_rt` in every release package** (`.github/workflows/release.yml`): build `-p pc-port-port-rt` next to
+      `-p pc-port`; tar.gz/zip/AppImage: next to the binary; deb/rpm (`crates/cli/Cargo.toml` metadata assets): install
+      to `/usr/lib/pc-port/` and extend `find_rt_lib` (`crates/cli/src/main.rs`) to also look in `<exe>/../lib/pc-port/`;
+      msi: next to `pc-port.exe`; macOS: `lipo` both arches of the `.a`; Flatpak: `/app/lib/pc-port/`. Smoke test in
+      each package job: `pc-port build` a tiny ELF and run it (needs a test ELF writer: add `pc-port` hidden subcommand
+      or commit a tiny homebrew ELF built from our own source).
+   b. **Fallback feedback loop:** write the fallback pcs to a file next to the port; `pc-port build --entries <file>`
+      adds them as discovery entries (code reachable only via computed jumps gets lifted on the next build).
+   c. Then: real ps2sdk ELFs (accelerator E) → many unimplemented syscalls → accelerator C (generated syscall table).
 2. **GS layer — software rasterizer FIRST** (owner 2026-12-01: first image weeks earlier): simple, accurate, slow
    CPU renderer of GS primitives, tested with synthetic GIF/GS packets; then the **GS → Vulkan layer**, which is tested
    against the software renderer (two renderers cross-check each other): `crates/gpu-ps2` (new),

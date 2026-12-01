@@ -32,7 +32,8 @@ crates/
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
-               native (lift all → one C file + dispatcher main → clang)
+               native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
+  port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
   mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
@@ -61,7 +62,9 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
 - `pc_port_runtime_ps2::Machine` — `new(CodeImage)` loads segments into RAM, sets pc/npc/sp;
   `run_interp(max_steps) -> RunReport {outcome: Exited|Trap|StepLimit, steps, stdout, unimplemented}`. CLI: `pc-port run <elf>`.
 - `pc_port_runtime_ps2::native` — `discover_native` (entries + resume points), `emit_native_program(image) -> NativeProgram
-  {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc)`. CLI: `pc-port build <elf> [-o out]`.
+  {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc, rt_lib)`. CLI: `pc-port build <elf> [-o out] [--rt-lib path]`.
+- `pcport_rt` C ABI: `pcp_rt_new(segs, n, entry)`, `pcp_rt_ram`, `pcp_rt_syscall`, `pcp_rt_interp(.., is_entry, ..)`,
+  `pcp_rt_flush`; return codes NATIVE=0, EXIT=1, TRAP=2.
 - `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
 
 ## 4. MCP layer (crates/mcp)

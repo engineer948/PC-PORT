@@ -75,6 +75,18 @@ pub fn find_c_compiler(pref: Option<&str>) -> Result<String, String> {
 
 /// Compiles a single C11 translation unit into an executable inside `dir`.
 pub fn compile_executable(cc: &str, src: &str, dir: &Path, stem: &str) -> Result<PathBuf, String> {
+    compile_executable_with(cc, src, dir, stem, &[])
+}
+
+/// [`compile_executable`] with extra arguments after the source file
+/// (libraries to link).
+pub fn compile_executable_with(
+    cc: &str,
+    src: &str,
+    dir: &Path,
+    stem: &str,
+    extra: &[std::ffi::OsString],
+) -> Result<PathBuf, String> {
     let c_path = dir.join(format!("{stem}.c"));
     let exe = dir.join(if cfg!(windows) {
         format!("{stem}.exe")
@@ -87,7 +99,8 @@ pub fn compile_executable(cc: &str, src: &str, dir: &Path, stem: &str) -> Result
         .arg("-O1")
         .arg("-o")
         .arg(&exe)
-        .arg(&c_path);
+        .arg(&c_path)
+        .args(extra);
     let out = output_with_timeout(cmd, COMPILE_TIMEOUT, "C compiler")?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).replace(&*dir.to_string_lossy(), "<tmp>");

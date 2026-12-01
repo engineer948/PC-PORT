@@ -656,6 +656,18 @@ name = "pc-port-platform-xboxone"
 version = "0.0.1"
 
 [[package]]
+name = "pc-port-port-rt"
+version = "0.0.1"
+dependencies = [
+ "pc-port-arch-mips",
+ "pc-port-core",
+ "pc-port-platform-ps2",
+ "pc-port-runtime-ps2",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pc-port-runtime"
 version = "0.0.1"
 
