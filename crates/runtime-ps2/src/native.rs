@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native build (hybrid runtime part 2): every discovered function is lifted
-//! to C and linked with a generated `main` containing a dispatcher and the
-//! same syscall HLE as [`crate::hle`] / [`crate::Machine::run_interp`].
+//! Native build (hybrid runtime parts 2+3, DECISIONS D24/D25): every
+//! discovered function is lifted to C with a generated dispatcher `main`,
+//! linked with the `pcport_rt` static library (`crates/port-rt`), which owns
+//! guest RAM and provides the single syscall HLE ([`crate::hle`]) and the
+//! interpreter fallback ([`crate::port::PortRt`]). Result: one executable.
 //!
 //! Entry points: the discovered function entries plus every address the
 //! dispatcher must be able to resume at, namely call targets, call return
@@ -10,14 +12,13 @@
 //! so the semantics are unchanged.
 //!
 //! A pc without a lifted function (lift error, computed jump into the middle
-//! of a function, `ds = 1` at an exit) cannot run natively yet: the program
-//! stops with [`EXIT_NEEDS_INTERP`] and names the pc. Part 3 adds the
-//! interpreter fallback inside the native program.
+//! of a function, `ds = 1` at an exit) runs in the interpreter until it
+//! reaches a lifted entry again; each such pc is logged once on stderr.
 //!
 //! Guest data is embedded as C byte arrays (capped at [`MAX_EMBEDDED_BYTES`]).
 //! No text from the binary reaches the C source: only numbers.
 
-use crate::{hle, INITIAL_SP, MAX_STDOUT, RAM_SIZE};
+use crate::{INITIAL_SP, RAM_SIZE};
 use pc_port_arch_mips::isa::{self, Br1, Op};
 use pc_port_arch_mips::{discover, lift, MipsArch, TRAP_SYSCALL};
 use pc_port_codegen_c::{emit_module, fn_symbol};
@@ -26,8 +27,6 @@ use pc_port_ir::{Endian, Function, MemModel};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// Native exit status: execution reached a pc that has no lifted function.
-pub const EXIT_NEEDS_INTERP: i32 = 125;
 /// Native exit status: a trap other than `SYSCALL` stopped the program.
 pub const EXIT_TRAP: i32 = 126;
 /// Maximum guest segment bytes embedded into the C source.
@@ -178,34 +177,44 @@ pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildErro
         }
         s.push_str("\n};\n");
     }
-    s.push_str("typedef struct { uint32_t addr; uint32_t len; const uint8_t *data; } pcp_seg;\n");
+    s.push_str(
+        "typedef struct { uint32_t addr; uint32_t len; const uint8_t *data; uint32_t executable; } pcp_seg;\n",
+    );
     s.push_str("static const pcp_seg pcp_segs[] = {\n");
     for (i, seg) in image.segments.iter().enumerate() {
         let _ = writeln!(
             s,
-            "    {{ {:#x}u, {}u, pcp_seg{i} }},",
+            "    {{ {:#x}u, {}u, pcp_seg{i}, {}u }},",
             seg.addr as u32,
-            seg.bytes.len()
+            seg.bytes.len(),
+            seg.executable as u32
         );
     }
     if image.segments.is_empty() {
-        s.push_str("    { 0u, 0u, 0 }\n");
+        s.push_str("    { 0u, 0u, 0, 0u }\n");
     }
     let _ = writeln!(s, "}};\n#define PCP_NSEGS {}u", image.segments.len());
     let _ = writeln!(s, "#define PCP_RAM_SIZE {RAM_SIZE}u");
     let _ = writeln!(s, "#define PCP_ENTRY {:#x}u", image.entry as u32);
     let _ = writeln!(s, "#define PCP_INITIAL_SP UINT64_C({INITIAL_SP:#x})");
     let _ = writeln!(s, "#define PCP_TRAP_SYSCALL {TRAP_SYSCALL}u");
-    let _ = writeln!(s, "#define PCP_SYS_EXIT {}u", hle::SYS_EXIT as u32);
-    let _ = writeln!(
-        s,
-        "#define PCP_SYS_DEBUG_PRINT {:#x}u",
-        hle::SYS_PCPORT_DEBUG_PRINT as u32
-    );
-    let _ = writeln!(s, "#define PCP_MAX_PRINT_LEN {}u", hle::MAX_PRINT_LEN);
-    let _ = writeln!(s, "#define PCP_MAX_STDOUT {MAX_STDOUT}u");
-    let _ = writeln!(s, "#define PCP_EXIT_NEEDS_INTERP {EXIT_NEEDS_INTERP}");
     let _ = writeln!(s, "#define PCP_EXIT_TRAP {EXIT_TRAP}");
+    let _ = writeln!(s, "#define PCP_NREGS {}u", rf.len());
+    // Register exchange with the Rust runtime, in register-file order.
+    s.push_str("static void pcp_save(const pcp_ctx *c, uint64_t *r) {\n");
+    for (i, r) in rf.regs.iter().enumerate() {
+        let _ = writeln!(s, "    r[{i}] = (uint64_t)c->r_{};", r.name);
+    }
+    s.push_str("}\nstatic void pcp_load(pcp_ctx *c, const uint64_t *r) {\n");
+    for (i, r) in rf.regs.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "    c->r_{} = ({})r[{i}];",
+            r.name,
+            pc_port_codegen_c::c_type(r.ty)
+        );
+    }
+    s.push_str("}\n");
     s.push_str(MAIN_C);
     Ok(NativeProgram {
         c_source: s,
@@ -214,9 +223,18 @@ pub fn emit_native_program(image: &CodeImage) -> Result<NativeProgram, BuildErro
     })
 }
 
-/// Dispatcher + syscall HLE. Must stay in sync with `Machine::syscall`.
+/// Dispatcher with interpreter fallback; RAM, HLE and the interpreter live in
+/// the `pcport_rt` library (`crates/port-rt`).
 const MAIN_C: &str = r#"
-static uint8_t pcp_ram[PCP_RAM_SIZE];
+typedef struct pcp_rt pcp_rt;
+extern pcp_rt *pcp_rt_new(const pcp_seg *segs, uint32_t nsegs, uint32_t entry);
+extern uint8_t *pcp_rt_ram(pcp_rt *rt);
+extern uint32_t pcp_rt_syscall(pcp_rt *rt, uint64_t *regs, uint32_t nregs, uint32_t *a, uint32_t *b);
+extern uint32_t pcp_rt_interp(pcp_rt *rt, uint64_t *regs, uint32_t nregs,
+                              uint32_t (*is_entry)(uint32_t), uint32_t *a, uint32_t *b);
+extern void pcp_rt_flush(void);
+#define PCP_RT_NATIVE 0u
+#define PCP_RT_EXIT 1u
 
 static pcp_fn pcp_lookup(uint32_t pc) {
     uint32_t lo = 0, hi = PCP_NENTRIES;
@@ -227,20 +245,16 @@ static pcp_fn pcp_lookup(uint32_t pc) {
     }
     return 0;
 }
+static uint32_t pcp_is_entry(uint32_t pc) { return pcp_lookup(pc) != 0; }
 
 int main(void) {
     pcp_ctx ctx;
-    uint32_t i, j, n_seen = 0, out_total = 0;
-    uint32_t seen[256];
-#ifdef _WIN32
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
+    uint64_t regs[PCP_NREGS];
+    uint32_t a = 0, b = 0, r;
+    pcp_rt *rt = pcp_rt_new(pcp_segs, PCP_NSEGS, PCP_ENTRY);
     memset(&ctx, 0, sizeof ctx);
-    ctx.mem = pcp_ram;
+    ctx.mem = pcp_rt_ram(rt);
     ctx.mem_mask = PCP_RAM_SIZE - 1u;
-    for (i = 0; i < PCP_NSEGS; i++)
-        for (j = 0; j < pcp_segs[i].len; j++)
-            pcp_ram[(pcp_segs[i].addr + j) & (PCP_RAM_SIZE - 1u)] = pcp_segs[i].data[j];
     ctx.r_pc = PCP_ENTRY;
     ctx.r_npc = PCP_ENTRY + 4u;
     ctx.r_ds = 0;
@@ -249,56 +263,91 @@ int main(void) {
         pcp_fn fn = ctx.r_ds ? 0 : pcp_lookup(ctx.r_pc);
         uint32_t st;
         if (!fn) {
-            fflush(stdout);
-            fprintf(stderr, "[pc-port] needs interpreter at pc 0x%08lx\n", (unsigned long)ctx.r_pc);
-            return PCP_EXIT_NEEDS_INTERP;
-        }
-        st = fn(&ctx);
-        if (st == PCP_STATUS_EXIT) continue;
-        if (st == PCP_STATUS_TRAP && ctx.trap_code == PCP_TRAP_SYSCALL) {
-            uint32_t num = (uint32_t)ctx.r_r3;
-            if (num == PCP_SYS_EXIT) {
-                fflush(stdout);
-                return (int)(ctx.r_r4 & 0xffu);
-            } else if (num == PCP_SYS_DEBUG_PRINT) {
-                uint64_t addr = ctx.r_r4, len = ctx.r_r5, k;
-                if (len > PCP_MAX_PRINT_LEN) len = PCP_MAX_PRINT_LEN;
-                for (k = 0; k < len && out_total < PCP_MAX_STDOUT; k++, out_total++)
-                    putchar(pcp_ram[(addr + k) & (PCP_RAM_SIZE - 1u)]);
-                ctx.r_r2 = len;
+            pcp_save(&ctx, regs);
+            r = pcp_rt_interp(rt, regs, PCP_NREGS, pcp_is_entry, &a, &b);
+            pcp_load(&ctx, regs);
+        } else {
+            st = fn(&ctx);
+            if (st == PCP_STATUS_EXIT) continue;
+            if (st == PCP_STATUS_TRAP && ctx.trap_code == PCP_TRAP_SYSCALL) {
+                pcp_save(&ctx, regs);
+                r = pcp_rt_syscall(rt, regs, PCP_NREGS, &a, &b);
+                pcp_load(&ctx, regs);
             } else {
-                for (i = 0; i < n_seen && seen[i] != num; i++) {}
-                if (i == n_seen && n_seen < 256u) {
-                    seen[n_seen++] = num;
-                    fprintf(stderr, "[pc-port] unimplemented syscall %lu at pc 0x%08lx\n",
-                            (unsigned long)num, (unsigned long)ctx.r_pc);
-                }
-                ctx.r_r2 = 0;
+                r = 2u;
+                a = st == PCP_STATUS_TRAP ? ctx.trap_code : 0xffffffffu;
+                b = (uint32_t)ctx.r_pc;
             }
-            ctx.r_pc = ctx.r_npc;
-            ctx.r_npc = ctx.r_pc + 4u;
-            ctx.r_ds = 0;
-            continue;
         }
-        fflush(stdout);
+        if (r == PCP_RT_NATIVE) continue;
+        pcp_rt_flush();
+        if (r == PCP_RT_EXIT) return (int)(a & 0xffu);
         fprintf(stderr, "[pc-port] stopped: trap 0x%lx at pc 0x%08lx\n",
-                (unsigned long)(st == PCP_STATUS_TRAP ? ctx.trap_code : 0xffffffffu),
-                (unsigned long)ctx.r_pc);
+                (unsigned long)a, (unsigned long)b);
         return PCP_EXIT_TRAP;
     }
 }
 "#;
 
+/// Native libraries the Rust staticlib needs, per target OS (from
+/// `rustc --print native-static-libs`; verified in CI on every OS).
+pub fn rt_link_args() -> Vec<String> {
+    let libs: &[&str] = if cfg!(windows) {
+        &[
+            "-lkernel32",
+            "-ladvapi32",
+            "-lntdll",
+            "-luserenv",
+            "-lws2_32",
+            "-ldbghelp",
+            "-lbcrypt",
+            "-lsynchronization",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &["-lSystem", "-lc", "-lm"]
+    } else {
+        &[
+            "-lgcc_s",
+            "-lutil",
+            "-lrt",
+            "-lpthread",
+            "-lm",
+            "-ldl",
+            "-lc",
+        ]
+    };
+    let mut v: Vec<String> = libs.iter().map(|s| s.to_string()).collect();
+    if cfg!(windows) {
+        // Rust's std links the dynamic CRT; make clang use the same one.
+        v.push("-fms-runtime-lib=dll".into());
+    }
+    v
+}
+
+/// File name of the runtime library for this OS.
+pub fn rt_lib_name() -> &'static str {
+    if cfg!(windows) {
+        "pcport_rt.lib"
+    } else {
+        "libpcport_rt.a"
+    }
+}
+
 /// Emits the program and compiles it with the C compiler (`cc` override, else
-/// `$PCPORT_CC`, clang, cc, gcc) into `dir/<stem>[.exe]`.
+/// `$PCPORT_CC`, clang, cc, gcc) into `dir/<stem>[.exe]`, linked with the
+/// runtime library `rt_lib` (see [`rt_lib_name`]).
 pub fn build_executable(
     image: &CodeImage,
     dir: &std::path::Path,
     stem: &str,
     cc: Option<&str>,
+    rt_lib: &std::path::Path,
 ) -> Result<(std::path::PathBuf, NativeProgram), String> {
     let prog = emit_native_program(image).map_err(|e| e.to_string())?;
     let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
-    let exe = pc_port_difftest::cc::compile_executable(&cc, &prog.c_source, dir, stem)?;
+    let mut extra: Vec<std::ffi::OsString> = vec![rt_lib.as_os_str().to_owned()];
+    extra.extend(rt_link_args().into_iter().map(Into::into));
+    let exe =
+        pc_port_difftest::cc::compile_executable_with(&cc, &prog.c_source, dir, stem, &extra)?;
     Ok((exe, prog))
 }

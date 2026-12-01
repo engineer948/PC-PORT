@@ -20,6 +20,7 @@
 
 pub mod hle;
 pub mod native;
+pub mod port;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
 use pc_port_core::{Arch, CodeImage, StepResult};
@@ -30,15 +31,8 @@ pub const RAM_SIZE: u64 = 32 << 20;
 /// Initial stack pointer (top of RAM minus a small red zone). Real ps2sdk
 /// programs set their own stack through the kernel; this is only a default.
 pub const INITIAL_SP: u64 = RAM_SIZE - 0x100;
-/// Maximum total debug output kept per run.
-pub const MAX_STDOUT: usize = 1 << 20;
-/// Maximum distinct unimplemented-syscall entries kept per run.
-pub const MAX_UNIMPLEMENTED: usize = 256;
+pub use hle::{MAX_STDOUT, MAX_UNIMPLEMENTED};
 
-const V0: u8 = 2;
-const V1: u8 = 3;
-const A0: u8 = 4;
-const A1: u8 = 5;
 const SP: u8 = 29;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -60,14 +54,7 @@ pub enum Outcome {
     StepLimit,
 }
 
-/// One syscall number that has no HLE implementation yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnimplementedSyscall {
-    pub num: i32,
-    /// pc of the first call.
-    pub first_pc: u32,
-    pub count: u64,
-}
+pub use hle::UnimplementedSyscall;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunReport {
@@ -129,94 +116,77 @@ impl Machine {
     /// Runs with the reference interpreter until exit, a fatal trap, or
     /// `max_steps` instructions.
     pub fn run_interp(&mut self, max_steps: u64) -> RunReport {
-        let mut report = RunReport {
-            outcome: Outcome::StepLimit,
-            steps: 0,
-            stdout: Vec::new(),
-            unimplemented: Vec::new(),
-        };
-        while report.steps < max_steps {
-            report.steps += 1;
-            match interp::step(&self.mm, &self.image, &mut self.state) {
-                StepResult::Continue => {}
-                StepResult::Halt => {
-                    // The MIPS oracle never halts; treat it like a trap.
-                    report.outcome = Outcome::Trap {
-                        code: u32::MAX,
-                        pc: self.pc(),
-                    };
-                    return report;
+        let mut hs = hle::HleState::default();
+        let mut stdout = Vec::new();
+        let (end, steps) = interp_loop(
+            &self.image,
+            &self.mm,
+            &self.rf,
+            &mut self.state,
+            &mut hs,
+            &mut |b| stdout.extend_from_slice(b),
+            max_steps,
+            &mut |_| false,
+        );
+        RunReport {
+            outcome: match end {
+                LoopEnd::Done(o) => o,
+                LoopEnd::Stopped => unreachable!("stop predicate is always false"),
+            },
+            steps,
+            stdout,
+            unimplemented: hs.unimplemented,
+        }
+    }
+}
+
+/// Why [`interp_loop`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEnd {
+    Done(Outcome),
+    /// `stop(state)` returned true after a completed step.
+    Stopped,
+}
+
+/// The interpreter run loop shared by [`Machine::run_interp`] and the native
+/// port runtime: steps the reference interpreter, routes `SYSCALL` to
+/// [`hle::syscall`], and after every completed step asks `stop` whether to
+/// hand control back (the port uses it to return to native code).
+/// Returns the end reason and the number of instructions executed.
+#[allow(clippy::too_many_arguments)]
+pub fn interp_loop(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    max_steps: u64,
+    stop: &mut dyn FnMut(&GuestState) -> bool,
+) -> (LoopEnd, u64) {
+    let mut steps = 0;
+    while steps < max_steps {
+        steps += 1;
+        match interp::step(mm, image, st) {
+            StepResult::Continue => {}
+            StepResult::Halt => {
+                // The MIPS oracle never halts; treat it like a trap.
+                let pc = st.reg(PC) as u32;
+                return (LoopEnd::Done(Outcome::Trap { code: u32::MAX, pc }), steps);
+            }
+            StepResult::Trap(TRAP_SYSCALL) => {
+                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
+                    return (LoopEnd::Done(Outcome::Exited(s)), steps);
                 }
-                StepResult::Trap(TRAP_SYSCALL) => {
-                    if let Some(outcome) = self.syscall(&mut report) {
-                        report.outcome = outcome;
-                        return report;
-                    }
-                }
-                StepResult::Trap(code) => {
-                    report.outcome = Outcome::Trap {
-                        code,
-                        pc: self.pc(),
-                    };
-                    return report;
-                }
+            }
+            StepResult::Trap(code) => {
+                let pc = st.reg(PC) as u32;
+                return (LoopEnd::Done(Outcome::Trap { code, pc }), steps);
             }
         }
-        report
-    }
-
-    fn pc(&self) -> u32 {
-        self.state.reg(PC) as u32
-    }
-
-    fn gpr(&self, i: u8) -> u64 {
-        self.state.reg(gpr(i))
-    }
-
-    fn set_gpr(&mut self, i: u8, v: u64) {
-        self.state.set_reg(&self.rf, gpr(i), v);
-    }
-
-    /// Handles the `SYSCALL` at `pc` (state untouched by the trapping step).
-    /// Returns `Some` when the run ends.
-    fn syscall(&mut self, report: &mut RunReport) -> Option<Outcome> {
-        let pc = self.pc();
-        let num = self.gpr(V1) as u32 as i32;
-        match num {
-            hle::SYS_EXIT => return Some(Outcome::Exited(self.gpr(A0) as u32 as i32)),
-            hle::SYS_PCPORT_DEBUG_PRINT => {
-                let addr = self.gpr(A0);
-                let len = self.gpr(A1).min(hle::MAX_PRINT_LEN);
-                for i in 0..len {
-                    if report.stdout.len() >= MAX_STDOUT {
-                        break;
-                    }
-                    let a = (addr.wrapping_add(i) & self.mm.mask()) as usize;
-                    report.stdout.push(self.state.mem[a]);
-                }
-                self.set_gpr(V0, len);
-            }
-            _ => {
-                if let Some(e) = report.unimplemented.iter_mut().find(|e| e.num == num) {
-                    e.count += 1;
-                } else if report.unimplemented.len() < MAX_UNIMPLEMENTED {
-                    report.unimplemented.push(UnimplementedSyscall {
-                        num,
-                        first_pc: pc,
-                        count: 1,
-                    });
-                }
-                self.set_gpr(V0, 0);
-            }
+        if stop(st) {
+            return (LoopEnd::Stopped, steps);
         }
-        // Resume after the syscall exactly like a normal sequential step
-        // (also correct for a syscall in a branch delay slot: npc already
-        // holds the branch target).
-        let npc = self.state.reg(NPC) as u32;
-        self.state.set_reg(&self.rf, PC, npc as u64);
-        self.state
-            .set_reg(&self.rf, NPC, npc.wrapping_add(4) as u64);
-        self.state.set_reg(&self.rf, DS, 0);
-        None
     }
+    (LoopEnd::Done(Outcome::StepLimit), steps)
 }

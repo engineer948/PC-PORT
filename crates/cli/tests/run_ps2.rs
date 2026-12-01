@@ -72,8 +72,27 @@ fn run_prints_escaped_output_and_exit_code() {
     assert_eq!(v["unimplemented_syscalls"][0]["syscall"], 64);
 }
 
+/// `cargo test` does not build staticlibs; build `pcport_rt` next to the
+/// pc-port binary (where `pc-port build` looks for it).
+fn ensure_rt_lib() {
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pc-port"));
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "-p", "pc-port-port-rt"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    if bin
+        .parent()
+        .unwrap()
+        .file_name()
+        .is_some_and(|n| n == "release")
+    {
+        cmd.arg("--release");
+    }
+    assert!(cmd.status().unwrap().success());
+}
+
 #[test]
 fn build_produces_a_native_port_with_the_same_behaviour() {
+    ensure_rt_lib();
     let dir = tempfile::tempdir().unwrap();
     let elf_path = dir.path().join("t.elf");
     std::fs::write(&elf_path, elf(5)).unwrap();

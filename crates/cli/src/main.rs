@@ -76,6 +76,10 @@ enum Cmd {
         /// C compiler to use (default: $PCPORT_CC, clang, cc, gcc).
         #[arg(long)]
         cc: Option<String>,
+        /// Runtime library to link (default: $PCPORT_RT_LIB, else next to
+        /// the pc-port executable).
+        #[arg(long)]
+        rt_lib: Option<PathBuf>,
     },
     /// Assemble a toy-CPU source file into a `.toy` binary.
     ToyAsm {
@@ -242,7 +246,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
         }
         Cmd::Run { file, max_steps } => return run_ps2(&ws, &file, max_steps, cli.json),
-        Cmd::Build { file, output, cc } => {
+        Cmd::Build {
+            file,
+            output,
+            cc,
+            rt_lib,
+        } => {
+            let rt_lib = find_rt_lib(rt_lib)?;
             let bytes = ws.read(&file)?;
             let (_, img) = tools::load(&bytes)?;
             let out = output.unwrap_or_else(|| {
@@ -261,9 +271,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .context("output path has no file name")?
                 .to_string_lossy()
                 .into_owned();
-            let (exe, prog) =
-                pc_port_runtime_ps2::native::build_executable(&img, &dir, &stem, cc.as_deref())
-                    .map_err(|e| anyhow::anyhow!(e))?;
+            let (exe, prog) = pc_port_runtime_ps2::native::build_executable(
+                &img,
+                &dir,
+                &stem,
+                cc.as_deref(),
+                &rt_lib,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             let failures: Vec<String> = prog
                 .lift_failures
                 .iter()
@@ -354,4 +369,27 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
     } else {
         ExitCode::from(1)
     })
+}
+
+/// The `pcport_rt` static library linked into native ports.
+fn find_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let name = pc_port_runtime_ps2::native::rt_lib_name();
+    let candidate = explicit
+        .or_else(|| {
+            std::env::var_os("PCPORT_RT_LIB")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join(name)))
+        })
+        .context("cannot locate the runtime library")?;
+    anyhow::ensure!(
+        candidate.is_file(),
+        "runtime library {} not found (developers: `cargo build -p pc-port-port-rt`; or pass --rt-lib / set PCPORT_RT_LIB)",
+        candidate.display()
+    );
+    Ok(candidate)
 }

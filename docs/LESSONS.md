@@ -38,6 +38,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   The native build adds them as resume points (`runtime-ps2/src/native.rs`); stripped ELFs depend on that.
 - **Native ports need resume points:** a function-entry-only dispatcher cannot resume after a `SYSCALL` or at a call's
   return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
+- **`cargo test` does not produce `staticlib` artifacts.** Tests that link `pcport_rt` run `$CARGO build -p
+  pc-port-port-rt` themselves (same profile); this does not deadlock because cargo releases its lock before running tests.
+- **Code reachable only through computed jumps is never discovered**, so calls inside it add no entries/resume points;
+  it runs interpreted (logged as fallback pcs). Plan: feed the fallback log back into discovery (NEXT).
+- **A fallback test must prove control returns to native code**: with `is_entry` stubbed to 0 everything still
+  produces the right output; only counting separate fallbacks caught it.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.

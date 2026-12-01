@@ -219,3 +219,15 @@ specific file's header before copying (projects can contain differently licensed
 - Guest segments are embedded as C byte arrays (≤ 16 MiB) for now; the ROADMAP output layout (data read from the user's
   own dump at run time) comes with real ps2sdk ELFs. The port prints guest output raw (it *is* the program);
   `pc-port run` escapes it because it prints into the tool's own terminal session.
+
+## D25 — 2026-12-01 — Interpreter fallback in native ports: Rust runtime as a static library (owner chose option b)
+- New crate `crates/port-rt` (`staticlib` + `rlib`, lib name `pcport_rt`): thin C ABI (`pcp_rt_new/ram/syscall/interp/
+  flush`) over `runtime-ps2::port::PortRt`. The generated port links it → still **one executable**, no DLL.
+- The Rust side owns guest RAM (C gets the pointer, no copies); registers are exchanged as a `u64` array in
+  register-file order (`pcp_save`/`pcp_load` generated). One HLE (`hle::syscall`) and one interpreter loop
+  (`interp_loop`) serve both `pc-port run` and ports — the C copy of the HLE from D24 is gone.
+- Fallback: unknown pc or `ds = 1` → interpreter until the pc is a lifted entry again; each fallback pc logged once.
+- Alternative rejected: (a) a C copy of the interpreter (two oracles to keep in sync as the CPU grows).
+- Cost: the tool must ship the prebuilt library per OS (`libpcport_rt.a` / `pcport_rt.lib`); users still need only
+  clang. Link flags per OS in `native::rt_link_args` (Linux from `rustc --print native-static-libs`; macOS/Windows
+  lists verified by CI). Windows uses `-fms-runtime-lib=dll` to match Rust's dynamic CRT.

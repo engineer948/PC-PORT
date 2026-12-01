@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native build vs interpreter: the same hand-built ELFs must give the same
-//! debug output and exit status when lifted to C, compiled and run natively.
+//! debug output and exit status when lifted to C, linked with the
+//! `pcport_rt` static library (built here with cargo) and run natively.
 
 use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br2, Mem, Op, Shift};
 use pc_port_core::{CodeImage, Loader};
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
-use pc_port_runtime_ps2::native::{build_executable, EXIT_NEEDS_INTERP, EXIT_TRAP};
+use pc_port_runtime_ps2::native::{build_executable, rt_lib_name, EXIT_TRAP};
 use pc_port_runtime_ps2::{Machine, Outcome};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 const CODE: u32 = 0x0010_0000;
 const DATA: u32 = 0x0020_0000;
@@ -94,9 +97,29 @@ struct Native {
     stderr: String,
 }
 
+/// `cargo test` does not produce staticlib artifacts, so build ours once with
+/// the same profile (cargo releases its lock before running tests).
+fn rt_lib() -> &'static PathBuf {
+    static LIB: OnceLock<PathBuf> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap();
+        let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "-p", "pc-port-port-rt"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if profile_dir.file_name().is_some_and(|n| n == "release") {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().unwrap().success(), "building pcport_rt failed");
+        let lib = profile_dir.join(rt_lib_name());
+        assert!(lib.exists(), "{} missing", lib.display());
+        lib
+    })
+}
+
 fn run_native(img: &CodeImage) -> Native {
     let dir = tempfile::tempdir().unwrap();
-    let (exe, _) = build_executable(img, dir.path(), "port", None).expect("build");
+    let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib()).expect("build");
     let o = Command::new(&exe).output().expect("run native");
     Native {
         code: o.status.code().expect("exit code"),
@@ -190,33 +213,44 @@ fn syscall_in_delay_slot() {
     assert_same(image(&ops, &[]), 7);
 }
 
-/// A computed jump to an address that is no function entry cannot run
-/// natively yet (part 3: interpreter fallback); the pc is reported.
-#[test]
-fn computed_jump_needs_interpreter() {
-    let target = CODE + 4 * 5;
-    let mut ops = vec![
+fn jump_to(addr: u32) -> [Op; 4] {
+    [
         Op::Lui {
             rt: T9,
-            imm: (target >> 16) as u16,
+            imm: (addr >> 16) as u16,
         },
-        imm(AluImm::Ori, T9, T9, (target & 0xffff) as i16),
+        imm(AluImm::Ori, T9, T9, (addr & 0xffff) as i16),
         Op::Jr { rs: T9 },
         NOP,
-        Op::Break { code: 0 },
-        li(T0, 9), // index 5
-    ];
-    ops.extend(exit_with(T0));
-    let img = image(&ops, &[]);
-    let r = Machine::new(img.clone()).unwrap().run_interp(1000);
-    assert_eq!(r.outcome, Outcome::Exited(9));
-    let n = run_native(&img);
-    assert_eq!(n.code, EXIT_NEEDS_INTERP);
-    assert!(
-        n.stderr.contains("needs interpreter at pc 0x00100014"),
-        "{}",
-        n.stderr
-    );
+    ]
+}
+
+/// Computed jumps to addresses that are no function entry run in the
+/// interpreter fallback. `f` is lifted (main calls it statically). The
+/// interpreted region calls `f`, so control returns to native code; `f`
+/// returns to a site that discovery never saw (it lies in code reachable only
+/// through the computed jump), so a second, separate fallback starts there.
+/// Two fallbacks prove that control really went back to native code.
+#[test]
+fn computed_jumps_run_in_interpreter_fallback() {
+    let f = CODE + 4 * 15;
+    let mut ops = vec![jal(f), NOP]; // 0: native call
+    ops.extend(jump_to(CODE + 4 * 7)); // 2..=5
+    ops.push(Op::Break { code: 0 }); // 6
+    ops.extend([li(T0, 9), jal(f), NOP]); // 7: interpreted → native f
+    ops.push(addu(T0, T0, V0)); // 10: undiscovered return site → interpreter
+    ops.extend(exit_with(T0)); // 11..=13
+    ops.push(Op::Break { code: 0 }); // 14
+    ops.extend([li(V0, 33), Op::Jr { rs: RA }, NOP]); // 15: f
+    let n = assert_same(image(&ops, &[]), 42);
+    let lines: Vec<&str> = n
+        .stderr
+        .lines()
+        .filter(|l| l.contains("interpreter fallback at pc"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{}", n.stderr);
+    assert!(lines[0].ends_with("0x0010001c"), "{}", n.stderr);
+    assert!(lines[1].ends_with("0x00100028"), "{}", n.stderr);
 }
 
 #[test]

@@ -5,9 +5,13 @@ _Last updated: 2026-12-01 (scheduled run: PS2 runtime skeleton, interpreter-only
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 97 ops, 64 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
+**Hybrid runtime part 3 (interpreter fallback) DONE:** ports link the Rust runtime library `pcport_rt`
+(`crates/port-rt`, staticlib) → still one exe; unknown pc → interpreter until a lifted entry; one shared HLE + loop.
+Not yet shipped in release packages (NEXT item 1).
+
 **Hybrid runtime part 2 (native build) DONE:** `pc-port build <elf>` lifts every function (+ resume points: call
 targets/returns, after SYSCALL) into one C file with a dispatcher `main` and the same syscall HLE, compiles it with clang;
-native output + exit status == interpreter on 4 hand-built ELFs; unlifted pc → exit 125 "needs interpreter" (part 3).
+native output + exit status == interpreter on 4 hand-built ELFs; unlifted pc → interpreter fallback (part 3).
 
 **Hybrid runtime skeleton, part 1 (interpreter-only) DONE:** `crates/runtime-ps2` loads a PS2 ELF into 32 MiB guest RAM,
 runs it with the reference interpreter under a step budget, SYSCALL → HLE hook (`Exit`, PC-PORT debug print,
@@ -31,7 +35,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 
 ## What does not work / not done
 - No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
-- Runtime: no interpreter fallback inside native ports yet (stop with exit 125); guest data embedded in the C file; only 2 syscalls; no memory map beyond 32 MiB masked RAM; no GPU.
+- Runtime: `pcport_rt` not in release packages yet; guest data embedded in the C file; fallback code is never rediscovered; only 2 syscalls; no memory map beyond 32 MiB masked RAM; no GPU.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -40,10 +44,11 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 10 (5 interpreter + 5 native-vs-interpreter: loop/print, calls/returns, delay-slot syscall, needs-interp, trap) |
+| runtime-ps2 | 5 (interpreter) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 3 (stdio MCP, `run`, `build`) |
 
 ## Last 5 sessions
+4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.
 3. 2026-12-01 (owner: "next") — `pc-port build`: native ports with dispatcher + resume points; mutation-checked.
 2. 2026-12-01 (scheduled) — `runtime-ps2` crate + `pc-port run`: ELF → RAM, interpreter run loop, syscall HLE hook; mutation-checked.
 1. 2026-12-01 — Phase 0 built (+ Phase 1 start: ELF loader, R5900 oracle; release workflow; v0.0.1 awaiting a maintainer to publish the tag in the GitHub UI) — workspace, IR, C codegen, difftest, toy CPU, scan-injection, MCP server, security review + DoS hardening, docs, CI (4 OS incl. Fedora), package plan (incl. Flatpak).

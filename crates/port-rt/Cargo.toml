@@ -1,0 +1,22 @@
+[package]
+name = "pc-port-port-rt"
+description = "Runtime library linked into native ports (staticlib): interpreter fallback + syscall HLE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "pcport_rt"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pc-port-runtime-ps2 = { path = "../runtime-ps2" }
+pc-port-core.workspace = true
+
+[dev-dependencies]
+pc-port-arch-mips = { path = "../arch-mips" }
+pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
+tempfile.workspace = true
