@@ -107,7 +107,19 @@ impl PortRt {
                     let pc = self.hs.unimplemented.last().map_or(0, |u| u.first_pc);
                     eprintln!("[pc-port] unimplemented syscall {num} at pc {pc:#010x}");
                 }
-                PortAction::Native
+                match crate::deliver_iop_packets(
+                    &self.m.image,
+                    &self.m.mm,
+                    &self.m.rf,
+                    &mut self.m.state,
+                    &mut self.hs,
+                    &mut write_stdout,
+                ) {
+                    Ok(_) => PortAction::Native,
+                    Err(Outcome::Exited(s)) => PortAction::Exit(s),
+                    Err(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
+                    Err(Outcome::StepLimit) => unreachable!("handlers have their own budget"),
+                }
             }
         }
     }

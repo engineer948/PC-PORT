@@ -100,14 +100,14 @@ fn loop_print_store_and_exit() {
     ];
     ops.extend(set_v1(SYS_PCPORT_DEBUG_PRINT));
     ops.push(SYSCALL);
-    ops.extend([li(V1, 0x40), SYSCALL, li(V1, 0x40), SYSCALL]);
+    ops.extend([li(V1, 0x43), SYSCALL, li(V1, 0x43), SYSCALL]);
     ops.extend([addu(A0, T0, ZERO), li(V1, SYS_EXIT as i16), SYSCALL]);
     let mut m = machine(&ops, b"hello\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
     let r = m.run_interp(10_000);
     assert_eq!(r.outcome, Outcome::Exited(55));
     assert_eq!(r.stdout, b"hello\n");
     assert_eq!(r.unimplemented.len(), 1);
-    assert_eq!(r.unimplemented[0].num, 0x40);
+    assert_eq!(r.unimplemented[0].num, 0x43);
     assert_eq!(r.unimplemented[0].count, 2);
     let a = (DATA + 0x10) as usize;
     assert_eq!(&m.state.mem[a..a + 4], &55u32.to_le_bytes());
@@ -119,7 +119,7 @@ fn loop_print_store_and_exit() {
 #[test]
 fn syscall_in_delay_slot_resumes_at_target() {
     let ops = vec![
-        li(V1, 0x41),
+        li(V1, 0x43),
         Op::Br2 {
             op: Br2::Beq,
             rs: ZERO,
@@ -354,4 +354,113 @@ fn sif_registers_report_a_booted_iop() {
     assert!(r.unimplemented.is_empty());
     assert_eq!(m.state.regs[T0 as usize], 0xABCD);
     assert_ne!(m.state.regs[T1 as usize] & u64::from(SIF_STAT_CMDINIT), 0);
+}
+
+/// End to end through the HLE IOP (D32): the program registers a SIF0 DMAC
+/// handler, announces its command data (pktbuf) in SIF system register 1 and
+/// sends SIF_CMD_INIT_CMD (opt 1) with sceSifSetDma. The IOP's answer,
+/// SET_SREG(RPCINIT, 1), is written to pktbuf and the handler runs as a
+/// nested call: it copies the packet's value word to RAM. Registers are
+/// restored afterwards (t0 survives the handler, which clobbers it).
+#[test]
+fn iop_answer_runs_the_programs_dmac_handler() {
+    use pc_port_runtime_ps2::hle::{
+        HLE_IOP_CMD_BUFFER, SYS_ADD_DMAC_HANDLER, SYS_ENABLE_DMAC, SYS_SIF_SET_DMA, SYS_SIF_SET_REG,
+    };
+    const A2: u8 = 6;
+    const T2: u8 = 10;
+    // Data segment layout (DATA = 0x0020_0000):
+    //   +0x00 cmd_data { pktbuf = DATA + 0x40 }
+    //   +0x10 DMA transfer { src = DATA + 0x80, dest = IOP cmd buffer, size 16, attr 0 }
+    //   +0x40 pktbuf (16 + 8 bytes)
+    //   +0x80 INIT_CMD packet, opt = 1
+    //   +0xC0 result word
+    let mut data = vec![0u8; 0x100];
+    let put = |d: &mut Vec<u8>, at: usize, w: u32| d[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    put(&mut data, 0x00, DATA + 0x40);
+    put(&mut data, 0x10, DATA + 0x80);
+    put(&mut data, 0x14, HLE_IOP_CMD_BUFFER);
+    put(&mut data, 0x18, 16);
+    put(&mut data, 0x80, 16); // psize
+    put(&mut data, 0x88, 0x8000_0002); // SIF_CMD_INIT_CMD
+    put(&mut data, 0x8C, 1); // opt
+    let handler = CODE + 4 * 40;
+    let mut ops = vec![
+        li(T0, 77), // must survive the nested handler call
+        li(A0, 5),
+        Op::Lui {
+            rt: A1,
+            imm: (handler >> 16) as u16,
+        },
+        imm(AluImm::Ori, A1, A1, (handler & 0xFFFF) as u16 as i16),
+        li(A2, 0),
+        li(V1, SYS_ADD_DMAC_HANDLER as i16),
+        SYSCALL,
+        li(A0, 5),
+        li(V1, SYS_ENABLE_DMAC as i16),
+        SYSCALL,
+        Op::Lui {
+            rt: A0,
+            imm: 0x8000,
+        },
+        imm(AluImm::Ori, A0, A0, 1),
+        Op::Lui {
+            rt: A1,
+            imm: 0x0020,
+        }, // cmd_data = DATA
+        li(V1, SYS_SIF_SET_REG as i16),
+        SYSCALL,
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        imm(AluImm::Ori, A0, A0, 0x10), // transfer array
+        li(A1, 1),
+        li(V1, SYS_SIF_SET_DMA as i16),
+        SYSCALL, // → IOP answers → handler runs here
+        Op::Lui {
+            rt: T1,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Lw,
+            rt: A0,
+            base: T1,
+            imm: 0xC0,
+        }, // result (1)
+        addu(A0, A0, T0), // + 77
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    ops.resize(40, NOP);
+    // handler(a0 = channel): result = pktbuf.value (word 5); clobbers t0, t1, t2.
+    ops.extend([
+        Op::Lui {
+            rt: T1,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Lw,
+            rt: T2,
+            base: T1,
+            imm: 0x54,
+        },
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T2,
+            base: T1,
+            imm: 0xC0,
+        },
+        li(T0, 0),
+        Op::Jr { rs: 31 },
+        NOP,
+    ]);
+    let mut m = machine(&ops, &data);
+    let r = m.run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(78), "{r:?}");
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    // The answer packet sits in pktbuf: psize 24, cid SET_SREG, sreg 0, value 1.
+    let pk = (DATA + 0x40) as usize;
+    assert_eq!(m.state.mem[pk], 24);
+    assert_eq!(&m.state.mem[pk + 8..pk + 12], &0x8000_0001u32.to_le_bytes());
 }

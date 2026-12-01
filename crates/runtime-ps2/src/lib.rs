@@ -20,6 +20,7 @@
 //! is not executed correctly yet (stores to code only change data reads).
 
 pub mod hle;
+pub mod iop;
 pub mod native;
 pub mod port;
 
@@ -66,6 +67,10 @@ pub struct RunReport {
     pub stdout: Vec<u8>,
     /// Sorted by first occurrence; capped at [`MAX_UNIMPLEMENTED`] entries.
     pub unimplemented: Vec<UnimplementedSyscall>,
+    /// IOP RPC calls without an HLE server (input for the next task).
+    pub rpc_calls: Vec<iop::RpcCall>,
+    /// IOP commands the HLE IOP does not understand.
+    pub unknown_iop_commands: Vec<iop::UnknownCommand>,
 }
 
 pub struct Machine {
@@ -137,6 +142,8 @@ impl Machine {
             steps,
             stdout,
             unimplemented: hs.unimplemented,
+            rpc_calls: hs.iop.rpc_calls,
+            unknown_iop_commands: hs.iop.unknown,
         }
     }
 }
@@ -179,6 +186,10 @@ pub fn interp_loop(
                 if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
                     return (LoopEnd::Done(Outcome::Exited(s)), steps);
                 }
+                match deliver_iop_packets(image, mm, rf, st, hs, out) {
+                    Ok(n) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
+                }
             }
             StepResult::Trap(code) => {
                 let pc = st.reg(PC) as u32;
@@ -191,3 +202,116 @@ pub fn interp_loop(
     }
     (LoopEnd::Done(Outcome::StepLimit), steps)
 }
+
+/// Return address of a nested handler call (never a valid code address).
+pub const HANDLER_RETURN: u32 = 0xFFFF_FFF0;
+/// Instruction budget of one nested handler call.
+pub const HANDLER_MAX_STEPS: u64 = 1_000_000;
+
+/// Delivers the HLE IOP's queued answers (D32): writes each packet into the
+/// EE receive buffer (`pktbuf`, first word of the structure registered in
+/// SIF system register 1, else the buffer announced by SIF_CMD_INIT_CMD)
+/// and runs every enabled SIF0 DMAC handler as a nested call with
+/// `a0 = channel`. All registers are restored afterwards, as after an
+/// interrupt; memory effects stay. Returns the instructions executed.
+pub fn deliver_iop_packets(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    let mask = mm.mask();
+    let rd = |st: &GuestState, a: u32| -> u32 {
+        let m = |o: u32| st.mem[(a.wrapping_add(o) as u64 & mask) as usize] as u32;
+        m(0) | m(1) << 8 | m(2) << 16 | m(3) << 24
+    };
+    while let Some(p) = hs.iop.pending.pop_front() {
+        let cmd_data = hs.sif_get(hle::SIF_REG_SYSTEM | 1);
+        let buf = if cmd_data != 0 {
+            rd(st, cmd_data)
+        } else if let Some(b) = hs.iop.ee_pktbuf {
+            b
+        } else {
+            continue; // the EE has no receive buffer yet: dropped
+        };
+        for (i, b) in p.iter().enumerate() {
+            st.mem[(buf.wrapping_add(i as u32) as u64 & mask) as usize] = *b;
+        }
+        let handlers: Vec<u32> = hs
+            .dmac_handlers
+            .iter()
+            .filter(|h| h.0 == iop::DMAC_SIF0 && h.2)
+            .map(|h| h.1)
+            .collect();
+        for h in handlers {
+            steps += call_handler(image, mm, rf, st, hs, out, h, iop::DMAC_SIF0)?;
+        }
+    }
+    Ok(steps)
+}
+
+/// Runs the guest function at `entry` with `a0 = arg` until it returns to
+/// [`HANDLER_RETURN`]; restores all registers afterwards.
+#[allow(clippy::too_many_arguments)]
+fn call_handler(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    entry: u32,
+    arg: u32,
+) -> Result<u64, Outcome> {
+    let saved = st.regs.clone();
+    let sp = (st.reg(gpr(SP)) as u32).wrapping_sub(0x400) & !15;
+    st.set_reg(rf, gpr(SP), sp as i32 as i64 as u64);
+    st.set_reg(rf, gpr(4), arg as u64);
+    st.set_reg(rf, gpr(31), HANDLER_RETURN as i32 as i64 as u64);
+    st.set_reg(rf, PC, entry as u64);
+    st.set_reg(rf, NPC, entry.wrapping_add(4) as u64);
+    st.set_reg(rf, DS, 0);
+    let mut steps = 0;
+    let result = loop {
+        if st.reg(PC) as u32 == HANDLER_RETURN && st.reg(DS) == 0 {
+            break Ok(steps);
+        }
+        if steps >= HANDLER_MAX_STEPS {
+            break Err(Outcome::Trap {
+                code: TRAP_HANDLER_HANG,
+                pc: st.reg(PC) as u32,
+            });
+        }
+        steps += 1;
+        match interp::step(mm, image, st) {
+            StepResult::Continue => {}
+            StepResult::Trap(TRAP_SYSCALL) => {
+                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
+                    break Err(Outcome::Exited(s));
+                }
+            }
+            StepResult::Trap(code) => {
+                break Err(Outcome::Trap {
+                    code,
+                    pc: st.reg(PC) as u32,
+                })
+            }
+            StepResult::Halt => {
+                break Err(Outcome::Trap {
+                    code: u32::MAX,
+                    pc: st.reg(PC) as u32,
+                })
+            }
+        }
+    };
+    if result.is_ok() {
+        st.regs = saved;
+    }
+    result
+}
+
+/// Trap code: a nested handler did not return within [`HANDLER_MAX_STEPS`].
+pub const TRAP_HANDLER_HANG: u32 = 0x200;

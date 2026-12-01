@@ -772,7 +772,7 @@ fn reserved_traps_ri() {
         0x0000_0028u32,
         0x4800_0000, // COP2 (VU0 macro, not yet implemented)
         0x4002_C801, // COP0 MFC0-form with low bits (perf counters, not implemented)
-        0x4400_0000,
+        0x4600_0000, // COP1 ADD.S (not yet)
         0x7000_0018,
     ] {
         trap1(Op::Reserved(w), &[], TRAP_RI);
@@ -977,4 +977,78 @@ fn mfc0_mtc0_status_and_count() {
     assert_eq!(c.r(ZERO), 0);
     c.ok();
     assert_eq!(c.st.regs[cop0(COP0_COUNT).0 as usize], 0);
+}
+
+/// LWC1/SWC1 move raw 32-bit patterns between memory and the FPU registers
+/// (alignment-checked like LW/SW); MTC1 keeps rt's low word, MFC1 sign-extends
+/// (D34: no float semantics on moves).
+#[test]
+fn fpu_moves_are_bit_exact() {
+    use pc_port_arch_mips::fpr;
+    let mut c = Cpu::new(&[
+        mem_op(Mem::Lwc1, 3, 0x10), // f3 = mem[a0 + 0x10]
+        mem_op(Mem::Swc1, 3, 0x20), // mem[a0 + 0x20] = f3
+        Op::Mfc1 { rt: V0, fs: 3 },
+        Op::Mtc1 { rt: A1, fs: 7 },
+        mem_op(Mem::Lwc1, 1, 0x12), // misaligned → AdEL
+    ]);
+    c.set(A0, 0x100).set(A1, 0x1234_5678_0000_0001);
+    // A signalling-NaN-like pattern must survive untouched.
+    c.st.mem[0x110..0x114].copy_from_slice(&0xFF80_0001u32.to_le_bytes());
+    c.ok();
+    assert_eq!(c.st.regs[fpr(3).0 as usize], 0xFF80_0001);
+    c.ok();
+    assert_eq!(&c.st.mem[0x120..0x124], &0xFF80_0001u32.to_le_bytes());
+    c.ok();
+    assert_eq!(c.r(V0), 0xFFFF_FFFF_FF80_0001);
+    c.ok();
+    assert_eq!(c.st.regs[fpr(7).0 as usize], 1);
+    c.traps(TRAP_ADEL);
+}
+
+/// LQC2/SQC2 move 16 bytes (address & !15) to/from a VU0 register; QMTC2 /
+/// QMFC2 move all 128 GPR bits; vf0 reads (0, 0, 0, 1.0) and ignores writes (D35).
+#[test]
+fn vu0_moves_and_constant_vf0() {
+    use pc_port_arch_mips::{gpr_hi, vf_hi, vf_lo};
+    let bytes: Vec<u8> = (0x60..0x70).collect();
+    let mut c = Cpu::new(&[
+        mem_op(Mem::Lqc2, 1, 0x7), // vf1 = mem[0x100] (0x107 & !15)
+        Op::Qmfc2 {
+            rt: T0,
+            fd: 1,
+            il: false,
+        },
+        Op::Qmtc2 {
+            rt: T0,
+            fd: 2,
+            il: true,
+        },
+        mem_op(Mem::Sqc2, 0, 0x20), // mem[0x120] = vf0 = (0, 0, 0, 1.0)
+        mem_op(Mem::Lqc2, 0, 0x0),  // write to vf0: ignored
+        Op::Qmfc2 {
+            rt: T1,
+            fd: 0,
+            il: false,
+        },
+    ]);
+    c.st.mem[0x100..0x110].copy_from_slice(&bytes);
+    c.set(A0, 0x100);
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    c.ok();
+    assert_eq!(c.st.regs[vf_lo(1).0 as usize], lo);
+    assert_eq!(c.st.regs[vf_hi(1).0 as usize], hi);
+    c.ok();
+    assert_eq!((c.r(T0), c.st.regs[gpr_hi(T0).0 as usize]), (lo, hi));
+    c.ok();
+    assert_eq!(c.st.regs[vf_hi(2).0 as usize], hi);
+    c.ok();
+    let mut want = [0u8; 16];
+    want[12..].copy_from_slice(&1.0f32.to_le_bytes());
+    assert_eq!(&c.st.mem[0x120..0x130], &want);
+    c.ok();
+    c.ok();
+    assert_eq!(c.r(T1), 0);
+    assert_eq!(c.st.regs[gpr_hi(T1).0 as usize], 0x3F80_0000_0000_0000);
 }

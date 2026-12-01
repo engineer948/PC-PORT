@@ -447,6 +447,8 @@ fn run_ps2(ws: &Workspace, file: &str, max_steps: u64, json: bool) -> Result<Exi
             "pc": format!("{:#010x}", m.state.reg(pc_port_arch_mips::PC) as u32),
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
+            "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
+            "unknown_iop_commands": r.unknown_iop_commands.iter().map(|c| serde_json::json!({"cid": format!("{:#010x}", c.cid), "count": c.count})).collect::<Vec<_>>(),
         }))?;
     } else {
         print!("{}", escape_guest_output(&r.stdout));

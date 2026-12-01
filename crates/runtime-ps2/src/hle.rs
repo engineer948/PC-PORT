@@ -28,6 +28,23 @@ pub const SYS_SETUP_HEAP: i32 = 61;
 pub const SYS_END_OF_HEAP: i32 = 62;
 /// `FlushCache(op)`: no caches are modelled → no-op, returns 0.
 pub const SYS_FLUSH_CACHE: i32 = 100;
+/// Semaphores: single-threaded placeholder (D33) — CreateSema hands out ids,
+/// the others succeed immediately (no thread can block yet).
+pub const SYS_CREATE_SEMA: i32 = 64;
+pub const SYS_DELETE_SEMA: i32 = 65;
+pub const SYS_SIGNAL_SEMA: i32 = 66;
+pub const SYS_WAIT_SEMA: i32 = 68;
+pub const SYS_POLL_SEMA: i32 = 69;
+/// `iSignalSema` is -67 (not -66) in the public list.
+pub const SYS_ISIGNAL_SEMA: i32 = -67;
+/// `AddDmacHandler(channel, handler, next)` → handler id (> 0).
+pub const SYS_ADD_DMAC_HANDLER: i32 = 18;
+/// `_EnableDmac(channel)`.
+pub const SYS_ENABLE_DMAC: i32 = 22;
+/// `sceSifDmaStat(id)`: < 0 = transfer finished (always, in the HLE).
+pub const SYS_SIF_DMA_STAT: i32 = 118;
+/// `sceSifSetDma(transfers, count)` → transfer id (> 0); see [`crate::iop`].
+pub const SYS_SIF_SET_DMA: i32 = 119;
 /// `sceSifSetDChain()`: no SIF DMA is modelled yet → no-op.
 pub const SYS_SIF_SET_DCHAIN: i32 = 120;
 /// `sceSifSetReg(reg, value)`.
@@ -93,7 +110,19 @@ pub struct HleState {
     /// SIF registers written by the program (`None` = never written).
     pub sif_hw: [Option<u32>; SIF_REGS],
     pub sif_sys: [Option<u32>; SIF_REGS],
+    /// Last semaphore id handed out.
+    pub sema_id: u32,
+    /// Last SIF DMA transfer id handed out.
+    pub dma_id: u32,
+    /// DMAC interrupt handlers: (channel, handler address, enabled).
+    pub dmac_handlers: Vec<(u32, u32, bool)>,
+    /// The HLE IOP (SIF command channel).
+    pub iop: crate::iop::HleIop,
 }
+
+/// Maximum DMAC handlers kept / SIF DMA transfers read per call.
+const MAX_DMAC_HANDLERS: usize = 32;
+const MAX_SIF_DMA: u64 = 32;
 
 impl HleState {
     fn sif_slot(&mut self, reg: u32) -> Option<&mut Option<u32>> {
@@ -161,7 +190,14 @@ pub fn syscall(
     let pc = st.reg(PC) as u32;
     let num = st.reg(gpr(V1)) as u32 as i32;
     let mut new_unimplemented = None;
-    match num {
+    // Negative numbers are the interrupt-context variants (`isce…`) of the
+    // same call; the HLE treats both alike.
+    let key = if num < 0 { num.wrapping_neg() } else { num };
+    let rd = |st: &GuestState, a: u32| -> u32 {
+        let m = |o: u32| st.mem[((a.wrapping_add(o)) as u64 & mem_mask) as usize] as u32;
+        m(0) | m(1) << 8 | m(2) << 16 | m(3) << 24
+    };
+    match key {
         SYS_EXIT => return Action::Exit(st.reg(gpr(A0)) as u32 as i32),
         SYS_SETUP_THREAD => {
             let ram_top = (mem_mask as u32).wrapping_add(1);
@@ -188,6 +224,55 @@ pub fn syscall(
         }
         SYS_END_OF_HEAP => st.set_reg(rf, gpr(V0), sx(hs.heap_end)),
         SYS_FLUSH_CACHE | SYS_SIF_SET_DCHAIN => st.set_reg(rf, gpr(V0), 0),
+        SYS_ADD_DMAC_HANDLER => {
+            let (ch, handler) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
+            let id = if hs.dmac_handlers.len() < MAX_DMAC_HANDLERS {
+                hs.dmac_handlers.push((ch, handler, false));
+                hs.dmac_handlers.len() as u64
+            } else {
+                0
+            };
+            st.set_reg(rf, gpr(V0), id);
+        }
+        SYS_ENABLE_DMAC => {
+            let ch = st.reg(gpr(A0)) as u32;
+            for h in hs.dmac_handlers.iter_mut().filter(|h| h.0 == ch) {
+                h.2 = true;
+            }
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_SIF_DMA_STAT => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
+        SYS_CREATE_SEMA => {
+            hs.sema_id = hs.sema_id.wrapping_add(1).max(1) & 0x7FFF_FFFF;
+            st.set_reg(rf, gpr(V0), hs.sema_id as u64);
+        }
+        SYS_DELETE_SEMA | SYS_SIGNAL_SEMA | SYS_WAIT_SEMA | SYS_POLL_SEMA => {
+            let id = st.reg(gpr(A0));
+            st.set_reg(rf, gpr(V0), id);
+        }
+        _ if num == SYS_ISIGNAL_SEMA => {
+            let id = st.reg(gpr(A0));
+            st.set_reg(rf, gpr(V0), id);
+        }
+        SYS_SIF_SET_DMA => {
+            // SifDmaTransfer_t[count]: src, dest, size, attr (16 bytes each).
+            let (arr, n) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)).min(MAX_SIF_DMA));
+            let cmd_buf = hs.sif_get(SIF_REG_SUBADDR);
+            for i in 0..n as u32 {
+                let e = arr.wrapping_add(16 * i);
+                let (src, dest, size) = (rd(st, e), rd(st, e + 4), rd(st, e + 8));
+                if dest == cmd_buf {
+                    let len = (size as usize).min(crate::iop::MAX_PACKET);
+                    let p: Vec<u8> = (0..len as u32)
+                        .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
+                        .collect();
+                    hs.iop.command(&p);
+                }
+                // Extra data to other IOP addresses: IOP RAM is not modelled.
+            }
+            hs.dma_id = hs.dma_id.wrapping_add(1).max(1);
+            st.set_reg(rf, gpr(V0), hs.dma_id as u64);
+        }
         SYS_SIF_SET_REG => {
             let (reg, v) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
             hs.sif_set(reg, v);
@@ -242,6 +327,16 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_END_OF_HEAP => Some("EndOfHeap"),
         SYS_FLUSH_CACHE => Some("FlushCache"),
         SYS_SIF_SET_DCHAIN => Some("sceSifSetDChain"),
+        SYS_ADD_DMAC_HANDLER => Some("AddDmacHandler"),
+        SYS_CREATE_SEMA => Some("CreateSema"),
+        SYS_DELETE_SEMA => Some("DeleteSema"),
+        SYS_SIGNAL_SEMA => Some("SignalSema"),
+        SYS_WAIT_SEMA => Some("WaitSema"),
+        SYS_POLL_SEMA => Some("PollSema"),
+        67 if num == SYS_ISIGNAL_SEMA => Some("iSignalSema"),
+        SYS_ENABLE_DMAC => Some("_EnableDmac"),
+        SYS_SIF_DMA_STAT => Some("sceSifDmaStat"),
+        SYS_SIF_SET_DMA => Some("sceSifSetDma"),
         SYS_SIF_SET_REG => Some("sceSifSetReg"),
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),

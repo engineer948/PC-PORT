@@ -28,7 +28,7 @@ fn elf(exit_status: u16) -> Vec<u8> {
             imm: 0x5054,
         },
         Op::Syscall { code: 0 },
-        li(3, 0x40), // unimplemented
+        li(3, 0x43), // unimplemented
         Op::Syscall { code: 0 },
         li(4, exit_status),
         li(3, 4), // Exit
@@ -63,14 +63,14 @@ fn run_prints_escaped_output_and_exit_code() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\\x1b[2J\n");
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("exited with status 0"), "{err}");
-    assert!(err.contains("unimplemented syscall 64"), "{err}");
+    assert!(err.contains("unimplemented syscall 67"), "{err}");
 
     let o = run(&elf(3), true);
     assert_eq!(o.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["outcome"], "exited with status 3");
     assert_eq!(v["stdout"]["untrusted"], true);
-    assert_eq!(v["unimplemented_syscalls"][0]["syscall"], 64);
+    assert_eq!(v["unimplemented_syscalls"][0]["syscall"], 67);
 }
 
 /// `cargo test` does not produce staticlib artifacts, so build `pcport_rt`
@@ -133,7 +133,7 @@ fn build_produces_a_native_port_with_the_same_behaviour() {
     let n = Command::new(&exe).output().unwrap();
     assert_eq!(n.status.code(), Some(5));
     assert_eq!(n.stdout, b"hi\x1b[2J\n");
-    assert!(String::from_utf8_lossy(&n.stderr).contains("unimplemented syscall 64"));
+    assert!(String::from_utf8_lossy(&n.stderr).contains("unimplemented syscall 67"));
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn disasm_any_address_and_stop_pc() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v[0]["addr"], "0x00100010");
     assert_eq!(v[0]["text"], "syscall");
-    assert_eq!(v[1]["text"], "addiu v1, zero, 64");
+    assert_eq!(v[1]["text"], "addiu v1, zero, 67");
     let o = run(&elf(0), true);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["pc"], "0x00100024"); // the Exit syscall

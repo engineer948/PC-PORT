@@ -299,3 +299,29 @@ specific file's header before copying (projects can contain differently licensed
   (needs a minimal interrupt/handler-call model in the runtime). Then RPC: SifBindRpc/SifCallRpc to HLE servers
   (module loading for the embedded IRX, file I/O, pad, audio) — the hybrid-IOP design of D21 decides which IRX run
   interpreted (IOP R3000A core) and which are replaced by HLE.
+- Built the same day (owner: "go to the next big task"): `crates/runtime-ps2/src/iop.rs` decodes EE → IOP packets
+  from sceSifSetDma; answers INIT_CMD(opt 1) with SET_SREG(RPCINIT, 1), RPC_BIND with RPC_END + a placeholder server
+  handle for **any** server id (so the program proceeds and its calls show up), RPC_CALL with RPC_END and no return
+  data (counted in the run report as "unimplemented IOP RPC"). Delivery: packet → EE `pktbuf` (via SIF system
+  register 1), then every enabled SIF0 DMAC handler runs as a nested guest call (`a0` = 5, return address
+  0xFFFFFFF0, all registers restored, 1M-step budget). Mutation-tested (not restoring registers is caught).
+
+## D33 — 2026-12-01 — Semaphores: single-threaded placeholder until threads exist
+- CreateSema hands out ids; DeleteSema/SignalSema/iSignalSema/WaitSema/PollSema succeed immediately. Correct only as
+  long as no thread really has to block (today the HLE IOP answers synchronously inside sceSifSetDma, so a WaitSema
+  on an RPC reply is already satisfied). Real semaphores come with the thread model (ROADMAP Phase 1 item 6).
+- Test programs must not use 0x40 (= CreateSema) as an "unknown syscall" any more; they use 0x43 (unassigned).
+
+## D34 — 2026-12-01 — FPU registers hold raw 32-bit patterns; arithmetic needs its own design
+- `f0..f31` are i32 registers (ids 101..132). LWC1/SWC1 (aligned like LW/SW), MFC1 (sign-extends), MTC1 move bit
+  patterns only — no float semantics, so NaN-like patterns survive unchanged.
+- Open: FPU arithmetic (ADD/SUB/MUL/DIV.S, C.cond, CVT, BC1x, FCR31). PS2 FPU is not IEEE (no NaN/Inf, denormals
+  flushed, round toward zero, results clamped to ±max). Plan: IR ops on i32 bit patterns with one PS2-float
+  reference implementation in Rust (evaluator/oracle) and the same algorithm in the C runtime header; differential
+  tests keep them equal; hardware accuracy UNVERIFIED until a hardware test exists. Shared with VU0 macro ops.
+
+## D35 — 2026-12-01 — VU0 registers as two i64 halves; vf0 constant
+- `vf0..vf31` are stored as `vfNl` (x | y << 32) and `vfNh` (z | w << 32), ids 133..196, like the GPR halves (D30).
+  vf0 reads (0, 0, 0, 1.0) and ignores writes. LQC2/SQC2 (address & !15, like LQ/SQ — UNVERIFIED), QMFC2/QMTC2
+  (`.I` interlock bit decoded, no effect). VU0 arithmetic waits for the float design (D34).
+

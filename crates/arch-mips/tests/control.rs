@@ -418,7 +418,7 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 101);
+    assert_eq!(rf.len(), 197);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
@@ -429,7 +429,7 @@ fn arch_glue() {
         assert_eq!(r.ty, Ty::I64);
     }
     // c0r0..c0r31: COP0 registers (D31).
-    for (i, r) in rf.regs[69..].iter().enumerate() {
+    for (i, r) in rf.regs[69..101].iter().enumerate() {
         assert_eq!(r.name, format!("c0r{i}"));
         assert_eq!(r.ty, Ty::I32);
         assert_eq!(pc_port_arch_mips::cop0(i as u8).0 as usize, 69 + i);
