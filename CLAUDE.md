@@ -17,6 +17,8 @@ License: **GPL-3.0-or-later** — anyone may use, modify and even sell it, but e
 4. `docs/ARCHITECTURE.md` — only the sections relevant to today's task
 5. `docs/DECISIONS.md` — only if you are about to make a design choice
 
+Scheduled / unattended runs additionally follow `docs/AUTOMATION.md` (branch, merge, budget, reuse, summary rules).
+
 **Do NOT re-scan the whole codebase.** These files exist so you don't have to. Open source files only when the task needs them. If a doc is wrong or stale, fix the doc.
 
 ### During the session
