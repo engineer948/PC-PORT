@@ -20,6 +20,11 @@ Next (small commits, difftests per step):
    (quarantine + scan-injection) of PCSX2, Play!, XenonRecomp, N64Recomp, Xenia, xemu, Cxbx-Reloaded, shadPS4 and the
    `iced-x86` crate; record per project: license, whether compatible with GPL-3.0-or-later, which parts are worth reusing
    (GS/VU, HLE tables, NV2A, GCN→SPIR-V, x86 decoder) in a DECISIONS entry. RPCS3 is GPL-2.0-only → excluded.
+   Also survey recompiler/compiler tooling: XenosRecomp, existing PS2 static-recompiler projects (check they exist),
+   Ghidra processor specs + PS2 Emotion Engine plugin (to VERIFY our UNVERIFIED R5900 encodings), Sail ISA models
+   (MIPS/x86/PPC — second semantic reference), QEMU user-mode as an external second oracle in CI (no code copying),
+   remill, Cranelift, yaxpeax/capstone. Rank by value: (1) independent verification of the oracle, (2) x86 decoder,
+   (3) GPU/HLE knowledge. Present the table to the owner and wait for approval.
    Ask the owner ("ONAY GEREKİYOR") before copying any code or adding any crate.
 1. IR improvements found by the MIPS lifter (Opus): `Switch`/indirect-jump terminator (removes one-block-per-insn for `jr`), `TrapIf` (avoid block splits), IR budget = k × oracle steps. Keep codegen fuzz green.
 2. ARCH_MIPS step 2: LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR, LQ/SQ + upper 64-bit GPR halves (adds 32 regs to the RegFile).
