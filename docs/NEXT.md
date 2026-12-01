@@ -3,7 +3,6 @@
 Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs), `docs/STATUS.md`, `docs/LESSONS.md` first.
 Goal and principles: `docs/DECISIONS.md` D17 (general, automatic PS2 conversion; hybrid engine; no per-game hacks),
 D18 (no closed-source components), D19 (license survey of reusable projects). Feature plan: `docs/ROADMAP.md`.
-
 Pacing: docs/AUTOMATION.md §2–3 (2–3 small tasks per PR, ≤ 1 subagent, PR → CI green → merge).
 
 ## ORDER (owner, 2026-12-01 — graphics moved earlier, CPU completion later)
@@ -78,4 +77,4 @@ cargo run -p pc-port -- run <file.elf> [--max-steps N]   # interpreter-only PS2 
 ```
 
 ## Open questions for the owner
-- ps2sdk is approved for CI use (AFL-2.0: never copy its code — DECISIONS D19).
+- None. (ps2sdk: CI use + facts only, D19.)
