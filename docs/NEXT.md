@@ -36,9 +36,12 @@ Next (small commits, difftests per step):
    GPL-2.0-or-later, LGPL-2.1/3.0-or-later); quarantine + scan-injection clean; code read and understood; adapted to our
    design; CREDITS.md entry + file header; our tests pass. Skip (never copy): GPL-2.0-only, non-commercial,
    no-derivatives, unclear or missing license, leaked/proprietary SDK material. Report what was reused in the summary.
-**STRATEGY (user decision, 2026-12-01): layer by layer** (not a vertical slice). Finish each layer completely:
-  L1 full EE CPU (steps below) → L2 runtime + EE kernel syscalls (first ps2sdk homebrew) → L3 GS → Vulkan + VU0/VU1
-  → L4 audio, pad, file I/O. Owner (2026-12-01): finish PS2 completely, then decide PS3 vs PS4.
+**GOAL (owner, 2026-12-01): a tool that converts PS2 games generally and automatically — no per-game coding except
+rare cases.** Strategy: layer by layer (L1 full EE CPU → L2 runtime + EE kernel/IOP HLE → L3 GS→Vulkan + VU → L4 audio,
+pad, CDVD, IPU), following the principles in DECISIONS D17: hybrid engine (interpreter fallback + record unseen code
+→ recompile), accurate generic hardware/OS behaviour (no game hacks in core; per-game config file only as last resort),
+self-improving `pc-port auto` loop (fixes go into the generic tool), compatibility harness (homebrew corpus in CI;
+local user-game reports without game data). Finish PS2, then decide PS3 vs PS4.
   **ps2sdk: approved by the owner on condition it is safe** — verify its license from its own files (must allow use in
   CI to build test binaries we never distribute), read every install/build script BEFORE running it, quarantine +
   scan-injection everything. All clean → add a CI job that builds homebrew test ELFs from source (pin versions/commits,

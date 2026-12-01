@@ -98,3 +98,19 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 - **Context:** User asked whether DRM/encryption ends up in a port made from their own disc.
 - **Facts (from public knowledge, consistent with PCSX2's model):** PS2 copy protection lives in the disc's physical format and the console's drive controller; the main executable on the disc is a plain, unencrypted ELF. The tool decrypts nothing.
 - **Decision:** Game code is recompiled as-is, including any in-game checks; we never add features that remove or bypass such checks. Ported output contains the game's own code and is never distributed by the project. For later platforms with encrypted executables the user must supply already-decrypted files (CLAUDE.md legal rule 1).
+
+## D17 — 2026-12-01 — PS2 goal: general, automatic conversion (owner decision)
+- **Goal:** convert PS2 games without per-game coding (rare exceptions allowed), as fast as possible.
+- **Principles:**
+  1. **Hybrid engine:** statically recompiled code runs natively; code not seen at build time (disc overlays, IRX/ELF
+     modules loaded at runtime, unresolved indirect jumps) runs in the reference interpreter and is recorded; the next
+     `pc-port build` recompiles it. Static recompilation alone can never see all code.
+  2. **Accurate, generic emulation** of the PS2 OS/IOP (HLE), GS and VU — behaviour from documentation and tests, never
+     game-specific hacks in the core. Per-game settings only in a separate config file, as a last resort.
+  3. **Self-improving AI loop** (`pc-port auto`): on failure collect traces (pc, missing syscall, GS state), let the model
+     fix the *generic* layer, verify with tests, keep the fix for all games.
+  4. **Compatibility harness:** homebrew corpus tested in CI; users run their own games locally and get a
+     boots/stops-at report — no game data ever leaves their machine or enters the repo.
+  5. Cadence: one scheduled run per day + manual runs by the owner.
+- **Estimate (2026-12-01, rough):** most simple/medium games convert automatically after ~12–18 months at 1 run/day,
+  ~8–12 months at 2/day.
