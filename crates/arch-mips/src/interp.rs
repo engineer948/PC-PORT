@@ -274,6 +274,29 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 }
             }
         }
+        Op::Mem {
+            op: op @ (Mem::Ldl | Mem::Ldr | Mem::Sdl | Mem::Sdr),
+            rt,
+            base,
+            imm,
+        } => {
+            // Unaligned doubleword access on the aligned doubleword
+            // containing `ea`; never traps. Same formulas as LWL/LWR/SWL/SWR
+            // with 8 bytes (no sign extension: the result is 64-bit).
+            let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
+            let aligned = (ea & !7) as u64;
+            let b = (ea & 7) as u64;
+            let d = st.read(mm, aligned, 8);
+            let r = gpr(st, rt);
+            let hi_sh = (7 - b) * 8; // bytes ea..=aligned → top of rt
+            let lo_sh = b * 8; // bytes ea..=aligned+7 → bottom of rt
+            match op {
+                Mem::Ldl => set_gpr(st, rt, (r & ((1u64 << hi_sh) - 1)) | (d << hi_sh)),
+                Mem::Ldr => set_gpr(st, rt, (r & !(u64::MAX >> lo_sh)) | (d >> lo_sh)),
+                Mem::Sdl => st.write(mm, aligned, 8, (d & !(u64::MAX >> hi_sh)) | (r >> hi_sh)),
+                _ => st.write(mm, aligned, 8, (d & ((1u64 << lo_sh) - 1)) | (r << lo_sh)),
+            }
+        }
         Op::Mem { op, rt, base, imm } => {
             // Effective address: low 32 bits of base + sext(imm).
             let ea = (gpr(st, base) as u32).wrapping_add(imm as i32 as u32);
@@ -286,7 +309,16 @@ fn exec(mm: &MemModel, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 Mem::Sh => (2, true),
                 Mem::Sw => (4, true),
                 Mem::Sd => (8, true),
-                Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr => unreachable!("handled above"),
+                Mem::Lwl
+                | Mem::Lwr
+                | Mem::Swl
+                | Mem::Swr
+                | Mem::Ldl
+                | Mem::Ldr
+                | Mem::Sdl
+                | Mem::Sdr => {
+                    unreachable!("handled above")
+                }
             };
             if !ea.is_multiple_of(size) {
                 return Err(if store { TRAP_ADES } else { TRAP_ADEL });

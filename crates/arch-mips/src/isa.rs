@@ -106,6 +106,11 @@ pub enum Mem {
     Lwr,
     Swl,
     Swr,
+    /// Unaligned doubleword access (same merge semantics, 8 bytes).
+    Ldl,
+    Ldr,
+    Sdl,
+    Sdr,
 }
 
 /// Two-register branches: `op rs, rt, target`.
@@ -378,6 +383,10 @@ fn mem_opcode(op: Mem) -> u32 {
         Mem::Lwr => 0x26,
         Mem::Swl => 0x2A,
         Mem::Swr => 0x2E,
+        Mem::Ldl => 0x1A,
+        Mem::Ldr => 0x1B,
+        Mem::Sdl => 0x2C,
+        Mem::Sdr => 0x2D,
     }
 }
 
@@ -612,6 +621,10 @@ pub fn decode(w: u32) -> Op {
         0x26 => mem(Mem::Lwr),
         0x2A => mem(Mem::Swl),
         0x2E => mem(Mem::Swr),
+        0x1A => mem(Mem::Ldl),
+        0x1B => mem(Mem::Ldr),
+        0x2C => mem(Mem::Sdl),
+        0x2D => mem(Mem::Sdr),
         _ => Op::Reserved(w),
     }
 }
@@ -791,6 +804,10 @@ pub fn mem_name(op: Mem) -> &'static str {
         Mem::Lwr => "lwr",
         Mem::Swl => "swl",
         Mem::Swr => "swr",
+        Mem::Ldl => "ldl",
+        Mem::Ldr => "ldr",
+        Mem::Sdl => "sdl",
+        Mem::Sdr => "sdr",
     }
 }
 

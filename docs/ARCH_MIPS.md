@@ -65,7 +65,9 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
   `LWL`: `sh = (3-b)*8; rt = sx32((rt32 & ((1<<sh)-1)) | (w << sh))`;
   `LWR`: `sh = b*8; m = (rt32 & ~(0xFFFFFFFF >> sh)) | (w >> sh)`; `b == 0` → `rt = sx32(m)`, else `rt[31:0] = m`,
   `rt[63:32]` unchanged (UNVERIFIED on hardware, PCSX2-observed); `SWL`: `w' = (w & ~(0xFFFFFFFF >> sh)) | (rt32 >> sh)`
-  with `sh = (3-b)*8`; `SWR`: `w' = (w & ((1<<sh)-1)) | (rt32 << sh)` with `sh = b*8`. LDL/LDR/SDL/SDR: not yet.
+  with `sh = (3-b)*8`; `SWR`: `w' = (w & ((1<<sh)-1)) | (rt32 << sh)` with `sh = b*8`.
+  `LDL/LDR/SDL/SDR`: the same four formulas on the aligned doubleword (`ea & ~7`, `b = ea & 7`, `7-b`), 64-bit, no
+  sign extension.
 - Branches (target = `pc + 4 + (sext(imm16) << 2)`): `BEQ BNE BLEZ BGTZ BLTZ BGEZ BLTZAL BGEZAL` + likely
   `BEQL BNEL BLEZL BGTZL BLTZL BGEZL BLTZALL BGEZALL` (compares on 64-bit values). AL variants link
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),

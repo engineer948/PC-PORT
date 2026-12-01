@@ -850,9 +850,71 @@ impl Lifter {
         }
     }
 
+    /// LDL/LDR/SDL/SDR: the 64-bit counterpart of [`Self::mem_unaligned`].
+    fn mem_unaligned64(&mut self, op: Mem, rt: u8, base: u8, imm: i16) {
+        let ea = self.ea(base, imm);
+        let not7 = self.k32(!7);
+        let aligned = self.b.bin(BinOp::And, ea, not7);
+        let seven = self.k32(7);
+        let b32 = self.b.bin(BinOp::And, ea, seven);
+        let b = self.zx64(b32);
+        let d = self.b.load(Ty::I64, aligned);
+        let r = self.gpr(rt);
+        let k7 = self.k64(7);
+        let inv = self.b.bin(BinOp::Xor, b, k7); // 7 - b
+        let k3 = self.k64(3);
+        let hi_sh = self.b.bin(BinOp::Shl, inv, k3); // (7 - b) * 8
+        let k3b = self.k64(3);
+        let lo_sh = self.b.bin(BinOp::Shl, b, k3b); // b * 8
+        let ones = self.k64(u64::MAX);
+        let one = self.k64(1);
+        // low_mask(sh) = (1 << sh) - 1; high_mask(sh) = !(MAX >> sh)
+        let (sh, low_keep) = match op {
+            Mem::Ldl => (hi_sh, true),
+            Mem::Sdr => (lo_sh, true),
+            Mem::Ldr => (lo_sh, false),
+            _ => (hi_sh, false), // SDL
+        };
+        let keep = if low_keep {
+            let p = self.b.bin(BinOp::Shl, one, sh);
+            self.b.bin(BinOp::Sub, p, one)
+        } else {
+            let low = self.b.bin(BinOp::LShr, ones, sh);
+            self.b.bin(BinOp::Xor, low, ones)
+        };
+        match op {
+            Mem::Ldl | Mem::Ldr => {
+                if rt == 0 {
+                    return;
+                }
+                let kept = self.b.bin(BinOp::And, r, keep);
+                let moved = if op == Mem::Ldl {
+                    self.b.bin(BinOp::Shl, d, sh)
+                } else {
+                    self.b.bin(BinOp::LShr, d, sh)
+                };
+                let v = self.b.bin(BinOp::Or, kept, moved);
+                self.set_gpr(rt, v);
+            }
+            _ => {
+                let kept = self.b.bin(BinOp::And, d, keep);
+                let moved = if op == Mem::Sdr {
+                    self.b.bin(BinOp::Shl, r, sh)
+                } else {
+                    self.b.bin(BinOp::LShr, r, sh)
+                };
+                let v = self.b.bin(BinOp::Or, kept, moved);
+                self.b.store(aligned, v);
+            }
+        }
+    }
+
     fn mem(&mut self, op: Mem, rt: u8, base: u8, imm: i16, at: At) {
         if matches!(op, Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr) {
             return self.mem_unaligned(op, rt, base, imm);
+        }
+        if matches!(op, Mem::Ldl | Mem::Ldr | Mem::Sdl | Mem::Sdr) {
+            return self.mem_unaligned64(op, rt, base, imm);
         }
         let (ty, store) = match op {
             Mem::Lb | Mem::Lbu => (Ty::I8, false),
@@ -863,7 +925,16 @@ impl Lifter {
             Mem::Sh => (Ty::I16, true),
             Mem::Sw => (Ty::I32, true),
             Mem::Sd => (Ty::I64, true),
-            Mem::Lwl | Mem::Lwr | Mem::Swl | Mem::Swr => unreachable!("handled above"),
+            Mem::Lwl
+            | Mem::Lwr
+            | Mem::Swl
+            | Mem::Swr
+            | Mem::Ldl
+            | Mem::Ldr
+            | Mem::Sdl
+            | Mem::Sdr => {
+                unreachable!("handled above")
+            }
         };
         let size = ty.bytes().expect("sized") as u64;
         if size > 1 {

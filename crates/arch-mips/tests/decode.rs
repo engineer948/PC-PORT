@@ -64,9 +64,9 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         }
     }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
-    // + 4 hi/lo moves + 15 mem (incl. LWL/LWR/SWL/SWR) + 4 br2 + 12 br1 + j/jal
-    // + jr/jalr + syscall/break/sync + 6 trap-reg + 6 trap-imm = 101.
-    assert_eq!(names.len(), 101, "{names:?}");
+    // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
+    // + j/jal + jr/jalr + syscall/break/sync + 6 trap-reg + 6 trap-imm = 105.
+    assert_eq!(names.len(), 105, "{names:?}");
 }
 
 #[test]
@@ -200,7 +200,6 @@ fn reserved_words() {
         0x7000_0018,    // MULT1 (step 3)
         0x7800_0000,    // LQ (step 2)
         0x7C00_0000,    // SQ
-        0x6800_0000,    // LDL
         0x4000_0000,    // COP0
         0x4400_0000,    // COP1
         0xC400_0000,    // LWC1

@@ -128,6 +128,10 @@ pub fn all_kinds() -> Vec<Kind> {
             Mem::Lwr,
             Mem::Swl,
             Mem::Swr,
+            Mem::Ldl,
+            Mem::Ldr,
+            Mem::Sdl,
+            Mem::Sdr,
             Mem::Sd,
         ]
         .map(K::Mem),
@@ -473,11 +477,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 101);
+        assert_eq!(k.len(), 105);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 101);
+        assert_eq!(names.len(), 105);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {
