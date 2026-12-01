@@ -117,7 +117,7 @@ The main session is the **orchestrator** and runs on **Opus**. It plans, splits 
 ## 🤖 HOW AIs CONNECT TO PC-PORT
 1. **MCP server (primary):** `pc-port mcp` (stdio transport, official Rust MCP SDK). Works with Claude Code, Claude Desktop, Cursor, VS Code and any MCP client, on every OS.
 2. **CLI with `--json` output (fallback):** every MCP tool also exists as a CLI subcommand, so any agent that can run shell commands can use it.
-3. **Built-in agent mode (later):** `pc-port auto <project>` calls a model API directly with the user's own API key (from env var, never stored in files) and runs the analyze → fix → verify loop unattended. It uses the same idea as our own workflow: a **model router** — a cheaper/faster model for easy functions, a stronger model for hard ones (scored by size, control-flow complexity, SIMD use, past failures), automatic escalation after repeated verification failures, and a cost/budget limit. Model names are user-configurable, never hard-coded.
+3. **No built-in API agent (owner decision 2026-12-01):** there is **no `pc-port auto` and no API keys/tokens** in the tool. The "automatic" fix loop runs **through MCP**: when a port has a problem, the user asks their MCP client (e.g. Claude Code, using their own subscription) to fix it, and the AI calls PC-PORT's tools in sequence (find divergence → list missing pieces → fix → verify → re-run). PC-PORT provides an MCP prompt/workflow that drives this loop. Model choice is the user's MCP client's business, never hard-coded in PC-PORT.
 The README must include copy-paste setup for Claude Code, Claude Desktop and Cursor on Windows/Linux/macOS.
 
 ## 🧪 THE VERIFICATION RULE

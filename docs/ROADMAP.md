@@ -36,7 +36,7 @@ CPU code is already x86-64: focus on loading (user-decrypted ELF), kernel/librar
 - **Accept:** OpenOrbis samples run natively; GCN shader translator has its own differential tests.
 
 ## Cross-cutting (any phase)
-- `pc-port auto`: built-in agent loop with a model router (cheap model for easy functions, strong for hard, escalation after failures, budget limit; models user-configurable, API key from env var only).
+- MCP fix workflow (DECISIONS D20): the user's MCP client drives diverge → missing_report → fix → verify; no API keys in the tool.
 - MCP tools: HLE stub + test-template generator, missing-syscall listing, coverage reports.
 
 ## Distribution (packages)
@@ -55,7 +55,7 @@ CI also builds/tests on Fedora (distro rust + clang in a `fedora:latest` contain
 
 ## Quality features (owner request, 2026-12-01; generic, never per-game in the core)
 - **Shadow mode:** run recompiled code and the interpreter side by side at runtime, stop at the first divergence and
-  report it (feeds `pc-port auto`).
+  report it (feeds the MCP fix workflow, DECISIONS D20).
 - IR optimization passes (constant folding, dead flag elimination) for faster ports.
 - Generic enhancements: higher internal resolution, texture filtering.
 - Mod/patch system: community patches (widescreen, 60 FPS) in separate files, never in the core.
