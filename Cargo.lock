@@ -532,6 +532,7 @@ dependencies = [
  "pc-port-arch-toy",
  "pc-port-core",
  "pc-port-difftest",
+ "pc-port-gpu-ps2",
  "pc-port-mcp",
  "pc-port-platform-ps2",
  "pc-port-runtime-ps2",
@@ -599,6 +600,10 @@ dependencies = [
  "serde",
  "tempfile",
 ]
+
+[[package]]
+name = "pc-port-gpu-ps2"
+version = "0.1.0"
 
 [[package]]
 name = "pc-port-ir"
@@ -679,6 +684,7 @@ dependencies = [
  "pc-port-codegen-c",
  "pc-port-core",
  "pc-port-difftest",
+ "pc-port-gpu-ps2",
  "pc-port-ir",
  "pc-port-platform-ps2",
  "tempfile",

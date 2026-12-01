@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! PS2 memory-mapped devices for the interpreter (DECISIONS D38), step 1:
+//! scratchpad, a sparse register store for 0x1000_0000..0x2000_0000 (EE and
+//! GS registers, VU memory, ...) and the DMA controller, whose transfers
+//! complete immediately. GIF data (channel 2) goes to the GS software
+//! renderer (`pc-port-gpu-ps2`, D39; the first qwords are also kept in a small
+//! log); other channels are counted.
+//!
+//! Register addresses and DMA tag layout are from public PS2 hardware
+//! documentation as remembered — UNVERIFIED until checked against a hardware
+//! test (LESSONS "Unverified assumptions").
+
+use pc_port_arch_mips::interp::Bus;
+use std::collections::HashMap;
+
+pub const SCRATCHPAD: u32 = 0x7000_0000;
+pub const SCRATCHPAD_SIZE: u32 = 16 * 1024;
+const DEV_BASE: u32 = 0x1000_0000;
+const DEV_END: u32 = 0x2000_0000;
+const PAGE: u32 = 4096;
+/// At most this many 4 KiB register pages are kept (64 MiB would be absurd).
+const MAX_PAGES: usize = 1024;
+
+/// DMA channel register blocks (CHCR at +0, MADR +0x10, QWC +0x20, TADR +0x30).
+pub const DMA_CHANNELS: [u32; 10] = [
+    0x1000_8000, // 0 VIF0
+    0x1000_9000, // 1 VIF1
+    0x1000_A000, // 2 GIF
+    0x1000_B000, // 3 fromIPU
+    0x1000_B400, // 4 toIPU
+    0x1000_C000, // 5 SIF0
+    0x1000_C400, // 6 SIF1
+    0x1000_C800, // 7 SIF2
+    0x1000_D000, // 8 fromSPR
+    0x1000_D400, // 9 toSPR
+];
+pub const DMA_GIF: usize = 2;
+pub const D_STAT: u32 = 0x1000_E010;
+pub const I_STAT: u32 = 0x1000_F000;
+pub const I_MASK: u32 = 0x1000_F010;
+const CHCR_STR: u32 = 1 << 8;
+const CHCR_TIE: u32 = 1 << 7;
+/// Maximum DMA tags followed per transfer / GIF qwords kept per run.
+const MAX_TAGS: u32 = 1 << 16;
+pub const MAX_GIF_LOG: usize = 4096;
+/// GS privileged registers used for the displayed frame.
+pub const GS_PMODE: u32 = 0x1200_0000;
+pub const GS_DISPFB1: u32 = 0x1200_0070;
+pub const GS_DISPLAY1: u32 = 0x1200_0080;
+pub const GS_DISPFB2: u32 = 0x1200_0090;
+pub const GS_DISPLAY2: u32 = 0x1200_00A0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Devices {
+    pub scratchpad: Vec<u8>,
+    pages: HashMap<u32, Vec<u8>>,
+    /// Qwords sent to the GIF (channel 2), oldest first, capped.
+    pub gif_log: Vec<[u8; 16]>,
+    /// Qwords transferred per DMA channel (including dropped GIF data).
+    pub dma_qwords: [u64; 10],
+    /// Completed DMA transfers per channel.
+    pub dma_transfers: [u64; 10],
+    /// The GS (software renderer) fed by GIF DMA.
+    pub gs: pc_port_gpu_ps2::Gs,
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Devices {
+            scratchpad: vec![0; SCRATCHPAD_SIZE as usize],
+            pages: HashMap::new(),
+            gif_log: Vec::new(),
+            dma_qwords: [0; 10],
+            dma_transfers: [0; 10],
+            gs: pc_port_gpu_ps2::Gs::default(),
+        }
+    }
+}
+
+/// Physical address of a device access, or `None` for RAM/other.
+fn device_addr(addr: u32) -> Option<u32> {
+    let phys = if (0x8000_0000..0xC000_0000).contains(&addr) {
+        addr & 0x1FFF_FFFF
+    } else {
+        addr
+    };
+    (DEV_BASE..DEV_END).contains(&phys).then_some(phys)
+}
+
+impl Devices {
+    fn byte(&self, a: u32) -> u8 {
+        self.pages
+            .get(&(a / PAGE))
+            .map_or(0, |p| p[(a % PAGE) as usize])
+    }
+
+    fn set_byte(&mut self, a: u32, b: u8) {
+        if !self.pages.contains_key(&(a / PAGE)) {
+            if self.pages.len() >= MAX_PAGES {
+                return;
+            }
+            self.pages.insert(a / PAGE, vec![0; PAGE as usize]);
+        }
+        if let Some(p) = self.pages.get_mut(&(a / PAGE)) {
+            p[(a % PAGE) as usize] = b;
+        }
+    }
+
+    /// Little-endian register read (any size up to 8).
+    pub fn reg(&self, a: u32, n: u32) -> u64 {
+        (0..n).fold(0, |v, i| {
+            v | (self.byte(a.wrapping_add(i)) as u64) << (8 * i)
+        })
+    }
+
+    pub fn set_reg(&mut self, a: u32, n: u32, v: u64) {
+        for i in 0..n {
+            self.set_byte(a.wrapping_add(i), (v >> (8 * i)) as u8);
+        }
+    }
+
+    /// Reads one qword of DMA source memory (bit 31 = scratchpad).
+    fn dma_qword(&self, mem: &[u8], addr: u32) -> [u8; 16] {
+        let mut q = [0u8; 16];
+        for (i, b) in q.iter_mut().enumerate() {
+            let a = addr.wrapping_add(i as u32);
+            *b = if a & 0x8000_0000 != 0 {
+                self.scratchpad[(a % SCRATCHPAD_SIZE) as usize]
+            } else {
+                mem[(a as usize) & (mem.len() - 1)]
+            };
+        }
+        q
+    }
+
+    fn sink(&mut self, ch: usize, mem: &[u8], addr: u32, qwc: u32) {
+        for i in 0..qwc {
+            let q = self.dma_qword(mem, addr.wrapping_add(16 * i));
+            self.dma_qwords[ch] += 1;
+            if ch == DMA_GIF {
+                self.gs.gif_qword(&q);
+                if self.gif_log.len() < MAX_GIF_LOG {
+                    self.gif_log.push(q);
+                }
+            }
+        }
+    }
+
+    /// Runs a started source-chain/normal DMA transfer to completion.
+    fn run_dma(&mut self, ch: usize, mem: &[u8]) {
+        let base = DMA_CHANNELS[ch];
+        let chcr = self.reg(base, 4) as u32;
+        let (mut madr, mut qwc) = (
+            self.reg(base + 0x10, 4) as u32,
+            self.reg(base + 0x20, 4) as u32 & 0xFFFF,
+        );
+        let mut tadr = self.reg(base + 0x30, 4) as u32;
+        if qwc > 0 {
+            self.sink(ch, mem, madr, qwc);
+            madr = madr.wrapping_add(16 * qwc);
+            qwc = 0;
+        }
+        if (chcr >> 2) & 3 == 1 {
+            // Source chain mode: follow DMA tags (qwc 0..15, id 28..30,
+            // irq 31, addr 32..62).
+            let mut asr: Vec<u32> = Vec::new();
+            for _ in 0..MAX_TAGS {
+                let t = u64::from_le_bytes(self.dma_qword(mem, tadr)[..8].try_into().unwrap());
+                let (n, id, irq) = ((t & 0xFFFF) as u32, (t >> 28) & 7, (t >> 31) & 1 == 1);
+                let addr = ((t >> 32) & 0xFFFF_FFFF) as u32;
+                let after = tadr.wrapping_add(16);
+                let (data, next, end) = match id {
+                    0 => (addr, tadr, true),                         // refe
+                    1 => (after, after.wrapping_add(16 * n), false), // cnt
+                    2 => (after, addr, false),                       // next
+                    3 | 4 => (addr, after, false),                   // ref, refs
+                    5 => {
+                        // call: remember the qword after the data
+                        if asr.len() < 2 {
+                            asr.push(after.wrapping_add(16 * n));
+                        }
+                        (after, addr, false)
+                    }
+                    6 => match asr.pop() {
+                        Some(r) => (after, r, false),
+                        None => (after, after, true),
+                    }, // ret
+                    _ => (after, after, true), // end
+                };
+                self.sink(ch, mem, data, n);
+                madr = data.wrapping_add(16 * n);
+                tadr = next;
+                if end || (irq && chcr & CHCR_TIE != 0) {
+                    break;
+                }
+            }
+        }
+        self.set_reg(base + 0x10, 4, madr as u64);
+        self.set_reg(base + 0x20, 4, qwc as u64);
+        self.set_reg(base + 0x30, 4, tadr as u64);
+        self.set_reg(base, 4, (chcr & !CHCR_STR) as u64);
+        let stat = self.reg(D_STAT, 4) as u32;
+        self.set_reg(D_STAT, 4, (stat | 1 << ch) as u64);
+        self.dma_transfers[ch] += 1;
+    }
+}
+
+impl Devices {
+    /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any.
+    pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
+        self.gs.snapshot(
+            self.reg(GS_PMODE, 8),
+            [self.reg(GS_DISPFB1, 8), self.reg(GS_DISPFB2, 8)],
+            [self.reg(GS_DISPLAY1, 8), self.reg(GS_DISPLAY2, 8)],
+        )
+    }
+}
+
+impl Bus for Devices {
+    fn read(&mut self, _mem: &mut [u8], addr: u32, n: u32) -> Option<u64> {
+        if (SCRATCHPAD..SCRATCHPAD + SCRATCHPAD_SIZE).contains(&addr) {
+            let o = (addr - SCRATCHPAD) as usize;
+            return Some((0..n as usize).fold(0, |v, i| {
+                v | (self.scratchpad[(o + i) % SCRATCHPAD_SIZE as usize] as u64) << (8 * i)
+            }));
+        }
+        let a = device_addr(addr)?;
+        Some(self.reg(a, n))
+    }
+
+    fn write(&mut self, mem: &mut [u8], addr: u32, n: u32, v: u64) -> bool {
+        if (SCRATCHPAD..SCRATCHPAD + SCRATCHPAD_SIZE).contains(&addr) {
+            let o = (addr - SCRATCHPAD) as usize;
+            for i in 0..n as usize {
+                self.scratchpad[(o + i) % SCRATCHPAD_SIZE as usize] = (v >> (8 * i)) as u8;
+            }
+            return true;
+        }
+        let Some(a) = device_addr(addr) else {
+            return false;
+        };
+        match a {
+            // Status registers: low 16 bits write-1-to-clear, high 16 toggle.
+            D_STAT | I_STAT => {
+                let old = self.reg(a, 4) as u32;
+                let w = v as u32;
+                let new = (old & !(w & 0xFFFF)) ^ (w & 0xFFFF_0000);
+                self.set_reg(a, 4, new as u64);
+            }
+            I_MASK => {
+                let old = self.reg(a, 4) as u32;
+                self.set_reg(a, 4, (old ^ v as u32) as u64);
+            }
+            _ => {
+                self.set_reg(a, n, v);
+                if let Some(ch) = DMA_CHANNELS.iter().position(|&b| b == a) {
+                    if v as u32 & CHCR_STR != 0 {
+                        self.run_dma(ch, mem);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_q(mem: &mut [u8], at: usize, lo: u64, hi: u64) {
+        mem[at..at + 8].copy_from_slice(&lo.to_le_bytes());
+        mem[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+
+    #[test]
+    fn gif_normal_dma_completes_and_logs() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        put_q(&mut mem, 0x100, 1, 2);
+        put_q(&mut mem, 0x110, 3, 4);
+        let gif = DMA_CHANNELS[DMA_GIF];
+        assert!(d.write(&mut mem, gif + 0x10, 4, 0x100)); // MADR
+        d.write(&mut mem, gif + 0x20, 4, 2); // QWC
+        d.write(&mut mem, gif, 4, 0x101); // CHCR: STR | DIR, normal mode
+        assert_eq!(d.read(&mut mem, gif, 4), Some(0x001)); // STR cleared
+        assert_eq!(d.gif_log.len(), 2);
+        assert_eq!(d.gif_log[1][..8], 3u64.to_le_bytes());
+        assert_eq!(d.read(&mut mem, D_STAT, 4), Some(1 << 2));
+        d.write(&mut mem, D_STAT, 4, 1 << 2); // write 1 to clear
+        assert_eq!(d.read(&mut mem, D_STAT, 4), Some(0));
+        // kseg1 view of the same register and RAM addresses outside devices.
+        assert_eq!(d.read(&mut mem, 0xB000_A000, 4), Some(0x001));
+        assert_eq!(d.read(&mut mem, 0x0010_0000, 4), None);
+    }
+
+    #[test]
+    fn gif_chain_dma_follows_cnt_then_end() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        // tag cnt (id 1), qwc 1 at 0x200; data at 0x210; tag end (id 7), qwc 1 at 0x220.
+        put_q(&mut mem, 0x200, 1 | 1 << 28, 0);
+        put_q(&mut mem, 0x210, 0xAA, 0);
+        put_q(&mut mem, 0x220, 1 | 7 << 28, 0);
+        put_q(&mut mem, 0x230, 0xBB, 0);
+        let gif = DMA_CHANNELS[DMA_GIF];
+        d.write(&mut mem, gif + 0x30, 4, 0x200); // TADR
+        d.write(&mut mem, gif, 4, 0x105); // STR | chain mode | DIR
+        let got: Vec<u8> = d.gif_log.iter().map(|q| q[0]).collect();
+        assert_eq!(got, [0xAA, 0xBB]);
+        assert_eq!(d.dma_transfers[DMA_GIF], 1);
+    }
+
+    /// GIF DMA feeds the GS: an A+D packet that sets up a frame and draws a
+    /// sprite; the displayed frame (PMODE/DISPFB/DISPLAY written through
+    /// the bus) shows it.
+    #[test]
+    fn gif_dma_draws_into_the_displayed_frame() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        let writes: [(u64, u64); 5] = [
+            (0x4C, 1 << 16),                   // FRAME_1: FBW 1 (64 px), PSMCT32
+            (0x40, 63 << 16 | 31 << 48),       // SCISSOR_1
+            (0x00, 6),                         // PRIM sprite
+            (0x01, 0x00FF_00FF),               // RGBAQ magenta
+            (0x05, (8 << 4) | (4 << 4) << 16), // XYZ2 (8, 4)
+        ];
+        put_q(&mut mem, 0x400, 6 | 1 << 15 | 1 << 60, 0xE); // GIFtag: 6 loops of A+D
+        for (i, (r, v)) in writes.iter().enumerate() {
+            put_q(&mut mem, 0x410 + 16 * i, *v, *r);
+        }
+        put_q(&mut mem, 0x460, (16 << 4) | (8 << 4) << 16, 0x05); // XYZ2 (16, 8)
+        let gif = DMA_CHANNELS[DMA_GIF];
+        d.write(&mut mem, gif + 0x10, 4, 0x400);
+        d.write(&mut mem, gif + 0x20, 4, 7);
+        d.write(&mut mem, gif, 4, 0x101);
+        assert_eq!(d.gs.prims_drawn, 1);
+        d.write(&mut mem, GS_PMODE, 8, 1);
+        d.write(&mut mem, GS_DISPFB1, 8, 1 << 9); // FBW 1
+        d.write(&mut mem, GS_DISPLAY1, 8, 63u64 << 32 | 31u64 << 44); // 64 × 32
+        let f = d.frame().unwrap();
+        assert_eq!((f.width, f.height), (64, 32));
+        let at = |x: usize, y: usize| &f.rgba[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        assert_eq!(at(8, 4), &[0xFF, 0, 0xFF, 255]);
+        assert_eq!(at(15, 7), &[0xFF, 0, 0xFF, 255]);
+        assert_eq!(at(16, 8), &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn scratchpad_is_separate_memory() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        assert!(d.write(&mut mem, 0x7000_0010, 4, 0xDEAD_BEEF));
+        assert_eq!(d.read(&mut mem, 0x7000_0010, 4), Some(0xDEAD_BEEF));
+        assert!(mem.iter().all(|&b| b == 0)); // RAM untouched
+    }
+}

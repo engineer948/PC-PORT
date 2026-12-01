@@ -33,6 +33,8 @@ crates/
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
+  gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG;
+               fed live by runtime-ps2::devices (MMIO bus D38: DMAC/GIF, scratchpad) and iop (HLE IOP, D32)
   port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)

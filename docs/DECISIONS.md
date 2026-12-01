@@ -339,3 +339,31 @@ specific file's header before copying (projects can contain differently licensed
   Guest RAM is a masked 32 MiB array, so hardware addresses currently alias low RAM — an MMIO layer (DMAC, GIF, GS
   privileged registers, INTC) is the next milestone; it also feeds the GS software renderer (NEXT step 2).
 
+## D38 — 2026-12-01 — MMIO: a `Bus` for the interpreter; PS2 devices with instant DMA
+- `arch-mips::interp::step_bus` asks a `Bus` before every data access; `step` = no devices, so differential tests
+  are unchanged (the IR/C layers have no bus). `runtime-ps2::devices::Devices` claims the scratchpad
+  (0x7000_0000, 16 KiB) and 0x1000_0000..0x2000_0000 (also via kseg0/1): a sparse register store (≤ 1024 pages)
+  with side effects for DMAC CHCR (STR → transfer runs to completion at once, normal + source-chain mode incl.
+  call/ret, then STR cleared and D_STAT bit set), D_STAT/I_STAT (write-1-to-clear low half, toggle high half) and
+  I_MASK (toggle). GIF (ch 2) data goes to a capped log for the GS layer; other channels are counted.
+  Register addresses / tag layout from public docs as remembered — UNVERIFIED.
+- **Native ports do not use the bus yet** (lifted loads/stores go to masked RAM): device accesses in lifted code are
+  wrong until the C runtime gets the same range check + callback. Native ports are not used for the north star.
+- Result: TyraCraft sends 5.7M GIF qwords — it draws its own assertion screen ("Failed to load Applying SBV
+  Patches sbv_patch_enable_lmb", irx_loader.cpp:86; text read with `run --trace-pc` from its font routine).
+  The ps2sdk SBV patch scans the IOP kernel's module tables in IOP RAM (RPC_RDATA / smem) — the HLE IOP has no IOP
+  RAM or kernel structures yet. Options: (a) GS software renderer first → first image = that screen; (b) IOP RAM +
+  HLE loadfile/kernel-table model so library code like SBV works (generic, many homebrew use it).
+
+## D39 — 2026-12-01 — GS software renderer as its own crate, fed live by GIF DMA (owner: "a first, then b")
+- `crates/gpu-ps2` (no dependencies): GIFtag PACKED/REGLIST/IMAGE parser, 4 MiB local memory with the PSMCT32/24
+  page/block/column layout, host→local transfers, points/lines/triangles (list/strip/fan, flat + Gouraud, top-left
+  fill rule)/sprites, scissor, FBMSK; `snapshot` reads the displayed frame via PMODE/DISPFB/DISPLAY; minimal PNG
+  writer (stored deflate, no dependency). Textures, alpha blending, depth test, other formats are counted in
+  `Unsupported`, not drawn. It is the reference the Vulkan layer will be tested against.
+- Alternatives: render in the Vulkan layer directly (rejected: owner wants the CPU renderer first, two renderers
+  cross-check each other); log GIF data and render afterwards (rejected: the log would be huge; live is simpler).
+- `runtime-ps2::devices` feeds GIF DMA (channel 2) straight into it; `pc-port run --frame out.png` writes the frame.
+  **First image (2026-12-01): TyraCraft's assertion screen, text readable.** Layout tables / register fields from
+  public docs as remembered — UNVERIFIED; fill-rule tested with shared-edge coverage for both windings.
+

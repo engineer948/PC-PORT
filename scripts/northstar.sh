@@ -22,6 +22,10 @@ for u in r["unimplemented_syscalls"][:20]:
     print(f"unimplemented syscall : {u['syscall']} (first at {u['first_pc']}, {u['count']}x)")
 for c in r.get("unimplemented_rpc_calls", [])[:20]:
     print(f"unimplemented IOP RPC : server {c['server']} function {c['function']} ({c['count']}x)")
+for d in r.get("dma", []):
+    print(f"DMA channel {d['channel']:<12}: {d['transfers']} transfers, {d['qwords']} qwords")
+g = r.get("gs", {})
+print(f"GS primitives drawn   : {g.get('prims_drawn')}; frame: {g.get('frame')}")
 for c in r.get("unknown_iop_commands", [])[:20]:
     print(f"unknown IOP command   : {c['cid']} ({c['count']}x)")
 # Show the instruction word at the stop pc (ELF32 LE, first PT_LOAD segments).

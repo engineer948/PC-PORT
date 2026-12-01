@@ -77,7 +77,16 @@ fn run_prints_escaped_output_and_exit_code() {
 /// with cargo (same profile; cargo releases its lock before running tests)
 /// and take the library path from cargo's JSON messages — never derive it
 /// from the test binary's location (cargo's directory layout changes).
+///
+/// Built once per test binary: several tests here need the library, and
+/// concurrent `cargo build` runs could relink it while another test is
+/// already using it ("libpcport_rt.a not found" on macOS CI, 2026-12-01).
 fn build_rt_lib() -> PathBuf {
+    static LIB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    LIB.get_or_init(build_rt_lib_once).clone()
+}
+
+fn build_rt_lib_once() -> PathBuf {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.args([
         "build",
