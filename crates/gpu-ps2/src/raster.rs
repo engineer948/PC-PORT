@@ -18,6 +18,19 @@ struct Target {
     /// ALPHA register when blending is on (PRIM.ABE).
     alpha: Option<u64>,
     tex: Option<Tex>,
+    depth: Option<Depth>,
+    /// Alpha test (TEST.ATE): ATST, AREF, AFAIL.
+    atest: Option<(u64, u8, u64)>,
+}
+
+/// Depth buffer and test (TEST.ZTE, ZBUF), D46.
+#[derive(Clone, Copy)]
+struct Depth {
+    psm: u8,
+    base: u32,
+    bw: u32,
+    ztst: u64,
+    write: bool,
 }
 
 /// Texture state of one primitive (TEX0, CLAMP, TEXA, PRIM.FST).
@@ -75,9 +88,33 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     } else {
         None
     };
+    let test = gs.regs[reg::TEST_1 as usize + ctxt];
+    let zb = gs.regs[reg::ZBUF_1 as usize + ctxt];
+    let zpsm = (bits(zb, 24, 4) | 0x30) as u8;
+    let depth = if bits(test, 16, 1) == 1 {
+        if zpsm == mem::PSMZ32 || zpsm == mem::PSMZ24 {
+            Some(Depth {
+                psm: zpsm,
+                base: bits(zb, 0, 9) as u32 * 2048,
+                bw: bits(f, 16, 6) as u32, // the Z buffer has the frame's width
+                ztst: bits(test, 17, 2),
+                write: bits(zb, 32, 1) == 0,
+            })
+        } else {
+            gs.note_format(zpsm);
+            gs.unsupported.depth_tested_prims += 1;
+            None
+        }
+    } else {
+        None
+    };
+    let atest = (bits(test, 0, 1) == 1)
+        .then(|| (bits(test, 1, 3), bits(test, 4, 8) as u8, bits(test, 12, 2)));
     Target {
         alpha,
         tex,
+        depth,
+        atest,
         psm,
         base: bits(f, 0, 9) as u32 * 2048,
         bw: bits(f, 16, 6) as u32,
@@ -91,8 +128,62 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     }
 }
 
-fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4]) {
+fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     if x < t.sc.0 || x > t.sc.1 || y < t.sc.2 || y > t.sc.3 || x < 0 || y < 0 {
+        return;
+    }
+    // Alpha test: on failure AFAIL picks what is still written
+    // (0 nothing, 1 frame only, 2 Z only, 3 frame RGB only).
+    let (mut write_fb, mut write_z, mut mask) = (true, true, t.mask);
+    if let Some((atst, aref, afail)) = t.atest {
+        let a = c[3];
+        let pass = match atst {
+            0 => false,
+            1 => true,
+            2 => a < aref,
+            3 => a <= aref,
+            4 => a == aref,
+            5 => a >= aref,
+            6 => a > aref,
+            _ => a != aref,
+        };
+        if !pass {
+            match afail {
+                0 => return,
+                1 => write_z = false,
+                2 => write_fb = false,
+                _ => {
+                    write_z = false;
+                    mask |= 0xFF00_0000;
+                }
+            }
+        }
+    }
+    // Depth test (ZTST 0 never, 1 always, 2 ≥, 3 >) against the Z buffer.
+    if let Some(d) = &t.depth {
+        let Some(za) = mem::addr(d.psm, d.base, d.bw, x as u32, y as u32) else {
+            return;
+        };
+        let max = if d.psm == mem::PSMZ24 {
+            0xFF_FFFF
+        } else {
+            u32::MAX
+        };
+        let (z, old) = (z.min(max), gs.vram[za] & max);
+        let pass = match d.ztst {
+            0 => false,
+            1 => true,
+            2 => z >= old,
+            _ => z > old,
+        };
+        if !pass {
+            return;
+        }
+        if write_z && d.write {
+            mem::write_px(&mut gs.vram, d.psm, za, z, !max);
+        }
+    }
+    if !write_fb {
         return;
     }
     if let Some(a) = mem::addr(t.psm, t.base, t.bw, x as u32, y as u32) {
@@ -100,7 +191,7 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4]) {
             Some(al) => blend(al, c, gs.vram[a].to_le_bytes()),
             None => c,
         };
-        mem::write_px(&mut gs.vram, t.psm, a, u32::from_le_bytes(c), t.mask);
+        mem::write_px(&mut gs.vram, t.psm, a, u32::from_le_bytes(c), mask);
     }
 }
 
@@ -245,14 +336,14 @@ pub fn sprite(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex) {
                 [0.0; 3]
             };
             let px = shade(gs, &t, c, b.rgba);
-            plot(gs, &t, x, y, px);
+            plot(gs, &t, x, y, px, b.z);
         }
     }
 }
 
 pub fn point(gs: &mut Gs, ctxt: usize, a: Vertex) {
     let t = target(gs, ctxt);
-    plot(gs, &t, (a.x + 8) >> 4, (a.y + 8) >> 4, a.rgba);
+    plot(gs, &t, (a.x + 8) >> 4, (a.y + 8) >> 4, a.rgba, a.z);
 }
 
 fn lerp(c0: [u8; 4], c1: [u8; 4], num: i64, den: i64) -> [u8; 4] {
@@ -283,7 +374,12 @@ pub fn line(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex, gouraud: bool) {
         } else {
             b.rgba
         };
-        plot(gs, &t, x, y, c);
+        let z = if n == 0 {
+            b.z
+        } else {
+            (a.z as i64 + (b.z as i64 - a.z as i64) * i as i64 / n as i64) as u32
+        };
+        plot(gs, &t, x, y, c, z);
     }
 }
 
@@ -335,7 +431,9 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
                 [0.0; 3]
             };
             let c = shade(gs, &t, tcs, c);
-            plot(gs, &t, px, py, c);
+            let z = ((0..3).map(|k| w[k] as i128 * v[k].z as i128).sum::<i128>() / area as i128)
+                .clamp(0, u32::MAX as i128) as u32;
+            plot(gs, &t, px, py, c, z);
         }
     }
 }

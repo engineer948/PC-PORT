@@ -461,3 +461,11 @@ specific file's header before copying (projects can contain differently licensed
   with tolerance on STQ edges, exactly on UV.
 - Not yet (counted in `unsupported`): CLUT formats PSMT8/4 + CLUT load, PSMCT16 textures, bilinear/mipmaps (TEX1),
   textured points/lines, depth test, alpha test, FBA/PABE/COLCLAMP off, dithering.
+
+## D46 — 2026-12-02 — GS step 3: depth test, Z writes, alpha test
+- Chosen: vertices keep z (32-bit from XYZ2/3, 24-bit from XYZF2/3); z interpolated exactly (i128 barycentric) in
+  triangles, linearly on lines, the second vertex's z for sprites. TEST.ZTE with ZTST never/always/≥/>, Z buffer
+  PSMZ32/24 (ZBUF ZBP, ZMSK; same width as the frame), own block swizzle table for Z formats. Alpha test (ATE,
+  ATST 8 modes, AREF, AFAIL keep / frame only / Z only / RGB only) runs before the depth test.
+- ZTE = 0 (prohibited on hardware) = no depth test and no Z write. PSMZ16/16S → counted as unsupported.
+- Not yet: destination alpha test (DATE/DATM), PSMZ16, fog, bilinear, CLUT textures.

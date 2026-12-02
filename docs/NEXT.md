@@ -21,8 +21,8 @@ always the next task (D28).
    unimplemented, FILEIO opens resolve (copy the data files TyraCraft needs next to the ELF in `.quarantine/`); then
    follow the new stop point (a `TRAP_DEADLOCK` stop = a wait no VSync ends: timers/alarms/event flags next). Small FILEIO follow-ups only if the run asks for them: GETSTAT 12, DOPEN/DREAD/DCLOSE
    9–11, writes to fd 1/2 (tty), case-insensitive lookup for `cdrom0:` paths, a host root for native ports.
-2. **GS + VU path** (next without the ELF): PSMCT32/24 textures + alpha blending done (D45). Next: depth test
-   (ZBUF/TEST, PSMZ32/24/16), PSMT8/4 + CLUT load (TEX0 CLD) and PSMCT16 layouts, alpha test; then VIF1 → VU1
+2. **GS + VU path** (next without the ELF): PSMCT32/24 textures + alpha blending (D45), depth + alpha
+   test (D46) done. Next: PSMT8/4 + CLUT load (TEX0 CLD), PSMCT16/PSMZ16 layouts, bilinear (TEX1); then VIF1 → VU1
    (Tyra draws 3D through VU1 microcode: VU1 interpreter first); GS CSR/FINISH/SIGNAL. Vulkan layer after that,
    tested against the software renderer (ROADMAP Phase 1 item 8).
 3. **CPU as the run demands**: FPU/VU0 arithmetic (plan in D34: PS2 float ops on i32 patterns, Rust + C reference),

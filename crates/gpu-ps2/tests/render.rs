@@ -332,3 +332,102 @@ fn alpha_blending_mixes_with_the_frame_buffer() {
     assert_eq!(px(&gs, 1, 1), 0x407F_007F);
     assert_eq!(gs.unsupported.alpha_blended_prims, 0);
 }
+
+/// TEST: ZTE on with `ztst`; ZBUF at ZBP 100, PSMZ32, ZMSK `zmsk`.
+fn depth(ztst: u64, zmsk: bool) -> Vec<(u8, u64)> {
+    vec![
+        (reg::TEST_1, 1 << 16 | ztst << 17),
+        (reg::ZBUF_1, 100 | (zmsk as u64) << 32),
+    ]
+}
+fn xyzz(x: u64, y: u64, z: u64) -> u64 {
+    xyz(x, y) | z << 32
+}
+fn sprite_z(c: u64, z: u64) -> Vec<(u8, u64)> {
+    vec![
+        (reg::PRIM, 6),
+        (reg::RGBAQ, c),
+        (reg::XYZ2, xyzz(0, 0, z)),
+        (reg::XYZ2, xyzz(8, 8, z)),
+    ]
+}
+
+#[test]
+fn depth_test_gequal_and_z_mask() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    let mut w = depth(2, false); // GEQUAL
+    w.extend(sprite_z(0xFF, 100)); // red z 100
+    w.extend(sprite_z(0xFF_0000, 50)); // blue z 50: hidden
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0xFF);
+    let mut w = sprite_z(0xFF00, 200); // green: in front
+    w.extend(depth(2, true)); // Z writes off
+    w.extend(sprite_z(0xFFFF, 300)); // yellow drawn, z stays 200
+    w.extend(sprite_z(0xFF_FF00, 250)); // cyan passes (250 ≥ 200)
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0xFF_FF00);
+    let z = gs.vram[mem::addr(mem::PSMZ32, 100 * 2048, 10, 3, 3).unwrap()];
+    assert_eq!(z, 200);
+    // GREATER rejects equal depth; NEVER draws nothing.
+    let mut w = depth(3, false);
+    w.extend(sprite_z(0x1, 200));
+    w.extend(depth(0, false));
+    w.extend(sprite_z(0x2, 1000));
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0xFF_FF00);
+    // GEQUAL accepts equal depth.
+    let mut w = depth(2, false);
+    w.extend(sprite_z(0x3, 200));
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0x3);
+}
+
+/// A triangle whose depth grows from 0 (left) to 1600 (right), then a
+/// sprite at z 800 with GEQUAL: it covers only the left half.
+#[test]
+fn depth_is_interpolated_across_triangles() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    let mut w = depth(1, false); // ALWAYS: just write Z
+    w.extend([
+        (reg::PRIM, 3),
+        (reg::RGBAQ, 0xFF),
+        (reg::XYZ2, xyzz(0, 0, 0)),
+        (reg::XYZ2, xyzz(16, 0, 1600)),
+        (reg::XYZ2, xyzz(0, 16, 0)),
+        (reg::XYZ2, xyzz(16, 0, 1600)),
+        (reg::XYZ2, xyzz(16, 16, 1600)),
+        (reg::XYZ2, xyzz(0, 16, 0)),
+    ]);
+    w.extend(depth(2, false));
+    w.extend([
+        (reg::PRIM, 6),
+        (reg::RGBAQ, 0xFF00),
+        (reg::XYZ2, xyzz(0, 0, 800)),
+        (reg::XYZ2, xyzz(16, 16, 800)),
+    ]);
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 2, 8), 0xFF00); // z ≈ 200 ≤ 800
+    assert_eq!(px(&gs, 13, 8), 0xFF); // z ≈ 1300 > 800
+                                      // Inside each triangle, away from the vertex depths.
+    assert_eq!(px(&gs, 9, 2), 0xFF, "first triangle, z ≈ 950");
+    assert_eq!(px(&gs, 6, 13), 0xFF00, "second triangle, z ≈ 650");
+}
+
+#[test]
+fn alpha_test_keeps_failing_pixels_out() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    // ATE, ATST GEQUAL (5), AREF 0x40, AFAIL KEEP.
+    let test = 1 | 5 << 1 | 0x40 << 4;
+    let mut w = vec![(reg::TEST_1, test)];
+    w.extend(sprite_z(0x2000_00FF, 0)); // alpha 0x20 < 0x40: dropped
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0);
+    let mut w = sprite_z(0x8000_00FF, 0);
+    w.push((reg::TEST_1, test | 3 << 12)); // AFAIL RGB_ONLY
+    w.extend(sprite_z(0x1000_FF00, 0));
+    feed(&mut gs, &ad(&w));
+    assert_eq!(px(&gs, 3, 3), 0x8000_FF00, "RGB written, alpha kept");
+}
