@@ -381,3 +381,18 @@ specific file's header before copying (projects can contain differently licensed
 - Result: TyraCraft passes all three SBV patches (enable_lmb, disable_prefix_check, fileio) and starts loading its
   IOP modules: LOADFILE RPC (server 0x80000006, function 6 ×9), 0x80000003 functions 1/2, 0x80000593 function 1.
 
+
+## D41 — 2026-12-02 — HLE IOP RPC servers, step 1: IOP RAM, LOADFILE, IOP heap, return data, RPC_RDATA
+- Problem: TyraCraft loads its IOP modules with `SifExecModuleBuffer` (alloc IOP heap → SIF DMA the IRX → LOADFILE
+  function 6) and needs real answers (module id, heap address); the HLE answered every call with no data.
+- Chosen: `HleIop` gets 2 MiB IOP RAM (lazily allocated) that stores whatever the EE DMAs to non-command IOP addresses
+  (send data lands before the packet: ps2sdk's `_SifSendCmd` puts it first in the same `sceSifSetDma`). Each bound
+  server's receive buffer is `sd + 0x100` in IOP RAM (server area moved to 0x1C0000). HLE servers read their
+  arguments there and return reply words; the reply (cut to `recv_size`) is written to the EE `recvbuf`
+  immediately in the SIF DMA syscall (instant DMA, D38), before RPC_END is delivered. RPC_RDATA copies IOP RAM → EE.
+- Servers: LOADFILE 0x80000006 functions 0 (file load: path recorded) and 6 (buffer load: name from the IRX
+  `.iopmod` segment, PT 0x70000080, name at +26) → success + module id, nothing runs (IOP code is not emulated);
+  IOP heap 0x80000003 functions 1/2: first-fit, 16-byte aligned, 0x20000..0x1C0000. Unknown calls are still counted.
+- Module names are untrusted binary-derived bytes: capped (64), escaped with `escape_untrusted` in the CLI JSON
+  (`iop_modules`, `"untrusted": true`). Rejected: running IRX code on an IOP interpreter (far later, only if a game
+  needs module behaviour that HLE servers cannot give).

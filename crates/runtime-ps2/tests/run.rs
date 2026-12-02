@@ -486,3 +486,96 @@ fn iop_reset_clears_and_reboot_restores_smflag() {
     assert_eq!(hs.iop.reboots, 1);
     assert_eq!(hs.iop.ee_pktbuf, None); // the new IOP forgot the old buffer
 }
+
+/// `SifExecModuleBuffer` as ps2sdk sends it over SIF DMA (D41): bind
+/// LOADFILE, then one `sceSifSetDma` with the IRX image → IOP RAM, the call
+/// arguments → the server's receive buffer and the RPC_CALL packet → the
+/// IOP command buffer. The HLE server answers by writing the module id into
+/// the EE receive buffer before the syscall returns.
+#[test]
+fn loadfile_rpc_loads_an_irx_sent_over_sif_dma() {
+    use pc_port_runtime_ps2::hle::{HLE_IOP_CMD_BUFFER, SYS_SIF_SET_DMA};
+    use pc_port_runtime_ps2::iop::{HLE_SERVER_BASE, LF_F_MOD_BUF_LOAD, SID_LOADFILE};
+    const IRX_IOP: u32 = 0x0003_0000;
+    let mut data = vec![0u8; 0x500];
+    let put = |d: &mut Vec<u8>, at: usize, w: u32| d[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    // Transfer list A (+0x00): bind packet.
+    let xfer = |d: &mut Vec<u8>, at: usize, src: u32, dest: u32, size: u32| {
+        put(d, at, src);
+        put(d, at + 4, dest);
+        put(d, at + 8, size);
+    };
+    xfer(&mut data, 0x00, DATA + 0x100, HLE_IOP_CMD_BUFFER, 36);
+    // Transfer list B (+0x40): IRX, arguments, call packet.
+    xfer(&mut data, 0x40, DATA + 0x400, IRX_IOP, 0xA0);
+    xfer(&mut data, 0x50, DATA + 0x200, HLE_SERVER_BASE + 0x100, 8);
+    xfer(&mut data, 0x60, DATA + 0x140, HLE_IOP_CMD_BUFFER, 56);
+    // Bind packet (+0x100): psize, dest, cid; rec, pkt, rpc, cd, sid.
+    put(&mut data, 0x100, 36);
+    put(&mut data, 0x108, 0x8000_0009);
+    put(&mut data, 0x120, SID_LOADFILE);
+    // Call packet (+0x140): rpc_number, send_size, recvbuf, recv_size, rmode, sd.
+    put(&mut data, 0x140, 56);
+    put(&mut data, 0x148, 0x8000_000A);
+    put(&mut data, 0x160, LF_F_MOD_BUF_LOAD);
+    put(&mut data, 0x164, 8);
+    put(&mut data, 0x168, DATA + 0x300);
+    put(&mut data, 0x16C, 8);
+    put(&mut data, 0x170, 1);
+    put(&mut data, 0x174, HLE_SERVER_BASE);
+    // Arguments (+0x200): p.ptr = IRX in IOP RAM, q.arg_len = 0.
+    put(&mut data, 0x200, IRX_IOP);
+    // Reply buffer (+0x300) starts with garbage.
+    put(&mut data, 0x300, 0xDEAD);
+    put(&mut data, 0x304, 0xDEAD);
+    // IRX (+0x400): ELF magic, phoff 0x34, phnum 1, PT_SCE_IOPMOD at 0x60,
+    // module name 26 bytes into the iopmod segment.
+    data[0x400..0x404].copy_from_slice(b"\x7fELF");
+    put(&mut data, 0x41C, 0x34);
+    put(&mut data, 0x42C, 1);
+    put(&mut data, 0x434, 0x7000_0080);
+    put(&mut data, 0x438, 0x60);
+    data[0x460 + 26..0x460 + 33].copy_from_slice(b"padman\0");
+    let ops = vec![
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        li(A1, 1),
+        li(V1, SYS_SIF_SET_DMA as i16),
+        SYSCALL,
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        imm(AluImm::Ori, A0, A0, 0x40),
+        li(A1, 3),
+        li(V1, SYS_SIF_SET_DMA as i16),
+        SYSCALL,
+        Op::Lui {
+            rt: T1,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Lw,
+            rt: A0,
+            base: T1,
+            imm: 0x300,
+        }, // module id (1)
+        Op::Mem {
+            op: Mem::Lw,
+            rt: T0,
+            base: T1,
+            imm: 0x304,
+        }, // modres (0)
+        addu(A0, A0, T0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &data);
+    let r = m.run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(1), "{r:?}");
+    assert!(r.rpc_calls.is_empty(), "{:?}", r.rpc_calls);
+    assert_eq!(r.iop_modules.len(), 1);
+    assert_eq!(r.iop_modules[0].name, b"padman");
+}

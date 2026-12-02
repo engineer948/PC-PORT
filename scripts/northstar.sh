@@ -22,6 +22,9 @@ for u in r["unimplemented_syscalls"][:20]:
     print(f"unimplemented syscall : {u['syscall']} (first at {u['first_pc']}, {u['count']}x)")
 for c in r.get("unimplemented_rpc_calls", [])[:20]:
     print(f"unimplemented IOP RPC : server {c['server']} function {c['function']} ({c['count']}x)")
+mods = r.get("iop_modules", {}).get("modules", [])
+if mods:
+    print(f"IOP modules (HLE)     : {len(mods)}: " + ", ".join(repr(m['name']) for m in mods[:20]))
 for d in r.get("dma", []):
     print(f"DMA channel {d['channel']:<12}: {d['transfers']} transfers, {d['qwords']} qwords")
 for p in r.get("library_hle", []):
