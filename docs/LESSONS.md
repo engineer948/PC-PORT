@@ -116,4 +116,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Interrupts (D44):** VSync = 4.92M instructions assumes 1 instruction per cycle (real EE IPC is lower, so guest
   frames are "faster" than hardware); handler chain return values ignored; `_EnableIntc` return value (1 = changed)
   and GS IMR reset value 0x7F00 from memory. Verify with a hardware test homebrew.
+- **GS textures (D45):** texel = floor(u) without a −0.5 offset, TFX formulas (`>> 7`), HIGHLIGHT alpha, blend
+  rounding (arithmetic shift of negative products) are from memory; compare with a hardware capture or a second
+  implementation before tuning the Vulkan layer against the software renderer.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

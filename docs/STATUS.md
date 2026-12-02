@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-02 (scheduled run: HLE FILEIO + CD clock (D42), EE threads + semaphores (D43), INTC + VSync (D44))._
+_Last updated: 2026-12-02 (scheduled run: HLE FILEIO + CD clock (D42), EE threads + semaphores (D43), INTC + VSync (D44), GS textures + alpha (D45))._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 75 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -43,7 +43,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (213 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (217 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -61,7 +61,8 @@ Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO open/close/read/lseek read-only, CD clock (D42);
   no file writes/getstat/dopen, no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); no timers/alarms, EI/DI ignored, no interrupts in native code.
-- GS renderer: no textures/alpha/depth yet; no VIF/VU1 path (Tyra draws 3D through VU1).
+- GS renderer: PSMCT32/24 textures + alpha blending (D45); no CLUT/16-bit textures, no depth test, no VIF/VU1 path
+  (Tyra draws 3D through VU1).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
   file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); no Vulkan yet.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
@@ -72,13 +73,13 @@ Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 38 (threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 8 (sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| runtime-ps2 | 38 (threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 12 (textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
 9. 2026-12-02 (scheduled run) — HLE FILEIO server (open/close/read/lseek, read-only, ELF-folder root, D42), CD sCmd
    clock (0x80000593 fn 1, fixed date), `file_opens` in the run report + northstar; then (owner: go on) EE threads +
-   semaphores (D43), INTC + VSync (D44); ELF not available → not re-measured. CI started ~10–15 min late (GitHub queue).
+   semaphores (D43), INTC + VSync (D44), GS textures + alpha blending (D45); ELF not available → not re-measured. CI started ~10–15 min late (GitHub queue).
 8. 2026-12-02 (scheduled run) — HLE IOP RPC servers step 1 (D41): IOP RAM, LOADFILE, IOP heap, reply data,
    RPC_RDATA, `iop_modules` in the run report; TyraCraft ELF not available → north star not re-measured.
 7. 2026-12-01/02 (scheduled run, then owner: "do what TyraCraft needs") — north-star steps 2–9 above (D31–D40),

@@ -450,3 +450,14 @@ specific file's header before copying (projects can contain differently licensed
 - Not yet: COP0 Status IE/EIE and EI/DI (interrupts always deliverable between instructions), handler return-value
   chain semantics (all handlers run), timers (TIM0–2, alarms), interrupts in native ports (they run in the
   interpreter fallback only; native code does not advance the clock).
+
+## D45 — 2026-12-02 — GS software renderer step 2: textures (PSMCT32/24) and alpha blending
+- Chosen (`crates/gpu-ps2/src/raster.rs`): sprites and triangles sample TEX0 textures in PSMCT32/24 with nearest
+  filtering (texel = floor(coordinate)); UV (PRIM.FST = 1, 1/16 texels) interpolated linearly, STQ (FST = 0)
+  interpolated as s, t, q and divided per pixel (perspective-correct) × texture size; CLAMP modes repeat / clamp /
+  region clamp / region repeat; TFX modulate / decal / highlight / highlight2 with TCC; PSMCT24 alpha from TEXA
+  (TA0, AEM). Alpha blending (PRIM.ABE) for every primitive: `((A − B) × C >> 7) + D`, clamped, source alpha kept.
+- Floating point only in the reference renderer (STQ is f32 on the GS anyway); the later Vulkan layer is compared
+  with tolerance on STQ edges, exactly on UV.
+- Not yet (counted in `unsupported`): CLUT formats PSMT8/4 + CLUT load, PSMCT16 textures, bilinear/mipmaps (TEX1),
+  textured points/lines, depth test, alpha test, FBA/PABE/COLCLAMP off, dithering.

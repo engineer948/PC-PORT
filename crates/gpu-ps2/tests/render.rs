@@ -199,3 +199,136 @@ fn png_has_signature_and_header() {
     assert_eq!(&png[12..16], b"IHDR");
     assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
 }
+
+/// 4×4 PSMCT32 texture at TBP0 0x3000 (TBW 1): red = 10 × (4 y + x), alpha 0x80.
+const TBP: u64 = 0x3000;
+fn texture(gs: &mut Gs) {
+    for y in 0..4 {
+        for x in 0..4 {
+            let a = mem::addr(mem::PSMCT32, TBP as u32 * 64, 1, x, y).unwrap();
+            gs.vram[a] = 0x8000_0000 | (10 * (4 * y + x));
+        }
+    }
+}
+fn texel(x: u32, y: u32) -> u32 {
+    0x8000_0000 | (10 * (4 * y + x))
+}
+/// TEX0: PSMCT32 4×4 at TBP, TCC = 1, the given TFX.
+fn tex0(tfx: u64) -> u64 {
+    TBP | 1 << 14 | 2 << 26 | 2 << 30 | 1 << 34 | tfx << 35
+}
+fn uv(u: u64, v: u64) -> u64 {
+    (u << 4) | (v << 4) << 16
+}
+const TME: u64 = 1 << 4;
+const ABE: u64 = 1 << 6;
+const FST: u64 = 1 << 8;
+
+#[test]
+fn textured_sprite_decal_repeat_and_clamp() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    texture(&mut gs);
+    feed(
+        &mut gs,
+        &ad(&[
+            (reg::TEX0_1, tex0(1)), // DECAL
+            (reg::CLAMP_1, 0),      // REPEAT
+            (reg::PRIM, 6 | TME | FST),
+            (reg::UV, uv(0, 0)),
+            (reg::XYZ2, xyz(10, 10)),
+            (reg::UV, uv(8, 4)),
+            (reg::XYZ2, xyz(18, 14)),
+        ]),
+    );
+    for j in 0..4 {
+        for i in 0..8 {
+            assert_eq!(px(&gs, 10 + i, 10 + j), texel(i % 4, j), "({i},{j})");
+        }
+    }
+    assert_eq!(gs.unsupported.textured_prims, 0);
+    // CLAMP: texels beyond the edge repeat the last column.
+    feed(
+        &mut gs,
+        &ad(&[
+            (reg::CLAMP_1, 1 | 1 << 2),
+            (reg::PRIM, 6 | TME | FST),
+            (reg::UV, uv(0, 0)),
+            (reg::XYZ2, xyz(30, 10)),
+            (reg::UV, uv(8, 4)),
+            (reg::XYZ2, xyz(38, 14)),
+        ]),
+    );
+    assert_eq!(px(&gs, 33, 11), texel(3, 1));
+    assert_eq!(px(&gs, 37, 11), texel(3, 1));
+}
+
+#[test]
+fn modulate_halves_with_colour_0x40() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    texture(&mut gs);
+    feed(
+        &mut gs,
+        &ad(&[
+            (reg::TEX0_1, tex0(0)), // MODULATE
+            (reg::PRIM, 6 | TME | FST),
+            (reg::RGBAQ, 0x8040_4040),
+            (reg::UV, uv(0, 0)),
+            (reg::XYZ2, xyz(0, 0)),
+            (reg::UV, uv(4, 4)),
+            (reg::XYZ2, xyz(4, 4)),
+        ]),
+    );
+    // red: t × 0x40 >> 7 = t / 2; alpha: 0x80 × 0x80 >> 7 = 0x80.
+    assert_eq!(px(&gs, 3, 2), 0x8000_0000 | ((10 * 11) / 2));
+}
+
+/// Two STQ triangles covering a 16×16 quad map the 4×4 texture 4:1; with
+/// q = 2 and doubled s, t (the perspective divide) the image is the same.
+#[test]
+fn stq_triangles_divide_by_q() {
+    for q in [1.0f32, 2.0] {
+        let mut gs = Gs::default();
+        setup(&mut gs);
+        texture(&mut gs);
+        let st = |s: f32, t: f32| ((s * q).to_bits() as u64) | ((t * q).to_bits() as u64) << 32;
+        let rgbaq = 0x8080_8080u64 | (q.to_bits() as u64) << 32;
+        let mut w = vec![(reg::TEX0_1, tex0(1)), (reg::PRIM, 3 | TME)];
+        for (x, y) in [(0, 0), (16, 0), (0, 16), (16, 0), (16, 16), (0, 16)] {
+            w.push((reg::ST, st(x as f32 / 16.0, y as f32 / 16.0)));
+            w.push((reg::RGBAQ, rgbaq));
+            w.push((reg::XYZ2, xyz(x, y)));
+        }
+        feed(&mut gs, &ad(&w));
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(px(&gs, x, y), texel(x / 4, y / 4), "q {q} ({x},{y})");
+            }
+        }
+    }
+}
+
+/// Blend `(Cs - Cd) × As >> 7 + Cd` with As = 0x40 over red.
+#[test]
+fn alpha_blending_mixes_with_the_frame_buffer() {
+    let mut gs = Gs::default();
+    setup(&mut gs);
+    feed(
+        &mut gs,
+        &ad(&[
+            (reg::PRIM, 6),
+            (reg::RGBAQ, 0x0000_00FF),
+            (reg::XYZ2, xyz(0, 0)),
+            (reg::XYZ2, xyz(4, 4)),
+            (reg::ALPHA_1, 1 << 2 | 1 << 6), // A = Cs, B = Cd, C = As, D = Cd
+            (reg::PRIM, 6 | ABE),
+            (reg::RGBAQ, 0x40FF_0000),
+            (reg::XYZ2, xyz(0, 0)),
+            (reg::XYZ2, xyz(4, 4)),
+        ]),
+    );
+    // red: (0 - 255) × 64 >> 7 + 255 = 127; blue: 255 × 64 >> 7 = 127; alpha = As.
+    assert_eq!(px(&gs, 1, 1), 0x407F_007F);
+    assert_eq!(gs.unsupported.alpha_blended_prims, 0);
+}

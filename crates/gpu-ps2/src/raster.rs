@@ -2,6 +2,10 @@
 //! Rasterisation (D39). Coordinates are 12.4 fixed point; a pixel (i, j) is
 //! sampled at (16 i, 16 j). Top-left fill rule: a pixel on a left/top edge is
 //! drawn, on a right/bottom edge it is not.
+//!
+//! Texturing and alpha blending (D45), from public GS documentation as
+//! remembered (UNVERIFIED): nearest sampling, texel = floor(coordinate);
+//! TFX colour/alpha formulas and the blend equation `((A - B) * C >> 7) + D`.
 
 use crate::{bits, mem, reg, Gs, Vertex};
 
@@ -11,6 +15,31 @@ struct Target {
     bw: u32,
     mask: u32,
     sc: (i32, i32, i32, i32), // x0, x1, y0, y1 inclusive
+    /// ALPHA register when blending is on (PRIM.ABE).
+    alpha: Option<u64>,
+    tex: Option<Tex>,
+}
+
+/// Texture state of one primitive (TEX0, CLAMP, TEXA, PRIM.FST).
+#[derive(Clone, Copy)]
+struct Tex {
+    psm: u8,
+    base: u32,
+    bw: u32,
+    w: i32,
+    h: i32,
+    tcc: bool,
+    tfx: u8,
+    clamp: u64,
+    texa: u64,
+    fst: bool,
+}
+
+/// Texture coordinates of a vertex in 1/16 texel units (FST = 1) or as
+/// homogeneous (s, t, q) (FST = 0).
+fn tc(v: &Vertex) -> [f64; 3] {
+    let f = |b: u32| f32::from_bits(b) as f64;
+    [f(v.stq[0]), f(v.stq[1]), f(v.stq[2])]
 }
 
 fn target(gs: &mut Gs, ctxt: usize) -> Target {
@@ -20,7 +49,35 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     if psm != mem::PSMCT32 && psm != mem::PSMCT24 {
         gs.note_format(psm);
     }
+    let attrs = gs.attrs();
+    let alpha = (bits(attrs, 6, 1) == 1).then(|| gs.regs[reg::ALPHA_1 as usize + ctxt]);
+    let tex = if bits(attrs, 4, 1) == 1 {
+        let t0 = gs.regs[reg::TEX0_1 as usize + ctxt];
+        let tpsm = bits(t0, 20, 6) as u8;
+        if tpsm == mem::PSMCT32 || tpsm == mem::PSMCT24 {
+            Some(Tex {
+                psm: tpsm,
+                base: bits(t0, 0, 14) as u32 * 64,
+                bw: bits(t0, 14, 6) as u32,
+                w: 1 << bits(t0, 26, 4).min(10),
+                h: 1 << bits(t0, 30, 4).min(10),
+                tcc: bits(t0, 34, 1) == 1,
+                tfx: bits(t0, 35, 2) as u8,
+                clamp: gs.regs[reg::CLAMP_1 as usize + ctxt],
+                texa: gs.regs[reg::TEXA as usize],
+                fst: bits(attrs, 8, 1) == 1,
+            })
+        } else {
+            gs.note_format(tpsm);
+            gs.unsupported.textured_prims += 1;
+            None
+        }
+    } else {
+        None
+    };
     Target {
+        alpha,
+        tex,
         psm,
         base: bits(f, 0, 9) as u32 * 2048,
         bw: bits(f, 16, 6) as u32,
@@ -39,7 +96,118 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4]) {
         return;
     }
     if let Some(a) = mem::addr(t.psm, t.base, t.bw, x as u32, y as u32) {
+        let c = match t.alpha {
+            Some(al) => blend(al, c, gs.vram[a].to_le_bytes()),
+            None => c,
+        };
         mem::write_px(&mut gs.vram, t.psm, a, u32::from_le_bytes(c), t.mask);
+    }
+}
+
+/// `((A - B) * C >> 7) + D` per colour channel, clamped to 0..=255; the
+/// source alpha is kept. A/B/D: 0 = source, 1 = destination, 2 = 0;
+/// C: 0 = source alpha, 1 = destination alpha, 2 = FIX.
+fn blend(al: u64, cs: [u8; 4], cd: [u8; 4]) -> [u8; 4] {
+    let col = |sel: u64, i: usize| match sel {
+        0 => cs[i] as i32,
+        1 => cd[i] as i32,
+        _ => 0,
+    };
+    let c = match bits(al, 4, 2) {
+        0 => cs[3] as i32,
+        1 => cd[3] as i32,
+        _ => bits(al, 32, 8) as i32,
+    };
+    let mut out = cs;
+    for (i, o) in out.iter_mut().enumerate().take(3) {
+        let v =
+            (((col(bits(al, 0, 2), i) - col(bits(al, 2, 2), i)) * c) >> 7) + col(bits(al, 6, 2), i);
+        *o = v.clamp(0, 255) as u8;
+    }
+    out
+}
+
+/// One wrapped texel coordinate (CLAMP: 0 repeat, 1 clamp, 2 region clamp,
+/// 3 region repeat with MSK/FIX).
+fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
+    match mode {
+        0 => c.rem_euclid(size),
+        1 => c.clamp(0, size - 1),
+        2 => c.clamp(lo, hi),
+        _ => (c & lo) | hi,
+    }
+}
+
+/// Texel colour at (u, v) in texels, after wrapping; PSMCT24 alpha from TEXA.
+fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
+    let cl = t.clamp;
+    let u = wrap(
+        bits(cl, 0, 2),
+        u,
+        t.w,
+        bits(cl, 4, 10) as i32,
+        bits(cl, 14, 10) as i32,
+    );
+    let v = wrap(
+        bits(cl, 2, 2),
+        v,
+        t.h,
+        bits(cl, 24, 10) as i32,
+        bits(cl, 34, 10) as i32,
+    );
+    let a = mem::addr(t.psm, t.base, t.bw, u as u32 & 0x7FF, v as u32 & 0x7FF);
+    let mut c = a.map_or(0, |a| gs.vram[a]).to_le_bytes();
+    if t.psm == mem::PSMCT24 {
+        let aem = bits(t.texa, 15, 1) == 1;
+        c[3] = if aem && c[..3] == [0, 0, 0] {
+            0
+        } else {
+            bits(t.texa, 0, 8) as u8
+        };
+    }
+    c
+}
+
+/// Texture function: colour `f` (fragment) combined with texel `t`.
+fn tfx(tx: &Tex, t: [u8; 4], f: [u8; 4]) -> [u8; 4] {
+    let m = |a: u8, b: u8| ((a as u32 * b as u32) >> 7).min(255) as u8;
+    let mut o = [0u8; 4];
+    for i in 0..3 {
+        o[i] = match tx.tfx {
+            1 => t[i],                                                    // DECAL
+            2 | 3 => (m(t[i], f[i]) as u32 + f[3] as u32).min(255) as u8, // HIGHLIGHT(2)
+            _ => m(t[i], f[i]),                                           // MODULATE
+        };
+    }
+    o[3] = match (tx.tfx, tx.tcc) {
+        (_, false) => f[3],
+        (0, true) => m(t[3], f[3]),
+        (2, true) => (t[3] as u32 + f[3] as u32).min(255) as u8,
+        (_, true) => t[3],
+    };
+    o
+}
+
+/// Shades one pixel: texture lookup at coordinates `c` (see [`tc`]; for
+/// FST = 1 `c[0..2]` are 1/16 texels and `c[2]` = 1).
+fn shade(gs: &Gs, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
+    let Some(tx) = &t.tex else { return f };
+    let (u, v) = if tx.fst {
+        (c[0] / 16.0, c[1] / 16.0)
+    } else if c[2] != 0.0 {
+        (c[0] / c[2] * tx.w as f64, c[1] / c[2] * tx.h as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    let tc = texel(gs, tx, u.floor() as i32, v.floor() as i32);
+    tfx(tx, tc, f)
+}
+
+/// Texture coordinates of `v` for the target's mode (see [`shade`]).
+fn coords(t: &Target, v: &Vertex) -> [f64; 3] {
+    match &t.tex {
+        Some(tx) if tx.fst => [v.u as f64, v.v as f64, 1.0],
+        _ => tc(v),
     }
 }
 
@@ -55,9 +223,29 @@ pub fn sprite(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex) {
     // Clip to the scissor before looping (sprites can be huge).
     let (px0, px1) = (ceil_px(x0).max(t.sc.0), (ceil_px(x1) - 1).min(t.sc.1));
     let (py0, py1) = (ceil_px(y0).max(t.sc.2), (ceil_px(y1) - 1).min(t.sc.3));
+    // Texture coordinates run linearly from vertex a to vertex b.
+    let (ca, cb) = (coords(&t, &a), coords(&t, &b));
+    let at = |p: i32, p0: i32, p1: i32, i: usize, sw: bool| {
+        let (c0, c1) = if sw { (cb[i], ca[i]) } else { (ca[i], cb[i]) };
+        if p1 == p0 {
+            c0
+        } else {
+            c0 + (c1 - c0) * (16 * p - p0) as f64 / (p1 - p0) as f64
+        }
+    };
+    let (swx, swy) = (a.x > b.x, a.y > b.y);
     for y in py0..=py1 {
         for x in px0..=px1 {
-            plot(gs, &t, x, y, b.rgba);
+            let c = if t.tex.is_some() {
+                let cv = at(y, y0, y1, 1, swy);
+                let cu = at(x, x0, x1, 0, swx);
+                let q = if swx { [cb[2], ca[2]] } else { [ca[2], cb[2]] };
+                [cu, cv, q[0]]
+            } else {
+                [0.0; 3]
+            };
+            let px = shade(gs, &t, c, b.rgba);
+            plot(gs, &t, x, y, px);
         }
     }
 }
@@ -121,6 +309,7 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
     // With this winding a top edge runs left → right and a left edge upwards.
     let incl = |a: Vertex, b: Vertex| (a.y == b.y && b.x > a.x) || b.y < a.y;
     let edges = [(v[1], v[2]), (v[2], v[0]), (v[0], v[1])];
+    let cs: [[f64; 3]; 3] = std::array::from_fn(|k| coords(&t, &v[k]));
     for py in miny..=maxy {
         for px in minx..=maxx {
             let (sx, sy) = (16 * px as i64, 16 * py as i64);
@@ -137,6 +326,15 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
             } else {
                 flat
             };
+            // Edge weight k belongs to the vertex opposite edge k.
+            let tcs = if t.tex.is_some() {
+                std::array::from_fn(|i| {
+                    (0..3).map(|k| w[k] as f64 * cs[k][i]).sum::<f64>() / area as f64
+                })
+            } else {
+                [0.0; 3]
+            };
+            let c = shade(gs, &t, tcs, c);
             plot(gs, &t, px, py, c);
         }
     }
