@@ -311,6 +311,7 @@ specific file's header before copying (projects can contain differently licensed
   long as no thread really has to block (today the HLE IOP answers synchronously inside sceSifSetDma, so a WaitSema
   on an RPC reply is already satisfied). Real semaphores come with the thread model (ROADMAP Phase 1 item 6).
 - Test programs must not use 0x40 (= CreateSema) as an "unknown syscall" any more; they use 0x43 (unassigned).
+- **Superseded by D43** (real threads and semaphores).
 
 ## D34 — 2026-12-01 — FPU registers hold raw 32-bit patterns; arithmetic needs its own design
 - `f0..f31` are i32 registers (ids 101..132). LWC1/SWC1 (aligned like LW/SW), MFC1 (sign-extends), MTC1 move bit
@@ -396,3 +397,75 @@ specific file's header before copying (projects can contain differently licensed
 - Module names are untrusted binary-derived bytes: capped (64), escaped with `escape_untrusted` in the CLI JSON
   (`iop_modules`, `"untrusted": true`). Rejected: running IRX code on an IOP interpreter (far later, only if a game
   needs module behaviour that HLE servers cannot give).
+
+## D42 — 2026-12-02 — HLE FILEIO server: read-only host files next to the ELF; fixed CD clock
+- Problem: after loading IOP modules, ps2sdk programs open data files through the FILEIO RPC server (0x80000001)
+  and newlib's `time()` asks the CD sCmd server (0x80000593, function 1 = read clock).
+- Chosen: `fileio.rs` implements FILEIO open/close/read/lseek (functions 0/1/2/4). Files are **read-only** (any
+  write/create/append bit → -EACCES) and confined to one root: the ELF's folder (`Machine::host_root`, set by
+  `pc-port run`). Guest paths are untrusted: device prefix `host`/`cdrom`/`cdfs`/`mass` (+digits) or none; ISO `;1`
+  suffix stripped; `\` and `/` separators; `..` → -EACCES; printable ASCII only (no `<>:"|?*`); depth ≤ 32; then
+  canonicalized and checked to stay inside the root — again on every read (symlink swap). Memory card / ROM / HDD
+  devices → -ENOENT. Files are not kept open or cached: each read opens, seeks and reads (≤ 32 MiB); ≤ 32 open fds
+  (from 3). Read data goes straight to the EE buffer (instant DMA); the `_fio_read_data` block gets size1 = size2 = 0
+  so the EE completion handler copies nothing. Open attempts are logged (≤ 64, escaped, `"untrusted": true`).
+- CD clock: fixed 2000-01-01 00:00:00 (BCD), result 1 — reproducible runs beat a real date for differential testing.
+- Rejected: writing host files (save data needs its own design: a per-port save folder, later), mapping `mc0:` now,
+  caching whole files in memory (unbounded), case-insensitive lookup (add when a dump needs it). Native ports have no
+  host root yet (FILEIO → -ENOENT there).
+
+## D43 — 2026-12-02 — EE threads + semaphores: priority scheduling, switches only at the top level
+- Problem: every ps2sdk program starts a "top thread" (`InitThread`: priority-0 thread, then main lowers itself to 1)
+  and libraries block on semaphores; the D33 placeholders let every WaitSema succeed and never ran other threads.
+- Chosen (`crates/runtime-ps2/src/threads.rs`): thread table (≤ 256, id 1 = main, priority 0, created on the first
+  thread/semaphore call — programs without threads run unchanged) and semaphore table (≤ 256, ids from 1). Calls:
+  Create/Delete/Start/Exit/ExitDelete/Terminate, Change priority, Rotate ready queue, ReleaseWait, GetThreadId,
+  ReferThreadStatus, Sleep/Wakeup/CancelWakeup, Create/Delete/Signal/Wait/Poll/ReferSemaStatus, incl. `i…` variants
+  (matched by exact number: `-n` is not always the `i` form of `n`). Lower number = higher priority; equal priorities
+  never preempt; RotateThreadReadyQueue yields. StartThread: fresh registers, `a0 = arg`, `gp`, 16-byte aligned stack
+  top, `ra` = 0xFFFFFFE0 (returning = ExitThread).
+- Syscalls change *states* only; the register swap is `Threads::dispatch`, called by the interpreter loop and the
+  native port after the syscall and its IOP deliveries — never inside a nested handler (interrupt) call, whose
+  register restore would otherwise clobber the new thread. Native ports need nothing else: the C dispatcher reloads
+  all registers after every syscall and looks the new pc up (resume points after SYSCALL exist, D26).
+- No runnable thread → run stops with trap `TRAP_DEADLOCK` (0x201) instead of spinning: no interrupts/alarms exist
+  yet that could wake anyone; the stop point says what to build next. Run report: `thread_switches`.
+- Rejected: time slicing (the EE kernel has none), host threads (nondeterministic), keeping placeholders as a
+  fallback (hides real waits). Not yet: SuspendThread/ResumeThread, event flags, alarms, Dis/EnableDispatchThread.
+
+## D44 — 2026-12-02 — Interrupts: deterministic instruction clock, VSync every 4.92M instructions, idle skip
+- Problem: frame loops wait for VSync (INTC handler + semaphore, or polling GS CSR VSINT); without interrupts a wait
+  only VSync can end stops as `TRAP_DEADLOCK` (D43), and COP0 Count never moved (D31).
+- Chosen (`crates/runtime-ps2/src/intc.rs`): time = guest instructions executed (`Intc::clock`, handler instructions
+  included); one field = 4,920,000 instructions (294.912 MHz / 59.94 Hz, 1 instruction ≈ 1 cycle); VBLANK_E 22/262 of a
+  field later. No host time → reproducible runs. At an event, between two instructions: GS CSR VSINT set + FIELD
+  toggled, I_STAT bit raised, and every enabled handler of an enabled cause runs as a nested call
+  `handler(cause, arg, 0)` (same mechanism as the SIF DMAC handler); then `schedule` (D43 dispatch). GS cause 0 is
+  raised with VBLANK_S unless GS IMR masks VSync (reset value: all masked). Missed fields are skipped, not replayed.
+- Idle: when every thread waits, the clock jumps to the next event and its handlers run; deadlock only after 1200 idle
+  events (~10 s of guest time) — so waiting costs no host time.
+- Syscalls: AddIntcHandler(2) 0x10 (`next` ignored: appended), RemoveIntcHandler 0x11, _EnableIntc/_DisableIntc
+  0x14/0x15 (+ `i` −0x1a/−0x1b), Enable/DisableIntcHandler 0x5C/0x5D, GsGetIMR/GsPutIMR 0x70/0x71. GS CSR writes:
+  bits 0–4 write-1-to-clear. COP0 Count = low 32 bits of the clock (interpreter only).
+- Not yet: COP0 Status IE/EIE and EI/DI (interrupts always deliverable between instructions), handler return-value
+  chain semantics (all handlers run), timers (TIM0–2, alarms), interrupts in native ports (they run in the
+  interpreter fallback only; native code does not advance the clock).
+
+## D45 — 2026-12-02 — GS software renderer step 2: textures (PSMCT32/24) and alpha blending
+- Chosen (`crates/gpu-ps2/src/raster.rs`): sprites and triangles sample TEX0 textures in PSMCT32/24 with nearest
+  filtering (texel = floor(coordinate)); UV (PRIM.FST = 1, 1/16 texels) interpolated linearly, STQ (FST = 0)
+  interpolated as s, t, q and divided per pixel (perspective-correct) × texture size; CLAMP modes repeat / clamp /
+  region clamp / region repeat; TFX modulate / decal / highlight / highlight2 with TCC; PSMCT24 alpha from TEXA
+  (TA0, AEM). Alpha blending (PRIM.ABE) for every primitive: `((A − B) × C >> 7) + D`, clamped, source alpha kept.
+- Floating point only in the reference renderer (STQ is f32 on the GS anyway); the later Vulkan layer is compared
+  with tolerance on STQ edges, exactly on UV.
+- Not yet (counted in `unsupported`): CLUT formats PSMT8/4 + CLUT load, PSMCT16 textures, bilinear/mipmaps (TEX1),
+  textured points/lines, depth test, alpha test, FBA/PABE/COLCLAMP off, dithering.
+
+## D46 — 2026-12-02 — GS step 3: depth test, Z writes, alpha test
+- Chosen: vertices keep z (32-bit from XYZ2/3, 24-bit from XYZF2/3); z interpolated exactly (i128 barycentric) in
+  triangles, linearly on lines, the second vertex's z for sprites. TEST.ZTE with ZTST never/always/≥/>, Z buffer
+  PSMZ32/24 (ZBUF ZBP, ZMSK; same width as the frame), own block swizzle table for Z formats. Alpha test (ATE,
+  ATST 8 modes, AREF, AFAIL keep / frame only / Z only / RGB only) runs before the depth test.
+- ZTE = 0 (prohibited on hardware) = no depth test and no Z write. PSMZ16/16S → counted as unsupported.
+- Not yet: destination alpha test (DATE/DATM), PSMZ16, fog, bilinear, CLUT textures.

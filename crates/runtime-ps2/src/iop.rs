@@ -14,6 +14,11 @@
 
 use std::collections::VecDeque;
 
+use crate::fileio::{
+    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_LSEEK, FIO_F_OPEN, FIO_F_READ, FIO_PATH_MAX,
+    FIXED_CLOCK, SID_CD_SCMD, SID_FILEIO,
+};
+
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
 pub const SIF_CMD_SET_SREG: u32 = SIF_CMD_SYSTEM | 1;
 pub const SIF_CMD_INIT_CMD: u32 = SIF_CMD_SYSTEM | 2;
@@ -119,6 +124,8 @@ pub struct HleIop {
     /// EE RAM before the next pending packet is delivered. The SIF DMA
     /// syscall applies them right after [`HleIop::command`].
     pub ee_writes: Vec<(u32, Vec<u8>)>,
+    /// Read-only host files for the FILEIO server (D42).
+    pub files: HostFiles,
 }
 
 fn word(p: &[u8], i: usize) -> u32 {
@@ -250,6 +257,43 @@ impl HleIop {
                     None => u32::MAX, // -1
                 }])
             }
+            // _fio_open_arg: mode, name[256]. Reply: fd or -errno.
+            (SID_FILEIO, FIO_F_OPEN) => {
+                let name = self.cstr(args + 4, FIO_PATH_MAX);
+                Some(vec![self.files.open(&name, self.read32(args)) as u32])
+            }
+            (SID_FILEIO, FIO_F_CLOSE) => {
+                Some(vec![self.files.close(self.read32(args) as i32) as u32])
+            }
+            // _fio_read_arg: fd, ptr, size, read_data. The data goes straight
+            // to EE `ptr` (instant DMA); `read_data` gets size1 = size2 = 0 so
+            // the EE completion handler copies no unaligned head/tail.
+            (SID_FILEIO, FIO_F_READ) => {
+                let (fd, ptr) = (self.read32(args) as i32, self.read32(args + 4));
+                let (size, read_data) = (self.read32(args + 8) as i32, self.read32(args + 12));
+                self.ee_writes.push((read_data, vec![0; 8]));
+                Some(vec![match self.files.read(fd, size) {
+                    Ok(data) => {
+                        let n = data.len() as u32;
+                        if n > 0 {
+                            self.ee_writes.push((ptr, data));
+                        }
+                        n
+                    }
+                    Err(e) => -e as u32,
+                }])
+            }
+            // _fio_lseek_arg: fd, offset, whence. Reply: position or -errno.
+            (SID_FILEIO, FIO_F_LSEEK) => {
+                let (fd, off) = (self.read32(args) as i32, self.read32(args + 4) as i32);
+                Some(vec![self.files.lseek(fd, off, self.read32(args + 8)) as u32])
+            }
+            // Reply: result 1 (ok), then the 8-byte BCD clock.
+            (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
+                let c = FIXED_CLOCK;
+                let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
+                Some(vec![1, w(0), w(4)])
+            }
             _ => None,
         }
     }
@@ -347,6 +391,11 @@ impl HleIop {
             unknown: std::mem::take(&mut self.unknown),
             rpc_calls: std::mem::take(&mut self.rpc_calls),
             modules: std::mem::take(&mut self.modules),
+            files: {
+                let mut f = std::mem::take(&mut self.files);
+                f.reset();
+                f
+            },
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
@@ -534,7 +583,8 @@ mod tests {
         assert_eq!(reply(&mut iop).1, [u32::MAX]);
         assert_eq!(iop.heap_alloc(0x20), b); // the hole is reused
         assert_eq!(iop.heap_alloc(IOP_HEAP_END), 0); // too big
-                                                     // Reply data is cut to recv_size (0 → no write at all).
+
+        // Reply data is cut to recv_size (0 → no write at all).
         call(&mut iop, h, IH_ALLOC, &[4], 0x3000, 0);
         assert!(iop.ee_writes.is_empty());
     }
@@ -543,9 +593,12 @@ mod tests {
     fn unknown_server_function_is_counted_and_rdata_copies_iop_memory() {
         let mut iop = HleIop::default();
         let fio = bind(&mut iop, 0x8000_0001);
-        call(&mut iop, fio, 0, &[], 0x3000, 4);
+        call(&mut iop, fio, 9, &[], 0x3000, 4); // FIO_F_DOPEN: not implemented
         assert!(iop.ee_writes.is_empty());
-        assert_eq!(iop.rpc_calls[0].sid, 0x8000_0001);
+        assert_eq!(
+            (iop.rpc_calls[0].sid, iop.rpc_calls[0].func),
+            (0x8000_0001, 9)
+        );
         iop.dma_to_iop(0x5000, &[1, 2, 3, 4, 5]);
         // rec_id, pkt_addr, rpc_id, recvbuf, src, dest, size
         iop.command(&packet(
@@ -555,5 +608,77 @@ mod tests {
         assert_eq!(iop.ee_writes, [(0x4000, vec![2, 3, 4])]);
         let end = words(iop.pending.back().unwrap());
         assert_eq!((end[7], end[8]), (0x777, SIF_CMD_RPC_RDATA));
+    }
+
+    #[test]
+    fn fileio_open_read_lseek_close_over_rpc() {
+        let dir = std::env::temp_dir().join(format!("pcport-iop-fio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("A.BIN"), b"abcdefgh").unwrap();
+        let mut iop = HleIop::default();
+        iop.files.root = Some(dir);
+        let fio = bind(&mut iop, SID_FILEIO);
+        // _fio_open_arg: mode (O_RDONLY), name.
+        let mut open = vec![1u32];
+        let mut name = b"cdrom0:\\A.BIN;1".to_vec();
+        name.resize(16, 0);
+        open.extend(
+            name.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c)),
+        );
+        call(&mut iop, fio, FIO_F_OPEN, &open, 0x3000, 4);
+        let fd = reply(&mut iop).1[0];
+        assert_eq!(fd, 3);
+        // _fio_read_arg: fd, ptr, size, read_data.
+        call(
+            &mut iop,
+            fio,
+            FIO_F_READ,
+            &[fd, 0x2010_0000, 5, 0x6000],
+            0x3000,
+            4,
+        );
+        assert_eq!(
+            iop.ee_writes,
+            [
+                (0x6000, vec![0; 8]),
+                (0x2010_0000, b"abcde".to_vec()),
+                (0x3000, 5u32.to_le_bytes().to_vec())
+            ]
+        );
+        iop.ee_writes.clear();
+        call(
+            &mut iop,
+            fio,
+            FIO_F_LSEEK,
+            &[fd, (-1i32) as u32, 2],
+            0x3000,
+            4,
+        );
+        assert_eq!(reply(&mut iop).1, [7]);
+        call(&mut iop, fio, FIO_F_CLOSE, &[fd], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [0]);
+        call(
+            &mut iop,
+            fio,
+            FIO_F_READ,
+            &[fd, 0x100000, 5, 0x6000],
+            0x3000,
+            4,
+        );
+        let ebadf = (-crate::fileio::EBADF) as u32;
+        assert_eq!(
+            iop.ee_writes.pop().unwrap(),
+            (0x3000, ebadf.to_le_bytes().to_vec())
+        );
+        iop.ee_writes.clear();
+        assert!(iop.rpc_calls.is_empty());
+        assert_eq!(iop.files.opens.len(), 1);
+        // The CD clock reads a fixed date (reproducible runs).
+        let cd = bind(&mut iop, SID_CD_SCMD);
+        call(&mut iop, cd, CD_SCMD_READCLOCK, &[], 0x3000, 16);
+        assert_eq!(reply(&mut iop).1, [1, 0, 0x0001_0100]);
     }
 }

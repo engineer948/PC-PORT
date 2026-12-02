@@ -459,6 +459,11 @@ fn run_ps2(
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
+    // HLE FILEIO reads files next to the ELF, read-only (D42).
+    m.host_root = ws
+        .resolve_file(file)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let (r, trace) = m.run_interp_traced(max_steps, trace_pc);
     let trace: Vec<_> = trace.iter().map(|a| a.map(|v| format!("{v:#x}"))).collect();
     let frame_info = match (&r.frame, &frame_out) {
@@ -509,6 +514,9 @@ fn run_ps2(
             },
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
             "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func})).collect::<Vec<_>>()},
+            "thread_switches": r.thread_switches,
+            "vblanks": r.vblanks,
+            "file_opens": {"untrusted": true, "files": r.file_opens.iter().map(|f| serde_json::json!({"path": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&f.name), 256).0, "result": f.result})).collect::<Vec<_>>()},
             "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
             "unknown_iop_commands": r.unknown_iop_commands.iter().map(|c| serde_json::json!({"cid": format!("{:#010x}", c.cid), "count": c.count})).collect::<Vec<_>>(),
         }))?;

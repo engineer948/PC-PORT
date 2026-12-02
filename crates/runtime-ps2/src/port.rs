@@ -115,7 +115,15 @@ impl PortRt {
                     &mut self.hs,
                     &mut write_stdout,
                 ) {
-                    Ok(_) => PortAction::Native,
+                    // Thread switch (D43): the C dispatcher reloads all
+                    // registers and looks the new pc up.
+                    Ok(_) => match self.hs.threads.dispatch(&mut self.m.state) {
+                        Ok(()) => PortAction::Native,
+                        Err(_) => PortAction::Trap {
+                            code: crate::TRAP_DEADLOCK,
+                            pc: self.m.state.reg(pc_port_arch_mips::PC) as u32,
+                        },
+                    },
                     Err(Outcome::Exited(s)) => PortAction::Exit(s),
                     Err(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
                     Err(Outcome::StepLimit) => unreachable!("handlers have their own budget"),

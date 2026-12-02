@@ -70,6 +70,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **`ci-wait.sh` "never finishes" (owner, 2026-12-02):** docs-only commits trigger no CI (`paths-ignore`), so the
   script waited its full 30 min for checks that never come; and `gh api` had no time limit (a stalled connection
   could block forever). Fixed: exit 4 when no check run exists after 5 min, `timeout 60` around every `gh api`.
+- **`ci-wait.sh` exit 4 on a code commit ≠ docs-only:** PR #29 (2026-12-02) got its first CI run only ~15 min after
+  the push (GitHub queue delay). Exit 4 means "merge" only when `git diff --stat origin/main` is docs-only; otherwise
+  wait again with `ci-wait.sh` — the late run then caught a real macOS failure.
+- **Tests must not depend on host files:** a symlink test pointing at `/etc/hostname` passed on Linux, but macOS has
+  no such file (dangling link → ENOENT instead of EACCES). Create every fixture the test needs.
 - **Check a project's whole toolchain, not only its license:** Tyra (PS2 engine) builds with a prebuilt `vcl` binary
   downloaded by its Dockerfile — a closed tool hidden in an open project (CLAUDE.md rules 4, 8). Stage-1 review jobs
   (print license + build files, run nothing) catch this before anything is built.
@@ -80,6 +85,15 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   first and the command packet second in ONE `sceSifSetDma`. An HLE server can therefore read its arguments when
   the packet is decoded; process transfers in array order. Reply data must be in EE RAM before RPC_END runs the
   handler (D41).
+- **Finding an RPC server id:** grep the IOP side of ps2sdk for `sceSifRegisterRpc(..., 0x8000xxxx` (e.g. 0x80000593 =
+  cdvdfsv sCmd) and the EE client for the function enum. Clone with `--filter=blob:none --sparse`, then
+  `git sparse-checkout disable` to grep everything (a few MB). Scan each file read with `scan-injection`.
+- **FILEIO read is two-part on real hardware:** the IOP DMAs the 16-byte-aligned middle and passes unaligned head/tail
+  bytes in `_fio_read_data` for the EE handler to memcpy. With instant HLE DMA write everything directly and zero
+  size1/size2 — otherwise the handler copies stale bytes over good data.
+- **Equivalent mutants exist:** in the thread scheduler "prefer the live thread among equal priorities" vs. "lowest
+  ready-queue number" only differ after a yield, because the live thread always holds its queue's lowest number.
+  When a mutation survives, first check whether it can change behaviour at all before adding tests.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
@@ -95,4 +109,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
   must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
+- **EE threads (D43):** main thread priority 0 (inferred from ps2sdk `InitThread`, which starts a priority-0 thread and
+  then lowers main to 1); whether a running thread that lowers itself to an *equal* priority yields; PollSema/
+  failed calls return -1 (real kernel error codes not checked); initial thread `sp` = stack top & ~15 (the real
+  kernel may reserve a context area). Verify with a hardware test homebrew.
+- **Interrupts (D44):** VSync = 4.92M instructions assumes 1 instruction per cycle (real EE IPC is lower, so guest
+  frames are "faster" than hardware); handler chain return values ignored; `_EnableIntc` return value (1 = changed)
+  and GS IMR reset value 0x7F00 from memory. Verify with a hardware test homebrew.
+- **GS textures (D45):** texel = floor(u) without a −0.5 offset, TFX formulas (`>> 7`), HIGHLIGHT alpha, blend
+  rounding (arithmetic shift of negative products) are from memory; compare with a hardware capture or a second
+  implementation before tuning the Vulkan layer against the software renderer. Also the PSMZ32 block table (D46).
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

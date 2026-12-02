@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! EE threads and semaphores (D43) on hand-built guest programs.
+
+use pc_port_arch_mips::isa::{encode, AluImm, Mem, Op};
+use pc_port_core::Loader;
+use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
+use pc_port_platform_ps2::Elf32Loader;
+use pc_port_runtime_ps2::hle::{SYS_EXIT, SYS_PCPORT_DEBUG_PRINT};
+use pc_port_runtime_ps2::threads::*;
+use pc_port_runtime_ps2::{Machine, Outcome, TRAP_DEADLOCK};
+
+const CODE: u32 = 0x0010_0000;
+const WORKER: u32 = CODE + 0x400;
+const DATA: u32 = 0x0020_0000;
+const V0: u8 = 2;
+const V1: u8 = 3;
+const A0: u8 = 4;
+const A1: u8 = 5;
+const S0: u8 = 16;
+const S1: u8 = 17;
+const RA: u8 = 31;
+const NOP: Op = Op::Shift {
+    op: pc_port_arch_mips::isa::Shift::Sll,
+    rd: 0,
+    rt: 0,
+    sa: 0,
+};
+
+/// Tiny assembler for straight-line test code.
+#[derive(Default)]
+struct Asm(Vec<Op>);
+
+impl Asm {
+    fn li(&mut self, rt: u8, v: u32) -> &mut Self {
+        self.0.push(Op::Lui {
+            rt,
+            imm: (v >> 16) as u16,
+        });
+        self.0.push(Op::AluImm {
+            op: AluImm::Ori,
+            rt,
+            rs: rt,
+            imm: v as u16,
+        });
+        self
+    }
+    fn mv(&mut self, rd: u8, rs: u8) -> &mut Self {
+        self.0.push(Op::AluImm {
+            op: AluImm::Addiu,
+            rt: rd,
+            rs,
+            imm: 0,
+        });
+        self
+    }
+    fn sys(&mut self, num: i32) -> &mut Self {
+        self.li(V1, num as u32);
+        self.0.push(Op::Syscall { code: 0 });
+        self
+    }
+    /// Prints the 2-byte string at DATA + `off`.
+    fn print(&mut self, off: u32) -> &mut Self {
+        self.li(A0, DATA + off)
+            .li(A1, 2)
+            .sys(SYS_PCPORT_DEBUG_PRINT)
+    }
+    fn mem(&mut self, op: Mem, rt: u8, off: u32) -> &mut Self {
+        self.li(1, DATA);
+        self.0.push(Op::Mem {
+            op,
+            rt,
+            base: 1,
+            imm: off as i16,
+        });
+        self
+    }
+}
+
+fn machine(main: &Asm, worker: &Asm, data: &[u8]) -> Machine {
+    let mut ops = main.0.clone();
+    assert!(ops.len() * 4 <= (WORKER - CODE) as usize);
+    ops.resize(((WORKER - CODE) / 4) as usize, NOP);
+    ops.extend(worker.0.iter().copied());
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    let elf = build_elf32(
+        CODE,
+        &[(CODE, &code, PF_R | PF_X), (DATA, data, PF_R | PF_W)],
+        &[],
+    );
+    Machine::new(Elf32Loader.load(&elf).expect("load")).expect("machine")
+}
+
+/// Data: +0x00 ee_sema_t (count 0, max 1, init 0), +0x40 ee_thread_t
+/// (WORKER, stack DATA+0x1000, 0x400 bytes, priority 0), +0x200 strings,
+/// +0x100 sema id, +0x104 worker's argument, +0x180 ReferThreadStatus out.
+fn data() -> Vec<u8> {
+    let mut d = vec![0u8; 0x2000];
+    let mut put = |at: usize, w: u32| d[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    put(0x04, 1); // max_count
+    put(0x44, WORKER);
+    put(0x48, DATA + 0x1000);
+    put(0x4C, 0x400);
+    put(0x54, 0); // initial priority
+    for (i, s) in [b"M1", b"W1", b"M2", b"W2", b"M3"].iter().enumerate() {
+        d[0x200 + 4 * i..0x200 + 4 * i + 2].copy_from_slice(&s[..]);
+    }
+    d
+}
+
+/// ps2sdk's startup pattern (`InitThread`): the main thread (priority 0)
+/// starts a priority-0 thread (no preemption among equals), then lowers its
+/// own priority to 1 → the new thread runs at once. It blocks on a
+/// semaphore; SignalSema from main makes it preempt main again; when its
+/// function returns it exits. Registers of both threads must survive.
+#[test]
+fn init_thread_pattern_preempts_blocks_and_exits() {
+    let mut main = Asm::default();
+    main.li(A0, DATA)
+        .sys(SYS_CREATE_SEMA)
+        .mv(S0, V0)
+        .mem(Mem::Sw, S0, 0x100)
+        .li(A0, DATA + 0x40)
+        .sys(SYS_CREATE_THREAD)
+        .mv(S1, V0)
+        .mv(A0, S1)
+        .li(A1, 7)
+        .sys(SYS_START_THREAD)
+        .print(0x200) // M1 (worker is ready but has the same priority)
+        .li(A0, 0) // TH_SELF
+        .li(A1, 1)
+        .sys(SYS_CHANGE_THREAD_PRIORITY) // → worker runs: W1, blocks
+        .print(0x208) // M2
+        .mv(A0, S0)
+        .sys(SYS_SIGNAL_SEMA) // → worker: W2, returns, exits
+        .print(0x210) // M3
+        .mv(A0, S1)
+        .li(A1, DATA + 0x180)
+        .sys(SYS_REFER_THREAD_STATUS)
+        .mem(Mem::Lw, A1, 0x104) // worker's argument (7)
+        .mem(Mem::Lw, A0, 0x198) // current priority of the dead worker (0)
+        .0
+        .push(Op::Alu3 {
+            op: pc_port_arch_mips::isa::Alu3::Addu,
+            rd: A0,
+            rs: V0,
+            rt: A1,
+        });
+    main.sys(SYS_EXIT); // status = THS_DORMANT (16) + 7
+
+    let mut worker = Asm::default();
+    worker
+        .mem(Mem::Sw, A0, 0x104)
+        .li(S0, 0xBAD)
+        .li(S1, 0xBAD) // main's s0/s1 must not see these
+        .print(0x204) // W1
+        .mem(Mem::Lw, A0, 0x100)
+        .sys(SYS_WAIT_SEMA)
+        .print(0x20C) // W2
+        .0
+        .extend([Op::Jr { rs: RA }, NOP]);
+
+    let mut m = machine(&main, &worker, &data());
+    let r = m.run_interp(100_000);
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "M1W1M2W2M3");
+    assert_eq!(r.outcome, Outcome::Exited(16 + 7), "{r:?}");
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    // ReferThreadStatus wrote the worker's ee_thread_status_t.
+    let rd = |o: usize| {
+        let a = (DATA as usize + o) & (m.state.mem.len() - 1);
+        u32::from_le_bytes(m.state.mem[a..a + 4].try_into().unwrap())
+    };
+    assert_eq!(rd(0x180), THS_DORMANT);
+    assert_eq!(rd(0x184), WORKER);
+    assert_eq!(rd(0x18C), 0x400);
+}
+
+/// Waiting on a semaphore nobody can signal stops the run with a
+/// deadlock trap instead of spinning (no interrupts exist yet).
+#[test]
+fn waiting_with_no_runnable_thread_is_a_deadlock() {
+    let mut main = Asm::default();
+    main.li(A0, DATA)
+        .sys(SYS_CREATE_SEMA)
+        .mv(A0, V0)
+        .sys(SYS_WAIT_SEMA)
+        .sys(SYS_EXIT);
+    let mut m = machine(&main, &Asm::default(), &data());
+    let r = m.run_interp(10_000);
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::Trap {
+                code: TRAP_DEADLOCK,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+}
+
+/// A program without thread calls never creates the thread tables.
+#[test]
+fn programs_without_threads_are_unaffected() {
+    let mut main = Asm::default();
+    main.li(A0, 3).sys(SYS_EXIT);
+    let mut m = machine(&main, &Asm::default(), &data());
+    assert_eq!(m.run_interp(1000).outcome, Outcome::Exited(3));
+}
+
+mod interrupts {
+    use super::*;
+    use pc_port_runtime_ps2::intc::*;
+
+    const T0: u8 = 8;
+
+    fn addiu(rt: u8, rs: u8, imm: i16) -> Op {
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt,
+            rs,
+            imm: imm as u16,
+        }
+    }
+
+    /// handler(cause): counter (DATA+0x108) += 1; iSignalSema(sema at +0x100).
+    fn handler() -> Asm {
+        let mut h = Asm::default();
+        h.mem(Mem::Lw, T0, 0x108).0.push(addiu(T0, T0, 1));
+        h.mem(Mem::Sw, T0, 0x108)
+            .mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_I_SIGNAL_SEMA)
+            .0
+            .extend([Op::Jr { rs: RA }, NOP]);
+        h
+    }
+
+    /// Main thread waits three times for a semaphore that only the VBLANK
+    /// handler signals: time skips ahead while it waits (idle), the handler
+    /// runs once per VSync, and the program exits with the handler's count.
+    #[test]
+    fn vblank_handler_wakes_a_waiting_thread() {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .li(A0, INTC_VBLANK_S)
+            .sys(SYS_ENABLE_INTC);
+        for _ in 0..3 {
+            main.mem(Mem::Lw, A0, 0x100).sys(SYS_WAIT_SEMA);
+        }
+        main.mem(Mem::Lw, A0, 0x108).sys(SYS_EXIT);
+        let mut m = machine(&main, &handler(), &data());
+        let r = m.run_interp(10_000);
+        assert_eq!(r.outcome, Outcome::Exited(3), "{r:?}");
+        assert_eq!(r.vblanks, 3);
+        assert!(
+            r.steps < 1_000,
+            "waiting must not burn instructions: {}",
+            r.steps
+        );
+        assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    }
+
+    /// Without `_EnableIntc` the handler never runs: the wait is a deadlock.
+    #[test]
+    fn disabled_cause_does_not_call_its_handler() {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_WAIT_SEMA)
+            .sys(SYS_EXIT);
+        let mut m = machine(&main, &handler(), &data());
+        let r = m.run_interp(10_000);
+        assert!(
+            matches!(
+                r.outcome,
+                Outcome::Trap {
+                    code: TRAP_DEADLOCK,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.vblanks,
+            u64::from(pc_port_runtime_ps2::MAX_IDLE_EVENTS / 2 + 1)
+        );
+    }
+
+    /// Busy-wait on GS CSR VSINT (as gsKit's vsync wait does), clear it by
+    /// writing 1, wait again; exit with FIELD (toggled twice → 0) + vsyncs.
+    #[test]
+    fn polling_gs_csr_sees_vsync_after_one_frame() {
+        let csr = pc_port_runtime_ps2::devices::GS_CSR;
+        let mut main = Asm::default();
+        main.li(18, 0); // s2 = vsyncs seen
+        for _ in 0..2 {
+            main.li(T0, csr);
+            let top = main.0.len() as i16;
+            main.0.extend([
+                Op::Mem {
+                    op: Mem::Lw,
+                    rt: 9,
+                    base: T0,
+                    imm: 0,
+                },
+                Op::AluImm {
+                    op: AluImm::Andi,
+                    rt: 10,
+                    rs: 9,
+                    imm: 8,
+                },
+            ]);
+            let here = main.0.len() as i16;
+            main.0.extend([
+                Op::Br2 {
+                    op: pc_port_arch_mips::isa::Br2::Beq,
+                    rs: 10,
+                    rt: 0,
+                    off: top - here - 1,
+                },
+                NOP,
+                addiu(10, 0, 8),
+                Op::Mem {
+                    op: Mem::Sw,
+                    rt: 10,
+                    base: T0,
+                    imm: 0,
+                }, // clear VSINT
+                addiu(18, 18, 1),
+            ]);
+        }
+        main.0.extend([
+            Op::Mem {
+                op: Mem::Lw,
+                rt: 9,
+                base: T0,
+                imm: 0,
+            },
+            Op::Shift {
+                op: pc_port_arch_mips::isa::Shift::Srl,
+                rd: A0,
+                rt: 9,
+                sa: 13,
+            },
+            Op::Alu3 {
+                op: pc_port_arch_mips::isa::Alu3::Addu,
+                rd: A0,
+                rs: A0,
+                rt: 18,
+            },
+        ]);
+        main.sys(SYS_EXIT);
+        let mut m = machine(&main, &Asm::default(), &data());
+        let r = m.run_interp(3 * VSYNC_INTERVAL);
+        assert_eq!(r.outcome, Outcome::Exited(2), "{r:?}");
+        assert_eq!(r.vblanks, 2);
+        assert!(r.steps > 2 * VSYNC_INTERVAL - 100 && r.steps < 2 * VSYNC_INTERVAL + 1000);
+    }
+}

@@ -9,8 +9,11 @@
 //! Step 1 covers: GIFtag PACKED / REGLIST / IMAGE, the general registers
 //! needed for flat and Gouraud-shaded points, lines, triangles (list, strip,
 //! fan) and sprites, scissor, frame-buffer mask, host→local image transfers,
-//! for PSMCT32 and PSMCT24. Not yet: textures, alpha blending, depth test,
-//! other pixel formats (counted in [`Gs::unsupported`]).
+//! for PSMCT32 and PSMCT24. Step 2 (D45): textures in PSMCT32/24 (nearest,
+//! UV or perspective-correct STQ, REPEAT/CLAMP/REGION modes, all TFX modes,
+//! TEXA alpha) and alpha blending. Step 3 (D46): depth test + Z write
+//! (PSMZ32/24), alpha test. Not yet: bilinear filtering,
+//! mipmaps, CLUT/16-bit texture formats (counted in [`Gs::unsupported`]).
 //!
 //! Register numbers, bit fields and the PSMCT32 memory layout are from public
 //! PS2 GS documentation as remembered — UNVERIFIED until checked against a
@@ -31,17 +34,28 @@ pub mod reg {
     pub const UV: u8 = 0x03;
     pub const XYZF2: u8 = 0x04;
     pub const XYZ2: u8 = 0x05;
+    pub const TEX0_1: u8 = 0x06;
+    pub const TEX0_2: u8 = 0x07;
+    pub const CLAMP_1: u8 = 0x08;
+    pub const CLAMP_2: u8 = 0x09;
     pub const XYZF3: u8 = 0x0C;
     pub const XYZ3: u8 = 0x0D;
     pub const XYOFFSET_1: u8 = 0x18;
     pub const XYOFFSET_2: u8 = 0x19;
+    pub const TEX1_1: u8 = 0x14;
     pub const PRMODECONT: u8 = 0x1A;
     pub const PRMODE: u8 = 0x1B;
     pub const SCISSOR_1: u8 = 0x40;
+    pub const TEXA: u8 = 0x3B;
     pub const SCISSOR_2: u8 = 0x41;
+    pub const ALPHA_1: u8 = 0x42;
+    pub const ALPHA_2: u8 = 0x43;
     pub const TEST_1: u8 = 0x47;
+    pub const TEST_2: u8 = 0x48;
     pub const FRAME_1: u8 = 0x4C;
     pub const FRAME_2: u8 = 0x4D;
+    pub const ZBUF_1: u8 = 0x4E;
+    pub const ZBUF_2: u8 = 0x4F;
     pub const BITBLTBUF: u8 = 0x50;
     pub const TRXPOS: u8 = 0x51;
     pub const TRXREG: u8 = 0x52;
@@ -55,13 +69,24 @@ pub struct Vertex {
     pub x: i32,
     pub y: i32,
     pub rgba: [u8; 4],
+    /// UV register: texel coordinates in 10.4 fixed point (FST = 1).
+    pub u: i32,
+    pub v: i32,
+    /// ST register and Q (from RGBAQ) as f32 bit patterns (FST = 0).
+    pub stq: [u32; 3],
+    /// Depth: 32 bits (XYZ2/3) or 24 bits (XYZF2/3).
+    pub z: u32,
 }
 
 /// Counters of features the renderer met but does not implement yet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Unsupported {
+    /// Textured primitives drawn without (or with an unsupported) texture.
     pub textured_prims: u64,
+    /// Alpha-blended primitives drawn unblended (always 0 since D45; kept
+    /// for the report format).
     pub alpha_blended_prims: u64,
+    /// Depth-tested primitives drawn without the test (unsupported Z format).
     pub depth_tested_prims: u64,
     /// Frame-buffer / transfer pixel formats other than PSMCT32/24.
     pub pixel_formats: Vec<u8>,
@@ -127,7 +152,7 @@ impl Gs {
         }
     }
 
-    fn note_format(&mut self, psm: u8) {
+    pub(crate) fn note_format(&mut self, psm: u8) {
         if !self.unsupported.pixel_formats.contains(&psm)
             && self.unsupported.pixel_formats.len() < 16
         {
@@ -141,8 +166,10 @@ impl Gs {
         self.regs[a] = v;
         match addr {
             reg::PRIM => self.queue.clear(),
-            reg::XYZ2 | reg::XYZF2 => self.vertex(v, true),
-            reg::XYZ3 | reg::XYZF3 => self.vertex(v, false),
+            reg::XYZ2 => self.vertex(v, true, false),
+            reg::XYZF2 => self.vertex(v, true, true),
+            reg::XYZ3 => self.vertex(v, false, false),
+            reg::XYZF3 => self.vertex(v, false, true),
             reg::TRXDIR => {
                 self.trx_pixels = 0;
                 self.trx_bytes.clear();
@@ -154,14 +181,28 @@ impl Gs {
         }
     }
 
-    fn vertex(&mut self, v: u64, kick: bool) {
+    fn vertex(&mut self, v: u64, kick: bool, fog: bool) {
         let ctxt = bits(self.attrs(), 9, 1) as usize;
         let off = self.regs[reg::XYOFFSET_1 as usize + ctxt];
         let x = bits(v, 0, 16) as i32 - bits(off, 0, 16) as i32;
         let y = bits(v, 16, 16) as i32 - bits(off, 32, 16) as i32;
         let c = self.regs[reg::RGBAQ as usize];
         let rgba = [0, 8, 16, 24].map(|s| (c >> s) as u8);
-        self.queue.push(Vertex { x, y, rgba });
+        let uv = self.regs[reg::UV as usize];
+        let st = self.regs[reg::ST as usize];
+        self.queue.push(Vertex {
+            x,
+            y,
+            rgba,
+            u: bits(uv, 0, 14) as i32,
+            v: bits(uv, 16, 14) as i32,
+            stq: [st as u32, (st >> 32) as u32, (c >> 32) as u32],
+            z: if fog {
+                bits(v, 32, 24) as u32
+            } else {
+                (v >> 32) as u32
+            },
+        });
         let prim = bits(self.regs[reg::PRIM as usize], 0, 3);
         let need = match prim {
             0 => 1,
@@ -173,14 +214,9 @@ impl Gs {
         }
         if kick {
             let attrs = self.attrs();
-            if bits(attrs, 4, 1) == 1 {
+            // Textures on points/lines are not sampled yet (D45).
+            if bits(attrs, 4, 1) == 1 && matches!(prim, 0..=2) {
                 self.unsupported.textured_prims += 1;
-            }
-            if bits(attrs, 6, 1) == 1 {
-                self.unsupported.alpha_blended_prims += 1;
-            }
-            if bits(self.regs[reg::TEST_1 as usize + ctxt], 16, 1) == 1 {
-                self.unsupported.depth_tested_prims += 1;
             }
             let n = self.queue.len();
             let vs: Vec<Vertex> = self.queue[n - need..].to_vec();

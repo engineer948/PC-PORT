@@ -28,15 +28,6 @@ pub const SYS_SETUP_HEAP: i32 = 61;
 pub const SYS_END_OF_HEAP: i32 = 62;
 /// `FlushCache(op)`: no caches are modelled → no-op, returns 0.
 pub const SYS_FLUSH_CACHE: i32 = 100;
-/// Semaphores: single-threaded placeholder (D33) — CreateSema hands out ids,
-/// the others succeed immediately (no thread can block yet).
-pub const SYS_CREATE_SEMA: i32 = 64;
-pub const SYS_DELETE_SEMA: i32 = 65;
-pub const SYS_SIGNAL_SEMA: i32 = 66;
-pub const SYS_WAIT_SEMA: i32 = 68;
-pub const SYS_POLL_SEMA: i32 = 69;
-/// `iSignalSema` is -67 (not -66) in the public list.
-pub const SYS_ISIGNAL_SEMA: i32 = -67;
 /// `AddDmacHandler(channel, handler, next)` → handler id (> 0).
 pub const SYS_ADD_DMAC_HANDLER: i32 = 18;
 /// `_EnableDmac(channel)`.
@@ -112,8 +103,10 @@ pub struct HleState {
     pub sif_sys: [Option<u32>; SIF_REGS],
     /// SMFLAG bits cleared by the EE (see [`HleState::sif_get`]).
     pub smflag_cleared: u32,
-    /// Last semaphore id handed out.
-    pub sema_id: u32,
+    /// EE threads and semaphores (D43).
+    pub threads: crate::threads::Threads,
+    /// Interrupt controller + VSync clock (D44).
+    pub intc: crate::intc::Intc,
     /// Last SIF DMA transfer id handed out.
     pub dma_id: u32,
     /// DMAC interrupt handlers: (channel, handler address, enabled).
@@ -216,7 +209,12 @@ pub fn syscall(
         let m = |o: u32| st.mem[((a.wrapping_add(o)) as u64 & mem_mask) as usize] as u32;
         m(0) | m(1) << 8 | m(2) << 16 | m(3) << 24
     };
+    // Threads and semaphores (D43): state changes only; the run loop
+    // switches registers afterwards ([`crate::threads::Threads::dispatch`]).
+    let thread_call = hs.threads.syscall(num, st, rf, mem_mask).is_some()
+        || hs.intc.syscall(num, st, rf).is_some(); // interrupts (D44)
     match key {
+        _ if thread_call => {}
         SYS_EXIT => return Action::Exit(st.reg(gpr(A0)) as u32 as i32),
         SYS_SETUP_THREAD => {
             let ram_top = (mem_mask as u32).wrapping_add(1);
@@ -261,18 +259,6 @@ pub fn syscall(
             st.set_reg(rf, gpr(V0), 0);
         }
         SYS_SIF_DMA_STAT => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
-        SYS_CREATE_SEMA => {
-            hs.sema_id = hs.sema_id.wrapping_add(1).max(1) & 0x7FFF_FFFF;
-            st.set_reg(rf, gpr(V0), hs.sema_id as u64);
-        }
-        SYS_DELETE_SEMA | SYS_SIGNAL_SEMA | SYS_WAIT_SEMA | SYS_POLL_SEMA => {
-            let id = st.reg(gpr(A0));
-            st.set_reg(rf, gpr(V0), id);
-        }
-        _ if num == SYS_ISIGNAL_SEMA => {
-            let id = st.reg(gpr(A0));
-            st.set_reg(rf, gpr(V0), id);
-        }
         SYS_SIF_SET_DMA => {
             // SifDmaTransfer_t[count]: src, dest, size, attr (16 bytes each).
             let (arr, n) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)).min(MAX_SIF_DMA));
@@ -352,6 +338,9 @@ pub fn syscall(
 
 /// Human-readable name of a known syscall number (our own static strings).
 pub fn syscall_name(num: i32) -> Option<&'static str> {
+    if let Some(n) = crate::threads::name(num).or_else(|| crate::intc::name(num)) {
+        return Some(n);
+    }
     match num.checked_abs()? {
         SYS_EXIT => Some("Exit"),
         SYS_SETUP_THREAD => Some("SetupThread"),
@@ -360,12 +349,6 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_FLUSH_CACHE => Some("FlushCache"),
         SYS_SIF_SET_DCHAIN => Some("sceSifSetDChain"),
         SYS_ADD_DMAC_HANDLER => Some("AddDmacHandler"),
-        SYS_CREATE_SEMA => Some("CreateSema"),
-        SYS_DELETE_SEMA => Some("DeleteSema"),
-        SYS_SIGNAL_SEMA => Some("SignalSema"),
-        SYS_WAIT_SEMA => Some("WaitSema"),
-        SYS_POLL_SEMA => Some("PollSema"),
-        67 if num == SYS_ISIGNAL_SEMA => Some("iSignalSema"),
         SYS_ENABLE_DMAC => Some("_EnableDmac"),
         SYS_SIF_DMA_STAT => Some("sceSifDmaStat"),
         SYS_SIF_SET_DMA => Some("sceSifSetDma"),
