@@ -22,7 +22,7 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
   required checks (lint, test ubuntu/windows/macos/fedora), exits as soon as the answer is known, max 30 min.
   Exit 0 = merge; 1 = a check failed (fix it); 2 = cancelled (usually no runner was assigned → re-run failed jobs once:
   `gh api -X POST repos/engineer948/pc-port/actions/runs/<run_id>/rerun-failed-jobs`, then wait again);
-  3 = timeout. Packaging jobs (flatpak, msi, deb, macOS tar.gz) are not required; a hung one may be cancelled.
+  3 = timeout; 4 = no check run appeared within 5 min (CI not triggered, usually docs-only → merge). Packaging jobs (flatpak, msi, deb, macOS tar.gz) are not required; a hung one may be cancelled.
   If every required check succeeded — or CI was skipped because only docs changed — merge it:
   `gh api -X PUT repos/engineer948/pc-port/pulls/<n>/merge -f merge_method=merge`. A failed check: fix it if small,
   otherwise do not merge and report it. "skipped" release jobs are normal.
