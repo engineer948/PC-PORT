@@ -272,7 +272,10 @@ mod tests {
         let d = dir("link");
         let link = d.join("escape");
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+        // Target: an existing file outside the root (macOS has no /etc/hostname).
+        let outside = std::env::temp_dir().join(format!("pcport-fio-out-{}", std::process::id()));
+        std::fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert_eq!(resolve(&d, b"host:escape"), Err(EACCES));
     }
 
