@@ -1,9 +1,9 @@
 # STATUS
 
-_Last updated: 2026-12-01 (scheduled run: MFC0/MTC0 + crt0 kernel syscalls 60/61/62/100)._
+_Last updated: 2026-12-02 (session: TyraCraft north star — COP0 … SBV library HLE, first image)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 75 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 75 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -23,24 +23,22 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 
-**v0.1.0 published (pre-release, 2026-12-01).** North star: TyraCraft (owner's prebuilt ELF) now runs
-**1,400,342 instructions** (was 8) and stops on `MFC0 v0, $12` (COP0 Status); kernel syscalls 60/61/62/100 are
-called but unimplemented → **both fixed this run** (MFC0/MTC0, D31; HLE SetupThread/SetupHeap/EndOfHeap/FlushCache).
-**Re-measured (same ELF, sha256 verified):** now runs into the **200,000,000-step limit**; syscall 122 is called
-22,066,393× from 0x002a7544 (a polling loop), 18/22/120 once each → SIF register HLE (D32) passes that loop; now it
-polls `SIF_SREG_RPCINIT` → **HLE IOP step 1 built (D32)**: SIF command channel, RPC bind/call, nested DMAC handler
-calls; semaphores placeholder (D33). Now: **1,475,616 instructions, stops on `LWC1` (FPU, opcode 0x31) at
-0x002bce74** → FPU moves (D34) + VU0 moves (D35) → PMFHL + HI1/LO1 (D36) → IOP reboot (D37) → **runs into the 200M
-step limit polling DMAC channel 2 (GIF)** → MMIO bus + DMAC/GIF (D38) → **TyraCraft draws its own assertion screen
-via GIF (5.7M qwords): "Failed to load Applying SBV Patches sbv_patch_enable_lmb"** — the ps2sdk SBV patch needs IOP
-RAM + IOP kernel structures (D38 options). `run --trace-pc <addr>` records a0..a3 at an address.
-**FIRST IMAGE (D39):** GS software renderer (`crates/gpu-ps2`) fed by GIF DMA; `pc-port run <elf> --frame out.png`
-renders TyraCraft's assertion screen (640×448, text readable). → Library-function HLE (D40) stubs the 3 ps2sdk SBV
-BIOS patches → assertion gone; TyraCraft now **loads its IOP modules** (LOADFILE RPC 0x80000006 fn 6 ×9, server
-0x80000003 fn 1/2, 0x80000593 fn 1 — no HLE servers yet) and spins at 0x00210c94. Also called: CreateThread/StartThread/GetThreadId/ChangeThreadPriority (thread
-model needed), AddIntcHandler (16), GetEntryAddress (91), Get/SetOsdConfigParam (74/75/111); IOP RPC server
-0x80000001 functions 0/1/2 without an HLE server.
-Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <addr>` shows code at any address.
+**v0.1.0 published (pre-release, 2026-12-01).**
+
+## North star: TyraCraft (owner's prebuilt ELF, D28/D29) — each stop became the next task
+| step | stop before → fix | decision |
+|---|---|---|
+| 1 | 8 insns: `SQ` → LQ/SQ + 128-bit GPRs | D30 |
+| 2 | 1.4M: `MFC0 $12` → COP0 registers; crt0 syscalls 60/61/62/100 | D31 |
+| 3 | 200M-step poll of SifGetReg → SIF registers ("IOP booted") | D32 |
+| 4 | RPCINIT wait → HLE IOP: SIF commands, RPC bind/call, nested DMAC handler; semaphore placeholders | D32, D33 |
+| 5 | `LWC1` → FPU regs + moves; `LQC2` → VU0 regs + moves | D34, D35 |
+| 6 | `PMFHL.LW` → HI1/LO1, PMFHL/PMTHL; IOP reset → HLE reboot, SMFLAG flags | D36, D37 |
+| 7 | GIF DMA poll at 0x1000A000 → MMIO bus, DMAC (instant DMA), scratchpad | D38 |
+| 8 | assertion text in GIF data → **GS software renderer: first image** (`run --frame`) | D39 |
+| 9 | "Failed to load … SBV Patches" ×3 → library HLE stubs (by signature) | D40 |
+| now | loads IOP modules over RPC (no HLE servers), spins at 0x00210c94 → NEXT 1 | — |
+Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
 - `cargo build --workspace`, `cargo test --workspace` (193 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
@@ -57,9 +55,11 @@ Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <a
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
-- No float/vector IR types; no calls/indirect jumps in IR (needed for MIPS).
+- No float/vector IR types (FPU/VU0 arithmetic waits for D34); no indirect-jump terminator in IR.
+- HLE IOP: no RPC servers (LOADFILE, heap, FILEIO), no RPC_RDATA, no IOP RAM/CPU. No threads, no interrupts, no VSync.
 - GS renderer: no textures/alpha/depth yet; no VIF/VU1 path (Tyra draws 3D through VU1).
-- Native ports ignore MMIO devices (D38). Runtime: guest data embedded in the C file; ~20 syscalls (crt0, SIF, DMAC handler, semaphores placeholder); HLE IOP = SIF commands + RPC bind/call, no RPC servers, no IOP CPU; COP0 Count does not advance; 32 MiB masked RAM + device bus (D38); GS software renderer only (D39).
+- Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
+  file; ~25 syscalls (crt0, SIF, DMAC handler, semaphore placeholders); COP0 Count does not advance; no Vulkan yet.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -72,8 +72,8 @@ Run `scripts/northstar.sh <elf>` (reports the stop pc); `pc-port disasm <elf> <a
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
-7. 2026-12-01 (scheduled) — MFC0/MTC0 + COP0 register file (D31, mutation-checked); HLE syscalls 60/61/62/100; owner: TyraCraft → SIF registers (D32), syscall numbers verified, `pc-port disasm`; HLE IOP step 1 (D32, D33); FPU + VU0 register moves (D34, D35); PMFHL (D36); IOP reboot (D37); MMIO + DMAC/GIF (D38); GS software renderer → first image (D39); SBV patches stubbed (D40).
+7. 2026-12-01/02 (scheduled run, then owner: "do what TyraCraft needs") — north-star steps 2–9 above (D31–D40),
+   PRs #19–#25; first image; CI lessons (fmt after scripted edits, lint with CI toolchain, rt-lib test race).
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
 4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.
-3. 2026-12-01 (owner: "next") — `pc-port build`: native ports with dispatcher + resume points; mutation-checked.
