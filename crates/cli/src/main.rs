@@ -508,6 +508,7 @@ fn run_ps2(
                 },
             },
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
+            "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func})).collect::<Vec<_>>()},
             "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
             "unknown_iop_commands": r.unknown_iop_commands.iter().map(|c| serde_json::json!({"cid": format!("{:#010x}", c.cid), "count": c.count})).collect::<Vec<_>>(),
         }))?;

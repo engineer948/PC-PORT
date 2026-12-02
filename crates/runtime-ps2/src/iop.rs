@@ -23,12 +23,38 @@ pub const SIF_CMD_RESET_CMD: u32 = SIF_CMD_SYSTEM | 3;
 pub const SIF_CMD_RPC_END: u32 = SIF_CMD_SYSTEM | 8;
 pub const SIF_CMD_RPC_BIND: u32 = SIF_CMD_SYSTEM | 9;
 pub const SIF_CMD_RPC_CALL: u32 = SIF_CMD_SYSTEM | 10;
+/// `sceSifGetOtherData`: the EE asks the IOP to copy IOP memory to the EE.
+pub const SIF_CMD_RPC_RDATA: u32 = SIF_CMD_SYSTEM | 12;
 pub const SIF_SREG_RPCINIT: u32 = 0;
 /// Placeholder IOP addresses handed out as RPC server handles / buffers
 /// (IOP RAM is not modelled; the EE only stores and sends them back).
-pub const HLE_SERVER_BASE: u32 = 0x0010_0000;
+/// Server `n` gets `sd = BASE + n * STRIDE`; its receive buffer (where the
+/// EE's send data lands) is `sd + 0x100` .. `sd + STRIDE` in IOP RAM.
+pub const HLE_SERVER_BASE: u32 = 0x001C_0000;
 pub const HLE_SERVER_STRIDE: u32 = 0x1000;
 const MAX_SERVERS: usize = 64;
+/// IOP RAM (2 MiB). Only data the EE sends there is stored; no IOP code runs.
+pub const IOP_RAM_SIZE: usize = 2 << 20;
+/// HLE IOP heap (`SifAllocIopHeap`): below the server area.
+pub const IOP_HEAP_BASE: u32 = 0x0002_0000;
+pub const IOP_HEAP_END: u32 = HLE_SERVER_BASE;
+const MAX_HEAP_BLOCKS: usize = 1024;
+const MAX_MODULES: usize = 256;
+/// Longest module name / path kept for the report.
+const MAX_MODULE_NAME: usize = 64;
+
+/// RPC server ids and function numbers (ps2sdk `loadfile.c`, `iopheap.c`,
+/// `loadfile-common.h`; facts only).
+pub const SID_LOADFILE: u32 = 0x8000_0006;
+pub const SID_IOPHEAP: u32 = 0x8000_0003;
+pub const LF_F_MOD_LOAD: u32 = 0;
+pub const LF_F_MOD_BUF_LOAD: u32 = 6;
+pub const IH_ALLOC: u32 = 1;
+pub const IH_FREE: u32 = 2;
+/// Program header type of an IRX's `.iopmod` segment; the module name
+/// starts 26 bytes into it (after id, entry, gp, 3 sizes, version).
+const PT_SCE_IOPMOD: u32 = 0x7000_0080;
+const IOPMOD_NAME_OFFSET: u32 = 26;
 const MAX_RPC_STATS: usize = 256;
 /// DMAC channel of SIF0 (IOP → EE).
 pub const DMAC_SIF0: u32 = 5;
@@ -54,6 +80,19 @@ pub struct RpcCall {
     pub count: u64,
 }
 
+/// An IOP module the EE asked LOADFILE to load (D41). Nothing runs: the
+/// HLE only records it and reports success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModule {
+    pub id: u32,
+    /// Module name from the IRX `.iopmod` header (buffer loads) or the
+    /// path (file loads). **Untrusted binary-derived bytes**: escape before
+    /// showing them.
+    pub name: Vec<u8>,
+    /// LOADFILE function used ([`LF_F_MOD_LOAD`] or [`LF_F_MOD_BUF_LOAD`]).
+    pub func: u32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HleIop {
     /// Server ids bound so far; index = handle slot.
@@ -71,6 +110,15 @@ pub struct HleIop {
     pub rebooting: bool,
     /// Completed IOP reboots.
     pub reboots: u32,
+    /// IOP RAM, allocated on first use ([`IOP_RAM_SIZE`] bytes).
+    ram: Vec<u8>,
+    /// Allocated heap blocks (address, size), sorted by address.
+    heap: Vec<(u32, u32)>,
+    pub modules: Vec<LoadedModule>,
+    /// IOP → EE memory writes (RPC return data, RPC_RDATA) that must land in
+    /// EE RAM before the next pending packet is delivered. The SIF DMA
+    /// syscall applies them right after [`HleIop::command`].
+    pub ee_writes: Vec<(u32, Vec<u8>)>,
 }
 
 fn word(p: &[u8], i: usize) -> u32 {
@@ -121,27 +169,33 @@ impl HleIop {
                 self.rpc_end(p, SIF_CMD_RPC_BIND, sd, sd + 0x100);
             }
             // Call packet: ..., cd, rpc_number, send_size, recvbuf,
-            // recv_size, rmode, sd (words 7..=13). No HLE server exists yet:
-            // the call is counted and finished without return data.
+            // recv_size, rmode, sd (words 7..=13). The send data already
+            // sits in the server's buffer (DMA'd before the packet).
             SIF_CMD_RPC_CALL => {
                 let sd = word(p, 13);
                 let slot = sd.wrapping_sub(HLE_SERVER_BASE) / HLE_SERVER_STRIDE;
                 let sid = self.servers.get(slot as usize).copied().unwrap_or(0);
-                let func = word(p, 8);
-                if let Some(c) = self
-                    .rpc_calls
-                    .iter_mut()
-                    .find(|c| c.sid == sid && c.func == func)
-                {
-                    c.count += 1;
-                } else if self.rpc_calls.len() < MAX_RPC_STATS {
-                    self.rpc_calls.push(RpcCall {
-                        sid,
-                        func,
-                        count: 1,
-                    });
+                let (func, recvbuf, recv_size) = (word(p, 8), word(p, 10), word(p, 11));
+                match self.serve(sid, func, sd + 0x100) {
+                    Some(reply) => {
+                        let n = (4 * reply.len()).min(recv_size as usize);
+                        if n > 0 {
+                            let bytes = reply.iter().flat_map(|w| w.to_le_bytes());
+                            self.ee_writes.push((recvbuf, bytes.take(n).collect()));
+                        }
+                    }
+                    None => self.count_unimplemented(sid, func),
                 }
                 self.rpc_end(p, SIF_CMD_RPC_CALL, sd, 0);
+            }
+            // Other-data packet: ..., recvbuf, src (IOP), dest (EE), size.
+            SIF_CMD_RPC_RDATA => {
+                let (src, dest, size) = (word(p, 8), word(p, 9), word(p, 10));
+                let data = (0..(size as usize).min(IOP_RAM_SIZE) as u32)
+                    .map(|i| self.read8(src.wrapping_add(i)))
+                    .collect();
+                self.ee_writes.push((dest, data));
+                self.rpc_end(p, SIF_CMD_RPC_RDATA, 0, 0);
             }
             _ => {
                 if let Some(u) = self.unknown.iter_mut().find(|u| u.cid == cid) {
@@ -150,6 +204,128 @@ impl HleIop {
                     self.unknown.push(UnknownCommand { cid, count: 1 });
                 }
             }
+        }
+    }
+
+    fn count_unimplemented(&mut self, sid: u32, func: u32) {
+        if let Some(c) = self
+            .rpc_calls
+            .iter_mut()
+            .find(|c| c.sid == sid && c.func == func)
+        {
+            c.count += 1;
+        } else if self.rpc_calls.len() < MAX_RPC_STATS {
+            self.rpc_calls.push(RpcCall {
+                sid,
+                func,
+                count: 1,
+            });
+        }
+    }
+
+    /// HLE RPC servers. `args` = IOP address of the call's send data.
+    /// Returns the reply words, or `None` if the call is not implemented.
+    fn serve(&mut self, sid: u32, func: u32, args: u32) -> Option<Vec<u32>> {
+        match (sid, func) {
+            // _lf_module_buffer_load_arg: p.ptr = IRX image in IOP RAM.
+            // Reply: p.result = module id, q.modres = 0 (start ok).
+            (SID_LOADFILE, LF_F_MOD_BUF_LOAD) => {
+                let ptr = self.read32(args);
+                let name = self.irx_name(ptr).unwrap_or_default();
+                Some(vec![self.add_module(name, func), 0])
+            }
+            // _lf_module_load_arg: path at offset 8 (a ROM/host module).
+            (SID_LOADFILE, LF_F_MOD_LOAD) => {
+                let name = self.cstr(args + 8, MAX_MODULE_NAME);
+                Some(vec![self.add_module(name, func), 0])
+            }
+            (SID_IOPHEAP, IH_ALLOC) => Some(vec![self.heap_alloc(self.read32(args))]),
+            (SID_IOPHEAP, IH_FREE) => {
+                let addr = self.read32(args);
+                Some(vec![match self.heap.iter().position(|b| b.0 == addr) {
+                    Some(i) => {
+                        self.heap.remove(i);
+                        0
+                    }
+                    None => u32::MAX, // -1
+                }])
+            }
+            _ => None,
+        }
+    }
+
+    fn add_module(&mut self, mut name: Vec<u8>, func: u32) -> u32 {
+        name.truncate(MAX_MODULE_NAME);
+        let id = self.modules.len() as u32 + 1;
+        if self.modules.len() < MAX_MODULES {
+            self.modules.push(LoadedModule { id, name, func });
+        }
+        id
+    }
+
+    /// First-fit allocation, 16-byte aligned; 0 when the heap is full.
+    fn heap_alloc(&mut self, size: u32) -> u32 {
+        let size = (size.max(1) as u64).next_multiple_of(16);
+        if self.heap.len() >= MAX_HEAP_BLOCKS {
+            return 0;
+        }
+        let mut at = IOP_HEAP_BASE as u64;
+        let mut index = self.heap.len();
+        for (i, &(a, s)) in self.heap.iter().enumerate() {
+            if at + size <= a as u64 {
+                index = i;
+                break;
+            }
+            at = a as u64 + s as u64;
+        }
+        if at + size > IOP_HEAP_END as u64 {
+            return 0;
+        }
+        self.heap.insert(index, (at as u32, size as u32));
+        at as u32
+    }
+
+    /// Name in the `.iopmod` segment of the IRX image at `ptr` (ELF32 LE).
+    fn irx_name(&self, ptr: u32) -> Option<Vec<u8>> {
+        if self.read32(ptr) != u32::from_le_bytes(*b"\x7fELF") {
+            return None;
+        }
+        let phoff = self.read32(ptr + 0x1C);
+        let phnum = self.read32(ptr + 0x2C) & 0xFFFF;
+        (0..phnum.min(16)).find_map(|i| {
+            let ph = ptr.wrapping_add(phoff).wrapping_add(32 * i);
+            (self.read32(ph) == PT_SCE_IOPMOD).then(|| {
+                let seg = ptr.wrapping_add(self.read32(ph + 4));
+                self.cstr(seg + IOPMOD_NAME_OFFSET, MAX_MODULE_NAME)
+            })
+        })
+    }
+
+    fn cstr(&self, addr: u32, max: usize) -> Vec<u8> {
+        (0..max as u32)
+            .map(|i| self.read8(addr.wrapping_add(i)))
+            .take_while(|&b| b != 0)
+            .collect()
+    }
+
+    fn read8(&self, addr: u32) -> u8 {
+        self.ram
+            .get(addr as usize & (IOP_RAM_SIZE - 1))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn read32(&self, addr: u32) -> u32 {
+        u32::from_le_bytes([0, 1, 2, 3].map(|i| self.read8(addr.wrapping_add(i))))
+    }
+
+    /// SIF DMA from the EE into IOP RAM (anything but the command buffer).
+    pub fn dma_to_iop(&mut self, dest: u32, data: &[u8]) {
+        if self.ram.is_empty() {
+            self.ram = vec![0; IOP_RAM_SIZE];
+        }
+        for (i, &b) in data.iter().take(IOP_RAM_SIZE).enumerate() {
+            self.ram[dest.wrapping_add(i as u32) as usize & (IOP_RAM_SIZE - 1)] = b;
         }
     }
 
@@ -163,12 +339,14 @@ impl HleIop {
         ));
     }
 
-    /// The rebooted IOP forgets the EE buffer, its RPC state and bound
-    /// servers; pending answers are dropped.
+    /// The rebooted IOP forgets the EE buffer, its RPC state, bound servers,
+    /// its RAM and heap; pending answers are dropped. The module list is kept
+    /// for the run report (ids keep counting up).
     pub fn finish_reboot(&mut self) {
         *self = HleIop {
             unknown: std::mem::take(&mut self.unknown),
             rpc_calls: std::mem::take(&mut self.rpc_calls),
+            modules: std::mem::take(&mut self.modules),
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
@@ -260,5 +438,122 @@ mod tests {
                 count: 1
             }]
         );
+    }
+
+    /// A minimal IRX: ELF header (phoff 0x34, phnum 1) and one
+    /// PT_SCE_IOPMOD program header pointing at an iopmod with `name`.
+    pub(crate) fn fake_irx(name: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; 0xA0];
+        v[..4].copy_from_slice(b"\x7fELF");
+        v[0x1C..0x20].copy_from_slice(&0x34u32.to_le_bytes());
+        v[0x2C..0x2E].copy_from_slice(&1u16.to_le_bytes());
+        v[0x34..0x38].copy_from_slice(&PT_SCE_IOPMOD.to_le_bytes());
+        v[0x38..0x3C].copy_from_slice(&0x60u32.to_le_bytes());
+        v[0x60 + 26..0x60 + 26 + name.len()].copy_from_slice(name);
+        v
+    }
+
+    fn bind(iop: &mut HleIop, sid: u32) -> u32 {
+        iop.command(&packet(SIF_CMD_RPC_BIND, &[0, 0, 0, 0, sid]));
+        words(&iop.pending.pop_back().unwrap())[9]
+    }
+
+    /// cd, rpc_number, send_size, recvbuf, recv_size, rmode, sd
+    fn call(iop: &mut HleIop, sd: u32, func: u32, args: &[u32], recvbuf: u32, rsize: u32) {
+        let a: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+        iop.dma_to_iop(sd + 0x100, &a);
+        iop.command(&packet(
+            SIF_CMD_RPC_CALL,
+            &[0, 0, 0, 0, func, a.len() as u32, recvbuf, rsize, 1, sd],
+        ));
+    }
+
+    fn reply(iop: &mut HleIop) -> (u32, Vec<u32>) {
+        assert_eq!(iop.ee_writes.len(), 1, "{:?}", iop.ee_writes);
+        let (a, d) = iop.ee_writes.pop().unwrap();
+        (a, words(&d))
+    }
+
+    #[test]
+    fn loadfile_buffer_load_records_the_irx_name_and_replies() {
+        let mut iop = HleIop::default();
+        let heap = bind(&mut iop, SID_IOPHEAP);
+        let lf = bind(&mut iop, SID_LOADFILE);
+        // SifExecModuleBuffer: alloc → DMA the IRX there → load from buffer.
+        call(&mut iop, heap, IH_ALLOC, &[0x80], 0x3000, 4);
+        let (at, w) = reply(&mut iop);
+        assert_eq!((at, w[0]), (0x3000, IOP_HEAP_BASE));
+        iop.dma_to_iop(IOP_HEAP_BASE, &fake_irx(b"sio2man"));
+        call(
+            &mut iop,
+            lf,
+            LF_F_MOD_BUF_LOAD,
+            &[IOP_HEAP_BASE, 0],
+            0x3100,
+            8,
+        );
+        assert_eq!(reply(&mut iop), (0x3100, vec![1, 0]));
+        // A second module gets the next id; a non-ELF buffer has no name.
+        call(&mut iop, lf, LF_F_MOD_BUF_LOAD, &[0x1234, 0], 0x3100, 8);
+        assert_eq!(reply(&mut iop).1, [2, 0]);
+        assert_eq!(iop.modules[0].name, b"sio2man");
+        assert!(iop.modules[1].name.is_empty());
+        assert!(iop.rpc_calls.is_empty(), "{:?}", iop.rpc_calls);
+        // Every call is still answered with RPC_END.
+        let ends = iop.pending.iter().filter(|p| word(p, 2) == SIF_CMD_RPC_END);
+        assert_eq!(ends.count(), 3);
+    }
+
+    #[test]
+    fn loadfile_file_load_records_the_path() {
+        let mut iop = HleIop::default();
+        let lf = bind(&mut iop, SID_LOADFILE);
+        // arg_len, modres, path "rom0:X"
+        let path = u32::from_le_bytes(*b"rom0");
+        let rest = u32::from_le_bytes(*b":X\0\0");
+        call(&mut iop, lf, LF_F_MOD_LOAD, &[0, 0, path, rest], 0x3100, 8);
+        assert_eq!(reply(&mut iop).1, [1, 0]);
+        assert_eq!(iop.modules[0].name, b"rom0:X");
+        assert_eq!(iop.modules[0].func, LF_F_MOD_LOAD);
+    }
+
+    #[test]
+    fn iop_heap_allocates_first_fit_and_frees() {
+        let mut iop = HleIop::default();
+        let a = iop.heap_alloc(0x10);
+        let b = iop.heap_alloc(0x11); // rounded to 0x20
+        let c = iop.heap_alloc(0x10);
+        assert_eq!(
+            (a, b, c),
+            (IOP_HEAP_BASE, IOP_HEAP_BASE + 0x10, IOP_HEAP_BASE + 0x30)
+        );
+        let h = bind(&mut iop, SID_IOPHEAP);
+        call(&mut iop, h, IH_FREE, &[b], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [0]);
+        call(&mut iop, h, IH_FREE, &[b], 0x3000, 4); // double free
+        assert_eq!(reply(&mut iop).1, [u32::MAX]);
+        assert_eq!(iop.heap_alloc(0x20), b); // the hole is reused
+        assert_eq!(iop.heap_alloc(IOP_HEAP_END), 0); // too big
+                                                     // Reply data is cut to recv_size (0 → no write at all).
+        call(&mut iop, h, IH_ALLOC, &[4], 0x3000, 0);
+        assert!(iop.ee_writes.is_empty());
+    }
+
+    #[test]
+    fn unknown_server_function_is_counted_and_rdata_copies_iop_memory() {
+        let mut iop = HleIop::default();
+        let fio = bind(&mut iop, 0x8000_0001);
+        call(&mut iop, fio, 0, &[], 0x3000, 4);
+        assert!(iop.ee_writes.is_empty());
+        assert_eq!(iop.rpc_calls[0].sid, 0x8000_0001);
+        iop.dma_to_iop(0x5000, &[1, 2, 3, 4, 5]);
+        // rec_id, pkt_addr, rpc_id, recvbuf, src, dest, size
+        iop.command(&packet(
+            SIF_CMD_RPC_RDATA,
+            &[0, 0, 0, 0x777, 0x5001, 0x4000, 3],
+        ));
+        assert_eq!(iop.ee_writes, [(0x4000, vec![2, 3, 4])]);
+        let end = words(iop.pending.back().unwrap());
+        assert_eq!((end[7], end[8]), (0x777, SIF_CMD_RPC_RDATA));
     }
 }

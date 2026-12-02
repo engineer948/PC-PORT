@@ -5,23 +5,24 @@ Principles: DECISIONS D17 (generic PS2 conversion, hybrid engine, no per-game ha
 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Pacing: AUTOMATION §2–3. Before every push:
 `cargo fmt --all` + `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-02)
+## Where we are (2026-12-02, scheduled run)
 TyraCraft (north star, D28/D29) runs past crt0, SIF/IOP boot, IOP reboot, 3 SBV patches (stubbed, D40) and draws
-through the GS software renderer (first image, D39). It now **loads its IOP modules over RPC and spins at
-0x00210c94** (no HLE RPC servers yet). Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf>`; picture:
+through the GS software renderer (first image, D39). Last measured stop: it **loads its IOP modules over RPC and
+spins at 0x00210c94**. This run added the HLE RPC servers LOADFILE (fn 0/6) + IOP heap (fn 1/2), IOP RAM, reply data
+and RPC_RDATA (D41) — tested with hand-built packets only; the ELF was not uploaded, so **re-measure first** when it
+is. Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf>` (now also lists "IOP modules (HLE)"); picture:
 `pc-port run <elf> --max-steps 60000000 --frame out.png`; debug: `pc-port disasm <elf> <addr>`,
 `run --json --trace-pc <addr>`. The ELF is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`,
 never committed). The stop point is always the next task (D28).
 
 ## ORDER (owner 2026-12-01/02: north star first, graphics early, "a then b" done)
-1. **HLE IOP RPC servers** (`crates/runtime-ps2/src/iop.rs`; D-entry first). Verify server ids / function numbers
-   from ps2sdk public headers (facts only, quarantine + scan, CREDITS row exists). Seen calls:
-   - 0x80000006 fn 6 ×9 (LOADFILE LoadModuleBuffer?): find the IRX name in the EE buffer, record it, return success
-     + module id; a list of "loaded IOP modules" in the run report.
-   - 0x80000003 fn 1/2 (IOP heap? alloc/free): hand out addresses from an HLE IOP heap.
-   - 0x80000001 fn 0/1/2/3 (FILEIO open/close/read/…?): files next to the ELF, workspace-confined, read-only first.
-   - 0x80000593 fn 1 (unknown: look up). Unknown command 0x8000000c = SIF_CMD_RPC_RDATA (EE reads IOP memory).
-   - RPC_CALL needs return data: DMA the reply into the EE `recvbuf` before RPC_END. Then find the 0x00210c94 loop.
+1. **HLE IOP RPC servers, step 2** (`crates/runtime-ps2/src/iop.rs`, D41 pattern: `serve()` reads args at
+   `sd + 0x100` in IOP RAM, returns reply words). If the ELF is available: re-run northstar, check that 9 modules are
+   listed and no 0x80000006/0x80000003 calls remain unimplemented, then follow the new stop point. Otherwise:
+   - FILEIO 0x80000001 (D-entry first: workspace-confined, read-only, files next to the ELF; host paths are
+     untrusted guest strings). Facts: ps2sdk `ee/kernel/src/fileio.c` + `common/include/fileio-common.h` (already
+     scanned clean at commit b5d7430; re-clone into `.quarantine/` — it is not kept between sessions).
+   - 0x80000593 fn 1: look the server id up in ps2sdk (grep the clone); unknown → keep counting it.
 2. **Thread model** (D-entry first; replaces the D33 semaphore placeholders): CreateThread 32, StartThread 34,
    GetThreadId 47, ChangeThreadPriority 41, ReferThreadStatus 48, real WaitSema/SignalSema; cooperative scheduling
    in the interpreter loop is enough at first.

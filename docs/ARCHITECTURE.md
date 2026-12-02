@@ -32,7 +32,7 @@ crates/
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
-               iop (HLE IOP: SIF commands, RPC, reboot; replies run the program's DMAC handler nested, D32/D37),
+               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)

@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-02 (session: TyraCraft north star — COP0 … SBV library HLE, first image)._
+_Last updated: 2026-12-02 (scheduled run: HLE IOP RPC servers LOADFILE + heap, D41)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 75 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -37,11 +37,12 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 7 | GIF DMA poll at 0x1000A000 → MMIO bus, DMAC (instant DMA), scratchpad | D38 |
 | 8 | assertion text in GIF data → **GS software renderer: first image** (`run --frame`) | D39 |
 | 9 | "Failed to load … SBV Patches" ×3 → library HLE stubs (by signature) | D40 |
-| now | loads IOP modules over RPC (no HLE servers), spins at 0x00210c94 → NEXT 1 | — |
+| 10 | loads IOP modules over RPC → IOP RAM, LOADFILE + IOP heap servers, reply data, RPC_RDATA | D41 |
+| now | not re-measured (ELF not uploaded this run); last seen: spin at 0x00210c94 → NEXT 1 | — |
 Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (193 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (198 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -56,7 +57,7 @@ Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `
 
 ## What does not work / not done
 - No float/vector IR types (FPU/VU0 arithmetic waits for D34); no indirect-jump terminator in IR.
-- HLE IOP: no RPC servers (LOADFILE, heap, FILEIO), no RPC_RDATA, no IOP RAM/CPU. No threads, no interrupts, no VSync.
+- HLE IOP: servers LOADFILE (fn 0/6) + IOP heap (fn 1/2) only (D41); no FILEIO, no IOP CPU (IRX code never runs). No threads, no interrupts, no VSync.
 - GS renderer: no textures/alpha/depth yet; no VIF/VU1 path (Tyra draws 3D through VU1).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
   file; ~25 syscalls (crt0, SIF, DMAC handler, semaphore placeholders); COP0 Count does not advance; no Vulkan yet.
@@ -68,12 +69,13 @@ Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 18 (interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 8 (sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| runtime-ps2 | 23 (IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 8 (sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
+8. 2026-12-02 (scheduled run) — HLE IOP RPC servers step 1 (D41): IOP RAM, LOADFILE, IOP heap, reply data,
+   RPC_RDATA, `iop_modules` in the run report; TyraCraft ELF not available → north star not re-measured.
 7. 2026-12-01/02 (scheduled run, then owner: "do what TyraCraft needs") — north-star steps 2–9 above (D31–D40),
    PRs #19–#25; first image; CI lessons (fmt after scripted edits, lint with CI toolchain, rt-lib test race).
 6. 2026-12-01 (owner: batch 2–3 small tasks per PR) — fallback feedback loop (D26), security L3 + L2, IR difftest budget, re-measured estimate, LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI (D27).
 5. 2026-12-01 (owner: "package it") — `pcport_rt` in all release packages + `pc-port self-test` smoke tests.
-4. 2026-12-01 (owner chose option b) — interpreter fallback via `pcport_rt` staticlib; shared HLE; mutation-checked.

@@ -286,8 +286,21 @@ pub fn syscall(
                         .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
                         .collect();
                     hs.iop.command(&p);
+                    // RPC return data / RPC_RDATA: instant IOP → EE DMA.
+                    for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
+                        for (k, b) in data.iter().enumerate() {
+                            let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
+                            st.mem[a as usize] = *b;
+                        }
+                    }
+                } else {
+                    // Send data (RPC arguments, IRX images) into IOP RAM.
+                    let len = (size as usize).min(crate::iop::IOP_RAM_SIZE) as u32;
+                    let data: Vec<u8> = (0..len)
+                        .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
+                        .collect();
+                    hs.iop.dma_to_iop(dest, &data);
                 }
-                // Extra data to other IOP addresses: IOP RAM is not modelled.
             }
             hs.dma_id = hs.dma_id.wrapping_add(1).max(1);
             st.set_reg(rf, gpr(V0), hs.dma_id as u64);

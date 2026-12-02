@@ -73,6 +73,8 @@ pub struct RunReport {
     pub unimplemented: Vec<UnimplementedSyscall>,
     /// IOP RPC calls without an HLE server (input for the next task).
     pub rpc_calls: Vec<iop::RpcCall>,
+    /// IOP modules loaded through the HLE LOADFILE server (D41).
+    pub iop_modules: Vec<iop::LoadedModule>,
     /// IOP commands the HLE IOP does not understand.
     pub unknown_iop_commands: Vec<iop::UnknownCommand>,
     /// Qwords sent per DMA channel / completed transfers (D38).
@@ -175,6 +177,7 @@ impl Machine {
             stdout,
             unimplemented: hs.unimplemented,
             rpc_calls: hs.iop.rpc_calls,
+            iop_modules: hs.iop.modules,
             unknown_iop_commands: hs.iop.unknown,
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,
