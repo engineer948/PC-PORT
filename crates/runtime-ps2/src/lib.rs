@@ -22,6 +22,7 @@
 pub mod devices;
 pub mod fileio;
 pub mod hle;
+pub mod intc;
 pub mod iop;
 pub mod libhle;
 pub mod native;
@@ -79,6 +80,8 @@ pub struct RunReport {
     pub iop_modules: Vec<iop::LoadedModule>,
     /// EE thread register swaps (D43; 0 = the program used no threads).
     pub thread_switches: u64,
+    /// VSync (VBLANK start) events so far (D44).
+    pub vblanks: u64,
     /// FILEIO open requests and their results (D42).
     pub file_opens: Vec<fileio::FileOpen>,
     /// IOP commands the HLE IOP does not understand.
@@ -190,6 +193,7 @@ impl Machine {
             iop_modules: hs.iop.modules,
             file_opens: hs.iop.files.opens,
             thread_switches: hs.threads.switches,
+            vblanks: hs.intc.vblanks,
             unknown_iop_commands: hs.iop.unknown,
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,
@@ -226,16 +230,30 @@ pub fn interp_loop(
     stop: &mut dyn FnMut(&GuestState) -> bool,
 ) -> (LoopEnd, u64) {
     let mut steps = 0;
+    let count = pc_port_arch_mips::cop0(9);
     while steps < max_steps {
         // A thread function returned: ExitThread (D43).
         if st.reg(PC) as u32 == threads::THREAD_EXIT && st.reg(DS) == 0 {
             hs.threads.exit_live();
-            if hs.threads.dispatch(st).is_err() {
-                return (LoopEnd::Done(deadlock(st)), steps);
+            match schedule(image, mm, rf, st, hs, out) {
+                Ok(n) => steps += n,
+                Err(o) => return (LoopEnd::Done(o), steps),
             }
             continue;
         }
+        // Interrupts due now (VSync, D44), between two instructions.
+        if hs.intc.clock >= hs.intc.next_event() {
+            match service_interrupts(image, mm, rf, st, hs, out)
+                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
+            {
+                Ok(n) => steps += n,
+                Err(o) => return (LoopEnd::Done(o), steps),
+            }
+        }
         steps += 1;
+        hs.intc.clock += 1;
+        // COP0 Count follows the instruction clock (D31: time belongs to the runtime).
+        st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Halt => {
@@ -247,12 +265,11 @@ pub fn interp_loop(
                 if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
                     return (LoopEnd::Done(Outcome::Exited(s)), steps);
                 }
-                match deliver_iop_packets(image, mm, rf, st, hs, out) {
+                match deliver_iop_packets(image, mm, rf, st, hs, out)
+                    .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
+                {
                     Ok(n) => steps += n,
                     Err(o) => return (LoopEnd::Done(o), steps),
-                }
-                if hs.threads.dispatch(st).is_err() {
-                    return (LoopEnd::Done(deadlock(st)), steps);
                 }
             }
             StepResult::Trap(code) => {
@@ -265,6 +282,59 @@ pub fn interp_loop(
         }
     }
     (LoopEnd::Done(Outcome::StepLimit), steps)
+}
+
+/// Idle VSync events allowed while every thread waits (about 10 s of guest
+/// time) before the run is reported as deadlocked.
+pub const MAX_IDLE_EVENTS: u32 = 1200;
+
+/// Runs the highest-priority runnable thread (D43). While every thread
+/// waits, time skips to the next interrupt event and its handlers run
+/// (idle, D44); a wait no event ends within [`MAX_IDLE_EVENTS`] is a
+/// deadlock. Returns the handler instructions executed.
+pub fn schedule(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    for _ in 0..=MAX_IDLE_EVENTS {
+        if hs.threads.dispatch(st).is_ok() {
+            return Ok(steps);
+        }
+        hs.intc.skip_to_next_event();
+        steps += service_interrupts(image, mm, rf, st, hs, out)?;
+    }
+    Err(deadlock(st))
+}
+
+/// Raises the interrupts due at the current clock (D44): VSync sets GS CSR
+/// VSINT/FIELD, every cause sets its I_STAT bit, and the enabled handlers of
+/// enabled causes run as nested calls `handler(cause, arg, 0)`.
+pub fn service_interrupts(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    for cause in hs.intc.poll() {
+        if cause == intc::INTC_VBLANK_S {
+            hs.devices.vsync();
+        }
+        hs.devices.raise(cause);
+        for (addr, arg) in hs.intc.handlers_for(cause) {
+            let n = call_handler(image, mm, rf, st, hs, out, addr, [cause, arg, 0])?;
+            hs.intc.clock += n;
+            steps += n;
+        }
+    }
+    Ok(steps)
 }
 
 fn deadlock(st: &GuestState) -> Outcome {
@@ -318,13 +388,13 @@ pub fn deliver_iop_packets(
             .map(|h| h.1)
             .collect();
         for h in handlers {
-            steps += call_handler(image, mm, rf, st, hs, out, h, iop::DMAC_SIF0)?;
+            steps += call_handler(image, mm, rf, st, hs, out, h, [iop::DMAC_SIF0, 0, 0])?;
         }
     }
     Ok(steps)
 }
 
-/// Runs the guest function at `entry` with `a0 = arg` until it returns to
+/// Runs the guest function at `entry` with `a0..a2 = args` until it returns to
 /// [`HANDLER_RETURN`]; restores all registers afterwards.
 #[allow(clippy::too_many_arguments)]
 fn call_handler(
@@ -335,12 +405,14 @@ fn call_handler(
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
     entry: u32,
-    arg: u32,
+    args: [u32; 3],
 ) -> Result<u64, Outcome> {
     let saved = st.regs.clone();
     let sp = (st.reg(gpr(SP)) as u32).wrapping_sub(0x400) & !15;
     st.set_reg(rf, gpr(SP), sp as i32 as i64 as u64);
-    st.set_reg(rf, gpr(4), arg as u64);
+    for (i, a) in args.into_iter().enumerate() {
+        st.set_reg(rf, gpr(4 + i as u8), a as i32 as i64 as u64);
+    }
     st.set_reg(rf, gpr(31), HANDLER_RETURN as i32 as i64 as u64);
     st.set_reg(rf, PC, entry as u64);
     st.set_reg(rf, NPC, entry.wrapping_add(4) as u64);

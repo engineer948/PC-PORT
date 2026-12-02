@@ -432,3 +432,21 @@ specific file's header before copying (projects can contain differently licensed
   yet that could wake anyone; the stop point says what to build next. Run report: `thread_switches`.
 - Rejected: time slicing (the EE kernel has none), host threads (nondeterministic), keeping placeholders as a
   fallback (hides real waits). Not yet: SuspendThread/ResumeThread, event flags, alarms, Dis/EnableDispatchThread.
+
+## D44 — 2026-12-02 — Interrupts: deterministic instruction clock, VSync every 4.92M instructions, idle skip
+- Problem: frame loops wait for VSync (INTC handler + semaphore, or polling GS CSR VSINT); without interrupts a wait
+  only VSync can end stops as `TRAP_DEADLOCK` (D43), and COP0 Count never moved (D31).
+- Chosen (`crates/runtime-ps2/src/intc.rs`): time = guest instructions executed (`Intc::clock`, handler instructions
+  included); one field = 4,920,000 instructions (294.912 MHz / 59.94 Hz, 1 instruction ≈ 1 cycle); VBLANK_E 22/262 of a
+  field later. No host time → reproducible runs. At an event, between two instructions: GS CSR VSINT set + FIELD
+  toggled, I_STAT bit raised, and every enabled handler of an enabled cause runs as a nested call
+  `handler(cause, arg, 0)` (same mechanism as the SIF DMAC handler); then `schedule` (D43 dispatch). GS cause 0 is
+  raised with VBLANK_S unless GS IMR masks VSync (reset value: all masked). Missed fields are skipped, not replayed.
+- Idle: when every thread waits, the clock jumps to the next event and its handlers run; deadlock only after 1200 idle
+  events (~10 s of guest time) — so waiting costs no host time.
+- Syscalls: AddIntcHandler(2) 0x10 (`next` ignored: appended), RemoveIntcHandler 0x11, _EnableIntc/_DisableIntc
+  0x14/0x15 (+ `i` −0x1a/−0x1b), Enable/DisableIntcHandler 0x5C/0x5D, GsGetIMR/GsPutIMR 0x70/0x71. GS CSR writes:
+  bits 0–4 write-1-to-clear. COP0 Count = low 32 bits of the clock (interpreter only).
+- Not yet: COP0 Status IE/EIE and EI/DI (interrupts always deliverable between instructions), handler return-value
+  chain semantics (all handlers run), timers (TIM0–2, alarms), interrupts in native ports (they run in the
+  interpreter fallback only; native code does not advance the clock).

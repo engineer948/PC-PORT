@@ -105,6 +105,8 @@ pub struct HleState {
     pub smflag_cleared: u32,
     /// EE threads and semaphores (D43).
     pub threads: crate::threads::Threads,
+    /// Interrupt controller + VSync clock (D44).
+    pub intc: crate::intc::Intc,
     /// Last SIF DMA transfer id handed out.
     pub dma_id: u32,
     /// DMAC interrupt handlers: (channel, handler address, enabled).
@@ -209,7 +211,8 @@ pub fn syscall(
     };
     // Threads and semaphores (D43): state changes only; the run loop
     // switches registers afterwards ([`crate::threads::Threads::dispatch`]).
-    let thread_call = hs.threads.syscall(num, st, rf, mem_mask).is_some();
+    let thread_call = hs.threads.syscall(num, st, rf, mem_mask).is_some()
+        || hs.intc.syscall(num, st, rf).is_some(); // interrupts (D44)
     match key {
         _ if thread_call => {}
         SYS_EXIT => return Action::Exit(st.reg(gpr(A0)) as u32 as i32),
@@ -335,7 +338,7 @@ pub fn syscall(
 
 /// Human-readable name of a known syscall number (our own static strings).
 pub fn syscall_name(num: i32) -> Option<&'static str> {
-    if let Some(n) = crate::threads::name(num) {
+    if let Some(n) = crate::threads::name(num).or_else(|| crate::intc::name(num)) {
         return Some(n);
     }
     match num.checked_abs()? {

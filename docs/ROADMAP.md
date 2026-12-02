@@ -16,7 +16,7 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
 - Progress (2026-12-02): 1, 3, 4 done. 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves + PMFHL (129 ops);
   MMI rest, FPU/VU0 arithmetic open. 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
   7 = crt0 syscalls, SIF registers, HLE IOP SIF/RPC channel + reboot (D32, D37), library HLE for ps2sdk SBV (D40);
-  HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43); next: interrupts/VSync. 8 = GS software renderer step 1 (D39):
+  HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43), INTC + deterministic VSync clock (D44); next: timers/alarms as runs need them. 8 = GS software renderer step 1 (D39):
   first image; textures/alpha/depth, VIF1→VU1 and the Vulkan layer open. 9 open.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.

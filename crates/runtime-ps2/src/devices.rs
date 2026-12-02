@@ -49,6 +49,11 @@ pub const GS_DISPFB1: u32 = 0x1200_0070;
 pub const GS_DISPLAY1: u32 = 0x1200_0080;
 pub const GS_DISPFB2: u32 = 0x1200_0090;
 pub const GS_DISPLAY2: u32 = 0x1200_00A0;
+/// GS CSR: bits 0..=4 (SIGNAL, FINISH, HSINT, VSINT, EDWINT) are events,
+/// write 1 to clear; bit 13 = FIELD (toggles every VSync).
+pub const GS_CSR: u32 = 0x1200_1000;
+pub const GS_CSR_VSINT: u64 = 1 << 3;
+pub const GS_CSR_FIELD: u64 = 1 << 13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Devices {
@@ -206,6 +211,18 @@ impl Devices {
 }
 
 impl Devices {
+    /// VSync start (D44): GS CSR VSINT set, FIELD toggled.
+    pub fn vsync(&mut self) {
+        let csr = self.reg(GS_CSR, 8);
+        self.set_reg(GS_CSR, 8, (csr | GS_CSR_VSINT) ^ GS_CSR_FIELD);
+    }
+
+    /// Raises INTC cause `cause` in I_STAT.
+    pub fn raise(&mut self, cause: u32) {
+        let s = self.reg(I_STAT, 4);
+        self.set_reg(I_STAT, 4, s | 1 << cause);
+    }
+
     /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any.
     pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
         self.gs.snapshot(
@@ -246,6 +263,10 @@ impl Bus for Devices {
                 let w = v as u32;
                 let new = (old & !(w & 0xFFFF)) ^ (w & 0xFFFF_0000);
                 self.set_reg(a, 4, new as u64);
+            }
+            GS_CSR => {
+                let old = self.reg(a, 8);
+                self.set_reg(a, 8, old & !(v & 0x1F));
             }
             I_MASK => {
                 let old = self.reg(a, 4) as u32;

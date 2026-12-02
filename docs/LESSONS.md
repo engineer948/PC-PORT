@@ -113,4 +113,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   then lowers main to 1); whether a running thread that lowers itself to an *equal* priority yields; PollSema/
   failed calls return -1 (real kernel error codes not checked); initial thread `sp` = stack top & ~15 (the real
   kernel may reserve a context area). Verify with a hardware test homebrew.
+- **Interrupts (D44):** VSync = 4.92M instructions assumes 1 instruction per cycle (real EE IPC is lower, so guest
+  frames are "faster" than hardware); handler chain return values ignored; `_EnableIntc` return value (1 = changed)
+  and GS IMR reset value 0x7F00 from memory. Verify with a hardware test homebrew.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

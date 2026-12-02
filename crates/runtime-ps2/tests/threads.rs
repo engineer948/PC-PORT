@@ -206,3 +206,165 @@ fn programs_without_threads_are_unaffected() {
     let mut m = machine(&main, &Asm::default(), &data());
     assert_eq!(m.run_interp(1000).outcome, Outcome::Exited(3));
 }
+
+mod interrupts {
+    use super::*;
+    use pc_port_runtime_ps2::intc::*;
+
+    const T0: u8 = 8;
+
+    fn addiu(rt: u8, rs: u8, imm: i16) -> Op {
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt,
+            rs,
+            imm: imm as u16,
+        }
+    }
+
+    /// handler(cause): counter (DATA+0x108) += 1; iSignalSema(sema at +0x100).
+    fn handler() -> Asm {
+        let mut h = Asm::default();
+        h.mem(Mem::Lw, T0, 0x108).0.push(addiu(T0, T0, 1));
+        h.mem(Mem::Sw, T0, 0x108)
+            .mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_I_SIGNAL_SEMA)
+            .0
+            .extend([Op::Jr { rs: RA }, NOP]);
+        h
+    }
+
+    /// Main thread waits three times for a semaphore that only the VBLANK
+    /// handler signals: time skips ahead while it waits (idle), the handler
+    /// runs once per VSync, and the program exits with the handler's count.
+    #[test]
+    fn vblank_handler_wakes_a_waiting_thread() {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .li(A0, INTC_VBLANK_S)
+            .sys(SYS_ENABLE_INTC);
+        for _ in 0..3 {
+            main.mem(Mem::Lw, A0, 0x100).sys(SYS_WAIT_SEMA);
+        }
+        main.mem(Mem::Lw, A0, 0x108).sys(SYS_EXIT);
+        let mut m = machine(&main, &handler(), &data());
+        let r = m.run_interp(10_000);
+        assert_eq!(r.outcome, Outcome::Exited(3), "{r:?}");
+        assert_eq!(r.vblanks, 3);
+        assert!(
+            r.steps < 1_000,
+            "waiting must not burn instructions: {}",
+            r.steps
+        );
+        assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    }
+
+    /// Without `_EnableIntc` the handler never runs: the wait is a deadlock.
+    #[test]
+    fn disabled_cause_does_not_call_its_handler() {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_WAIT_SEMA)
+            .sys(SYS_EXIT);
+        let mut m = machine(&main, &handler(), &data());
+        let r = m.run_interp(10_000);
+        assert!(
+            matches!(
+                r.outcome,
+                Outcome::Trap {
+                    code: TRAP_DEADLOCK,
+                    ..
+                }
+            ),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.vblanks,
+            u64::from(pc_port_runtime_ps2::MAX_IDLE_EVENTS / 2 + 1)
+        );
+    }
+
+    /// Busy-wait on GS CSR VSINT (as gsKit's vsync wait does), clear it by
+    /// writing 1, wait again; exit with FIELD (toggled twice → 0) + vsyncs.
+    #[test]
+    fn polling_gs_csr_sees_vsync_after_one_frame() {
+        let csr = pc_port_runtime_ps2::devices::GS_CSR;
+        let mut main = Asm::default();
+        main.li(18, 0); // s2 = vsyncs seen
+        for _ in 0..2 {
+            main.li(T0, csr);
+            let top = main.0.len() as i16;
+            main.0.extend([
+                Op::Mem {
+                    op: Mem::Lw,
+                    rt: 9,
+                    base: T0,
+                    imm: 0,
+                },
+                Op::AluImm {
+                    op: AluImm::Andi,
+                    rt: 10,
+                    rs: 9,
+                    imm: 8,
+                },
+            ]);
+            let here = main.0.len() as i16;
+            main.0.extend([
+                Op::Br2 {
+                    op: pc_port_arch_mips::isa::Br2::Beq,
+                    rs: 10,
+                    rt: 0,
+                    off: top - here - 1,
+                },
+                NOP,
+                addiu(10, 0, 8),
+                Op::Mem {
+                    op: Mem::Sw,
+                    rt: 10,
+                    base: T0,
+                    imm: 0,
+                }, // clear VSINT
+                addiu(18, 18, 1),
+            ]);
+        }
+        main.0.extend([
+            Op::Mem {
+                op: Mem::Lw,
+                rt: 9,
+                base: T0,
+                imm: 0,
+            },
+            Op::Shift {
+                op: pc_port_arch_mips::isa::Shift::Srl,
+                rd: A0,
+                rt: 9,
+                sa: 13,
+            },
+            Op::Alu3 {
+                op: pc_port_arch_mips::isa::Alu3::Addu,
+                rd: A0,
+                rs: A0,
+                rt: 18,
+            },
+        ]);
+        main.sys(SYS_EXIT);
+        let mut m = machine(&main, &Asm::default(), &data());
+        let r = m.run_interp(3 * VSYNC_INTERVAL);
+        assert_eq!(r.outcome, Outcome::Exited(2), "{r:?}");
+        assert_eq!(r.vblanks, 2);
+        assert!(r.steps > 2 * VSYNC_INTERVAL - 100 && r.steps < 2 * VSYNC_INTERVAL + 1000);
+    }
+}
