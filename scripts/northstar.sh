@@ -25,6 +25,8 @@ for c in r.get("unimplemented_rpc_calls", [])[:20]:
 mods = r.get("iop_modules", {}).get("modules", [])
 if mods:
     print(f"IOP modules (HLE)     : {len(mods)}: " + ", ".join(repr(m['name']) for m in mods[:20]))
+for f in r.get("file_opens", {}).get("files", [])[:20]:
+    print(f"FILEIO open (HLE)     : {f['path']!r} -> {f['result']}")
 for d in r.get("dma", []):
     print(f"DMA channel {d['channel']:<12}: {d['transfers']} transfers, {d['qwords']} qwords")
 for p in r.get("library_hle", []):

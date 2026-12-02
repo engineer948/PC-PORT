@@ -8,22 +8,20 @@ Principles: DECISIONS D17 (generic PS2 conversion, hybrid engine, no per-game ha
 ## Where we are (2026-12-02, scheduled run)
 TyraCraft (north star, D28/D29) runs past crt0, SIF/IOP boot, IOP reboot, 3 SBV patches (stubbed, D40) and draws
 through the GS software renderer (first image, D39). Last measured stop: it **loads its IOP modules over RPC and
-spins at 0x00210c94**. This run added the HLE RPC servers LOADFILE (fn 0/6) + IOP heap (fn 1/2), IOP RAM, reply data
-and RPC_RDATA (D41) — tested with hand-built packets only; the ELF was not uploaded, so **re-measure first** when it
-is. Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf>` (now also lists "IOP modules (HLE)"); picture:
-`pc-port run <elf> --max-steps 60000000 --frame out.png`; debug: `pc-port disasm <elf> <addr>`,
-`run --json --trace-pc <addr>`. The ELF is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`,
-never committed). The stop point is always the next task (D28).
+spins at 0x00210c94**. Since then (not yet measured against the ELF): HLE RPC servers LOADFILE + IOP heap, reply data,
+RPC_RDATA (D41); FILEIO open/close/read/lseek (read-only, files next to the ELF) + CD clock (D42) — tested with
+hand-built packets. **Re-measure first** when the ELF is uploaded. Measure: `PCPORT_FROM_SOURCE=1
+scripts/northstar.sh <elf>` (lists "IOP modules (HLE)" and "FILEIO open (HLE)"); picture: `pc-port run <elf>
+--max-steps 60000000 --frame out.png`; debug: `pc-port disasm <elf> <addr>`, `run --json --trace-pc <addr>`. The ELF
+is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed). The stop point is
+always the next task (D28).
 
 ## ORDER (owner 2026-12-01/02: north star first, graphics early, "a then b" done)
-1. **HLE IOP RPC servers, step 2** (`crates/runtime-ps2/src/iop.rs`, D41 pattern: `serve()` reads args at
-   `sd + 0x100` in IOP RAM, returns reply words). If the ELF is available: re-run northstar, check that 9 modules are
-   listed and no 0x80000006/0x80000003 calls remain unimplemented, then follow the new stop point. Otherwise:
-   - FILEIO 0x80000001 (D-entry first: workspace-confined, read-only, files next to the ELF; host paths are
-     untrusted guest strings). Facts: ps2sdk `ee/kernel/src/fileio.c` + `common/include/fileio-common.h` (already
-     scanned clean at commit b5d7430; re-clone into `.quarantine/` — it is not kept between sessions).
-   - 0x80000593 fn 1: look the server id up in ps2sdk (grep the clone); unknown → keep counting it.
-2. **Thread model** (D-entry first; replaces the D33 semaphore placeholders): CreateThread 32, StartThread 34,
+1. **If the ELF is available:** re-run northstar; check 9 modules are listed, no 0x80000006/03/01 calls remain
+   unimplemented, FILEIO opens resolve (copy the data files TyraCraft needs next to the ELF in `.quarantine/`); then
+   follow the new stop point. Small FILEIO follow-ups only if the run asks for them: GETSTAT 12, DOPEN/DREAD/DCLOSE
+   9–11, writes to fd 1/2 (tty), case-insensitive lookup for `cdrom0:` paths, a host root for native ports.
+2. **Thread model** (if no ELF: do this next) (D-entry first; replaces the D33 semaphore placeholders): CreateThread 32, StartThread 34,
    GetThreadId 47, ChangeThreadPriority 41, ReferThreadStatus 48, real WaitSema/SignalSema; cooperative scheduling
    in the interpreter loop is enough at first.
 3. **Interrupts**: AddIntcHandler 16, _EnableIntc 20, GsPutIMR 113, VSync (GS CSR VSINT + INTC) so frame loops run;

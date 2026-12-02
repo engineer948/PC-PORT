@@ -80,6 +80,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   first and the command packet second in ONE `sceSifSetDma`. An HLE server can therefore read its arguments when
   the packet is decoded; process transfers in array order. Reply data must be in EE RAM before RPC_END runs the
   handler (D41).
+- **Finding an RPC server id:** grep the IOP side of ps2sdk for `sceSifRegisterRpc(..., 0x8000xxxx` (e.g. 0x80000593 =
+  cdvdfsv sCmd) and the EE client for the function enum. Clone with `--filter=blob:none --sparse`, then
+  `git sparse-checkout disable` to grep everything (a few MB). Scan each file read with `scan-injection`.
+- **FILEIO read is two-part on real hardware:** the IOP DMAs the 16-byte-aligned middle and passes unaligned head/tail
+  bytes in `_fio_read_data` for the EE handler to memcpy. With instant HLE DMA write everything directly and zero
+  size1/size2 — otherwise the handler copies stale bytes over good data.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.

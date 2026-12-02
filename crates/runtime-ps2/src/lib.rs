@@ -20,6 +20,7 @@
 //! is not executed correctly yet (stores to code only change data reads).
 
 pub mod devices;
+pub mod fileio;
 pub mod hle;
 pub mod iop;
 pub mod libhle;
@@ -75,6 +76,8 @@ pub struct RunReport {
     pub rpc_calls: Vec<iop::RpcCall>,
     /// IOP modules loaded through the HLE LOADFILE server (D41).
     pub iop_modules: Vec<iop::LoadedModule>,
+    /// FILEIO open requests and their results (D42).
+    pub file_opens: Vec<fileio::FileOpen>,
     /// IOP commands the HLE IOP does not understand.
     pub unknown_iop_commands: Vec<iop::UnknownCommand>,
     /// Qwords sent per DMA channel / completed transfers (D38).
@@ -93,6 +96,8 @@ pub struct Machine {
     pub state: GuestState,
     /// Library functions replaced by stubs at load time (D40).
     pub lib_patches: Vec<libhle::LibPatch>,
+    /// Directory the HLE FILEIO server may read from (D42); `None` = none.
+    pub host_root: Option<std::path::PathBuf>,
 }
 
 impl Machine {
@@ -129,6 +134,7 @@ impl Machine {
             image,
             state,
             lib_patches,
+            host_root: None,
         })
     }
 
@@ -152,6 +158,7 @@ impl Machine {
     ) -> (RunReport, Vec<[u64; 4]>) {
         let mut trace = Vec::new();
         let mut hs = hle::HleState::default();
+        hs.iop.files.root = self.host_root.clone();
         let mut stdout = Vec::new();
         let (end, steps) = interp_loop(
             &self.image,
@@ -178,6 +185,7 @@ impl Machine {
             unimplemented: hs.unimplemented,
             rpc_calls: hs.iop.rpc_calls,
             iop_modules: hs.iop.modules,
+            file_opens: hs.iop.files.opens,
             unknown_iop_commands: hs.iop.unknown,
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,

@@ -396,3 +396,19 @@ specific file's header before copying (projects can contain differently licensed
 - Module names are untrusted binary-derived bytes: capped (64), escaped with `escape_untrusted` in the CLI JSON
   (`iop_modules`, `"untrusted": true`). Rejected: running IRX code on an IOP interpreter (far later, only if a game
   needs module behaviour that HLE servers cannot give).
+
+## D42 — 2026-12-02 — HLE FILEIO server: read-only host files next to the ELF; fixed CD clock
+- Problem: after loading IOP modules, ps2sdk programs open data files through the FILEIO RPC server (0x80000001)
+  and newlib's `time()` asks the CD sCmd server (0x80000593, function 1 = read clock).
+- Chosen: `fileio.rs` implements FILEIO open/close/read/lseek (functions 0/1/2/4). Files are **read-only** (any
+  write/create/append bit → -EACCES) and confined to one root: the ELF's folder (`Machine::host_root`, set by
+  `pc-port run`). Guest paths are untrusted: device prefix `host`/`cdrom`/`cdfs`/`mass` (+digits) or none; ISO `;1`
+  suffix stripped; `\` and `/` separators; `..` → -EACCES; printable ASCII only (no `<>:"|?*`); depth ≤ 32; then
+  canonicalized and checked to stay inside the root — again on every read (symlink swap). Memory card / ROM / HDD
+  devices → -ENOENT. Files are not kept open or cached: each read opens, seeks and reads (≤ 32 MiB); ≤ 32 open fds
+  (from 3). Read data goes straight to the EE buffer (instant DMA); the `_fio_read_data` block gets size1 = size2 = 0
+  so the EE completion handler copies nothing. Open attempts are logged (≤ 64, escaped, `"untrusted": true`).
+- CD clock: fixed 2000-01-01 00:00:00 (BCD), result 1 — reproducible runs beat a real date for differential testing.
+- Rejected: writing host files (save data needs its own design: a per-port save folder, later), mapping `mc0:` now,
+  caching whole files in memory (unbounded), case-insensitive lookup (add when a dump needs it). Native ports have no
+  host root yet (FILEIO → -ENOENT there).
