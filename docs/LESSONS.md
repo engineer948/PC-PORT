@@ -70,6 +70,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **`ci-wait.sh` "never finishes" (owner, 2026-12-02):** docs-only commits trigger no CI (`paths-ignore`), so the
   script waited its full 30 min for checks that never come; and `gh api` had no time limit (a stalled connection
   could block forever). Fixed: exit 4 when no check run exists after 5 min, `timeout 60` around every `gh api`.
+- **`ci-wait.sh` exit 4 on a commit that changes code ≠ docs-only:** PR #29 (2026-12-02, Rust changes) got no
+  workflow run at all for 15+ min (no run listed for the head sha; cause unknown from inside the session — Actions
+  quota/outage/disabled?). Exit 4 only means "merge" when the diff is docs-only (`git diff --stat origin/main`);
+  otherwise leave the PR open and report it under ONAY GEREKİYOR.
 - **Check a project's whole toolchain, not only its license:** Tyra (PS2 engine) builds with a prebuilt `vcl` binary
   downloaded by its Dockerfile — a closed tool hidden in an open project (CLAUDE.md rules 4, 8). Stage-1 review jobs
   (print license + build files, run nothing) catch this before anything is built.
