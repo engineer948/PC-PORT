@@ -91,6 +91,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **FILEIO read is two-part on real hardware:** the IOP DMAs the 16-byte-aligned middle and passes unaligned head/tail
   bytes in `_fio_read_data` for the EE handler to memcpy. With instant HLE DMA write everything directly and zero
   size1/size2 — otherwise the handler copies stale bytes over good data.
+- **Equivalent mutants exist:** in the thread scheduler "prefer the live thread among equal priorities" vs. "lowest
+  ready-queue number" only differ after a yield, because the live thread always holds its queue's lowest number.
+  When a mutation survives, first check whether it can change behaviour at all before adding tests.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
@@ -106,4 +109,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
   must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
+- **EE threads (D43):** main thread priority 0 (inferred from ps2sdk `InitThread`, which starts a priority-0 thread and
+  then lowers main to 1); whether a running thread that lowers itself to an *equal* priority yields; PollSema/
+  failed calls return -1 (real kernel error codes not checked); initial thread `sp` = stack top & ~15 (the real
+  kernel may reserve a context area). Verify with a hardware test homebrew.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

@@ -311,6 +311,7 @@ specific file's header before copying (projects can contain differently licensed
   long as no thread really has to block (today the HLE IOP answers synchronously inside sceSifSetDma, so a WaitSema
   on an RPC reply is already satisfied). Real semaphores come with the thread model (ROADMAP Phase 1 item 6).
 - Test programs must not use 0x40 (= CreateSema) as an "unknown syscall" any more; they use 0x43 (unassigned).
+- **Superseded by D43** (real threads and semaphores).
 
 ## D34 — 2026-12-01 — FPU registers hold raw 32-bit patterns; arithmetic needs its own design
 - `f0..f31` are i32 registers (ids 101..132). LWC1/SWC1 (aligned like LW/SW), MFC1 (sign-extends), MTC1 move bit
@@ -412,3 +413,22 @@ specific file's header before copying (projects can contain differently licensed
 - Rejected: writing host files (save data needs its own design: a per-port save folder, later), mapping `mc0:` now,
   caching whole files in memory (unbounded), case-insensitive lookup (add when a dump needs it). Native ports have no
   host root yet (FILEIO → -ENOENT there).
+
+## D43 — 2026-12-02 — EE threads + semaphores: priority scheduling, switches only at the top level
+- Problem: every ps2sdk program starts a "top thread" (`InitThread`: priority-0 thread, then main lowers itself to 1)
+  and libraries block on semaphores; the D33 placeholders let every WaitSema succeed and never ran other threads.
+- Chosen (`crates/runtime-ps2/src/threads.rs`): thread table (≤ 256, id 1 = main, priority 0, created on the first
+  thread/semaphore call — programs without threads run unchanged) and semaphore table (≤ 256, ids from 1). Calls:
+  Create/Delete/Start/Exit/ExitDelete/Terminate, Change priority, Rotate ready queue, ReleaseWait, GetThreadId,
+  ReferThreadStatus, Sleep/Wakeup/CancelWakeup, Create/Delete/Signal/Wait/Poll/ReferSemaStatus, incl. `i…` variants
+  (matched by exact number: `-n` is not always the `i` form of `n`). Lower number = higher priority; equal priorities
+  never preempt; RotateThreadReadyQueue yields. StartThread: fresh registers, `a0 = arg`, `gp`, 16-byte aligned stack
+  top, `ra` = 0xFFFFFFE0 (returning = ExitThread).
+- Syscalls change *states* only; the register swap is `Threads::dispatch`, called by the interpreter loop and the
+  native port after the syscall and its IOP deliveries — never inside a nested handler (interrupt) call, whose
+  register restore would otherwise clobber the new thread. Native ports need nothing else: the C dispatcher reloads
+  all registers after every syscall and looks the new pc up (resume points after SYSCALL exist, D26).
+- No runnable thread → run stops with trap `TRAP_DEADLOCK` (0x201) instead of spinning: no interrupts/alarms exist
+  yet that could wake anyone; the stop point says what to build next. Run report: `thread_switches`.
+- Rejected: time slicing (the EE kernel has none), host threads (nondeterministic), keeping placeholders as a
+  fallback (hides real waits). Not yet: SuspendThread/ResumeThread, event flags, alarms, Dis/EnableDispatchThread.

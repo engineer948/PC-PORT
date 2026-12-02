@@ -26,6 +26,7 @@ pub mod iop;
 pub mod libhle;
 pub mod native;
 pub mod port;
+pub mod threads;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
 use pc_port_core::{Arch, CodeImage, StepResult};
@@ -76,6 +77,8 @@ pub struct RunReport {
     pub rpc_calls: Vec<iop::RpcCall>,
     /// IOP modules loaded through the HLE LOADFILE server (D41).
     pub iop_modules: Vec<iop::LoadedModule>,
+    /// EE thread register swaps (D43; 0 = the program used no threads).
+    pub thread_switches: u64,
     /// FILEIO open requests and their results (D42).
     pub file_opens: Vec<fileio::FileOpen>,
     /// IOP commands the HLE IOP does not understand.
@@ -186,6 +189,7 @@ impl Machine {
             rpc_calls: hs.iop.rpc_calls,
             iop_modules: hs.iop.modules,
             file_opens: hs.iop.files.opens,
+            thread_switches: hs.threads.switches,
             unknown_iop_commands: hs.iop.unknown,
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,
@@ -223,6 +227,14 @@ pub fn interp_loop(
 ) -> (LoopEnd, u64) {
     let mut steps = 0;
     while steps < max_steps {
+        // A thread function returned: ExitThread (D43).
+        if st.reg(PC) as u32 == threads::THREAD_EXIT && st.reg(DS) == 0 {
+            hs.threads.exit_live();
+            if hs.threads.dispatch(st).is_err() {
+                return (LoopEnd::Done(deadlock(st)), steps);
+            }
+            continue;
+        }
         steps += 1;
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
@@ -239,6 +251,9 @@ pub fn interp_loop(
                     Ok(n) => steps += n,
                     Err(o) => return (LoopEnd::Done(o), steps),
                 }
+                if hs.threads.dispatch(st).is_err() {
+                    return (LoopEnd::Done(deadlock(st)), steps);
+                }
             }
             StepResult::Trap(code) => {
                 let pc = st.reg(PC) as u32;
@@ -250,6 +265,13 @@ pub fn interp_loop(
         }
     }
     (LoopEnd::Done(Outcome::StepLimit), steps)
+}
+
+fn deadlock(st: &GuestState) -> Outcome {
+    Outcome::Trap {
+        code: TRAP_DEADLOCK,
+        pc: st.reg(PC) as u32,
+    }
 }
 
 /// Return address of a nested handler call (never a valid code address).
@@ -364,3 +386,6 @@ fn call_handler(
 
 /// Trap code: a nested handler did not return within [`HANDLER_MAX_STEPS`].
 pub const TRAP_HANDLER_HANG: u32 = 0x200;
+/// Outcome trap code: every EE thread waits or is dormant and nothing can
+/// wake them (no interrupts/alarms yet, D43). `pc` = the last live thread's.
+pub const TRAP_DEADLOCK: u32 = 0x201;
