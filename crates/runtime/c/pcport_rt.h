@@ -79,4 +79,149 @@ static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint
     for (i = 0; i < n; i++) mem[(addr + i) & mask] = (uint8_t)(v >> (8 * i));
 }
 
+/* PS2-style single precision on raw 32-bit patterns (D49). The same integer
+ * algorithms as crates/ir/src/ps2float.rs (the normative reference): no
+ * NaN/Inf, denormal inputs are zero, results truncated, overflow saturates
+ * to +-max, underflow gives +-0. No host floating point is used; exponents
+ * are small ints (|e| < 600, no overflow), everything else is unsigned. */
+#define PCP_F_SIGN UINT32_C(0x80000000)
+
+static inline int pcp_f_top(uint64_t v) {
+    int p = 63;
+    while (!((v >> p) & 1u)) p--;
+    return p;
+}
+
+static inline uint32_t pcp_f_pack(uint32_t s, int e, uint64_t m) {
+    if (e > 255) return s | UINT32_C(0x7FFFFFFF);
+    if (e < 1) return s;
+    return s | ((uint32_t)e << 23) | ((uint32_t)m & UINT32_C(0x7FFFFF));
+}
+
+/* v != 0; bit 23 + k of v has weight 2^(e - 127). */
+static inline uint32_t pcp_f_norm(uint32_t s, int e, uint64_t v, int k) {
+    int p = pcp_f_top(v);
+    uint64_t m = p >= 23 ? v >> (p - 23) : v << (23 - p);
+    return pcp_f_pack(s, e + (p - 23 - k), m);
+}
+
+static inline int pcp_f_exp(uint32_t x) { return (int)((x >> 23) & 0xFFu); }
+static inline uint64_t pcp_f_man(uint32_t x) {
+    return (uint64_t)((x & UINT32_C(0x7FFFFF)) | UINT32_C(0x800000));
+}
+
+static inline uint32_t pcp_f_add(uint32_t a, uint32_t b) {
+    uint32_t sa = a & PCP_F_SIGN, sb = b & PCP_F_SIGN, s1, s2;
+    int ea = pcp_f_exp(a), eb = pcp_f_exp(b), e1, e2;
+    uint64_t ma, mb, m1, m2, big, wide, small, v;
+    unsigned d;
+    if (ea == 0 && eb == 0) return sa & sb;
+    if (ea == 0) return b;
+    if (eb == 0) return a;
+    ma = pcp_f_man(a);
+    mb = pcp_f_man(b);
+    if (ea > eb || (ea == eb && ma >= mb)) {
+        s1 = sa; e1 = ea; m1 = ma; s2 = sb; e2 = eb; m2 = mb;
+    } else {
+        s1 = sb; e1 = eb; m1 = mb; s2 = sa; e2 = ea; m2 = ma;
+    }
+    big = m1 << 32;
+    d = (unsigned)(e1 - e2);
+    wide = m2 << 32;
+    if (d >= 64) {
+        small = 1;
+    } else {
+        small = wide >> d;
+        small |= (uint64_t)((small << d) != wide);
+    }
+    v = s1 == s2 ? big + small : big - small;
+    if (v == 0) return 0;
+    return pcp_f_norm(s1, e1, v, 32);
+}
+
+static inline uint32_t pcp_f_sub(uint32_t a, uint32_t b) { return pcp_f_add(a, b ^ PCP_F_SIGN); }
+
+static inline uint32_t pcp_f_mul(uint32_t a, uint32_t b) {
+    uint32_t s = (a ^ b) & PCP_F_SIGN;
+    int ea = pcp_f_exp(a), eb = pcp_f_exp(b);
+    if (ea == 0 || eb == 0) return s;
+    return pcp_f_norm(s, ea + eb - 127, pcp_f_man(a) * pcp_f_man(b), 23);
+}
+
+static inline uint32_t pcp_f_div(uint32_t a, uint32_t b) {
+    uint32_t s = (a ^ b) & PCP_F_SIGN;
+    int ea = pcp_f_exp(a), eb = pcp_f_exp(b);
+    if (eb == 0) return s | UINT32_C(0x7FFFFFFF);
+    if (ea == 0) return s;
+    return pcp_f_norm(s, ea - eb + 127, (pcp_f_man(a) << 25) / pcp_f_man(b), 2);
+}
+
+/* Floor of the square root, bit by bit. */
+static inline uint64_t pcp_isqrt(uint64_t v) {
+    uint64_t rem = v, root = 0, bit = UINT64_C(1) << 62;
+    while (bit > rem) bit >>= 2;
+    while (bit != 0) {
+        if (rem >= root + bit) {
+            rem -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return root;
+}
+
+static inline uint32_t pcp_f_sqrt(uint32_t a, uint32_t b_unused) {
+    int e = pcp_f_exp(a), ue;
+    uint64_t m;
+    (void)b_unused;
+    if (e == 0) return 0;
+    m = pcp_f_man(a);
+    ue = e - 127;
+    if (ue % 2 != 0) { /* odd exponent (ue may be negative) */
+        m <<= 1;
+        ue -= 1;
+    }
+    return pcp_f_norm(0, ue / 2 + 127, pcp_isqrt(m << 23), 0);
+}
+
+static inline uint32_t pcp_f_rsqrt(uint32_t a, uint32_t b) { return pcp_f_div(a, pcp_f_sqrt(b, b)); }
+
+static inline uint32_t pcp_f_cvtsw(uint32_t a, uint32_t b_unused) {
+    uint32_t s = a & PCP_F_SIGN;
+    uint64_t mag;
+    (void)b_unused;
+    if (a == 0) return 0;
+    mag = (uint64_t)(s ? (UINT32_C(0) - a) : a);
+    return pcp_f_norm(s, 127, mag, -23);
+}
+
+static inline uint32_t pcp_f_cvtws(uint32_t a, uint32_t b_unused) {
+    uint32_t s = a & PCP_F_SIGN, mag;
+    int e = pcp_f_exp(a), ue;
+    uint64_t m;
+    (void)b_unused;
+    if (e == 0) return 0;
+    ue = e - 127;
+    if (ue < 0) return 0;
+    if (ue >= 31) return s ? UINT32_C(0x80000000) : UINT32_C(0x7FFFFFFF);
+    m = pcp_f_man(a);
+    mag = (uint32_t)(ue <= 23 ? m >> (23 - ue) : m << (ue - 23));
+    return s ? UINT32_C(0) - mag : mag;
+}
+
+/* Total order key: zeros (incl. denormals) 0, otherwise +-magnitude;
+ * returned biased by 2^31 so it compares as unsigned. */
+static inline uint64_t pcp_f_key(uint32_t x) {
+    uint64_t mag = (uint64_t)(x & UINT32_C(0x7FFFFFFF));
+    if (pcp_f_exp(x) == 0) return UINT64_C(0x80000000);
+    return (x & PCP_F_SIGN) ? UINT64_C(0x80000000) - mag : UINT64_C(0x80000000) + mag;
+}
+static inline uint32_t pcp_f_ceq(uint32_t a, uint32_t b) { return pcp_f_key(a) == pcp_f_key(b); }
+static inline uint32_t pcp_f_clt(uint32_t a, uint32_t b) { return pcp_f_key(a) < pcp_f_key(b); }
+static inline uint32_t pcp_f_cle(uint32_t a, uint32_t b) { return pcp_f_key(a) <= pcp_f_key(b); }
+static inline uint32_t pcp_f_max(uint32_t a, uint32_t b) { return pcp_f_key(b) > pcp_f_key(a) ? b : a; }
+static inline uint32_t pcp_f_min(uint32_t a, uint32_t b) { return pcp_f_key(b) < pcp_f_key(a) ? b : a; }
+
 #endif /* PCPORT_RT_H */

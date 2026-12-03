@@ -97,6 +97,13 @@ impl FunctionBuilder {
         self.push(Inst::Cast { dst, op, src });
         dst
     }
+    /// PS2-style float op (D49); `a`, `b` must be `i32` (unary ops: pass `a`
+    /// twice).
+    pub fn fp(&mut self, op: FpOp, a: Value, b: Value) -> Value {
+        let dst = self.val(if op.is_compare() { Ty::I1 } else { Ty::I32 });
+        self.push(Inst::Fp { dst, op, a, b });
+        dst
+    }
     pub fn select(&mut self, cond: Value, a: Value, b: Value) -> Value {
         let dst = self.val(self.ty(a));
         self.push(Inst::Select { dst, cond, a, b });

@@ -19,11 +19,14 @@
 pub mod builder;
 pub mod eval;
 pub mod func;
+pub mod ps2float;
 pub mod state;
 pub mod validate;
 
 pub use builder::FunctionBuilder;
 pub use eval::{eval_function, Outcome};
-pub use func::{BinOp, Block, BlockId, CastOp, Cond, Function, Inst, Terminator, UnOp, Value};
+pub use func::{
+    BinOp, Block, BlockId, CastOp, Cond, FpOp, Function, Inst, Terminator, UnOp, Value,
+};
 pub use state::{Endian, GuestState, MemModel, RegDesc, RegFile, RegId, Ty};
 pub use validate::{validate, ValidationError};
