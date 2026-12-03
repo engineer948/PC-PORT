@@ -53,7 +53,11 @@ fn top(v: u64) -> i32 {
 /// truncated 24-bit significand and packs it.
 fn norm(s: u32, e: i32, v: u64, k: i32) -> u32 {
     let p = top(v);
-    let m = if p >= 23 { v >> (p - 23) } else { v << (23 - p) };
+    let m = if p >= 23 {
+        v >> (p - 23)
+    } else {
+        v << (23 - p)
+    };
     pack(s, e + (p - 23 - k), m)
 }
 
@@ -182,7 +186,11 @@ pub fn cvt_w_s(a: u32) -> u32 {
     if ue >= 31 {
         return if s != 0 { 0x8000_0000 } else { 0x7FFF_FFFF };
     }
-    let mag = if ue <= 23 { m >> (23 - ue) } else { m << (ue - 23) } as u32;
+    let mag = if ue <= 23 {
+        m >> (23 - ue)
+    } else {
+        m << (ue - 23)
+    } as u32;
     if s != 0 {
         mag.wrapping_neg()
     } else {
@@ -241,7 +249,9 @@ mod tests {
     /// Exact cases agree with IEEE (no rounding involved).
     #[test]
     fn exact_results_match_ieee() {
-        let vals = [1.0f32, -2.5, 3.0, 0.125, 1024.0, -7.75, 6.0, 0.5, -0.25, 96.0];
+        let vals = [
+            1.0f32, -2.5, 3.0, 0.125, 1024.0, -7.75, 6.0, 0.5, -0.25, 96.0,
+        ];
         for &x in &vals {
             for &y in &vals {
                 assert_eq!(add(f(x), f(y)), f(x + y), "{x} + {y}");
@@ -280,7 +290,7 @@ mod tests {
         // 16777217 is not representable: truncated to 16777216.
         assert_eq!(cvt_s_w(16_777_217), f(16_777_216.0));
         assert_eq!(cvt_s_w(16_777_219), f(16_777_218.0)); // nearest: ...220
-        // sqrt(2) truncated: 0x3FB504F3 (IEEE nearest is also ...F3).
+                                                          // sqrt(2) truncated: 0x3FB504F3 (IEEE nearest is also ...F3).
         assert_eq!(sqrt(TWO), 0x3FB5_04F3);
         // 1.1f * 1.1f = 1.2100000525…: truncated 0x3F9AE148 (1.2100000381).
         assert_eq!(mul(0x3F8C_CCCD, 0x3F8C_CCCD), 0x3F9A_E148);

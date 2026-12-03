@@ -15,8 +15,8 @@
 use std::collections::VecDeque;
 
 use crate::fileio::{
-    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_LSEEK, FIO_F_OPEN, FIO_F_READ, FIO_PATH_MAX,
-    FIXED_CLOCK, SID_CD_SCMD, SID_FILEIO,
+    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_GETSTAT, FIO_F_LSEEK, FIO_F_OPEN, FIO_F_READ,
+    FIO_F_WRITE, FIO_PATH_MAX, FIXED_CLOCK, SID_CD_SCMD, SID_FILEIO,
 };
 
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
@@ -98,6 +98,9 @@ pub struct LoadedModule {
     pub func: u32,
 }
 
+/// Pending tty writes kept between two SIF DMA syscalls.
+const MAX_TTY_WRITES: usize = 64;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HleIop {
     /// Server ids bound so far; index = handle slot.
@@ -126,6 +129,9 @@ pub struct HleIop {
     pub ee_writes: Vec<(u32, Vec<u8>)>,
     /// Read-only host files for the FILEIO server (D42).
     pub files: HostFiles,
+    /// FILEIO writes to fd 1/2 waiting to be shown: (head bytes sent in the
+    /// packet, EE address of the rest, its length). Drained with `ee_writes`.
+    pub tty: Vec<(Vec<u8>, u32, u32)>,
 }
 
 fn word(p: &[u8], i: usize) -> u32 {
@@ -279,6 +285,31 @@ impl HleIop {
                             self.ee_writes.push((ptr, data));
                         }
                         n
+                    }
+                    Err(e) => -e as u32,
+                }])
+            }
+            // _fio_write_arg: fd, ptr, size, mis, aligned[16]: the first `mis`
+            // bytes travel in `aligned`, the rest is read from EE `ptr + mis`.
+            (SID_FILEIO, FIO_F_WRITE) => {
+                let (fd, ptr) = (self.read32(args) as i32, self.read32(args + 4));
+                let (size, mis) = (self.read32(args + 8), self.read32(args + 12));
+                let r = self.files.write(fd, size);
+                if r > 0 && self.tty.len() < MAX_TTY_WRITES {
+                    let mis = mis.min(16).min(size);
+                    let head = (0..mis).map(|i| self.read8(args + 16 + i)).collect();
+                    self.tty.push((head, ptr.wrapping_add(mis), size - mis));
+                }
+                Some(vec![r as u32])
+            }
+            // _fio_getstat_arg: EE stat pointer, name[256]. Reply: 0 / -errno.
+            (SID_FILEIO, FIO_F_GETSTAT) => {
+                let p = self.read32(args);
+                let name = self.cstr(args + 4, FIO_PATH_MAX);
+                Some(vec![match self.files.getstat(&name) {
+                    Ok(st) => {
+                        self.ee_writes.push((p, st.to_vec()));
+                        0
                     }
                     Err(e) => -e as u32,
                 }])
@@ -680,5 +711,62 @@ mod tests {
         let cd = bind(&mut iop, SID_CD_SCMD);
         call(&mut iop, cd, CD_SCMD_READCLOCK, &[], 0x3000, 16);
         assert_eq!(reply(&mut iop).1, [1, 0, 0x0001_0100]);
+    }
+
+    /// FILEIO write (D50): fd 1 is the tty — the head bytes from the packet
+    /// and the EE address of the rest are queued; host files are read-only.
+    /// GETSTAT: io_stat_t of a directory (the device root) and of a file,
+    /// -ENOENT for a missing one.
+    #[test]
+    fn fileio_tty_write_and_getstat() {
+        let dir = std::env::temp_dir().join(format!("pcport-iop-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("B.BIN"), b"0123456789").unwrap();
+        let mut iop = HleIop::default();
+        iop.files.root = Some(dir);
+        let fio = bind(&mut iop, SID_FILEIO);
+        // _fio_write_arg: fd 1, ptr 0x1003, size 20, mis 13, aligned "Hello, world!".
+        let mut w = vec![1u32, 0x1003, 20, 13];
+        let mut head = b"Hello, world!".to_vec();
+        head.resize(16, 0);
+        w.extend(
+            head.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c)),
+        );
+        call(&mut iop, fio, FIO_F_WRITE, &w, 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [20]);
+        assert_eq!(iop.tty, [(b"Hello, world!".to_vec(), 0x1010, 7)]);
+        // fd 9 (not open) → -EBADF, nothing queued.
+        call(&mut iop, fio, FIO_F_WRITE, &[9, 0x1000, 4, 0], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [(-crate::fileio::EBADF) as u32]);
+        assert_eq!(iop.tty.len(), 1);
+        // _fio_getstat_arg: EE stat pointer, name.
+        let stat = |iop: &mut HleIop, name: &[u8]| {
+            let mut a = vec![0x7000u32];
+            let mut n = name.to_vec();
+            n.resize(16, 0);
+            a.extend(n.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
+            iop.ee_writes.clear();
+            call(iop, fio, FIO_F_GETSTAT, &a, 0x3000, 4);
+            let i = iop.ee_writes.iter().position(|w| w.0 == 0x7000);
+            let st = i.map(|i| iop.ee_writes.remove(i).1);
+            (reply(iop).1[0], st)
+        };
+        let (r, st) = stat(&mut iop, b"mass:/");
+        assert_eq!(r, 0);
+        let st = st.unwrap();
+        assert_eq!(st.len(), crate::fileio::IO_STAT_SIZE);
+        assert_eq!(st[0..4], 0x11FFu32.to_le_bytes()); // FIO_S_IFDIR | rwx
+        let (r, st) = stat(&mut iop, b"mass:/B.BIN");
+        assert_eq!(r, 0);
+        let st = st.unwrap();
+        assert_eq!(st[0..4], 0x21FFu32.to_le_bytes()); // FIO_S_IFREG | rwx
+        assert_eq!(st[8..12], 10u32.to_le_bytes());
+        let (r, st) = stat(&mut iop, b"mass:/NONE.BIN");
+        assert_eq!(r, (-crate::fileio::ENOENT) as u32);
+        assert!(st.is_none());
+        assert!(iop.rpc_calls.is_empty());
     }
 }

@@ -15,7 +15,16 @@ pub const SID_FILEIO: u32 = 0x8000_0001;
 pub const FIO_F_OPEN: u32 = 0;
 pub const FIO_F_CLOSE: u32 = 1;
 pub const FIO_F_READ: u32 = 2;
+pub const FIO_F_WRITE: u32 = 3;
 pub const FIO_F_LSEEK: u32 = 4;
+pub const FIO_F_GETSTAT: u32 = 12;
+/// io_stat_t mode bits (ps2sdk `io_common.h` facts; permission bits
+/// UNVERIFIED: rwx for everyone).
+pub const FIO_S_IFDIR: u32 = 0x1000;
+pub const FIO_S_IFREG: u32 = 0x2000;
+const FIO_S_RWX_ALL: u32 = 0x1FF;
+/// Size of io_stat_t: mode, attr, size, ctime[8], atime[8], mtime[8], hisize.
+pub const IO_STAT_SIZE: usize = 40;
 /// CD "S-command" server; function 1 = read the real-time clock.
 pub const SID_CD_SCMD: u32 = 0x8000_0593;
 pub const CD_SCMD_READCLOCK: u32 = 1;
@@ -127,6 +136,35 @@ impl HostFiles {
         }
     }
 
+    /// FILEIO write: fd 1/2 (tty) accept everything (the caller shows the
+    /// text); host files are read-only (-EACCES); other fds -EBADF.
+    pub fn write(&mut self, fd: i32, size: u32) -> i32 {
+        match fd {
+            1 | 2 => size.min(i32::MAX as u32) as i32,
+            _ if self.file(fd).is_ok() => -EACCES,
+            _ => -EBADF,
+        }
+    }
+
+    /// io_stat_t of a host file or directory (the device root, e.g.
+    /// `mass:/`, is the root folder). Times are zero.
+    pub fn getstat(&self, name: &[u8]) -> Result<[u8; IO_STAT_SIZE], i32> {
+        let root = self.root.as_deref().ok_or(ENOENT)?;
+        let path = resolve_entry(root, name, true)?;
+        let md = std::fs::metadata(&path).map_err(|_| ENOENT)?;
+        let mode = if md.is_dir() {
+            FIO_S_IFDIR
+        } else {
+            FIO_S_IFREG
+        } | FIO_S_RWX_ALL;
+        let size = if md.is_dir() { 0 } else { md.len() };
+        let mut st = [0u8; IO_STAT_SIZE];
+        st[0..4].copy_from_slice(&mode.to_le_bytes());
+        st[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        st[36..40].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        Ok(st)
+    }
+
     /// Reads up to `size` bytes at the file position; `Err` = errno.
     pub fn read(&mut self, fd: i32, size: i32) -> Result<Vec<u8>, i32> {
         let root = self.root.clone();
@@ -175,6 +213,12 @@ impl HostFiles {
 /// Maps a guest path (`host:dir/f.bin`, `cdrom0:\DIR\F.BIN;1`, `mass:f`,
 /// or a bare relative path) to a canonical host path inside `root`.
 pub fn resolve(root: &Path, name: &[u8]) -> Result<PathBuf, i32> {
+    resolve_entry(root, name, false)
+}
+
+/// [`resolve`], optionally also accepting directories (and the device root,
+/// which maps to `root` itself).
+pub fn resolve_entry(root: &Path, name: &[u8], dirs: bool) -> Result<PathBuf, i32> {
     let (device, rest) = match name.iter().position(|&b| b == b':') {
         Some(i) => (&name[..i], &name[i + 1..]),
         None => (&b""[..], name),
@@ -211,7 +255,7 @@ pub fn resolve(root: &Path, name: &[u8]) -> Result<PathBuf, i32> {
         }
         path.push(std::str::from_utf8(comp).map_err(|_| ENOENT)?);
     }
-    if depth == 0 {
+    if depth == 0 && !dirs {
         return Err(ENOENT);
     }
     let canon = std::fs::canonicalize(&path).map_err(|_| ENOENT)?;
@@ -219,7 +263,7 @@ pub fn resolve(root: &Path, name: &[u8]) -> Result<PathBuf, i32> {
     if !canon.starts_with(&root) {
         return Err(EACCES);
     }
-    if !canon.is_file() {
+    if !(canon.is_file() || dirs && canon.is_dir()) {
         return Err(ENOENT);
     }
     Ok(canon)
