@@ -5,23 +5,27 @@ Principles: DECISIONS D17 (generic PS2 conversion, hybrid engine, no per-game ha
 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Pacing: AUTOMATION §2–3. Before every push:
 `cargo fmt --all` + `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-03, scheduled run, D48)
-TyraCraft (north star, D28/D29) runs past crt0, SIF/IOP boot, IOP reboot, 3 SBV patches (stubbed, D40) and draws
-through the GS software renderer (first image, D39). Last measured stop: it **loads its IOP modules over RPC and
-spins at 0x00210c94**. Since then (not yet measured against the ELF): HLE RPC servers LOADFILE + IOP heap, reply data,
-RPC_RDATA (D41); FILEIO open/close/read/lseek (read-only, files next to the ELF) + CD clock (D42); real EE threads +
-semaphores (D43); INTC + deterministic VSync, idle skip (D44); GS textures/blend/depth (D45, D46), every GS
-memory layout + CLUT + indexed/16-bit textures (D47), bilinear, VRAM copies, SIGNAL/FINISH/LABEL + GS interrupt (D48) — tested with hand-built programs only. **Re-measure first** when the ELF is uploaded. Measure: `PCPORT_FROM_SOURCE=1
-scripts/northstar.sh <elf>` (lists "IOP modules (HLE)" and "FILEIO open (HLE)"); picture: `pc-port run <elf>
---max-steps 60000000 --frame out.png`; debug: `pc-port disasm <elf> <addr>`, `run --json --trace-pc <addr>`. The ELF
-is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed). The stop point is
-always the next task (D28).
+## Where we are (2026-12-03, after D48 + re-measure)
+TyraCraft (north star, D28/D29): crt0, SIF/IOP boot + reboot, 3 SBV stubs (D40), 10 IOP modules over RPC (incl.
+audsrv), FILEIO, threads, VSync. The old "spin" at 0x00210c94 is a ~500M-instruction delay loop — always measure
+with **1.5G steps**: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 1500000000` (~10 s release). **Stop now: 597M
+insns, trap RI at 0x00224400 = `C.LE.S` (0x46000836)** — the first FPU arithmetic. Picture: `pc-port run <elf>
+--max-steps 1500000000 --frame out.png`; debug: `pc-port disasm`, `run --json --trace-pc`. The ELF is uploaded by the
+owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed). The stop point is the next task (D28).
 
 ## ORDER (owner 2026-12-01/02: north star first, graphics early; owner 2026-12-02: keep going, ELF upload comes later)
-1. **If the ELF is available:** re-run northstar; check 9 modules are listed, no 0x80000006/03/01 calls remain
-   unimplemented, FILEIO opens resolve (copy the data files TyraCraft needs next to the ELF in `.quarantine/`); then
-   follow the new stop point (a `TRAP_DEADLOCK` stop = a wait no VSync ends: timers/alarms/event flags next). Small FILEIO follow-ups only if the run asks for them: GETSTAT 12, DOPEN/DREAD/DCLOSE
-   9–11, writes to fd 1/2 (tty), case-insensitive lookup for `cdrom0:` paths, a host root for native ports.
+1. **FPU arithmetic (north-star stop, plan D34 → write D49 first, Opus-level semantics).** Static count in the ELF:
+   MUL.S 2060, SUB.S 1847, CVT.W.S 1628, ADD.S 1549, BC1T/F(L) ~1800, C.LE.S 1144, MOV.S 634, C.LT.S 584,
+   CVT.S.W 511, DIV.S 171, NEG.S 122, C.EQ.S 46, ABS.S 43, CFC1/CTC1, MADDA/MULA/MSUBA/MADD/MSUB (~40), SQRT, RSQRT,
+   MAX/MIN rare. Plan: (a) D49 — PS2 float model (no NaN/Inf: exp 255 is a normal number, denormals → 0, results
+   clamp to ±max, rounding toward zero; FCR31 C bit 23 + O/U/D/I flags; ACC register), implemented as **integer
+   soft-float in Rust (oracle + IR eval) and the same algorithm in `pcport_rt.h`** (no host FP → no contraction /
+   double-rounding / platform drift); IR gets ops `fadd.ps2` etc. on i32. (b) slice 1: MOV/ABS/NEG (bit ops),
+   C.F/EQ/LT/LE + BC1F/T/FL/TL + CFC1/CTC1 (FCR31), CVT.W.S/CVT.S.W; (c) slice 2: ADD/SUB/MUL/DIV + ACC ops;
+   (d) SQRT/RSQRT/MAX/MIN. Every op: decode test, every-opcode difftest, an independent semantics test (known values),
+   reserved-word lists in tests moved (LESSONS). Then re-measure.
+   Small IOP follow-ups seen in the run: FILEIO function 3 (write, 15×; fd 1/2 = tty → return size, log text as
+   untrusted) and 12 (getstat, 1×).
 2. **GS + VU path** (next without the ELF): textures, blending, depth/alpha test, layouts, CLUT CSM1 (D45–D47),
    bilinear, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt (D48) done. Next, in order:
    (a) **plan VIF1 → VU1 in DECISIONS (D49) before coding** — Tyra draws 3D through VU1 microcode: VU1 state (32 VF,

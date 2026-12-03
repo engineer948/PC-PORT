@@ -95,6 +95,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   ready-queue number" only differ after a yield, because the live thread always holds its queue's lowest number.
   When a mutation survives, first check whether it can change behaviour at all before adding tests.
 
+- **A "spin" can be a delay loop:** TyraCraft's stop at 0x00210c94 for two runs was `lui v0,0x100; nop×4; addiu;
+  bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
+  treating a step-limit stop as a hang; measure the north star with 1.5G steps.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
