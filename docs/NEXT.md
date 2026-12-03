@@ -63,5 +63,5 @@ cargo run -p pc-port -- disasm <elf> <addr> --count 32
 ```
 
 ## Open questions for the owner
-- Permission rule so scheduled runs may open/merge PRs (`.claude/settings.json` allow for `gh api` pulls) — asked
-  2026-12-03, not answered yet; without it a scheduled run may only push its branch.
+- None. Decided 2026-12-03: **no permission allow-rule** for PRs — the owner wants to approve every time. A scheduled
+  run whose PR creation/merge is refused pushes its branch and reports it under "ONAY GEREKİYOR" (AUTOMATION §4b).
