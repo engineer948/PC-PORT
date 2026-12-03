@@ -469,3 +469,18 @@ specific file's header before copying (projects can contain differently licensed
   ATST 8 modes, AREF, AFAIL keep / frame only / Z only / RGB only) runs before the depth test.
 - ZTE = 0 (prohibited on hardware) = no depth test and no Z write. PSMZ16/16S → counted as unsupported.
 - Not yet: destination alpha test (DATE/DATM), PSMZ16, fog, bilinear, CLUT textures.
+
+## D47 — 2026-12-03 — GS step 4: all memory layouts, CLUT loads, indexed + 16-bit textures
+- Chosen: one generic `mem::locate(psm, base, bw, x, y) → Loc {word, shift, bits}` for every GS format (32/24-bit
+  colour + Z, PSMCT16/16S, PSMZ16/16S, PSMT8, PSMT4, PSMT8H/4HL/4HH) with `read`/`write` of bit fields; old
+  `addr`/`write_px` replaced (`addr` kept for one-pixel-per-word formats). Block tables hard-coded from memory; the
+  8/4-bit column swizzle is *computed* (half swap in rows 2-3 of even / rows 0-1 of odd columns, lane = 2·(x/8)+row/2)
+  and tested against remembered table rows + "every format fills a page exactly once". UNVERIFIED like D39.
+- CLUT: 512 raw entries in `Gs::clut`, loaded when TEX0_n/TEX2_n is written with an indexed PSM (CLD 0–5 with
+  CBP0/CBP1). CSM1 only: T8 = 16×16 rectangle with index bits 3/4 swapped, T4 = 8×2 at CSA × 16; CPSM CT32/16/16S.
+  CSM2 counted (`clut_csm2_loads` in the run report), not loaded. Simplification: real hardware stores CT32 entries
+  split across the two 256-halfword halves; our flat buffer gives the same lookups for the CSA uses we know of.
+- 16-bit colour: `pack16` (5:5:5:1, A = a ≥ 0x80), `expand16` (`c << 3`, alpha from TEXA TA0/TA1/AEM); FBMSK reduced
+  to 16 bits; a 16-bit destination's alpha reads as 0x80/0 for blending. Z16 saturates at 0xFFFF. No dithering (DTHE).
+- Transfers: host→local for every format (pixels packed little-endian; 4-bit low nibble first).
+- Not yet: CSM2, bilinear/mipmaps, DATE, dithering, local→host/local transfers.

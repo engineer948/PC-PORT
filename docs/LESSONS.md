@@ -119,4 +119,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GS textures (D45):** texel = floor(u) without a −0.5 offset, TFX formulas (`>> 7`), HIGHLIGHT alpha, blend
   rounding (arithmetic shift of negative products) are from memory; compare with a hardware capture or a second
   implementation before tuning the Vulkan layer against the software renderer. Also the PSMZ32 block table (D46).
+- **GS layouts + CLUT (D47):** 16-bit/8-bit/4-bit block tables, the computed T8/T4 column swizzle, CSM1 T8 index
+  swizzle (bits 3/4), CSA × 16 for T4, flat 512-entry CLUT buffer, 16-bit destination alpha 0x80 for blending — all
+  from memory. A wrong table shows up as scrambled textures, not crashes: verify with a hardware capture first.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.
