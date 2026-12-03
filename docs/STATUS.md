@@ -40,8 +40,9 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 10 | loads IOP modules over RPC → IOP RAM, LOADFILE + IOP heap servers, reply data, RPC_RDATA | D41 |
 | — | (ahead of the run) FILEIO read-only host files + CD clock; EE threads + semaphores; INTC + VSync | D42–D44 |
 | — | (ahead of the run) GS: all memory layouts, CLUT, indexed/16-bit textures; bilinear, VRAM copies, SIGNAL/FINISH | D45–D48 |
-| now | not re-measured (ELF not uploaded this run); last seen: spin at 0x00210c94 → NEXT 1 | — |
-Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
+| 11 | 0x00210c94 was a delay loop (5 × 2^24 iterations ≈ 500M insns), not a hang: measure with ≥ 1.5G steps | — |
+| now | 597M insns, 10 IOP modules (+audsrv), 121 VSyncs; trap RI at 0x00224400 `C.LE.S` → FPU arithmetic (NEXT 1) | D34 |
+Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
 - `cargo build --workspace`, `cargo test --workspace` (241 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
@@ -82,7 +83,7 @@ Measure with `scripts/northstar.sh <elf>`; `pc-port disasm`, `run --trace-pc`, `
 ## Last 5 sessions
 11. 2026-12-03 (scheduled run) — GS step 5 (D48): bilinear filtering + TEX1 LOD choice, local→local transfers
     (TRXDIR 2, DIR order), SIGNAL/FINISH/LABEL → CSR + SIGLBLID + INTC GS cause (GS IMR); ELF not available → not
-    re-measured.
+    re-measured. Then (owner uploaded the ELF): re-measured → stops on FPU `C.LE.S` after 597M insns.
 10. 2026-12-03 (scheduled run) — GS step 4 (D47): generic `mem::locate` for all 13 GS formats, CLUT loads (CLD 0–5,
     TEX2, CSM1), PSMT8/4/8H/4HL/4HH + 16-bit textures, 16-bit frame + Z16, transfers of every format; ELF not
     available → not re-measured.
