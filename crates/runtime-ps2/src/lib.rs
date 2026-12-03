@@ -277,6 +277,11 @@ pub fn interp_loop(
                 return (LoopEnd::Done(Outcome::Trap { code, pc }), steps);
             }
         }
+        // GS SIGNAL/FINISH from GIF DMA started by this instruction (D48).
+        let ev = std::mem::take(&mut hs.devices.gs_irq);
+        if ev != 0 {
+            hs.intc.gs_event(ev);
+        }
         if stop(st) {
             return (LoopEnd::Stopped, steps);
         }

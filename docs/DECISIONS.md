@@ -484,3 +484,19 @@ specific file's header before copying (projects can contain differently licensed
   to 16 bits; a 16-bit destination's alpha reads as 0x80/0 for blending. Z16 saturates at 0xFFFF. No dithering (DTHE).
 - Transfers: host→local for every format (pixels packed little-endian; 4-bit low nibble first).
 - Not yet: CSM2, bilinear/mipmaps, DATE, dithering, local→host/local transfers.
+
+## D48 — 2026-12-03 — GS step 5: bilinear filtering, local→local copies, SIGNAL/FINISH/LABEL
+- Filtering: TEX1 LCM/MMAG/MMIN/L/K read per primitive. LOD = K (LCM = 1) or log2(1/|q|)·2^L + K (LCM = 0; q = 1
+  for FST = 1, UNVERIFIED); LOD ≤ 0 → MMAG, else MMIN. Bilinear = four CLAMP-wrapped texels around (u − 0.5, v − 0.5),
+  4 fraction bits per axis, `Σ c·w >> 8`, on every channel incl. alpha. Mipmaps not implemented: MMIN 2/3 → nearest,
+  4/5 → linear, both on level 0; MXL > 0 with a mipmap MMIN is counted (`mipmapped_prims`). Alternative (mipmaps now)
+  rejected: needs MIPTBP1/2 + LOD per pixel; no run has asked for it yet.
+- TRXDIR 2 copies immediately when written: raw values via `mem::locate` for source and destination, pixel by
+  pixel in TRXPOS.DIR order (overlap behaves as that order implies), coordinates wrap at 2048, destination bits outside
+  its field kept (CT24 alpha). Copies between formats of different pixel size are done raw and counted
+  (`mixed_size_copies`) — real hardware reinterprets memory there. Local→host (TRXDIR 1) still only counted
+  (`local_to_host`; the field `local_to_host_or_local` was split).
+- SIGNAL/LABEL update SIGLBLID (`Gs::siglblid`, masked by the upper word; MMIO 0x12001080), SIGNAL/FINISH set CSR bits
+  0/1 (FINISH immediately: drawing is instant). Events reach the INTC as the GS cause after the instruction that
+  started the GIF DMA, unless GS IMR SIGMSK (bit 8) / FINISHMSK (bit 9) masks them (bits from memory, UNVERIFIED).
+  No GS stall on a second SIGNAL, no HSync/EDW events.

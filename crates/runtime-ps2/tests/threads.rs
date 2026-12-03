@@ -367,4 +367,44 @@ mod interrupts {
         assert_eq!(r.vblanks, 2);
         assert!(r.steps > 2 * VSYNC_INTERVAL - 100 && r.steps < 2 * VSYNC_INTERVAL + 1000);
     }
+
+    /// GS FINISH in a GIF packet (D48) raises the GS cause once GS IMR
+    /// unmasks it: the handler runs before any VSync and wakes main.
+    #[test]
+    fn gs_finish_interrupt_runs_the_gs_handler() {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_GS)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .li(A0, INTC_GS)
+            .sys(SYS_ENABLE_INTC)
+            .li(A0, (GS_IMR_RESET & !GS_IMR_FINISHMSK) as u32)
+            .sys(SYS_GS_PUT_IMR);
+        // GIF DMA (channel 2, normal mode): MADR, QWC 2, CHCR STR | DIR.
+        for (off, v) in [(0x10i16, DATA + 0x400), (0x20, 2), (0, 0x101)] {
+            main.li(1, 0x1000_A000).li(T0, v).0.push(Op::Mem {
+                op: Mem::Sw,
+                rt: T0,
+                base: 1,
+                imm: off,
+            });
+        }
+        main.mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_WAIT_SEMA)
+            .mem(Mem::Lw, A0, 0x108)
+            .sys(SYS_EXIT);
+        let mut d = data();
+        // GIFtag: NLOOP 1, EOP, NREG 1, A+D; then FINISH (register 0x61).
+        d[0x400..0x408].copy_from_slice(&(1u64 | 1 << 15 | 1 << 60).to_le_bytes());
+        d[0x408] = 0xE;
+        d[0x418] = 0x61;
+        let mut m = machine(&main, &handler(), &d);
+        let r = m.run_interp(10_000);
+        assert_eq!(r.outcome, Outcome::Exited(1), "{r:?}");
+        assert_eq!(r.vblanks, 0);
+    }
 }

@@ -64,7 +64,14 @@ pub mod reg {
     pub const TRXPOS: u8 = 0x51;
     pub const TRXREG: u8 = 0x52;
     pub const TRXDIR: u8 = 0x53;
+    pub const SIGNAL: u8 = 0x60;
+    pub const FINISH: u8 = 0x61;
+    pub const LABEL: u8 = 0x62;
 }
+
+/// Event bits reported to the GS CSR (privileged register, D48).
+pub const EVENT_SIGNAL: u64 = 1 << 0;
+pub const EVENT_FINISH: u64 = 1 << 1;
 
 /// One vertex as kicked by XYZ2/XYZF2 (coordinates in 12.4 fixed point,
 /// window-relative, i.e. after XYOFFSET).
@@ -96,7 +103,14 @@ pub struct Unsupported {
     pub pixel_formats: Vec<u8>,
     /// CLUT loads in CSM2 layout (not loaded; CSM1 only, D47).
     pub clut_csm2: u64,
-    pub local_to_host_or_local: u64,
+    /// Local→host transfers (TRXDIR 1), not implemented: the EE reads nothing.
+    pub local_to_host: u64,
+    /// Local→local copies between formats of different pixel size (copied
+    /// as raw values anyway; real hardware reinterprets memory, D48).
+    pub mixed_size_copies: u64,
+    /// Primitives that ask for mipmaps (TEX1.MXL > 0 with a mipmap MMIN);
+    /// drawn from level 0 only (D48).
+    pub mipmapped_prims: u64,
 }
 
 /// An RGBA8 image.
@@ -128,6 +142,11 @@ pub struct Gs {
     pub clut: Vec<u32>,
     /// CBP0 / CBP1 for the conditional CLUT loads (CLD 4/5).
     cbp: [u32; 2],
+    /// SIGLBLID (privileged): SIGID in bits 0..32, LBLID in bits 32..64.
+    pub siglblid: u64,
+    /// SIGNAL/FINISH events not yet taken by the CSR ([`EVENT_SIGNAL`],
+    /// [`EVENT_FINISH`]); see [`Gs::take_events`].
+    pub events: u64,
 }
 
 impl Default for Gs {
@@ -146,6 +165,8 @@ impl Default for Gs {
             prims_drawn: 0,
             clut: vec![0; 512],
             cbp: [0; 2],
+            siglblid: 0,
+            events: 0,
         }
     }
 }
@@ -190,15 +211,34 @@ impl Gs {
                 self.regs[t0] = (self.regs[t0] & !m) | (v & m);
                 self.clut_load(self.regs[t0]);
             }
+            // SIGNAL / LABEL: ID bits selected by the mask (upper word)
+            // replace SIGID / LBLID. FINISH: drawing is immediate here, so
+            // the event fires at once (D48).
+            reg::SIGNAL | reg::LABEL => {
+                let sh = if addr == reg::SIGNAL { 0 } else { 32 };
+                let m = (v >> 32) << sh;
+                self.siglblid = (self.siglblid & !m) | ((v & 0xFFFF_FFFF) << sh & m);
+                if addr == reg::SIGNAL {
+                    self.events |= EVENT_SIGNAL;
+                }
+            }
+            reg::FINISH => self.events |= EVENT_FINISH,
             reg::TRXDIR => {
                 self.trx_pixels = 0;
                 self.trx_bytes.clear();
-                if bits(v, 0, 2) == 1 || bits(v, 0, 2) == 2 {
-                    self.unsupported.local_to_host_or_local += 1;
+                match bits(v, 0, 2) {
+                    1 => self.unsupported.local_to_host += 1,
+                    2 => self.local_copy(),
+                    _ => {}
                 }
             }
             _ => {}
         }
+    }
+
+    /// Takes the pending SIGNAL/FINISH event bits.
+    pub fn take_events(&mut self) -> u64 {
+        std::mem::take(&mut self.events)
     }
 
     fn vertex(&mut self, v: u64, kick: bool, fog: bool) {
@@ -327,6 +367,56 @@ impl Gs {
                 }
             };
             self.clut[(off + i) & 511] = v;
+        }
+    }
+
+    /// Local→local transfer (TRXDIR 2, D48): copies the TRXREG rectangle
+    /// from (SSAX, SSAY) in the source buffer (BITBLTBUF SBP/SBW/SPSM) to
+    /// (DSAX, DSAY) in the destination buffer, pixel by pixel in the order
+    /// TRXPOS.DIR gives (0: top-left first, 1: bottom-left, 2: top-right,
+    /// 3: bottom-right), so overlapping copies behave as the order implies.
+    /// Coordinates wrap at 2048. Raw values are copied; the destination
+    /// keeps bits outside its field (e.g. the alpha byte of PSMCT24).
+    fn local_copy(&mut self) {
+        let blt = self.regs[reg::BITBLTBUF as usize];
+        let pos = self.regs[reg::TRXPOS as usize];
+        let rr = self.regs[reg::TRXREG as usize];
+        let (sbp, sbw, spsm) = (
+            bits(blt, 0, 14) as u32 * 64,
+            bits(blt, 16, 6) as u32,
+            bits(blt, 24, 6) as u8,
+        );
+        let (dbp, dbw, dpsm) = (
+            bits(blt, 32, 14) as u32 * 64,
+            bits(blt, 48, 6) as u32,
+            bits(blt, 56, 6) as u8,
+        );
+        let (Some(sb), Some(db)) = (mem::bpp(spsm), mem::bpp(dpsm)) else {
+            for p in [spsm, dpsm] {
+                if mem::bpp(p).is_none() {
+                    self.note_format(p);
+                }
+            }
+            return;
+        };
+        if sb != db {
+            self.unsupported.mixed_size_copies += 1;
+        }
+        let (sx, sy) = (bits(pos, 0, 11) as u32, bits(pos, 16, 11) as u32);
+        let (dx, dy) = (bits(pos, 32, 11) as u32, bits(pos, 48, 11) as u32);
+        let dir = bits(pos, 59, 2);
+        let (w, h) = (bits(rr, 0, 12) as u32, bits(rr, 32, 12) as u32);
+        for j in 0..h {
+            let y = if dir & 1 != 0 { h - 1 - j } else { j };
+            for i in 0..w {
+                let x = if dir & 2 != 0 { w - 1 - i } else { i };
+                let src = mem::locate(spsm, sbp, sbw, (sx + x) & 0x7FF, (sy + y) & 0x7FF);
+                let dst = mem::locate(dpsm, dbp, dbw, (dx + x) & 0x7FF, (dy + y) & 0x7FF);
+                if let (Some(s), Some(d)) = (src, dst) {
+                    let v = mem::read(&self.vram, s);
+                    mem::write(&mut self.vram, d, v, 0);
+                }
+            }
         }
     }
 

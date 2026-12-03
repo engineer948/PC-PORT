@@ -53,6 +53,9 @@ pub const GS_DISPLAY2: u32 = 0x1200_00A0;
 /// write 1 to clear; bit 13 = FIELD (toggles every VSync).
 pub const GS_CSR: u32 = 0x1200_1000;
 pub const GS_CSR_VSINT: u64 = 1 << 3;
+/// GS SIGLBLID: SIGID (bits 0..32) and LBLID (bits 32..64), set by the
+/// SIGNAL/LABEL general registers (D48).
+pub const GS_SIGLBLID: u32 = 0x1200_1080;
 pub const GS_CSR_FIELD: u64 = 1 << 13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +70,8 @@ pub struct Devices {
     pub dma_transfers: [u64; 10],
     /// The GS (software renderer) fed by GIF DMA.
     pub gs: pc_port_gpu_ps2::Gs,
+    /// GS SIGNAL/FINISH events not yet seen by the INTC (CSR bit layout).
+    pub gs_irq: u64,
 }
 
 impl Default for Devices {
@@ -78,6 +83,7 @@ impl Default for Devices {
             dma_qwords: [0; 10],
             dma_transfers: [0; 10],
             gs: pc_port_gpu_ps2::Gs::default(),
+            gs_irq: 0,
         }
     }
 }
@@ -148,6 +154,19 @@ impl Devices {
                     self.gif_log.push(q);
                 }
             }
+        }
+        if ch == DMA_GIF {
+            self.gs_events();
+        }
+    }
+
+    /// Moves GS SIGNAL/FINISH events into CSR and the pending INTC set.
+    fn gs_events(&mut self) {
+        let ev = self.gs.take_events();
+        if ev != 0 {
+            let csr = self.reg(GS_CSR, 8);
+            self.set_reg(GS_CSR, 8, csr | ev);
+            self.gs_irq |= ev;
         }
     }
 
@@ -242,6 +261,10 @@ impl Bus for Devices {
             }));
         }
         let a = device_addr(addr)?;
+        if (GS_SIGLBLID..GS_SIGLBLID + 8).contains(&a) {
+            let sh = 8 * (a - GS_SIGLBLID);
+            return Some(self.gs.siglblid >> sh & (u64::MAX >> (64 - 8 * n.min(8))));
+        }
         Some(self.reg(a, n))
     }
 
@@ -267,6 +290,10 @@ impl Bus for Devices {
             GS_CSR => {
                 let old = self.reg(a, 8);
                 self.set_reg(a, 8, old & !(v & 0x1F));
+            }
+            GS_SIGLBLID => {
+                let m = u64::MAX >> (64 - 8 * n.min(8));
+                self.gs.siglblid = (self.gs.siglblid & !m) | (v & m);
             }
             I_MASK => {
                 let old = self.reg(a, 4) as u32;
@@ -365,6 +392,39 @@ mod tests {
         assert_eq!(at(8, 4), &[0xFF, 0, 0xFF, 255]);
         assert_eq!(at(15, 7), &[0xFF, 0, 0xFF, 255]);
         assert_eq!(at(16, 8), &[0, 0, 0, 255]);
+    }
+
+    /// SIGNAL / LABEL / FINISH in a GIF packet (D48): CSR event bits,
+    /// SIGLBLID with masked ID updates, the pending INTC event, and CSR
+    /// write-1-to-clear.
+    #[test]
+    fn gif_signal_finish_label_update_csr_and_siglblid() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        d.write(&mut mem, GS_SIGLBLID, 8, 0x5555_5555_AAAA_AAAA);
+        put_q(&mut mem, 0x400, 3 | 1 << 15 | 1 << 60, 0xE); // 3 × A+D
+        put_q(&mut mem, 0x410, 0x0000_FFFF_0000_1234, 0x60); // SIGNAL id 0x1234, mask 0xFFFF
+        put_q(&mut mem, 0x420, 0xFF00_0000_0000_0000, 0x62); // LABEL id 0, mask 0xFF000000
+        put_q(&mut mem, 0x430, 0, 0x61); // FINISH
+        let gif = DMA_CHANNELS[DMA_GIF];
+        d.write(&mut mem, gif + 0x10, 4, 0x400);
+        d.write(&mut mem, gif + 0x20, 4, 4);
+        d.write(&mut mem, gif, 4, 0x101);
+        assert_eq!(d.read(&mut mem, GS_CSR, 8), Some(3));
+        assert_eq!(d.gs_irq, 3);
+        assert_eq!(d.read(&mut mem, GS_SIGLBLID, 4), Some(0xAAAA_1234));
+        assert_eq!(d.read(&mut mem, GS_SIGLBLID + 4, 4), Some(0x0055_5555));
+        assert_eq!(
+            d.read(&mut mem, GS_SIGLBLID, 8),
+            Some(0x0055_5555_AAAA_1234)
+        );
+        d.write(&mut mem, GS_CSR, 8, 1); // clear SIGNAL only
+        assert_eq!(d.read(&mut mem, GS_CSR, 8), Some(2));
+        d.write(&mut mem, GS_SIGLBLID, 4, 7); // 32-bit write keeps LBLID
+        assert_eq!(
+            d.read(&mut mem, GS_SIGLBLID, 8),
+            Some(0x0055_5555_0000_0007)
+        );
     }
 
     #[test]

@@ -6,6 +6,11 @@
 //! Texturing and alpha blending (D45), from public GS documentation as
 //! remembered (UNVERIFIED): nearest sampling, texel = floor(coordinate);
 //! TFX colour/alpha formulas and the blend equation `((A - B) * C >> 7) + D`.
+//!
+//! Filtering (D48, UNVERIFIED): TEX1 picks MMAG (LOD ≤ 0) or MMIN (LOD > 0),
+//! LOD = K (LCM = 1) or log2(1/|q|) · 2^L + K (LCM = 0; q = 1 for FST = 1).
+//! Bilinear sampling uses texel centres (coordinate − 0.5) with 4 fraction
+//! bits per axis; mipmap levels are not implemented (level 0 only).
 
 use crate::{bits, mem, reg, Gs, Vertex};
 
@@ -49,6 +54,12 @@ struct Tex {
     /// CLUT entry format and offset (CSA) for indexed textures (D47).
     cpsm: u8,
     csa: usize,
+    /// TEX1 fields: LCM, MMAG (linear), MMIN (0..5), L, K (signed, 1/16).
+    lcm: bool,
+    mmag: bool,
+    mmin: u8,
+    l: u32,
+    k: i32,
 }
 
 /// Texture coordinates of a vertex in 1/16 texel units (FST = 1) or as
@@ -74,7 +85,17 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
         let t0 = gs.regs[reg::TEX0_1 as usize + ctxt];
         let tpsm = bits(t0, 20, 6) as u8;
         if mem::bpp(tpsm).is_some() {
+            let t1 = gs.regs[reg::TEX1_1 as usize + ctxt];
+            let mmin = bits(t1, 6, 3) as u8;
+            if bits(t1, 2, 3) > 0 && mmin >= 2 {
+                gs.unsupported.mipmapped_prims += 1;
+            }
             Some(Tex {
+                lcm: bits(t1, 0, 1) == 1,
+                mmag: bits(t1, 5, 1) == 1,
+                mmin,
+                l: bits(t1, 19, 2) as u32,
+                k: ((bits(t1, 32, 12) as i32) << 20) >> 20,
                 psm: tpsm,
                 base: bits(t0, 0, 14) as u32 * 64,
                 bw: bits(t0, 14, 6) as u32,
@@ -318,8 +339,51 @@ fn shade(gs: &Gs, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
     } else {
         (0.0, 0.0)
     };
-    let tc = texel(gs, tx, u.floor() as i32, v.floor() as i32);
+    let q = if tx.fst { 1.0 } else { c[2].abs() };
+    let tc = if linear(tx, q) {
+        bilinear(gs, tx, u, v)
+    } else {
+        texel(gs, tx, u.floor() as i32, v.floor() as i32)
+    };
     tfx(tx, tc, f)
+}
+
+/// Whether TEX1 asks for bilinear sampling at interpolated `q` (> 0).
+fn linear(tx: &Tex, q: f64) -> bool {
+    let k = tx.k as f64 / 16.0;
+    let lod = if tx.lcm || q == 0.0 {
+        k
+    } else {
+        (1.0 / q).log2() * (1u32 << tx.l) as f64 + k
+    };
+    if lod <= 0.0 {
+        tx.mmag
+    } else {
+        // 1 LINEAR, 4/5 LINEAR_MIPMAP_* (base level only, see module doc).
+        matches!(tx.mmin, 1 | 4 | 5)
+    }
+}
+
+/// Bilinear sample at (u, v) texels: the four texels around the point
+/// (u − 0.5, v − 0.5), each wrapped by CLAMP, weighted in 1/16 steps.
+fn bilinear(gs: &Gs, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
+    let fix = |c: f64| (c * 16.0).floor() as i32 - 8;
+    let (uu, vv) = (fix(u), fix(v));
+    let (u0, v0) = (uu >> 4, vv >> 4);
+    let (fu, fv) = ((uu & 15) as u32, (vv & 15) as u32);
+    let t = [
+        texel(gs, tx, u0, v0),
+        texel(gs, tx, u0 + 1, v0),
+        texel(gs, tx, u0, v0 + 1),
+        texel(gs, tx, u0 + 1, v0 + 1),
+    ];
+    let w = [
+        (16 - fu) * (16 - fv),
+        fu * (16 - fv),
+        (16 - fu) * fv,
+        fu * fv,
+    ];
+    std::array::from_fn(|i| ((0..4).map(|n| t[n][i] as u32 * w[n]).sum::<u32>() >> 8) as u8)
 }
 
 /// Texture coordinates of `v` for the target's mode (see [`shade`]).
