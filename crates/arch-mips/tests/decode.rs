@@ -74,6 +74,22 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         0x4082_6000,
         0x4402_0800,
         0x4482_0800,
+        0x4442_F800,               // cfc1 v0, $31
+        0x44C2_F800,               // ctc1 v0, $31
+        0x4500_0000,               // bc1f
+        0x4501_0000,               // bc1t
+        0x4502_0000,               // bc1fl
+        0x4503_0000,               // bc1tl
+        0x4623_1000 | 0x0000_0040, // add.s $f1, $f2, $f3
+        0x4620_1000 | 0x0000_0044, // sqrt.s $f1, $f0 (ft field = 0)
+        0x4680_1060,               // cvt.s.w $f1, $f2
+        0x4603_1043,               // div.s
+        0x4603_105C,               // madd.s
+        0x4603_105D,               // msub.s
+        0x4603_1019,               // suba.s
+        0x4603_1068,               // max.s
+        0x4603_1069,               // min.s
+        0x4602_0834,               // c.lt.s
         0x4822_0800,
         0x48A2_0801,
         0x7000_1030,
@@ -89,8 +105,8 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
     // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
-    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129.
-    assert_eq!(names.len(), 129, "{names:?}");
+    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159.
+    assert_eq!(names.len(), 159, "{names:?}");
 }
 
 #[test]
@@ -223,7 +239,12 @@ fn reserved_words() {
         0x7000_0002,    // MMI funct 2
         0x7000_0018,    // MULT1 (step 3)
         0x4002_C801,    // COP0 MFC0-form with low bits set (MFPS/MFPC family)
-        0x4600_0000,    // COP1 ADD.S (FPU arithmetic, not yet)
+        0x4600_0008,    // COP1 fmt S funct 0x08 (ROUND.L.S, not on the R5900)
+        0x4600_003F,    // COP1 fmt S funct 0x3F (C.NGT.S, not on the R5900)
+        0x4620_0000,    // COP1 fmt D (no double precision on the R5900)
+        0x4680_0000,    // COP1 fmt W funct 0 (only CVT.S.W exists)
+        0x4501_0000 | 0x0004_0000, // BC1 with ft = 5
+        0x4442_F801,    // CFC1-form with low bits set
         0xD400_0000,    // LDC1 (opcode 0x35, not on the EE)
         0x4A00_0000,    // COP2 VU0 macro arithmetic (not yet)
     ] {
@@ -253,4 +274,61 @@ fn lenient_fields_are_ignored() {
             rt: 5
         }
     );
+}
+
+#[test]
+fn fpu_encodings_and_disasm() {
+    // (word, disassembly at pc 0x1000), assembled by hand: opcode 0x11,
+    // fmt/rs[25:21] ft[20:16] fs[15:11] fd[10:6] funct[5:0].
+    let cases: &[(u32, &str)] = &[
+        (0x4603_1040, "add.s $f1, $f2, $f3"),
+        (0x4603_1041, "sub.s $f1, $f2, $f3"),
+        (0x4603_1042, "mul.s $f1, $f2, $f3"),
+        (0x4603_1043, "div.s $f1, $f2, $f3"),
+        (0x4603_0044, "sqrt.s $f1, $f3"),
+        (0x4600_1045, "abs.s $f1, $f2"),
+        (0x4600_1046, "mov.s $f1, $f2"),
+        (0x4600_1047, "neg.s $f1, $f2"),
+        (0x4603_1056, "rsqrt.s $f1, $f2, $f3"),
+        (0x4603_1018, "adda.s $f2, $f3"),
+        (0x4603_1019, "suba.s $f2, $f3"),
+        (0x4603_101A, "mula.s $f2, $f3"),
+        (0x4603_105C, "madd.s $f1, $f2, $f3"),
+        (0x4603_105D, "msub.s $f1, $f2, $f3"),
+        (0x4603_101E, "madda.s $f2, $f3"),
+        (0x4603_101F, "msuba.s $f2, $f3"),
+        (0x4600_1064, "cvt.w.s $f1, $f2"),
+        (0x4603_1068, "max.s $f1, $f2, $f3"),
+        (0x4603_1069, "min.s $f1, $f2, $f3"),
+        (0x4602_0830, "c.f.s $f1, $f2"),
+        (0x4602_0832, "c.eq.s $f1, $f2"),
+        (0x4602_0834, "c.lt.s $f1, $f2"),
+        (0x4602_0836, "c.le.s $f1, $f2"),
+        (0x4680_1060, "cvt.s.w $f1, $f2"),
+        (0x4444_F800, "cfc1 a0, $31"),
+        (0x44C4_F800, "ctc1 a0, $31"),
+        (0x4500_0003, "bc1f 0x1010"),
+        (0x4501_0003, "bc1t 0x1010"),
+        (0x4502_FFFF, "bc1fl 0x1000"),
+        (0x4503_0003, "bc1tl 0x1010"),
+    ];
+    for &(w, text) in cases {
+        let op = decode(w);
+        assert!(!matches!(op, Op::Reserved(_)), "{w:#010x} reserved");
+        assert_eq!(disasm(&op, 0x1000), text, "word {w:#010x}");
+        assert_eq!(encode(&op), w, "{text}");
+        assert_eq!(op.is_branch(), text.starts_with("bc1"), "{text}");
+    }
+    // Every Fpu op round-trips from every field combination, and unused
+    // fields are normalised to zero.
+    for op in Fpu::ALL {
+        for (fd, fs, ft) in [(0, 0, 0), (1, 2, 3), (31, 30, 29), (7, 7, 7)] {
+            let o = fpu_op(op, fd, fs, ft);
+            assert_eq!(decode(encode(&o)), o, "{op:?}");
+        }
+        // A non-canonical word (junk in unused fields) decodes to the
+        // canonical op.
+        let w = encode(&fpu_op(op, 1, 2, 3));
+        assert_eq!(decode(w), fpu_op(op, 1, 2, 3));
+    }
 }

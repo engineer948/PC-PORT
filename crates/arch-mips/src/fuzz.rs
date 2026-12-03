@@ -12,7 +12,7 @@
 
 use crate::isa::NoEffect;
 use crate::isa::{
-    self, encode, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+    self, encode, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
 };
 use crate::ARCH_NAME;
 use pc_port_core::{CodeImage, Segment, SplitMix64, Symbol};
@@ -35,6 +35,10 @@ pub enum Kind {
     Mtc0,
     Mfc1,
     Mtc1,
+    Cfc1,
+    Ctc1,
+    Fpu(Fpu),
+    Bc1(Bc1),
     Qmfc2,
     Qmtc2,
     Mfhi1,
@@ -147,6 +151,9 @@ pub fn all_kinds() -> Vec<Kind> {
         K::Pmfhl(3),
         K::Pmthl,
     ]);
+    v.extend([K::Cfc1, K::Ctc1]);
+    v.extend(Fpu::ALL.map(K::Fpu));
+    v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc1));
     v.extend(
         [
             Mem::Lb,
@@ -246,6 +253,10 @@ impl Kind {
             Kind::Mtc0 => "mtc0",
             Kind::Mfc1 => "mfc1",
             Kind::Mtc1 => "mtc1",
+            Kind::Cfc1 => "cfc1",
+            Kind::Ctc1 => "ctc1",
+            Kind::Fpu(o) => isa::fpu_name(o),
+            Kind::Bc1(o) => isa::bc1_name(o),
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
             Kind::Mfhi1 => "mfhi1",
@@ -279,7 +290,13 @@ impl Kind {
     pub fn is_branch(self) -> bool {
         matches!(
             self,
-            Kind::Br2(_) | Kind::Br1(_) | Kind::J | Kind::Jal | Kind::Jr | Kind::Jalr
+            Kind::Br2(_)
+                | Kind::Br1(_)
+                | Kind::Bc1(_)
+                | Kind::J
+                | Kind::Jal
+                | Kind::Jr
+                | Kind::Jalr
         )
     }
 
@@ -316,6 +333,18 @@ impl Kind {
             Kind::Mtc0 => Op::Mtc0 { rt, rd },
             Kind::Mfc1 => Op::Mfc1 { rt, fs: rd },
             Kind::Mtc1 => Op::Mtc1 { rt, fs: rd },
+            // FPU register fields: mostly a small set (data dependencies and
+            // equal operands), sometimes any.
+            Kind::Cfc1 => Op::Cfc1 {
+                rt,
+                fs: [0, 31, 31, 1, rng.below(32) as u8][rng.below(5) as usize],
+            },
+            Kind::Ctc1 => Op::Ctc1 {
+                rt,
+                fs: [0, 31, 31, 1, rng.below(32) as u8][rng.below(5) as usize],
+            },
+            Kind::Fpu(op) => isa::fpu_op(op, freg(rng), freg(rng), freg(rng)),
+            Kind::Bc1(op) => Op::Bc1 { op, off },
             Kind::Mfhi1 => Op::Mfhi1 { rd },
             Kind::Mflo1 => Op::Mflo1 { rd },
             Kind::Mthi1 => Op::Mthi1 { rs },
@@ -393,6 +422,14 @@ fn reg(r: &mut SplitMix64) -> u8 {
     }
 }
 
+fn freg(r: &mut SplitMix64) -> u8 {
+    if r.below(4) == 0 {
+        r.below(32) as u8
+    } else {
+        r.below(4) as u8
+    }
+}
+
 fn imm16(r: &mut SplitMix64) -> u16 {
     r.interesting(0xffff) as u16
 }
@@ -441,6 +478,8 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Mtc0
                     | Kind::Mfc1
                     | Kind::Mtc1
+                    | Kind::Cfc1
+                    | Kind::Ctc1
                     | Kind::Qmfc2
                     | Kind::Qmtc2
                     | Kind::Mfhi1
@@ -451,7 +490,9 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Pmthl
             )
         }),
-        66..=83 => in_cat(rng, &|k| matches!(k, Kind::Br1(_) | Kind::Br2(_))),
+        66..=83 => in_cat(rng, &|k| {
+            matches!(k, Kind::Br1(_) | Kind::Br2(_) | Kind::Bc1(_))
+        }),
         84..=88 => in_cat(rng, &|k| {
             matches!(k, Kind::J | Kind::Jal | Kind::Jr | Kind::Jalr)
         }),
@@ -462,6 +503,8 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                 Kind::Syscall | Kind::Break | Kind::Sync | Kind::NoEffect(_) | Kind::Ei | Kind::Di
             )
         }),
+        // FPU arithmetic, compares and the C-bit branches.
+        93..=96 => in_cat(rng, &|k| matches!(k, Kind::Fpu(_) | Kind::Bc1(_))),
         // Uniform over all kinds.
         _ => kinds[rng.below(kinds.len() as u64) as usize],
     }
@@ -590,11 +633,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 129);
+        assert_eq!(k.len(), 159);
         let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 129);
+        assert_eq!(names.len(), 159);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

@@ -26,7 +26,9 @@
 //!   are block-local, the instruction's result is recomputed (from unchanged
 //!   registers) in the continuation block after the check.
 
-use crate::isa::{self, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR};
+use crate::isa::{
+    self, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+};
 use crate::{
     DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI, TRAP_SYSCALL, TRAP_TR,
     TRAP_UNPREDICTABLE,
@@ -117,7 +119,9 @@ pub fn lift_mutated(
 /// Static target of a branch/jump (`None` for `jr`/`jalr`).
 fn static_target(op: &Op, pc: u32) -> Option<u32> {
     match *op {
-        Op::Br2 { off, .. } | Op::Br1 { off, .. } => Some(isa::branch_target(pc, off)),
+        Op::Br2 { off, .. } | Op::Br1 { off, .. } | Op::Bc1 { off, .. } => {
+            Some(isa::branch_target(pc, off))
+        }
         Op::J { index, .. } => Some(isa::jump_target(pc, index)),
         _ => None,
     }
@@ -453,6 +457,22 @@ impl Lifter {
                 let v = self.gpr32(rt);
                 self.b.set_reg(crate::fpr(fs), v);
             }
+            Op::Cfc1 { rt, fs } => {
+                let v = match fs {
+                    31 => self.b.get_reg(crate::FCR31, Ty::I32),
+                    0 => self.k32(crate::FCR0_VALUE),
+                    _ => self.k32(0),
+                };
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Ctc1 { rt, fs } => {
+                if fs == 31 {
+                    let v = self.gpr32(rt);
+                    self.b.set_reg(crate::FCR31, v);
+                }
+            }
+            Op::Fpu { op, fd, fs, ft } => self.fpu(op, fd, fs, ft),
             Op::Mfc0 { rt, rd } => {
                 let v = self.b.get_reg(crate::cop0(rd), Ty::I32);
                 let v = self.sx64(v);
@@ -520,7 +540,12 @@ impl Lifter {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
-            Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. } => {
+            Op::Br2 { .. }
+            | Op::Br1 { .. }
+            | Op::Bc1 { .. }
+            | Op::J { .. }
+            | Op::Jr { .. }
+            | Op::Jalr { .. } => {
                 unreachable!("handled above")
             }
         }
@@ -1177,6 +1202,117 @@ impl Lifter {
         }
     }
 
+    // ---- FPU -----------------------------------------------------------
+
+    fn fpr_v(&mut self, i: u8) -> Value {
+        self.b.get_reg(crate::fpr(i), Ty::I32)
+    }
+
+    fn fpu(&mut self, op: Fpu, fd: u8, fs: u8, ft: u8) {
+        use pc_port_ir::FpOp;
+        let fsv = self.fpr_v(fs);
+        let ftv = self.fpr_v(ft);
+        // ACC and the product are read before any write.
+        let acc = self.b.get_reg(crate::FACC, Ty::I32);
+        let dst = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::fpr(fd), v);
+        let to_acc = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::FACC, v);
+        match op {
+            Fpu::Add => {
+                let v = self.b.fp(FpOp::Add, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Sub => {
+                let v = self.b.fp(FpOp::Sub, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Mul => {
+                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Div => {
+                let v = self.b.fp(FpOp::Div, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Sqrt => {
+                let v = self.b.fp(FpOp::Sqrt, ftv, ftv);
+                dst(self, v)
+            }
+            Fpu::Abs => {
+                let m = self.k32(0x7FFF_FFFF);
+                let v = self.b.bin(BinOp::And, fsv, m);
+                dst(self, v)
+            }
+            Fpu::Mov => dst(self, fsv),
+            Fpu::Neg => {
+                let m = self.k32(0x8000_0000);
+                let v = self.b.bin(BinOp::Xor, fsv, m);
+                dst(self, v)
+            }
+            Fpu::Rsqrt => {
+                let v = self.b.fp(FpOp::Rsqrt, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Adda => {
+                let v = self.b.fp(FpOp::Add, fsv, ftv);
+                to_acc(self, v)
+            }
+            Fpu::Suba => {
+                let v = self.b.fp(FpOp::Sub, fsv, ftv);
+                to_acc(self, v)
+            }
+            Fpu::Mula => {
+                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                to_acc(self, v)
+            }
+            Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
+                let p = self.b.fp(FpOp::Mul, fsv, ftv);
+                let sub = matches!(op, Fpu::Msub | Fpu::Msuba);
+                let v = self.b.fp(if sub { FpOp::Sub } else { FpOp::Add }, acc, p);
+                if matches!(op, Fpu::Madd | Fpu::Msub) {
+                    dst(self, v)
+                } else {
+                    to_acc(self, v)
+                }
+            }
+            Fpu::CvtWS => {
+                let v = self.b.fp(FpOp::CvtWS, fsv, fsv);
+                dst(self, v)
+            }
+            Fpu::CvtSW => {
+                let v = self.b.fp(FpOp::CvtSW, fsv, fsv);
+                dst(self, v)
+            }
+            Fpu::Max => {
+                let v = self.b.fp(FpOp::Max, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::Min => {
+                let v = self.b.fp(FpOp::Min, fsv, ftv);
+                dst(self, v)
+            }
+            Fpu::CF | Fpu::CEq | Fpu::CLt | Fpu::CLe => {
+                let c = match op {
+                    Fpu::CEq => Some(self.b.fp(FpOp::CEq, fsv, ftv)),
+                    Fpu::CLt => Some(self.b.fp(FpOp::CLt, fsv, ftv)),
+                    Fpu::CLe => Some(self.b.fp(FpOp::CLe, fsv, ftv)),
+                    _ => None,
+                };
+                let fcr = self.b.get_reg(crate::FCR31, Ty::I32);
+                let keep = self.k32(!crate::FCR31_C);
+                let cleared = self.b.bin(BinOp::And, fcr, keep);
+                let v = match c {
+                    Some(c) => {
+                        let bit = self.k32(crate::FCR31_C);
+                        let set = self.b.bin(BinOp::Or, cleared, bit);
+                        self.b.select(c, set, cleared)
+                    }
+                    None => cleared,
+                };
+                self.b.set_reg(crate::FCR31, v);
+            }
+        }
+    }
+
     // ---- branches ----------------------------------------------------
 
     /// Condition of a conditional branch (`None` for jumps).
@@ -1202,6 +1338,17 @@ impl Lifter {
                 };
                 Some(self.b.cmp(c, a, zero))
             }
+            Op::Bc1 { op, .. } => {
+                let fcr = self.b.get_reg(crate::FCR31, Ty::I32);
+                let bit = self.k32(crate::FCR31_C);
+                let m = self.b.bin(BinOp::And, fcr, bit);
+                let zero = self.k32(0);
+                let c = match op {
+                    Bc1::T | Bc1::Tl => Cond::Ne,
+                    Bc1::F | Bc1::Fl => Cond::Eq,
+                };
+                Some(self.b.cmp(c, m, zero))
+            }
             _ => None,
         }
     }
@@ -1221,13 +1368,15 @@ impl Lifter {
                 matches!(op, Br1::Bltzal | Br1::Bgezal | Br1::Bltzall | Br1::Bgezall)
                     .then_some(31u8),
             ),
+            Op::Bc1 { op, .. } => (matches!(op, Bc1::Fl | Bc1::Tl), None),
             Op::J { link, .. } => (false, link.then_some(31u8)),
             Op::Jr { .. } => (false, None),
             Op::Jalr { rd, .. } => (false, Some(rd)),
             _ => unreachable!("not a branch"),
         };
 
-        if self.mutation == Mutation::CondAfterSlot && matches!(op, Op::Br1 { .. } | Op::Br2 { .. })
+        if self.mutation == Mutation::CondAfterSlot
+            && matches!(op, Op::Br1 { .. } | Op::Br2 { .. } | Op::Bc1 { .. })
         {
             return self.lift_branch_cond_after_slot(op, pc, link);
         }

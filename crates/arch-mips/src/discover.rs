@@ -46,6 +46,10 @@ pub fn successors(op: &Op, pc: u32) -> (bool, Vec<u64>) {
                 _ => (true, vec![after_slot, t]),
             }
         }
+        Op::Bc1 { off, .. } => {
+            let t = isa::branch_target(pc, off) as u64;
+            (true, vec![after_slot, t])
+        }
         Op::J { link: false, index } => (true, vec![isa::jump_target(pc, index) as u64]),
         Op::J { link: true, .. } | Op::Jalr { .. } => (true, vec![after_slot]),
         Op::Jr { .. } => (true, vec![]),
