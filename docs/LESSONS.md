@@ -122,4 +122,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GS layouts + CLUT (D47):** 16-bit/8-bit/4-bit block tables, the computed T8/T4 column swizzle, CSM1 T8 index
   swizzle (bits 3/4), CSA × 16 for T4, flat 512-entry CLUT buffer, 16-bit destination alpha 0x80 for blending — all
   from memory. A wrong table shows up as scrambled textures, not crashes: verify with a hardware capture first.
+- **GS filtering + events (D48):** bilinear texel-centre offset and 1/16 weights, LOD from q for FST = 1 (q = 1),
+  GS IMR SIGMSK/FINISHMSK bit numbers, raw copies between formats of different size — from memory, verify with a
+  hardware capture. When a hand-computed expectation fails, recheck the arithmetic first (a filter test expected
+  +10 per half row; the texture's rows differ by 40, so +20 was right and the code was correct).
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

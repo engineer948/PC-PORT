@@ -5,13 +5,13 @@ Principles: DECISIONS D17 (generic PS2 conversion, hybrid engine, no per-game ha
 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Pacing: AUTOMATION §2–3. Before every push:
 `cargo fmt --all` + `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-03, scheduled run)
+## Where we are (2026-12-03, scheduled run, D48)
 TyraCraft (north star, D28/D29) runs past crt0, SIF/IOP boot, IOP reboot, 3 SBV patches (stubbed, D40) and draws
 through the GS software renderer (first image, D39). Last measured stop: it **loads its IOP modules over RPC and
 spins at 0x00210c94**. Since then (not yet measured against the ELF): HLE RPC servers LOADFILE + IOP heap, reply data,
 RPC_RDATA (D41); FILEIO open/close/read/lseek (read-only, files next to the ELF) + CD clock (D42); real EE threads +
-semaphores (D43); INTC + deterministic VSync, idle skip (D44); GS textures/blend/depth (D45, D46) and every GS
-memory layout + CLUT + indexed/16-bit textures (D47) — tested with hand-built programs only. **Re-measure first** when the ELF is uploaded. Measure: `PCPORT_FROM_SOURCE=1
+semaphores (D43); INTC + deterministic VSync, idle skip (D44); GS textures/blend/depth (D45, D46), every GS
+memory layout + CLUT + indexed/16-bit textures (D47), bilinear, VRAM copies, SIGNAL/FINISH/LABEL + GS interrupt (D48) — tested with hand-built programs only. **Re-measure first** when the ELF is uploaded. Measure: `PCPORT_FROM_SOURCE=1
 scripts/northstar.sh <elf>` (lists "IOP modules (HLE)" and "FILEIO open (HLE)"); picture: `pc-port run <elf>
 --max-steps 60000000 --frame out.png`; debug: `pc-port disasm <elf> <addr>`, `run --json --trace-pc <addr>`. The ELF
 is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed). The stop point is
@@ -22,13 +22,17 @@ always the next task (D28).
    unimplemented, FILEIO opens resolve (copy the data files TyraCraft needs next to the ELF in `.quarantine/`); then
    follow the new stop point (a `TRAP_DEADLOCK` stop = a wait no VSync ends: timers/alarms/event flags next). Small FILEIO follow-ups only if the run asks for them: GETSTAT 12, DOPEN/DREAD/DCLOSE
    9–11, writes to fd 1/2 (tty), case-insensitive lookup for `cdrom0:` paths, a host root for native ports.
-2. **GS + VU path** (next without the ELF): textures, blending, depth/alpha test, all layouts + CLUT CSM1 done
-   (D45–D47). Next, in order: (a) bilinear filtering (TEX1 MMAG/MMIN, LCM/L/K; mipmaps later) in
-   `crates/gpu-ps2/src/raster.rs` `shade`; (b) local→local transfers (TRXDIR 2, BITBLTBUF SBP/SBW/SPSM, TRXPOS
-   SSAX/SSAY/DIR) via `mem::locate` — games copy CLUTs/textures in VRAM; (c) GS CSR/FINISH/SIGNAL/LABEL privileged
-   regs in `crates/runtime-ps2/src/devices.rs`; (d) VIF1 → VU1 (Tyra draws 3D through VU1 microcode: VU1
-   interpreter first, big — plan it in DECISIONS before coding). Vulkan layer after that, tested against the
-   software renderer (ROADMAP Phase 1 item 8). Small leftovers: CSM2 CLUT (TEXCLUT), DATE/DATM, dithering, fog.
+2. **GS + VU path** (next without the ELF): textures, blending, depth/alpha test, layouts, CLUT CSM1 (D45–D47),
+   bilinear, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt (D48) done. Next, in order:
+   (a) **plan VIF1 → VU1 in DECISIONS (D49) before coding** — Tyra draws 3D through VU1 microcode: VU1 state (32 VF,
+   16 VI, ACC, Q/P, flags, 16 KiB code + 16 KiB data), VIF1 packets (UNPACK, MSCAL/MSCNT, MPG, DIRECT/DIRECTHL,
+   STCYCL/STMOD/STMASK, ITOP/BASE/OFFSET double buffering), XGKICK → GIF PATH1, upper/lower pair execution with
+   1-cycle-ahead semantics; float ops need the PS2 float rules (D34, clamping, no NaN/Inf) shared with FPU/VU0; where
+   it lives (`crates/vu`?), how it is difftested (interpreter = oracle; later a lifter); clean-room sources only;
+   (b) then the first slice: VIF1 DMA channel 1 decode (UNPACK V4-32 + MPG + MSCAL with a stub VU) + counters in the
+   run report; (c) small GS leftovers when a run needs them: mipmaps (MIPTBP1/2, LOD per pixel), CSM2 CLUT (TEXCLUT),
+   DATE/DATM, dithering, fog, local→host (TRXDIR 1, the EE reads FIFO 0x10005000).
+   Vulkan layer after VU1, tested against the software renderer (ROADMAP Phase 1 item 8).
 3. **CPU as the run demands**: FPU/VU0 arithmetic (plan in D34: PS2 float ops on i32 patterns, Rust + C reference),
    more MMI, MFSA/MTSA, MULT1/DIV1; verify encodings with the Ghidra EE spec (accelerator A).
 4. Other syscalls seen (unimplemented, return 0): SetGsCrt 2, RemoveDmacHandler 19, _DisableDmac 23,
@@ -48,7 +52,7 @@ always the next task (D28).
 ## Smaller open items
 - IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `disasm`, `run` (with frame), `list_failing`, `missing_hle`.
 - Security leftovers: spaced-letter detector bypass; L2 rest (O_NOFOLLOW/openat).
-- GS tables (D47, D39, D46) are from memory: when a hardware capture or a second open implementation (license
+- GS tables (D47, D39, D46) and filtering/IMR bits (D48) are from memory: when a hardware capture or a second open implementation (license
   check first) is available, compare `mem::locate` for all 13 formats (LESSONS).
 - Licenses to re-check before use: parallel-GS, nxdk, libxenon, FidelityFX-SDK. Verify README MCP config paths.
 - Packaging: AppImage not produced; rpm has no install smoke test. Release notes for the next version: PS2 core,
