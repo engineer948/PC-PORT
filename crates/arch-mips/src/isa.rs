@@ -141,6 +141,180 @@ pub enum Br2 {
     Bnel,
 }
 
+/// FPU condition-bit branches `BC1x target` (condition = FCR31 bit 23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bc1 {
+    F,
+    T,
+    Fl,
+    Tl,
+}
+
+/// FPU arithmetic on single-precision patterns (COP1 fmt S, plus `cvt.s.w`
+/// from fmt W). Semantics: `pc_port_ir::ps2float`; fields an instruction does
+/// not use are 0 in the decoded [`Op`] (see [`fpu_uses`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fpu {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// Reads `ft` (R5900), not `fs`.
+    Sqrt,
+    Abs,
+    Mov,
+    Neg,
+    Rsqrt,
+    Adda,
+    Suba,
+    Mula,
+    Madd,
+    Msub,
+    Madda,
+    Msuba,
+    CvtWS,
+    Max,
+    Min,
+    CF,
+    CEq,
+    CLt,
+    CLe,
+    /// fmt W: `fd = float(fs)`.
+    CvtSW,
+}
+
+impl Fpu {
+    pub const ALL: [Fpu; 24] = [
+        Fpu::Add,
+        Fpu::Sub,
+        Fpu::Mul,
+        Fpu::Div,
+        Fpu::Sqrt,
+        Fpu::Abs,
+        Fpu::Mov,
+        Fpu::Neg,
+        Fpu::Rsqrt,
+        Fpu::Adda,
+        Fpu::Suba,
+        Fpu::Mula,
+        Fpu::Madd,
+        Fpu::Msub,
+        Fpu::Madda,
+        Fpu::Msuba,
+        Fpu::CvtWS,
+        Fpu::Max,
+        Fpu::Min,
+        Fpu::CF,
+        Fpu::CEq,
+        Fpu::CLt,
+        Fpu::CLe,
+        Fpu::CvtSW,
+    ];
+}
+
+/// Which of (`fd`, `fs`, `ft`) the instruction uses.
+pub fn fpu_uses(op: Fpu) -> (bool, bool, bool) {
+    use Fpu::*;
+    match op {
+        Add | Sub | Mul | Div | Rsqrt | Madd | Msub | Max | Min => (true, true, true),
+        Sqrt => (true, false, true),
+        Abs | Mov | Neg | CvtWS | CvtSW => (true, true, false),
+        Adda | Suba | Mula | Madda | Msuba | CF | CEq | CLt | CLe => (false, true, true),
+    }
+}
+
+/// Builds `Op::Fpu` with unused fields zeroed (the canonical form).
+pub fn fpu_op(op: Fpu, fd: u8, fs: u8, ft: u8) -> Op {
+    let (d, s, t) = fpu_uses(op);
+    Op::Fpu {
+        op,
+        fd: if d { fd } else { 0 },
+        fs: if s { fs } else { 0 },
+        ft: if t { ft } else { 0 },
+    }
+}
+
+pub const FMT_S: u32 = 0x10;
+pub const FMT_W: u32 = 0x14;
+
+/// (fmt, funct) of an FPU instruction.
+fn fpu_enc(op: Fpu) -> (u32, u32) {
+    use Fpu::*;
+    let f = match op {
+        Add => 0x00,
+        Sub => 0x01,
+        Mul => 0x02,
+        Div => 0x03,
+        Sqrt => 0x04,
+        Abs => 0x05,
+        Mov => 0x06,
+        Neg => 0x07,
+        Rsqrt => 0x16,
+        Adda => 0x18,
+        Suba => 0x19,
+        Mula => 0x1A,
+        Madd => 0x1C,
+        Msub => 0x1D,
+        Madda => 0x1E,
+        Msuba => 0x1F,
+        CvtWS => 0x24,
+        Max => 0x28,
+        Min => 0x29,
+        CF => 0x30,
+        CEq => 0x32,
+        CLt => 0x34,
+        CLe => 0x36,
+        CvtSW => return (FMT_W, 0x20),
+    };
+    (FMT_S, f)
+}
+
+fn fpu_decode_s(funct: u32) -> Option<Fpu> {
+    Fpu::ALL
+        .iter()
+        .copied()
+        .find(|&o| o != Fpu::CvtSW && fpu_enc(o).1 == funct)
+}
+
+pub fn fpu_name(op: Fpu) -> &'static str {
+    use Fpu::*;
+    match op {
+        Add => "add.s",
+        Sub => "sub.s",
+        Mul => "mul.s",
+        Div => "div.s",
+        Sqrt => "sqrt.s",
+        Abs => "abs.s",
+        Mov => "mov.s",
+        Neg => "neg.s",
+        Rsqrt => "rsqrt.s",
+        Adda => "adda.s",
+        Suba => "suba.s",
+        Mula => "mula.s",
+        Madd => "madd.s",
+        Msub => "msub.s",
+        Madda => "madda.s",
+        Msuba => "msuba.s",
+        CvtWS => "cvt.w.s",
+        Max => "max.s",
+        Min => "min.s",
+        CF => "c.f.s",
+        CEq => "c.eq.s",
+        CLt => "c.lt.s",
+        CLe => "c.le.s",
+        CvtSW => "cvt.s.w",
+    }
+}
+
+pub fn bc1_name(op: Bc1) -> &'static str {
+    match op {
+        Bc1::F => "bc1f",
+        Bc1::T => "bc1t",
+        Bc1::Fl => "bc1fl",
+        Bc1::Tl => "bc1tl",
+    }
+}
+
 /// One-register branches: `op rs, target`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Br1 {
@@ -251,6 +425,11 @@ pub enum Op {
         rs: u8,
         off: i16,
     },
+    /// `BC1F/T/FL/TL off`.
+    Bc1 {
+        op: Bc1,
+        off: i16,
+    },
     /// `J` (`link = false`) / `JAL` (`link = true`); `index` is 26 bits.
     J {
         link: bool,
@@ -338,6 +517,24 @@ pub enum Op {
     Pmthl {
         rs: u8,
     },
+    /// `CFC1 rt, fs`: FCR31 (fs = 31) or the constant FCR0 (fs = 0; value
+    /// UNVERIFIED); other control registers read 0.
+    Cfc1 {
+        rt: u8,
+        fs: u8,
+    },
+    /// `CTC1 rt, fs`: FCR31 = rt[31:0] (fs = 31); other fs ignored.
+    Ctc1 {
+        rt: u8,
+        fs: u8,
+    },
+    /// FPU arithmetic / compare / convert (see [`Fpu`]).
+    Fpu {
+        op: Fpu,
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
     /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
     /// modelled (DECISIONS D27).
     Ei,
@@ -362,7 +559,12 @@ impl Op {
     pub fn is_branch(&self) -> bool {
         matches!(
             self,
-            Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. }
+            Op::Br2 { .. }
+                | Op::Br1 { .. }
+                | Op::Bc1 { .. }
+                | Op::J { .. }
+                | Op::Jr { .. }
+                | Op::Jalr { .. }
         )
     }
 }
@@ -744,6 +946,17 @@ pub fn decode(w: u32) -> Op {
         },
         OP_COP1 if rs == 0 && w & 0x7FF == 0 => Op::Mfc1 { rt, fs: rd },
         OP_COP1 if rs == 4 && w & 0x7FF == 0 => Op::Mtc1 { rt, fs: rd },
+        OP_COP1 if rs == 2 && w & 0x7FF == 0 => Op::Cfc1 { rt, fs: rd },
+        OP_COP1 if rs == 6 && w & 0x7FF == 0 => Op::Ctc1 { rt, fs: rd },
+        OP_COP1 if rs == 8 && rt < 4 => Op::Bc1 {
+            op: [Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl][rt as usize],
+            off: simm,
+        },
+        OP_COP1 if rs as u32 == FMT_S => match fpu_decode_s(funct) {
+            Some(op) => fpu_op(op, sa, rd, rt),
+            None => Op::Reserved(w),
+        },
+        OP_COP1 if rs as u32 == FMT_W && funct == 0x20 => fpu_op(Fpu::CvtSW, sa, rd, rt),
         0x33 | 0x2F => Op::NoEffect {
             op: if opc == 0x33 {
                 NoEffect::Pref
@@ -827,6 +1040,30 @@ pub fn encode(op: &Op) -> u32 {
         Op::Qmfc2 { rt, fd, il } => r_type(OP_COP2, 1, rt, fd, 0, il as u32),
         Op::Qmtc2 { rt, fd, il } => r_type(OP_COP2, 5, rt, fd, 0, il as u32),
         Op::Mtc1 { rt, fs } => r_type(OP_COP1, 4, rt, fs, 0, 0),
+        Op::Cfc1 { rt, fs } => r_type(OP_COP1, 2, rt, fs, 0, 0),
+        Op::Ctc1 { rt, fs } => r_type(OP_COP1, 6, rt, fs, 0, 0),
+        Op::Bc1 { op, off } => {
+            let c = match op {
+                Bc1::F => 0,
+                Bc1::T => 1,
+                Bc1::Fl => 2,
+                Bc1::Tl => 3,
+            };
+            i_type(OP_COP1, 8, c, off as u16)
+        }
+        Op::Fpu { op, fd, fs, ft } => {
+            let (fmt, funct) = fpu_enc(op);
+            let (d, s, t) = fpu_uses(op);
+            let pick = |u: bool, v: u8| if u { v } else { 0 };
+            r_type(
+                OP_COP1,
+                fmt as u8,
+                pick(t, ft),
+                pick(s, fs),
+                pick(d, fd) as u32,
+                funct,
+            )
+        }
         Op::Mtc0 { rt, rd } => r_type(OP_COP0, 4, rt, rd, 0, 0),
         Op::Ei => EI_WORD,
         Op::Di => DI_WORD,
@@ -1130,6 +1367,18 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             format!("qmtc2{} {}, $vf{fd}", if il { ".i" } else { "" }, rn(rt))
         }
         Op::Mtc1 { rt, fs } => format!("mtc1 {}, $f{fs}", rn(rt)),
+        Op::Cfc1 { rt, fs } => format!("cfc1 {}, ${fs}", rn(rt)),
+        Op::Ctc1 { rt, fs } => format!("ctc1 {}, ${fs}", rn(rt)),
+        Op::Bc1 { op, off } => format!("{} {:#x}", bc1_name(op), branch_target(pc32, off)),
+        Op::Fpu { op, fd, fs, ft } => {
+            let (d, s, t) = fpu_uses(op);
+            let regs: Vec<String> = [(d, fd), (s, fs), (t, ft)]
+                .iter()
+                .filter(|(u, _)| *u)
+                .map(|(_, r)| format!("$f{r}"))
+                .collect();
+            format!("{} {}", fpu_name(op), regs.join(", "))
+        }
         Op::Mtc0 { rt, rd } => format!("mtc0 {}, ${rd}", rn(rt)),
         Op::Ei => "ei".into(),
         Op::Di => "di".into(),

@@ -230,7 +230,7 @@ fn every_opcode_all_layers() {
     let img = image_from_words(BASE, &words, &entries[1..]);
     let arch = MipsArch::new();
     let funcs = arch.discover_functions(&img);
-    assert_eq!(funcs.len(), 129);
+    assert_eq!(funcs.len(), 159);
     let rep = run(
         &arch,
         &img,
@@ -826,5 +826,74 @@ fn broken_lifters_are_detected_on_random_programs() {
                 .count();
         }
         assert!(failed >= 5, "{m:?} detected in only {failed} functions");
+    }
+}
+
+/// FPU sequences on all layers: the C bit is written by `c.cond.s` and read
+/// by every `bc1x` (including the delay slot that itself writes FCR31/ACC),
+/// ACC chains, and the CFC1/CTC1 round trip. The per-kind test above builds
+/// one instance per kind and cannot see these interactions.
+#[test]
+fn fpu_sequences_all_layers() {
+    use pc_port_arch_mips::isa::{fpu_op, Bc1, Fpu};
+    let bc = |op| Op::Bc1 { op, off: 3 };
+    let sequences: Vec<Vec<Op>> = vec![
+        vec![fpu_op(Fpu::CLt, 0, 1, 2), bc(Bc1::T), addiu(V0, V0, 1)],
+        vec![fpu_op(Fpu::CLe, 0, 1, 2), bc(Bc1::F), addiu(V0, V0, 1)],
+        vec![fpu_op(Fpu::CEq, 0, 1, 1), bc(Bc1::Tl), addiu(V0, V0, 1)],
+        vec![fpu_op(Fpu::CEq, 0, 1, 2), bc(Bc1::Fl), addiu(V0, V0, 1)],
+        vec![fpu_op(Fpu::CF, 0, 1, 2), bc(Bc1::Fl), addiu(V0, V0, 1)],
+        // The slot writes the condition after the branch read it.
+        vec![bc(Bc1::T), fpu_op(Fpu::CLt, 0, 1, 2)],
+        vec![bc(Bc1::Tl), fpu_op(Fpu::CF, 0, 1, 2)],
+        vec![
+            fpu_op(Fpu::Mula, 0, 1, 2),
+            fpu_op(Fpu::Madda, 0, 3, 4),
+            fpu_op(Fpu::Msuba, 0, 1, 3),
+            fpu_op(Fpu::Madd, 5, 2, 4),
+            fpu_op(Fpu::Msub, 6, 2, 4),
+        ],
+        vec![
+            Op::Ctc1 { rt: A0, fs: 31 },
+            bc(Bc1::F),
+            Op::Cfc1 { rt: V1, fs: 31 },
+        ],
+        vec![Op::Cfc1 { rt: V0, fs: 0 }, Op::Cfc1 { rt: V1, fs: 7 }],
+        vec![
+            fpu_op(Fpu::CvtWS, 3, 1, 0),
+            fpu_op(Fpu::CvtSW, 4, 3, 0),
+            fpu_op(Fpu::Sqrt, 5, 0, 4),
+            fpu_op(Fpu::Rsqrt, 6, 1, 5),
+        ],
+    ];
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for seq in &sequences {
+        entries.push(BASE + 4 * words.len() as u32);
+        for o in seq
+            .iter()
+            .copied()
+            .chain([NOP, addiu(V0, V0, 2), Op::Jr { rs: T1 }, NOP])
+        {
+            words.push(encode(&o));
+        }
+    }
+    let img = image_from_words(BASE, &words, &entries[1..]);
+    let arch = MipsArch::new();
+    let funcs = arch.discover_functions(&img);
+    assert_eq!(funcs.len(), sequences.len());
+    let rep = run(
+        &arch,
+        &img,
+        &funcs,
+        &DiffConfig {
+            cases: 300,
+            seed: 21,
+            ..Default::default()
+        },
+    );
+    assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
+    for f in &rep.functions {
+        assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
     }
 }

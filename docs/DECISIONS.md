@@ -500,3 +500,29 @@ specific file's header before copying (projects can contain differently licensed
   0/1 (FINISH immediately: drawing is instant). Events reach the INTC as the GS cause after the instruction that
   started the GIF DMA, unless GS IMR SIGMSK (bit 8) / FINISHMSK (bit 9) masks them (bits from memory, UNVERIFIED).
   No GS stall on a second SIGNAL, no HSync/EDW events.
+
+## D49 — 2026-12-03 — FPU arithmetic: PS2 float model as integer soft-float, one IR instruction
+- TyraCraft stops on `C.LE.S` (first FPU arithmetic). Chosen: `Inst::Fp { op: FpOp, a, b }` on `i32` bit patterns
+  (add, sub, mul, div, sqrt, rsqrt, cvtsw, cvtws, max, min, ceq, clt, cle; compares give `i1`). The normative
+  semantics live in `crates/ir/src/ps2float.rs` (Rust, used by the IR evaluator **and** the MIPS oracle) and the same
+  integer algorithms in `pcport_rt.h` (`pcp_f_*`). No host floating point anywhere: no FMA contraction, no
+  double rounding, no x87/NEON/MSVC differences.
+- Model (UNVERIFIED, from public R5900 descriptions as remembered): no NaN/Inf (exponent 255 is ordinary),
+  denormal inputs → ±0, truncation to 24 bits (exact result + sticky bit), overflow → ±0x7FFFFFFF, underflow → ±0,
+  x/0 → ±max (also 0/0), sqrt(|x|), rsqrt = div(a, sqrt(b)) with two truncations, CVT.W.S saturating. FCR31 O/U/D/I
+  flags not modelled (compiled code reads only the C bit). MADD/MSUB = product truncated, then sum truncated.
+- ABS/NEG/MOV stay integer IR (bit operations, no flushing).
+- Rejected: host `f32` + fix-ups (C compilers may contract or double-round; results could differ per OS — the
+  verification rule needs bit-exact Rust == C); a PS2 add with the hardware's exact guard-bit behaviour (unknown
+  without a hardware test; the sticky-bit truncation is the documented approximation).
+- Same functions will serve VU0/VU1 (they share the float format; VU clamping/flags differ — separate decision).
+
+## D50 — 2026-12-03 — FILEIO write to the tty and GETSTAT
+- TyraCraft calls FILEIO function 3 (write) on fd 1 for its `printf` log and function 12 (getstat) on `mass:/`.
+  write: fd 1/2 → reply `size`; the `mis` head bytes from `_fio_write_arg.aligned` plus the rest read from EE RAM
+  (`ptr + mis`) go to the program's output stream like the PC-PORT debug print (same cap, escaped by the CLI as
+  untrusted). Host files stay read-only (-EACCES), unknown fds -EBADF. Rejected: a separate "IOP tty" channel in the
+  report — one output stream is simpler and is what a user sees on a PS2 dev console.
+- getstat: `resolve_entry(.., dirs = true)` also accepts directories; the device root (`mass:/`) is the host root.
+  io_stat_t = mode (FIO_S_IFDIR 0x1000 / FIO_S_IFREG 0x2000 | 0x1FF, permission bits UNVERIFIED), attr 0, size,
+  zero times, hisize; written to the EE pointer. Missing → -ENOENT.

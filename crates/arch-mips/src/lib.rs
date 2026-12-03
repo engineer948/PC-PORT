@@ -84,8 +84,37 @@ pub const VF0_LO: u64 = 0;
 pub const VF0_HI: u64 = 0x3F80_0000_0000_0000;
 pub const HI1: RegId = RegId(197);
 pub const LO1: RegId = RegId(198);
+/// FPU control/status register FCR31; bit 23 = condition bit C (set by
+/// `c.cond.s`, read by `bc1x`). Other bits are plain storage (CTC1/CFC1).
+pub const FCR31: RegId = RegId(199);
+/// The FPU accumulator ACC (`adda.s`, `madd.s`, ...), a 32-bit float pattern.
+pub const FACC: RegId = RegId(200);
+/// FCR31 condition bit.
+pub const FCR31_C: u32 = 1 << 23;
+/// FCR0 (implementation/revision) as read by `cfc1 rt, $0` (UNVERIFIED).
+pub const FCR0_VALUE: u32 = 0x2E00;
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
+
+/// Float patterns that exercise the FPU edge cases (see `ps2float`).
+const INTERESTING_FLOATS: [u32; 16] = [
+    0x3F80_0000, // 1.0
+    0xBF80_0000, // -1.0
+    0x4000_0000, // 2.0
+    0x3FC0_0000, // 1.5
+    0x4010_0000, // 2.25
+    0xC020_0000, // -2.5
+    0x7F7F_FFFF, // max normal
+    0xFF7F_FFFF, // -max normal
+    0x0080_0000, // min normal
+    0x007F_FFFF, // denormal
+    0x8000_0001, // -denormal
+    0x7F80_0000, // exponent 255
+    0x4B00_0000, // 2^23
+    0x4F00_0000, // 2^31
+    0xCF00_0000, // -2^31
+    0x3F00_0000, // 0.5
+];
 
 pub struct MipsArch {
     rf: RegFile,
@@ -150,6 +179,12 @@ impl MipsArch {
                 ty: Ty::I64,
             });
         }
+        for name in ["fcr31", "facc"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I32,
+            });
+        }
         MipsArch {
             rf: RegFile { regs, pc: PC },
             mm: MemModel::new(MEM_SIZE, Endian::Little),
@@ -193,5 +228,15 @@ impl Arch for MipsArch {
         state.set_reg(&self.rf, DS, 0);
         state.set_reg(&self.rf, gpr(0), 0);
         state.set_reg(&self.rf, gpr_hi(0), 0);
+        // Random FPU values are mostly garbage patterns, which would make
+        // compares almost never true: swap about 1 in 4 for an interesting
+        // float (a deterministic function of the random value).
+        for r in (0..32).map(fpr).chain([FACC]) {
+            let v = state.reg(r) as u32;
+            if v != 0 && (v ^ (v >> 13)) & 3 == 0 {
+                let t = INTERESTING_FLOATS[((v >> 20) & 15) as usize];
+                state.set_reg(&self.rf, r, t as u64);
+            }
+        }
     }
 }

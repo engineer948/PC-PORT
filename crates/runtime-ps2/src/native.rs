@@ -91,7 +91,7 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
                 .is_some_and(|sw| matches!(isa::decode(sw), Op::Syscall { .. }));
             if slot_is_syscall {
                 match op {
-                    Op::Br1 { off, .. } | Op::Br2 { off, .. } => {
+                    Op::Br1 { off, .. } | Op::Br2 { off, .. } | Op::Bc1 { off, .. } => {
                         out.insert(isa::branch_target(pc, off) as u64);
                     }
                     Op::J { index, .. } => {

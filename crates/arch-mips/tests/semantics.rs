@@ -772,7 +772,8 @@ fn reserved_traps_ri() {
         0x0000_0028u32,
         0x4800_0000, // COP2 (VU0 macro, not yet implemented)
         0x4002_C801, // COP0 MFC0-form with low bits (perf counters, not implemented)
-        0x4600_0000, // COP1 ADD.S (not yet)
+        0x4600_0008, // COP1 fmt S funct 0x08
+        0x4620_0000, // COP1 fmt D
         0x7000_0018,
     ] {
         trap1(Op::Reserved(w), &[], TRAP_RI);
@@ -1091,4 +1092,245 @@ fn pmfhl_and_pmthl() {
     assert_eq!(c.r(V0), 0xCCCC_CCCC_0A0B_0C0D);
     c.ok();
     assert_eq!(c.r(A1), 0xDDDD_DDDD_0E0F_1011);
+}
+
+// ------------------------------------------------------------------ FPU
+
+mod fpu_sem {
+    use super::*;
+    use pc_port_arch_mips::{fpr, FACC, FCR31};
+
+    const NOP: Op = Op::Shift {
+        op: Shift::Sll,
+        rd: 0,
+        rt: 0,
+        sa: 0,
+    };
+    fn addiu(rt: u8, rs: u8, imm: i16) -> Op {
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt,
+            rs,
+            imm: imm as u16,
+        }
+    }
+    const ONE: u32 = 0x3F80_0000;
+    const C_BIT: u64 = 1 << 23;
+
+    fn f(c: &Cpu, i: u8) -> u32 {
+        c.st.regs[fpr(i).0 as usize] as u32
+    }
+    fn setf(c: &mut Cpu, i: u8, v: u32) {
+        c.st.regs[fpr(i).0 as usize] = v as u64;
+    }
+    fn fop(op: Fpu, fd: u8, fs: u8, ft: u8) -> Op {
+        fpu_op(op, fd, fs, ft)
+    }
+
+    #[test]
+    fn add_sub_mul_div_known_values() {
+        // 1.5 = 0x3FC00000, 2.25 = 0x40100000, 3.75 = 0x40700000.
+        let mut c = Cpu::new(&[
+            fop(Fpu::Add, 3, 1, 2),
+            fop(Fpu::Sub, 4, 2, 1), // 2.25 - 1.5 = 0.75 = 0x3F400000
+            fop(Fpu::Mul, 5, 1, 2), // 3.375 = 0x40580000
+            fop(Fpu::Div, 6, 2, 1), // 2.25 / 1.5 = 1.5
+        ]);
+        setf(&mut c, 1, 0x3FC0_0000);
+        setf(&mut c, 2, 0x4010_0000);
+        for _ in 0..4 {
+            c.ok();
+        }
+        assert_eq!(f(&c, 3), 0x4070_0000);
+        assert_eq!(f(&c, 4), 0x3F40_0000);
+        assert_eq!(f(&c, 5), 0x4058_0000);
+        assert_eq!(f(&c, 6), 0x3FC0_0000);
+    }
+
+    #[test]
+    fn abs_mov_neg_are_bit_ops() {
+        let mut c = Cpu::new(&[
+            fop(Fpu::Abs, 2, 1, 0),
+            fop(Fpu::Neg, 3, 1, 0),
+            fop(Fpu::Mov, 4, 1, 0),
+        ]);
+        setf(&mut c, 1, 0xFF80_0001); // NaN-like pattern: only the sign changes
+        for _ in 0..3 {
+            c.ok();
+        }
+        assert_eq!(f(&c, 2), 0x7F80_0001);
+        assert_eq!(f(&c, 3), 0x7F80_0001);
+        assert_eq!(f(&c, 4), 0xFF80_0001);
+    }
+
+    #[test]
+    fn sqrt_reads_ft_and_rsqrt() {
+        // sqrt(4.0) = 2.0 from ft (f2); fs (f1 = 9.0) is ignored.
+        let mut c = Cpu::new(&[
+            fop(Fpu::Sqrt, 3, 0, 2),
+            fop(Fpu::Rsqrt, 4, 1, 2), // 9.0 / sqrt(4.0) = 4.5 = 0x40900000
+        ]);
+        setf(&mut c, 1, 0x4110_0000);
+        setf(&mut c, 2, 0x4080_0000);
+        c.ok();
+        c.ok();
+        assert_eq!(f(&c, 3), 0x4000_0000);
+        assert_eq!(f(&c, 4), 0x4090_0000);
+    }
+
+    #[test]
+    fn cvt_w_s_truncates_toward_zero_and_cvt_s_w() {
+        let mut c = Cpu::new(&[fop(Fpu::CvtWS, 3, 1, 0), fop(Fpu::CvtSW, 4, 2, 0)]);
+        setf(&mut c, 1, 0xC020_0000); // -2.5
+        setf(&mut c, 2, 3); // integer 3
+        c.ok();
+        c.ok();
+        assert_eq!(f(&c, 3), (-2i32) as u32);
+        assert_eq!(f(&c, 4), 0x4040_0000); // 3.0
+    }
+
+    #[test]
+    fn accumulator_ops() {
+        // ACC = 1.0 * 2.0 (mula) = 2.0; madda +1.5*2.25 (3.375) = 5.375;
+        // madd f6 = ACC + 1.0*1.0 = 6.375; msub f7 = ACC - 1.0*1.0 = 4.375;
+        // msuba ACC = 5.375 - 1.0*1.0 = 4.375; adda/suba overwrite ACC.
+        let mut c = Cpu::new(&[
+            fop(Fpu::Mula, 0, 1, 2),
+            fop(Fpu::Madda, 0, 3, 4),
+            fop(Fpu::Madd, 6, 1, 1),
+            fop(Fpu::Msub, 7, 1, 1),
+            fop(Fpu::Msuba, 0, 1, 1),
+            fop(Fpu::Adda, 0, 1, 1),
+            fop(Fpu::Suba, 0, 2, 1),
+        ]);
+        setf(&mut c, 1, ONE);
+        setf(&mut c, 2, 0x4000_0000);
+        setf(&mut c, 3, 0x3FC0_0000);
+        setf(&mut c, 4, 0x4010_0000);
+        let acc = |c: &Cpu| c.st.reg(FACC) as u32;
+        c.ok();
+        assert_eq!(acc(&c), 0x4000_0000);
+        c.ok();
+        assert_eq!(acc(&c), 0x40AC_0000); // 5.375
+        c.ok();
+        assert_eq!(f(&c, 6), 0x40CC_0000); // 6.375
+        c.ok();
+        assert_eq!(f(&c, 7), 0x408C_0000); // 4.375
+        assert_eq!(acc(&c), 0x40AC_0000, "madd/msub leave ACC alone");
+        c.ok();
+        assert_eq!(acc(&c), 0x408C_0000);
+        c.ok();
+        assert_eq!(acc(&c), 0x4000_0000); // 1.0 + 1.0
+        c.ok();
+        assert_eq!(acc(&c), 0x3F80_0000); // 2.0 - 1.0
+    }
+
+    #[test]
+    fn max_min() {
+        let mut c = Cpu::new(&[fop(Fpu::Max, 3, 1, 2), fop(Fpu::Min, 4, 1, 2)]);
+        setf(&mut c, 1, ONE);
+        setf(&mut c, 2, 0xC000_0000); // -2.0
+        c.ok();
+        c.ok();
+        assert_eq!(f(&c, 3), ONE);
+        assert_eq!(f(&c, 4), 0xC000_0000);
+    }
+
+    #[test]
+    fn compares_set_only_the_c_bit() {
+        let mut c = Cpu::new(&[
+            fop(Fpu::CEq, 0, 1, 1),
+            Op::Cfc1 { rt: V0, fs: 31 },
+            fop(Fpu::CLt, 0, 1, 2), // 1.0 < 2.0 -> 1
+            Op::Cfc1 { rt: 3, fs: 31 },
+            fop(Fpu::CLe, 0, 2, 1), // 2.0 <= 1.0 -> 0
+            Op::Cfc1 { rt: 6, fs: 31 },
+            fop(Fpu::CF, 0, 1, 1), // always 0
+            fop(Fpu::CEq, 0, 1, 2),
+            Op::Cfc1 { rt: 7, fs: 31 },
+        ]);
+        setf(&mut c, 1, ONE);
+        setf(&mut c, 2, 0x4000_0000);
+        c.st.regs[FCR31.0 as usize] = 0x0000_0F81; // junk in other bits
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(V0), 0x0080_0F81, "c.eq.s sets C, keeps other bits");
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(3), 0x0080_0F81);
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(6), 0x0000_0F81, "c.le.s false clears C");
+        c.ok();
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(7), 0x0000_0F81);
+    }
+
+    #[test]
+    fn cfc1_ctc1() {
+        let mut c = Cpu::new(&[
+            Op::Ctc1 { rt: A0, fs: 31 },
+            Op::Cfc1 { rt: V0, fs: 31 },
+            Op::Ctc1 { rt: A0, fs: 5 }, // ignored
+            Op::Cfc1 { rt: 3, fs: 5 },  // reads 0
+            Op::Cfc1 { rt: A1, fs: 0 }, // FCR0 constant
+        ]);
+        c.set(A0, 0xFFFF_FFFF_8080_0001);
+        c.set(3, 99);
+        for _ in 0..5 {
+            c.ok();
+        }
+        assert_eq!(c.st.regs[FCR31.0 as usize], 0x8080_0001);
+        assert_eq!(c.r(V0), 0xFFFF_FFFF_8080_0001, "cfc1 sign-extends");
+        assert_eq!(c.r(3), 0);
+        assert_eq!(c.r(A1), 0x2E00);
+    }
+
+    /// `bc1x` at 0x1000 (off 3 -> 0x1010) with the C bit preset; the slot does
+    /// `addiu a0, a0, 1`. Returns (taken, slot executed).
+    fn bc1(op: Bc1, c_bit: bool) -> (bool, bool) {
+        let mut c = Cpu::new(&[Op::Bc1 { op, off: 3 }, addiu(A0, A0, 1), NOP, NOP, NOP]);
+        c.st.regs[FCR31.0 as usize] = if c_bit { C_BIT } else { 0 };
+        c.ok();
+        let taken = c.npc() == 0x1010;
+        if c.pc() == 0x1008 {
+            // Nullified: slot skipped, ds = 0.
+            assert_eq!(c.ds(), 0);
+            return (false, false);
+        }
+        assert_eq!(c.pc(), 0x1004);
+        c.ok();
+        (taken, c.r(A0) == 1)
+    }
+
+    #[test]
+    fn bc1_branches_and_likely_nullification() {
+        assert_eq!(bc1(Bc1::T, true), (true, true));
+        assert_eq!(bc1(Bc1::T, false), (false, true));
+        assert_eq!(bc1(Bc1::F, false), (true, true));
+        assert_eq!(bc1(Bc1::F, true), (false, true));
+        assert_eq!(bc1(Bc1::Tl, true), (true, true));
+        assert_eq!(bc1(Bc1::Tl, false), (false, false), "bc1tl nullifies");
+        assert_eq!(bc1(Bc1::Fl, false), (true, true));
+        assert_eq!(bc1(Bc1::Fl, true), (false, false), "bc1fl nullifies");
+    }
+
+    #[test]
+    fn c_lt_then_bc1t() {
+        for (a, b, taken) in [(ONE, 0x4000_0000u32, true), (0x4000_0000, ONE, false)] {
+            let mut c = Cpu::new(&[
+                fop(Fpu::CLt, 0, 1, 2),
+                Op::Bc1 { op: Bc1::T, off: 3 },
+                NOP,
+                NOP,
+                NOP,
+            ]);
+            setf(&mut c, 1, a);
+            setf(&mut c, 2, b);
+            c.ok();
+            c.ok();
+            assert_eq!(c.npc() == 0x1014, taken);
+        }
+    }
 }

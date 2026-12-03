@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! PS2-style single-precision arithmetic on raw 32-bit patterns (D49).
+//!
+//! This is the one reference for the `fp.*` IR instructions: the IR evaluator
+//! and the MIPS oracle call these functions, and `pcport_rt.h` implements the
+//! same integer algorithms (`pcp_f_*`); differential tests keep them equal.
+//! No host floating point is used anywhere, so results are identical on every
+//! platform and compiler.
+//!
+//! Model (from public descriptions of the R5900 FPU as remembered, UNVERIFIED
+//! against hardware):
+//! - no NaN / infinity: exponent 255 is an ordinary exponent;
+//! - denormal inputs (exponent 0) are ±0 (sign kept);
+//! - results are rounded toward zero (truncated) to 24 significant bits;
+//! - overflow saturates to ±max (`sign | 0x7FFF_FFFF`), underflow gives ±0;
+//! - an exact zero sum is +0 unless both operands are -0;
+//! - x / 0 gives ±max with the sign of `sign(x) ^ sign(0)` (also for 0 / 0);
+//! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b) with both steps truncated.
+//!
+//! FCR31 exception flags are not modelled.
+
+const SIGN: u32 = 0x8000_0000;
+
+/// Sign, biased exponent and 24-bit significand (implicit bit included);
+/// `None` for (flushed) zero.
+fn parts(x: u32) -> (u32, i32, Option<u64>) {
+    let s = x & SIGN;
+    let e = ((x >> 23) & 0xFF) as i32;
+    if e == 0 {
+        (s, 0, None)
+    } else {
+        (s, e, Some(((x & 0x7F_FFFF) | 0x80_0000) as u64))
+    }
+}
+
+/// Packs sign, biased exponent and a significand with its leading bit at
+/// bit 23 (already truncated); saturates / flushes out-of-range exponents.
+fn pack(s: u32, e: i32, m: u64) -> u32 {
+    if e > 255 {
+        s | 0x7FFF_FFFF
+    } else if e < 1 {
+        s
+    } else {
+        s | (e as u32) << 23 | (m as u32 & 0x7F_FFFF)
+    }
+}
+
+/// Index of the highest set bit (`v != 0`).
+fn top(v: u64) -> i32 {
+    63 - v.leading_zeros() as i32
+}
+
+/// Normalises `v` (≠ 0), whose bit 23 + `k` has weight 2^(e - 127), to a
+/// truncated 24-bit significand and packs it.
+fn norm(s: u32, e: i32, v: u64, k: i32) -> u32 {
+    let p = top(v);
+    let m = if p >= 23 {
+        v >> (p - 23)
+    } else {
+        v << (23 - p)
+    };
+    pack(s, e + (p - 23 - k), m)
+}
+
+pub fn add(a: u32, b: u32) -> u32 {
+    let (sa, ea, ma) = parts(a);
+    let (sb, eb, mb) = parts(b);
+    let (ma, mb) = match (ma, mb) {
+        (None, None) => return sa & sb,
+        (None, Some(_)) => return b,
+        (Some(_), None) => return a,
+        (Some(x), Some(y)) => (x, y),
+    };
+    // Larger magnitude first.
+    let ((s1, e1, m1), (s2, e2, m2)) = if (ea, ma) >= (eb, mb) {
+        ((sa, ea, ma), (sb, eb, mb))
+    } else {
+        ((sb, eb, mb), (sa, ea, ma))
+    };
+    // 32 extra low bits; bits shifted out of the smaller operand are jammed
+    // into bit 0 (sticky), which keeps truncation exact.
+    let big = m1 << 32;
+    let d = (e1 - e2) as u32;
+    let wide = m2 << 32;
+    let small = if d >= 64 {
+        1
+    } else {
+        let v = wide >> d;
+        v | u64::from(v << d != wide)
+    };
+    let v = if s1 == s2 { big + small } else { big - small };
+    if v == 0 {
+        return 0;
+    }
+    norm(s1, e1, v, 32)
+}
+
+pub fn sub(a: u32, b: u32) -> u32 {
+    add(a, b ^ SIGN)
+}
+
+pub fn mul(a: u32, b: u32) -> u32 {
+    let (sa, ea, ma) = parts(a);
+    let (sb, eb, mb) = parts(b);
+    let s = sa ^ sb;
+    match (ma, mb) {
+        (Some(x), Some(y)) => norm(s, ea + eb - 127, x * y, 23),
+        _ => s,
+    }
+}
+
+pub fn div(a: u32, b: u32) -> u32 {
+    let (sa, ea, ma) = parts(a);
+    let (sb, eb, mb) = parts(b);
+    let s = sa ^ sb;
+    let Some(y) = mb else {
+        return s | 0x7FFF_FFFF;
+    };
+    let Some(x) = ma else {
+        return s;
+    };
+    // q = floor(x · 2^25 / y) ∈ (2^24, 2^26); its bit 25 has weight
+    // 2^(ea - eb) (x / y ∈ (1/2, 2)).
+    norm(s, ea - eb + 127, (x << 25) / y, 2)
+}
+
+/// Floor of the square root (bit by bit, as in `pcp_isqrt`).
+fn isqrt(v: u64) -> u64 {
+    let (mut rem, mut root) = (v, 0u64);
+    let mut bit = 1u64 << 62;
+    while bit > rem {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if rem >= root + bit {
+            rem -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+pub fn sqrt(a: u32) -> u32 {
+    let (_, e, m) = parts(a);
+    let Some(mut m) = m else {
+        return 0;
+    };
+    // value = m · 2^(E - 23) with E = e - 127; make E even.
+    let mut ue = e - 127;
+    if ue & 1 != 0 {
+        m <<= 1;
+        ue -= 1;
+    }
+    // sqrt(m · 2^-23) · 2^23 = sqrt(m · 2^23) ∈ [2^23, 2^24·√2).
+    let r = isqrt(m << 23);
+    norm(0, ue / 2 + 127, r, 0)
+}
+
+pub fn rsqrt(a: u32, b: u32) -> u32 {
+    div(a, sqrt(b))
+}
+
+/// CVT.S.W: signed 32-bit integer → float, truncated.
+pub fn cvt_s_w(a: u32) -> u32 {
+    if a == 0 {
+        return 0;
+    }
+    let s = a & SIGN;
+    let mag = if s != 0 { a.wrapping_neg() } else { a } as u64;
+    norm(s, 127, mag, -23)
+}
+
+/// CVT.W.S: float → signed 32-bit integer, toward zero; |x| ≥ 2^31
+/// saturates to 0x7FFF_FFFF / 0x8000_0000.
+pub fn cvt_w_s(a: u32) -> u32 {
+    let (s, e, m) = parts(a);
+    let Some(m) = m else {
+        return 0;
+    };
+    let ue = e - 127;
+    if ue < 0 {
+        return 0;
+    }
+    if ue >= 31 {
+        return if s != 0 { 0x8000_0000 } else { 0x7FFF_FFFF };
+    }
+    let mag = if ue <= 23 {
+        m >> (23 - ue)
+    } else {
+        m << (ue - 23)
+    } as u32;
+    if s != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    }
+}
+
+/// Total order key: zeros (incl. denormals) are 0, otherwise ±magnitude.
+fn key(x: u32) -> i64 {
+    if (x >> 23) & 0xFF == 0 {
+        0
+    } else if x & SIGN != 0 {
+        -((x & 0x7FFF_FFFF) as i64)
+    } else {
+        x as i64
+    }
+}
+
+pub fn c_eq(a: u32, b: u32) -> bool {
+    key(a) == key(b)
+}
+pub fn c_lt(a: u32, b: u32) -> bool {
+    key(a) < key(b)
+}
+pub fn c_le(a: u32, b: u32) -> bool {
+    key(a) <= key(b)
+}
+
+/// MAX.S / MIN.S: one operand's bit pattern; `a` on ties.
+pub fn max(a: u32, b: u32) -> u32 {
+    if key(b) > key(a) {
+        b
+    } else {
+        a
+    }
+}
+pub fn min(a: u32, b: u32) -> u32 {
+    if key(b) < key(a) {
+        b
+    } else {
+        a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: u32 = 0x3F80_0000;
+    const TWO: u32 = 0x4000_0000;
+    const MAX: u32 = 0x7FFF_FFFF;
+    fn f(x: f32) -> u32 {
+        x.to_bits()
+    }
+
+    /// Exact cases agree with IEEE (no rounding involved).
+    #[test]
+    fn exact_results_match_ieee() {
+        let vals = [
+            1.0f32, -2.5, 3.0, 0.125, 1024.0, -7.75, 6.0, 0.5, -0.25, 96.0,
+        ];
+        for &x in &vals {
+            for &y in &vals {
+                assert_eq!(add(f(x), f(y)), f(x + y), "{x} + {y}");
+                assert_eq!(sub(f(x), f(y)), f(x - y), "{x} - {y}");
+                assert_eq!(mul(f(x), f(y)), f(x * y), "{x} * {y}");
+                assert_eq!(c_lt(f(x), f(y)), x < y);
+                assert_eq!(c_le(f(x), f(y)), x <= y);
+                assert_eq!(c_eq(f(x), f(y)), x == y);
+            }
+        }
+        assert_eq!(div(f(7.5), f(2.5)), f(3.0));
+        assert_eq!(div(f(1.0), f(-8.0)), f(-0.125));
+        assert_eq!(sqrt(f(16.0)), f(4.0));
+        assert_eq!(sqrt(f(2.25)), f(1.5));
+        assert_eq!(sqrt(f(-9.0)), f(3.0)); // |x|
+        assert_eq!(rsqrt(f(3.0), f(4.0)), f(1.5));
+        assert_eq!(cvt_s_w(-5i32 as u32), f(-5.0));
+        assert_eq!(cvt_s_w(0x8000_0000), f(-2147483648.0));
+        assert_eq!(cvt_w_s(f(-5.9)), -5i32 as u32);
+        assert_eq!(cvt_w_s(f(0.99)), 0);
+        assert_eq!(cvt_w_s(f(1e10)), 0x7FFF_FFFF);
+        assert_eq!(cvt_w_s(f(-1e10)), 0x8000_0000);
+    }
+
+    /// Truncation instead of round-to-nearest.
+    #[test]
+    fn results_are_truncated() {
+        // 1/3: IEEE nearest is 0x3EAAAAAB; truncated is ...AA.
+        assert_eq!(div(ONE, f(3.0)), 0x3EAA_AAAA);
+        // 2/3 likewise (nearest 0x3F2AAAAB).
+        assert_eq!(div(TWO, f(3.0)), 0x3F2A_AAAA);
+        // 1 - 2^-30: nearest gives 1.0, truncation the largest float below 1.
+        assert_eq!(sub(ONE, f(2f32.powi(-30))), 0x3F7F_FFFF);
+        // 1 + 2^-30 stays 1.0.
+        assert_eq!(add(ONE, f(2f32.powi(-30))), ONE);
+        // 16777217 is not representable: truncated to 16777216.
+        assert_eq!(cvt_s_w(16_777_217), f(16_777_216.0));
+        assert_eq!(cvt_s_w(16_777_219), f(16_777_218.0)); // nearest: ...220
+                                                          // sqrt(2) truncated: 0x3FB504F3 (IEEE nearest is also ...F3).
+        assert_eq!(sqrt(TWO), 0x3FB5_04F3);
+        // 1.1f * 1.1f = 1.2100000525…: truncated 0x3F9AE148 (1.2100000381).
+        assert_eq!(mul(0x3F8C_CCCD, 0x3F8C_CCCD), 0x3F9A_E148);
+        // 1.5 · (1 + 2^-23) = 1.5 + 1.5 ulp: truncated +1 ulp, nearest +2.
+        let a = 0x3F80_0001;
+        assert_eq!(mul(0x3FC0_0000, a), 0x3FC0_0001);
+        assert_eq!((1.5f32 * f32::from_bits(a)).to_bits(), 0x3FC0_0002);
+    }
+
+    #[test]
+    fn no_nan_no_inf_saturation_and_flush() {
+        // Exponent 255 is a normal number: 0x7F800000 = 2^128.
+        assert!(c_lt(0x7F7F_FFFF, 0x7F80_0000));
+        assert_eq!(mul(0x7F80_0000, f(0.5)), 0x7F00_0000);
+        // Overflow saturates with the result's sign.
+        assert_eq!(mul(f(-1e30), f(1e30)), 0xFFFF_FFFF);
+        assert_eq!(add(MAX, MAX), MAX);
+        // Division by zero (and 0/0) gives ±max.
+        assert_eq!(div(ONE, 0), MAX);
+        assert_eq!(div(ONE, 0x8000_0000), 0xFFFF_FFFF);
+        assert_eq!(div(0, 0), MAX);
+        // Denormal inputs are zero; underflow gives zero.
+        assert_eq!(add(0x0000_0001, ONE), ONE);
+        assert_eq!(mul(f(1e-30), f(1e-30)), 0);
+        assert_eq!(mul(f(-1e-30), f(1e-30)), SIGN);
+        assert!(c_eq(0x0000_0001, 0x8000_0000));
+        assert_eq!(sqrt(0x0000_0001), 0);
+        // Zero signs.
+        assert_eq!(add(SIGN, SIGN), SIGN);
+        assert_eq!(add(SIGN, 0), 0);
+        assert_eq!(sub(ONE, ONE), 0);
+        assert_eq!(mul(f(-2.0), 0), SIGN);
+    }
+
+    #[test]
+    fn max_min_and_compares_order_signed_values() {
+        assert_eq!(max(f(-1.0), f(-2.0)), f(-1.0));
+        assert_eq!(min(f(-1.0), f(-2.0)), f(-2.0));
+        assert_eq!(max(0, SIGN), 0); // tie → a
+        assert_eq!(max(SIGN, 0), SIGN);
+        assert!(c_le(f(-0.0), 0) && c_le(0, f(-0.0)));
+        assert!(!c_lt(f(3.0), f(3.0)));
+    }
+
+    /// Truncated add/sub/mul/div of ordinary values: never above the exact
+    /// result in magnitude, and less than one ulp below it (checked against
+    /// f64, which holds these results exactly or with a sign-safe error).
+    #[test]
+    fn truncation_is_within_one_ulp_toward_zero() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Exponents 120..140: no overflow/underflow, and f64 holds
+            // every exact sum (≤ 24 + 20 bits) and product.
+            let e = 120 + (x >> 40) as u32 % 21;
+            ((x as u32) & 0x807F_FFFF) | e << 23
+        };
+        for _ in 0..20_000 {
+            let (a, b) = (next(), next());
+            let (fa, fb) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
+            for (op, exact, got) in [
+                ("mul", fa * fb, mul(a, b)),
+                ("div", fa / fb, div(a, b)),
+                ("add", fa + fb, add(a, b)),
+            ] {
+                if exact == 0.0 {
+                    continue;
+                }
+                let g = f32::from_bits(got) as f64;
+                let ulp = f32::from_bits(got & 0xFF80_0000).abs() as f64 * 2f64.powi(-23);
+                assert!(g.abs() <= exact.abs(), "{op} {a:#x} {b:#x}: {g} > {exact}");
+                assert!(
+                    exact.abs() - g.abs() < ulp.max(f64::MIN_POSITIVE),
+                    "{op} {a:#x} {b:#x}: {g} vs {exact}"
+                );
+                assert_eq!(g.is_sign_negative(), exact < 0.0, "{op} sign");
+            }
+        }
+    }
+}

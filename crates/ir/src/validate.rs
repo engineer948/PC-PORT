@@ -156,6 +156,12 @@ fn check_inst(i: &Inst, f: &Function, rf: &RegFile) -> Result<(), String> {
                 return Err("select type mismatch".into());
             }
         }
+        Inst::Fp { dst, op, a, b } => {
+            let want = if op.is_compare() { Ty::I1 } else { Ty::I32 };
+            if t(a) != Ty::I32 || t(b) != Ty::I32 || t(dst) != want {
+                return Err("fp type mismatch".into());
+            }
+        }
     }
     Ok(())
 }

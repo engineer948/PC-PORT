@@ -221,6 +221,20 @@ fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str) -> String {
         Inst::Select { dst, cond, a, b } => {
             format!("{} v{} ? v{} : v{};", decl(dst), cond.0, a.0, b.0)
         }
+        // PS2-style float (D49): helpers in pcport_rt.h, on uint32_t patterns.
+        Inst::Fp { dst, op, a, b } => {
+            let e = format!(
+                "pcp_f_{}((uint32_t){}, (uint32_t){})",
+                op.name(),
+                u(a),
+                u(b)
+            );
+            if op.is_compare() {
+                format!("{} (uint8_t)({e});", decl(dst))
+            } else {
+                format!("{} {e};", decl(dst))
+            }
+        }
     }
 }
 

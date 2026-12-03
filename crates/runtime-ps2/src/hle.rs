@@ -272,6 +272,21 @@ pub fn syscall(
                         .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
                         .collect();
                     hs.iop.command(&p);
+                    // FILEIO tty writes: the guest's printf output, shown like
+                    // the debug print (same cap).
+                    for (head, ee, len) in std::mem::take(&mut hs.iop.tty) {
+                        let room = MAX_STDOUT.saturating_sub(hs.stdout_total);
+                        let mut bytes = head;
+                        bytes.extend(
+                            (0..len.min(MAX_PRINT_LEN as u32))
+                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+                        );
+                        bytes.truncate(room);
+                        hs.stdout_total += bytes.len();
+                        if !bytes.is_empty() {
+                            out(&bytes);
+                        }
+                    }
                     // RPC return data / RPC_RDATA: instant IOP → EE DMA.
                     for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
                         for (k, b) in data.iter().enumerate() {

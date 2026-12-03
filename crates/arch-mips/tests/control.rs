@@ -418,7 +418,7 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 199);
+    assert_eq!(rf.len(), 201);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
@@ -448,6 +448,12 @@ fn arch_glue() {
             ("ds", Ty::I1)
         ]
     );
+    // FPU control/status and accumulator are appended at the end.
+    assert_eq!(rf.regs[199].name, "fcr31");
+    assert_eq!(rf.regs[200].name, "facc");
+    assert_eq!(rf.regs[199].ty, Ty::I32);
+    assert_eq!(pc_port_arch_mips::FCR31.0, 199);
+    assert_eq!(pc_port_arch_mips::FACC.0, 200);
     assert_eq!(rf.pc, PC);
     assert_eq!(arch.mem_model().size, 64 * 1024);
     assert_eq!(arch.mem_model().endian, Endian::Little);

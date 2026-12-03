@@ -97,6 +97,9 @@ fn exec(i: &Inst, f: &Function, rf: &RegFile, mm: &MemModel, st: &mut GuestState
         Inst::Select { dst, cond, a, b } => {
             v[dst.0 as usize] = if g(v, cond) != 0 { g(v, a) } else { g(v, b) };
         }
+        Inst::Fp { dst, op, a, b } => {
+            v[dst.0 as usize] = op.eval(g(v, a) as u32, g(v, b) as u32) as u64;
+        }
     }
 }
 

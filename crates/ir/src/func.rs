@@ -15,6 +15,11 @@
 //! - `zext/sext` widen, `trunc` narrows (strictly).
 //! - `load/store`: size from the value type (not `i1`), address of any integer
 //!   type zero-extended to 64 bits, then the [`crate::MemModel`] wrap/endian rules.
+//! - `fp.*` (D49): PS2-style single precision on `i32` bit patterns, exactly as
+//!   [`crate::ps2float`] defines it (no NaN/Inf, denormals → 0, truncation,
+//!   saturation). Both operands are `i32`; unary ops (`sqrt`, `cvtsw`, `cvtws`)
+//!   ignore `b` (by convention `b == a`). Compares (`ceq/clt/cle`) give `i1`,
+//!   everything else `i32`.
 
 use crate::state::{RegFile, RegId, Ty};
 use serde::Serialize;
@@ -65,6 +70,87 @@ pub enum Cond {
     Sle,
     Sgt,
     Sge,
+}
+
+/// PS2-style float operations (D49), see [`crate::ps2float`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FpOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    Rsqrt,
+    /// Signed 32-bit integer → float.
+    CvtSW,
+    /// Float → signed 32-bit integer (toward zero, saturating).
+    CvtWS,
+    Max,
+    Min,
+    CEq,
+    CLt,
+    CLe,
+}
+
+impl FpOp {
+    pub const ALL: [FpOp; 13] = [
+        FpOp::Add,
+        FpOp::Sub,
+        FpOp::Mul,
+        FpOp::Div,
+        FpOp::Sqrt,
+        FpOp::Rsqrt,
+        FpOp::CvtSW,
+        FpOp::CvtWS,
+        FpOp::Max,
+        FpOp::Min,
+        FpOp::CEq,
+        FpOp::CLt,
+        FpOp::CLe,
+    ];
+    /// Compares produce `i1`, all other ops `i32`.
+    pub fn is_compare(self) -> bool {
+        matches!(self, FpOp::CEq | FpOp::CLt | FpOp::CLe)
+    }
+    /// Lower-case name used in the text form and as the C helper suffix
+    /// (`pcp_f_<name>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            FpOp::Add => "add",
+            FpOp::Sub => "sub",
+            FpOp::Mul => "mul",
+            FpOp::Div => "div",
+            FpOp::Sqrt => "sqrt",
+            FpOp::Rsqrt => "rsqrt",
+            FpOp::CvtSW => "cvtsw",
+            FpOp::CvtWS => "cvtws",
+            FpOp::Max => "max",
+            FpOp::Min => "min",
+            FpOp::CEq => "ceq",
+            FpOp::CLt => "clt",
+            FpOp::CLe => "cle",
+        }
+    }
+    /// The operation on raw bit patterns (the normative definition).
+    pub fn eval(self, a: u32, b: u32) -> u32 {
+        use crate::ps2float as f;
+        match self {
+            FpOp::Add => f::add(a, b),
+            FpOp::Sub => f::sub(a, b),
+            FpOp::Mul => f::mul(a, b),
+            FpOp::Div => f::div(a, b),
+            FpOp::Sqrt => f::sqrt(a),
+            FpOp::Rsqrt => f::rsqrt(a, b),
+            FpOp::CvtSW => f::cvt_s_w(a),
+            FpOp::CvtWS => f::cvt_w_s(a),
+            FpOp::Max => f::max(a, b),
+            FpOp::Min => f::min(a, b),
+            FpOp::CEq => f::c_eq(a, b) as u32,
+            FpOp::CLt => f::c_lt(a, b) as u32,
+            FpOp::CLe => f::c_le(a, b) as u32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -125,6 +211,13 @@ pub enum Inst {
         a: Value,
         b: Value,
     },
+    /// PS2-style float op on `i32` patterns (D49).
+    Fp {
+        dst: Value,
+        op: FpOp,
+        a: Value,
+        b: Value,
+    },
 }
 
 impl Inst {
@@ -137,7 +230,8 @@ impl Inst {
             | Inst::Un { dst, .. }
             | Inst::Cmp { dst, .. }
             | Inst::Cast { dst, .. }
-            | Inst::Select { dst, .. } => Some(dst),
+            | Inst::Select { dst, .. }
+            | Inst::Fp { dst, .. } => Some(dst),
             Inst::SetReg { .. } | Inst::Store { .. } => None,
         }
     }
@@ -147,7 +241,9 @@ impl Inst {
             Inst::SetReg { src, .. } => vec![src],
             Inst::Load { addr, .. } => vec![addr],
             Inst::Store { addr, src } => vec![addr, src],
-            Inst::Bin { a, b, .. } | Inst::Cmp { a, b, .. } => vec![a, b],
+            Inst::Bin { a, b, .. } | Inst::Cmp { a, b, .. } | Inst::Fp { a, b, .. } => {
+                vec![a, b]
+            }
             Inst::Un { a, .. } => vec![a],
             Inst::Cast { src, .. } => vec![src],
             Inst::Select { cond, a, b, .. } => vec![cond, a, b],
@@ -245,6 +341,9 @@ impl Function {
             Inst::Cast { dst, op, src } => format!("{} = {} v{}", d(dst), lower(&op), src.0),
             Inst::Select { dst, cond, a, b } => {
                 format!("{} = select v{}, v{}, v{}", d(dst), cond.0, a.0, b.0)
+            }
+            Inst::Fp { dst, op, a, b } => {
+                format!("{} = fp.{} v{}, v{}", d(dst), op.name(), a.0, b.0)
             }
         }
     }

@@ -99,6 +99,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
   treating a step-limit stop as a hang; measure the north star with 1.5G steps.
 
+- **Parallel Sonnet agents (D49 session):** two agents on disjoint crates in worktrees, started from an explicit pushed
+  commit, finished in ~5 and ~9 min with clean reports. Watch for: lints in the shared base commit (fix once on the
+  branch and tell the agents), `cargo fmt --all` touching files outside an agent's scope (format only own files or let
+  the orchestrator run fmt), code outside the agent's crate that needs the same change (native.rs resume points for
+  BC1x). Mutation-check yourself: swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
+- Sonnet agents report: multi-line heredocs in Bash can be refused in their sandbox — they write a script file first.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
@@ -128,6 +135,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   from memory. A wrong table shows up as scrambled textures, not crashes: verify with a hardware capture first.
 - **GS filtering + events (D48):** bilinear texel-centre offset and 1/16 weights, LOD from q for FST = 1 (q = 1),
   GS IMR SIGMSK/FINISHMSK bit numbers, raw copies between formats of different size — from memory, verify with a
-  hardware capture. When a hand-computed expectation fails, recheck the arithmetic first (a filter test expected
-  +10 per half row; the texture's rows differ by 40, so +20 was right and the code was correct).
+  hardware capture.
+- **Hand-computed test expectations are the weakest link:** in one session 4 failing tests (bilinear rows, three
+  float-truncation cases: "0.75 ulp" was really 1.5 ulp, etc.) were all wrong expectations, not code bugs, while real
+  bugs (wrong exponent offset in DIV/CVT) were caught by a property test (result ≤ exact and > exact − 1 ulp vs f64).
+  Prefer property tests against an independent computation; when a literal expectation fails, redo the arithmetic
+  before touching the code.
+- **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
+  initialized". Read it first when a run stops — it says what the game was doing.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

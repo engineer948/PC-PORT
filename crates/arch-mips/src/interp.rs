@@ -6,7 +6,9 @@
 //! Every instruction first computes everything that can trap and only then
 //! writes state, so a trap leaves the state untouched.
 
-use crate::isa::{self, Alu3, AluImm, Br1, Br2, Div, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR};
+use crate::isa::{
+    self, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+};
 use crate::{
     DS, HI, HI1, LO, LO1, NPC, PC, RA, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_FETCH, TRAP_OV,
     TRAP_RI, TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
@@ -331,6 +333,20 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let v = st.reg(crate::fpr(fs));
             set_gpr(st, rt, sx32(v));
         }
+        Op::Cfc1 { rt, fs } => {
+            let v = match fs {
+                31 => st.reg(crate::FCR31) as u32,
+                0 => crate::FCR0_VALUE,
+                _ => 0,
+            };
+            set_gpr(st, rt, sx32(v as u64));
+        }
+        Op::Ctc1 { rt, fs } => {
+            if fs == 31 {
+                set(st, crate::FCR31, gpr(st, rt) as u32 as u64);
+            }
+        }
+        Op::Fpu { op, fd, fs, ft } => fpu(st, op, fd, fs, ft),
         Op::Mtc1 { rt, fs } => {
             let v = gpr(st, rt) as u32 as u64;
             st.regs[crate::fpr(fs).0 as usize] = v;
@@ -566,11 +582,60 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             }
         }
         Op::Reserved(_) => return Err(TRAP_RI),
-        Op::Br2 { .. } | Op::Br1 { .. } | Op::J { .. } | Op::Jr { .. } | Op::Jalr { .. } => {
+        Op::Br2 { .. }
+        | Op::Br1 { .. }
+        | Op::Bc1 { .. }
+        | Op::J { .. }
+        | Op::Jr { .. }
+        | Op::Jalr { .. } => {
             unreachable!("branches are handled by `branch`")
         }
     }
     Ok(())
+}
+
+/// FPU arithmetic on bit patterns (`pc_port_ir::ps2float`).
+fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
+    use pc_port_ir::ps2float as pf;
+    let a = st.reg(crate::fpr(fs)) as u32;
+    let b = st.reg(crate::fpr(ft)) as u32;
+    let acc = st.reg(crate::FACC) as u32;
+    let dst = |st: &mut GuestState, v: u32| set(st, crate::fpr(fd), v as u64);
+    let set_acc = |st: &mut GuestState, v: u32| set(st, crate::FACC, v as u64);
+    let set_c = |st: &mut GuestState, c: bool| {
+        let f = st.reg(crate::FCR31) as u32 & !crate::FCR31_C;
+        set(
+            st,
+            crate::FCR31,
+            (f | if c { crate::FCR31_C } else { 0 }) as u64,
+        );
+    };
+    match op {
+        Fpu::Add => dst(st, pf::add(a, b)),
+        Fpu::Sub => dst(st, pf::sub(a, b)),
+        Fpu::Mul => dst(st, pf::mul(a, b)),
+        Fpu::Div => dst(st, pf::div(a, b)),
+        Fpu::Sqrt => dst(st, pf::sqrt(b)),
+        Fpu::Abs => dst(st, a & 0x7FFF_FFFF),
+        Fpu::Mov => dst(st, a),
+        Fpu::Neg => dst(st, a ^ 0x8000_0000),
+        Fpu::Rsqrt => dst(st, pf::rsqrt(a, b)),
+        Fpu::Adda => set_acc(st, pf::add(a, b)),
+        Fpu::Suba => set_acc(st, pf::sub(a, b)),
+        Fpu::Mula => set_acc(st, pf::mul(a, b)),
+        Fpu::Madd => dst(st, pf::add(acc, pf::mul(a, b))),
+        Fpu::Msub => dst(st, pf::sub(acc, pf::mul(a, b))),
+        Fpu::Madda => set_acc(st, pf::add(acc, pf::mul(a, b))),
+        Fpu::Msuba => set_acc(st, pf::sub(acc, pf::mul(a, b))),
+        Fpu::CvtWS => dst(st, pf::cvt_w_s(a)),
+        Fpu::CvtSW => dst(st, pf::cvt_s_w(a)),
+        Fpu::Max => dst(st, pf::max(a, b)),
+        Fpu::Min => dst(st, pf::min(a, b)),
+        Fpu::CF => set_c(st, false),
+        Fpu::CEq => set_c(st, pf::c_eq(a, b)),
+        Fpu::CLt => set_c(st, pf::c_lt(a, b)),
+        Fpu::CLe => set_c(st, pf::c_le(a, b)),
+    }
 }
 
 /// Executes a branch/jump at `pc` (not in a delay slot).
@@ -608,6 +673,16 @@ fn branch(st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
             };
             let link = link.then_some(RA.0 as u8);
             (cond, isa::branch_target(pc, off), likely, link)
+        }
+        Op::Bc1 { op, off } => {
+            let c = st.reg(crate::FCR31) as u32 & crate::FCR31_C != 0;
+            let (cond, likely) = match op {
+                Bc1::F => (!c, false),
+                Bc1::T => (c, false),
+                Bc1::Fl => (!c, true),
+                Bc1::Tl => (c, true),
+            };
+            (cond, isa::branch_target(pc, off), likely, None)
         }
         Op::J { link, index } => (
             true,
