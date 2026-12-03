@@ -16,6 +16,7 @@
 //! - an exact zero sum is +0 unless both operands are -0;
 //! - x / 0 gives ±max with the sign of `sign(x) ^ sign(0)` (also for 0 / 0);
 //! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b) with both steps truncated.
+//!
 //! FCR31 exception flags are not modelled.
 
 const SIGN: u32 = 0x8000_0000;
@@ -303,7 +304,7 @@ mod tests {
     #[test]
     fn no_nan_no_inf_saturation_and_flush() {
         // Exponent 255 is a normal number: 0x7F800000 = 2^128.
-        assert_eq!(c_lt(0x7F7F_FFFF, 0x7F80_0000), true);
+        assert!(c_lt(0x7F7F_FFFF, 0x7F80_0000));
         assert_eq!(mul(0x7F80_0000, f(0.5)), 0x7F00_0000);
         // Overflow saturates with the result's sign.
         assert_eq!(mul(f(-1e30), f(1e30)), 0xFFFF_FFFF);
