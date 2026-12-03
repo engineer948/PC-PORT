@@ -510,6 +510,7 @@ fn run_ps2(
                     "alpha_blended_prims": r.gs_unsupported.alpha_blended_prims,
                     "depth_tested_prims": r.gs_unsupported.depth_tested_prims,
                     "pixel_formats": r.gs_unsupported.pixel_formats,
+                    "clut_csm2_loads": r.gs_unsupported.clut_csm2,
                 },
             },
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),

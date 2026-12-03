@@ -46,6 +46,9 @@ struct Tex {
     clamp: u64,
     texa: u64,
     fst: bool,
+    /// CLUT entry format and offset (CSA) for indexed textures (D47).
+    cpsm: u8,
+    csa: usize,
 }
 
 /// Texture coordinates of a vertex in 1/16 texel units (FST = 1) or as
@@ -59,7 +62,10 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     let f = gs.regs[reg::FRAME_1 as usize + ctxt];
     let s = gs.regs[reg::SCISSOR_1 as usize + ctxt];
     let psm = bits(f, 24, 6) as u8;
-    if psm != mem::PSMCT32 && psm != mem::PSMCT24 {
+    if !matches!(
+        psm,
+        mem::PSMCT32 | mem::PSMCT24 | mem::PSMCT16 | mem::PSMCT16S
+    ) {
         gs.note_format(psm);
     }
     let attrs = gs.attrs();
@@ -67,7 +73,7 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     let tex = if bits(attrs, 4, 1) == 1 {
         let t0 = gs.regs[reg::TEX0_1 as usize + ctxt];
         let tpsm = bits(t0, 20, 6) as u8;
-        if tpsm == mem::PSMCT32 || tpsm == mem::PSMCT24 {
+        if mem::bpp(tpsm).is_some() {
             Some(Tex {
                 psm: tpsm,
                 base: bits(t0, 0, 14) as u32 * 64,
@@ -79,6 +85,8 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
                 clamp: gs.regs[reg::CLAMP_1 as usize + ctxt],
                 texa: gs.regs[reg::TEXA as usize],
                 fst: bits(attrs, 8, 1) == 1,
+                cpsm: bits(t0, 51, 4) as u8,
+                csa: bits(t0, 56, 5) as usize,
             })
         } else {
             gs.note_format(tpsm);
@@ -92,7 +100,7 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     let zb = gs.regs[reg::ZBUF_1 as usize + ctxt];
     let zpsm = (bits(zb, 24, 4) | 0x30) as u8;
     let depth = if bits(test, 16, 1) == 1 {
-        if zpsm == mem::PSMZ32 || zpsm == mem::PSMZ24 {
+        if mem::bpp(zpsm).is_some() {
             Some(Depth {
                 psm: zpsm,
                 base: bits(zb, 0, 9) as u32 * 2048,
@@ -159,17 +167,14 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
             }
         }
     }
-    // Depth test (ZTST 0 never, 1 always, 2 ≥, 3 >) against the Z buffer.
+    // Depth test (ZTST 0 never, 1 always, 2 ≥, 3 >) against the Z buffer;
+    // z saturates at the format's maximum (D46, D47).
     if let Some(d) = &t.depth {
-        let Some(za) = mem::addr(d.psm, d.base, d.bw, x as u32, y as u32) else {
+        let Some(za) = mem::locate(d.psm, d.base, d.bw, x as u32, y as u32) else {
             return;
         };
-        let max = if d.psm == mem::PSMZ24 {
-            0xFF_FFFF
-        } else {
-            u32::MAX
-        };
-        let (z, old) = (z.min(max), gs.vram[za] & max);
+        let max = za.mask();
+        let (z, old) = (z.min(max), mem::read(&gs.vram, za));
         let pass = match d.ztst {
             0 => false,
             1 => true,
@@ -180,18 +185,26 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
             return;
         }
         if write_z && d.write {
-            mem::write_px(&mut gs.vram, d.psm, za, z, !max);
+            mem::write(&mut gs.vram, za, z, 0);
         }
     }
     if !write_fb {
         return;
     }
-    if let Some(a) = mem::addr(t.psm, t.base, t.bw, x as u32, y as u32) {
+    if let Some(l) = mem::locate(t.psm, t.base, t.bw, x as u32, y as u32) {
+        let old = mem::read(&gs.vram, l);
+        let c16 = l.bits == 16;
         let c = match t.alpha {
-            Some(al) => blend(al, c, gs.vram[a].to_le_bytes()),
+            // A 16-bit destination's alpha is 0x80 when its A bit is set.
+            Some(al) if c16 => blend(al, c, mem::expand16(old, 0x80 << 32)),
+            Some(al) => blend(al, c, old.to_le_bytes()),
             None => c,
         };
-        mem::write_px(&mut gs.vram, t.psm, a, u32::from_le_bytes(c), mask);
+        if c16 {
+            mem::write(&mut gs.vram, l, mem::pack16(c), mem::mask16(mask));
+        } else {
+            mem::write(&mut gs.vram, l, u32::from_le_bytes(c), mask);
+        }
     }
 }
 
@@ -229,7 +242,8 @@ fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
-/// Texel colour at (u, v) in texels, after wrapping; PSMCT24 alpha from TEXA.
+/// Texel colour at (u, v) in texels, after wrapping. PSMCT24 and 16-bit
+/// alpha come from TEXA; indexed formats go through the CLUT (D47).
 fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
     let cl = t.clamp;
     let u = wrap(
@@ -246,9 +260,23 @@ fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
         bits(cl, 24, 10) as i32,
         bits(cl, 34, 10) as i32,
     );
-    let a = mem::addr(t.psm, t.base, t.bw, u as u32 & 0x7FF, v as u32 & 0x7FF);
-    let mut c = a.map_or(0, |a| gs.vram[a]).to_le_bytes();
-    if t.psm == mem::PSMCT24 {
+    let l = mem::locate(t.psm, t.base, t.bw, u as u32 & 0x7FF, v as u32 & 0x7FF);
+    let raw = l.map_or(0, |l| mem::read(&gs.vram, l));
+    let (raw, fmt) = if mem::indexed(t.psm) {
+        let i = if l.is_some_and(|l| l.bits == 4) {
+            t.csa * 16 + raw as usize
+        } else {
+            raw as usize
+        };
+        (gs.clut[i & 511], t.cpsm)
+    } else {
+        (raw, t.psm)
+    };
+    if mem::bpp(fmt) == Some(16) {
+        return mem::expand16(raw, t.texa);
+    }
+    let mut c = raw.to_le_bytes();
+    if fmt == mem::PSMCT24 || fmt == mem::PSMZ24 {
         let aem = bits(t.texa, 15, 1) == 1;
         c[3] = if aem && c[..3] == [0, 0, 0] {
             0
