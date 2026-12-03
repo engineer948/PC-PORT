@@ -79,7 +79,7 @@ fn body(b: &mut FunctionBuilder, rf: &RegFile, r: &mut SplitMix64, n: usize) -> 
         let cands = of(b, &vals, t);
         let x = pick(r, &cands);
         let y = pick(r, &cands);
-        let v = match r.below(7) {
+        let v = match r.below(9) {
             0..=2 => b.bin(pick(r, &BINOPS), x, y),
             3 => b.un(
                 if r.below(2) == 0 {
@@ -109,6 +109,24 @@ fn body(b: &mut FunctionBuilder, rf: &RegFile, r: &mut SplitMix64, n: usize) -> 
                     let c = pick(r, &c);
                     b.select(c, x, y)
                 }
+            }
+            6 | 7 => {
+                // PS2 float op on i32 values; unary ops use b == a.
+                let ints = of(b, &vals, Ty::I32);
+                let fa = pick(r, &ints);
+                let op = pick(r, &FpOp::ALL);
+                let fb = if matches!(op, FpOp::Sqrt | FpOp::CvtSW | FpOp::CvtWS) {
+                    fa
+                } else {
+                    pick(r, &ints)
+                };
+                let f = b.fp(op, fa, fb);
+                if op.is_compare() && r.below(2) == 0 {
+                    // Make the i1 result visible as an i32 as well.
+                    let z = b.cast(CastOp::Zext, f, Ty::I32);
+                    vals.push(z);
+                }
+                f
             }
             _ => {
                 let addr = pick(r, &vals);
