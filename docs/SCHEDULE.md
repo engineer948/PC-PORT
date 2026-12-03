@@ -1,0 +1,43 @@
+# SCHEDULE — day-by-day big tasks (owner, 2026-12-03)
+
+One scheduled session per day does **the first item below whose status is not `done`** (AUTOMATION §4b). Big tasks
+are split into day-sized parts; if a part does not finish, it stays open and the next day continues it (the plan
+slips, the order never changes). Every session: Opus orchestrates, writes the design (DECISIONS) and the semantic
+core; everything else goes to Sonnet subagents in worktrees (AUTOMATION §3). Mark the item `done` (with PR number) or
+`partial: <what is left>` here before finishing. The owner may reorder or edit items at any time.
+North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first when the ELF is in `.quarantine/`.
+
+| # | planned | item | status |
+|---|---|---|---|
+| 1 | 12-04 | VU0 macro 1: design D51 (VU float vs FPU: clamping, flags, xyzw masks, D35 layout) + shared VU op module + VADD/VSUB/VMUL/VMADD/VMSUB/VOPMULA/VOPMSUB with ACC/i/q/bc variants | open |
+| 2 | 12-05 | VU0 macro 2: VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VABS/VMAX/VMINI, VCLIP, MAC/status/clip flags, CFC2/CTC2, VCALLMS stub; north star: DMA-end interrupt (NEXT 1) | open |
+| 3 | 12-06 | VU1 1: design (crate, timing simplifications, oracle-first) + state, decoder, upper ops on the shared module, VU memory over MMIO | open |
+| 4 | 12-07 | VU1 2: lower ops (integer, branches + delay slots, LQ/SQ/LQI/…, ILW/ISW, FDIV/FSQRT/FRSQRT Q pipeline, EFU as needed), E/I bits, microprogram tests | open |
+| 5 | 12-08 | VIF1 1: DMA channel 1, VIFcodes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*, STMASK, STROW, STCOL, MPG, DIRECT/HL), MSCAL/MSCALF/MSCNT run VU1 | open |
+| 6 | 12-09 | VIF1 2: UNPACK all formats + masking/modes/skip-fill + TOPS/ITOP double buffering, XGKICK → GIF PATH1 + path arbitration → first VU1 triangle | open |
+| 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | open |
+| 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, PLZCW, SA register + QFSRV/MTSA* | open |
+| 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | open |
+| 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | open |
+| 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | open |
+| 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | open |
+| 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | open |
+| 14 | 12-17 | Audio 1: audsrv RPC HLE, host audio output (dependency decision), `--audio-out out.wav` | open |
+| 15 | 12-18 | Audio 2: minimal SPU2 (voices, ADPCM decode, volume) for libsd/freesd users | open |
+| 16 | 12-19 | Settings overlay 1: F1 overlay, config file next to the port, internal resolution scaling | open |
+| 17 | 12-20 | Settings overlay 2: FSR 1 (MIT, license check + CREDITS), texture filtering, aspect ratio, frame limiter | open |
+| 18 | 12-21 | Native ports 1: lifted loads/stores through the MMIO device bus, interrupts + VSync in native code, native == interpreter reports | open |
+| 19 | 12-22 | Native ports 2: `pc-port diverge` + MCP `diverge` (untrusted fields, injection suite, Opus security review) | open |
+| 20 | 12-23 | CDVD 1: user-supplied ISO image input (no decryption), ISO 9660 reader, cdvdfsv/cdvdman RPC HLE (sceCdRead, search file, disk type) | open |
+| 21 | 12-24 | CDVD 2: streaming (sceCdSt*), NCMD/SCMD leftovers, DVD layers, read timing model | open |
+| 22 | 12-25 | Memory card: mcserv/mcman RPC HLE on host files (open/read/write/dir/format/info), save tests | open |
+| 23 | 12-26 | EE kernel 2: timers, alarms, event flags, suspend/resume, remaining syscalls from runs + generated syscall name table (accel C) | open |
+| 24 | 12-27 | IOP LLE 1: design (when HLE vs real IRX code), R3000A interpreter on the arch-mips decoder, IOP memory map | open |
+| 25 | 12-28 | IOP LLE 2: IOP kernel HLE (loadcore, sysmem, intrman, thbase, thsemap, sifman/sifcmd) so IRX modules load and link | open |
+| 26 | 12-29 | IOP LLE 3: IOP devices (real SIF DMA, CDVD/SPU2 hooks), per-module HLE/LLE switch, tests with homebrew IRX | open |
+| 27 | 12-30 | IPU 1: design (clean-room MPEG-2), VLC tables, IDCT, colour conversion | open |
+| 28 | 12-31 | IPU 2: commands, FIFO/DMA channels 3/4, tests with own encoded streams | open |
+| 29 | 01-01 | Performance: incremental rebuild cache (accel D), RAM fast path, profiling of lifted code, report in STATUS | open |
+| 30 | 01-02 | ps2sdk samples in CI (accel E, build only) with "N of M samples work" + `missing_report` CLI/MCP (accel G) | open |
+| 31 | 01-03 | GS accuracy: mipmaps, CSM2, DATE/DATM, dithering, fog, local→host; second open-source homebrew north star | open |
+| 32 | 01-04 | Release prep for the owner (version bump, release notes, packages of user ports, AppImage) — publishing needs owner approval | open |

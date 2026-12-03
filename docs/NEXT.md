@@ -19,22 +19,8 @@ never committed) — scheduled sessions usually do not have it. The stop point i
    when GIF/VIF DMA completes (`crates/runtime-ps2/src/devices.rs` `run_dma`, `lib.rs` `service_interrupts`).
    Debug: `run --json --trace-pc 0x002a49e0` (a0 = sema id), disasm the caller, look for `iSignalSema` in handlers.
    Also implement SetGsCrt (2) → store mode, it is now called.
-2. **Big tasks, one per scheduled day (AUTOMATION §4b; Opus designs the core, Sonnet subagents do the pieces):**
-   - 2026-12-04: VU0 macro mode — COP2 arithmetic on the EE (VADD/VSUB/VMUL/VMADD/VMSUB(+A/i/q/bc), VOPMULA/VOPMSUB,
-     VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VCLIP, CFC2/CTC2 basics) on the D49 soft-float,
-     MAC/status/clip flags as far as code reads them (design D51).
-   - 2026-12-05: VU1 micro-mode interpreter core (VU memory 16K+16K, upper/lower pairs, Q/P pipelines simplified,
-     integer ops, branches, XGKICK stub), shared VU op implementation with VU0 (design first).
-   - 2026-12-06: VIF1 (DMA channel 1: UNPACK formats, MPG, MSCAL/MSCNT/MSCALF, STCYCL/STMOD/STMASK, ITOP/BASE/OFFSET
-     double buffering, DIRECT/DIRECTHL) + XGKICK → GIF PATH1 → first 3D triangles from VU1.
-   - 2026-12-07: MMI completeness (128-bit parallel ops) verified against the Ghidra EE spec (Apache-2.0, license
-     check + quarantine first; accelerator A).
-   - 2026-12-08: GS → Vulkan layer step 1 (`ash`, window + present; hardware raster tested against the software
-     renderer).
-   - 2026-12-09: live window run loop + real-time VSync pacing + pad input (keyboard/gamepad → padman HLE).
-   - 2026-12-10: audio (audsrv/SPU2 HLE → host audio; dependency decision first).
-   - 2026-12-11: settings overlay (F1) + resolution scaling + FSR 1 (license check first).
-   - 2026-12-12: native ports through the device bus (D38) + `pc-port diverge` (accelerator B).
+2. **Big tasks: `docs/SCHEDULE.md`** (one item per scheduled day, first item not `done`; AUTOMATION §4b). Next:
+   VU0 macro mode part 1.
 3. Other syscalls seen (unimplemented, return 0): SetGsCrt 2, RemoveDmacHandler 19, _DisableDmac 23,
    Set/GetOsdConfigParam 74/75, GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
 4. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.

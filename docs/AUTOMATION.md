@@ -32,8 +32,9 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
 - Each run should use only about half of a 5-hour usage window. **Batch 2–3 small tasks into one PR** (owner,
   2026-12-01: one task per PR is too little); take the next items from `docs/NEXT.md` in order and stop early if a task
   turns out large. A single big task that cannot be split sensibly is also fine (owner, 2026-12-01).
-- Big tasks (owner, 2026-12-03): the orchestrator (Opus) writes the design (DECISIONS) and the semantic core that is
-  easy to get wrong itself, then splits the rest into **separate pieces for Sonnet subagents** — up to 3 in parallel,
+- Subagents (owner, 2026-12-03): **unless a task is very small, always use subagents.** The orchestrator (Opus) writes
+  the design (DECISIONS) and the semantic core that is easy to get wrong itself, then splits the rest into **separate
+  pieces for Sonnet subagents** — up to 3 in parallel,
   each on non-overlapping crates/files in its own worktree (`isolation: worktree`; tell it the exact commit to start
   from). Opus subagents only for tricky CPU semantics, failing differential tests or security review. The orchestrator
   re-runs every test itself and mutation-checks at least one agent's test before committing.
@@ -54,8 +55,9 @@ Extra safeguards (owner question 2026-12-01, "what if a project mislabels its li
 - **Prefer permissive sources** (MIT/BSD/Apache) when several projects solve the same problem; adapt, don't paste.
 
 ## 4b. Day-by-day big tasks (owner, 2026-12-03)
-One-shot scheduled tasks each name one big task (FPU-sized). If `docs/NEXT.md` says the previous big task is unfinished,
-finish it first (it is a prerequisite) and leave the day's topic as the next NEXT item. If an open PR from the work
+The plan is `docs/SCHEDULE.md` (big tasks split into day-sized parts). One-shot scheduled tasks fire once a day; each
+does **the first item there that is not `done`** — unfinished parts are continued, so the plan slips but keeps its
+order — and marks it `done (PR #n)` or `partial: …` before finishing. If an open PR from the work
 branch exists, finish it (green CI, merged) before starting new work. If PR creation or merge is refused by the
 session's permission system, push the branch, do not work around it, and say so under "ONAY GEREKİYOR".
 
