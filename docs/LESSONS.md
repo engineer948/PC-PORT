@@ -128,6 +128,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   from memory. A wrong table shows up as scrambled textures, not crashes: verify with a hardware capture first.
 - **GS filtering + events (D48):** bilinear texel-centre offset and 1/16 weights, LOD from q for FST = 1 (q = 1),
   GS IMR SIGMSK/FINISHMSK bit numbers, raw copies between formats of different size — from memory, verify with a
-  hardware capture. When a hand-computed expectation fails, recheck the arithmetic first (a filter test expected
-  +10 per half row; the texture's rows differ by 40, so +20 was right and the code was correct).
+  hardware capture.
+- **Hand-computed test expectations are the weakest link:** in one session 4 failing tests (bilinear rows, three
+  float-truncation cases: "0.75 ulp" was really 1.5 ulp, etc.) were all wrong expectations, not code bugs, while real
+  bugs (wrong exponent offset in DIV/CVT) were caught by a property test (result ≤ exact and > exact − 1 ulp vs f64).
+  Prefer property tests against an independent computation; when a literal expectation fails, redo the arithmetic
+  before touching the code.
+- **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
+  initialized". Read it first when a run stops — it says what the game was doing.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.

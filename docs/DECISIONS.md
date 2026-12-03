@@ -516,3 +516,13 @@ specific file's header before copying (projects can contain differently licensed
   verification rule needs bit-exact Rust == C); a PS2 add with the hardware's exact guard-bit behaviour (unknown
   without a hardware test; the sticky-bit truncation is the documented approximation).
 - Same functions will serve VU0/VU1 (they share the float format; VU clamping/flags differ — separate decision).
+
+## D50 — 2026-12-03 — FILEIO write to the tty and GETSTAT
+- TyraCraft calls FILEIO function 3 (write) on fd 1 for its `printf` log and function 12 (getstat) on `mass:/`.
+  write: fd 1/2 → reply `size`; the `mis` head bytes from `_fio_write_arg.aligned` plus the rest read from EE RAM
+  (`ptr + mis`) go to the program's output stream like the PC-PORT debug print (same cap, escaped by the CLI as
+  untrusted). Host files stay read-only (-EACCES), unknown fds -EBADF. Rejected: a separate "IOP tty" channel in the
+  report — one output stream is simpler and is what a user sees on a PS2 dev console.
+- getstat: `resolve_entry(.., dirs = true)` also accepts directories; the device root (`mass:/`) is the host root.
+  io_stat_t = mode (FIO_S_IFDIR 0x1000 / FIO_S_IFREG 0x2000 | 0x1FF, permission bits UNVERIFIED), attr 0, size,
+  zero times, hisize; written to the EE pointer. Missing → -ENOENT.
