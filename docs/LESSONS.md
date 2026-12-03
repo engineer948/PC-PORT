@@ -99,6 +99,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
   treating a step-limit stop as a hang; measure the north star with 1.5G steps.
 
+- **Parallel Sonnet agents (D49 session):** two agents on disjoint crates in worktrees, started from an explicit pushed
+  commit, finished in ~5 and ~9 min with clean reports. Watch for: lints in the shared base commit (fix once on the
+  branch and tell the agents), `cargo fmt --all` touching files outside an agent's scope (format only own files or let
+  the orchestrator run fmt), code outside the agent's crate that needs the same change (native.rs resume points for
+  BC1x). Mutation-check yourself: swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
+- Sonnet agents report: multi-line heredocs in Bash can be refused in their sandbox — they write a script file first.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

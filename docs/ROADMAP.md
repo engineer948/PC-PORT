@@ -20,6 +20,7 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
   first image; step 2 (D45): PSMCT32/24 textures + alpha blending; step 3 (D46): depth + alpha test; step 4 (D47): all memory layouts, CLUT (CSM1) + indexed/16-bit textures,
   16-bit frame/Z; step 5 (D48): bilinear filtering, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt; mipmaps,
   VIF1→VU1 and the Vulkan layer open. 9 open.
+  5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU vector ops next. Day-by-day big tasks: NEXT.md §2.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
 
