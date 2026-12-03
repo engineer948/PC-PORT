@@ -39,6 +39,10 @@ pub const VSYNC_INTERVAL: u64 = 4_920_000;
 pub const VBLANK_E_OFFSET: u64 = VSYNC_INTERVAL * 22 / 262;
 /// GS IMR bit that masks the VSync interrupt on the GS cause (VSMSK).
 pub const GS_IMR_VSMSK: u64 = 1 << 11;
+/// GS IMR bits that mask the SIGNAL / FINISH interrupts (SIGMSK, FINISHMSK;
+/// from memory, UNVERIFIED, D48).
+pub const GS_IMR_SIGMSK: u64 = 1 << 8;
+pub const GS_IMR_FINISHMSK: u64 = 1 << 9;
 /// GS IMR after reset: everything masked (bits 8..=14).
 pub const GS_IMR_RESET: u64 = 0x7F00;
 const MAX_HANDLERS: usize = 64;
@@ -65,6 +69,8 @@ pub struct Intc {
     next_end: u64,
     /// VBLANK_S events so far.
     pub vblanks: u64,
+    /// Causes raised outside the VSync clock (GS SIGNAL/FINISH), due now.
+    pending: u32,
 }
 
 impl Default for Intc {
@@ -78,6 +84,7 @@ impl Default for Intc {
             next_start: VSYNC_INTERVAL,
             next_end: VSYNC_INTERVAL + VBLANK_E_OFFSET,
             vblanks: 0,
+            pending: 0,
         }
     }
 }
@@ -85,7 +92,20 @@ impl Default for Intc {
 impl Intc {
     /// Clock value of the next interrupt event.
     pub fn next_event(&self) -> u64 {
+        if self.pending != 0 {
+            return self.clock;
+        }
         self.next_start.min(self.next_end)
+    }
+
+    /// GS SIGNAL/FINISH events (CSR bits 0/1): raise the GS cause at the
+    /// next poll unless GS IMR masks them (D48).
+    pub fn gs_event(&mut self, csr_bits: u64) {
+        let sig = csr_bits & 1 != 0 && self.gs_imr & GS_IMR_SIGMSK == 0;
+        let fin = csr_bits & 2 != 0 && self.gs_imr & GS_IMR_FINISHMSK == 0;
+        if sig || fin {
+            self.pending |= 1 << INTC_GS;
+        }
     }
 
     /// Idles until the next event (all threads wait).
@@ -97,6 +117,9 @@ impl Intc {
     /// also raises the GS cause when the GS VSync interrupt is not masked.
     pub fn poll(&mut self) -> Vec<u32> {
         let mut causes = Vec::new();
+        if std::mem::take(&mut self.pending) & 1 << INTC_GS != 0 {
+            causes.push(INTC_GS);
+        }
         // Missed fields (clock jumped past them) are skipped, not replayed.
         let skip = |next: &mut u64, clock: u64| {
             *next += VSYNC_INTERVAL * ((clock - *next) / VSYNC_INTERVAL + 1);
@@ -105,7 +128,7 @@ impl Intc {
             skip(&mut self.next_start, self.clock);
             self.vblanks += 1;
             causes.push(INTC_VBLANK_S);
-            if self.gs_imr & GS_IMR_VSMSK == 0 {
+            if self.gs_imr & GS_IMR_VSMSK == 0 && !causes.contains(&INTC_GS) {
                 causes.push(INTC_GS);
             }
         }
@@ -234,5 +257,27 @@ mod tests {
         assert!(i.poll().is_empty());
         assert_eq!(i.vblanks, 2);
         assert!(i.next_event() > i.clock);
+    }
+
+    /// GS SIGNAL/FINISH raise the GS cause at once, only when GS IMR lets
+    /// them through, and only once per event (D48).
+    #[test]
+    fn gs_signal_and_finish_follow_the_imr() {
+        let mut i = Intc::default();
+        i.gs_event(1 | 2); // reset IMR masks both
+        assert!(i.poll().is_empty());
+        i.gs_imr &= !GS_IMR_FINISHMSK;
+        i.gs_event(1); // SIGNAL still masked
+        assert!(i.poll().is_empty());
+        i.gs_event(2);
+        assert_eq!(i.next_event(), i.clock); // due now
+        assert_eq!(i.poll(), [INTC_GS]);
+        assert!(i.poll().is_empty());
+        assert!(i.next_event() > i.clock);
+        // Together with VSync (VSMSK clear) the cause is reported once.
+        i.gs_imr = 0;
+        i.gs_event(1);
+        i.clock = VSYNC_INTERVAL;
+        assert_eq!(i.poll(), [INTC_GS, INTC_VBLANK_S]);
     }
 }

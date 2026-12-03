@@ -256,3 +256,147 @@ fn z16_saturates_and_tests() {
     assert_eq!(frame32(&gs, 1, 1), 0xFF00);
     assert_eq!(gs.unsupported.depth_tested_prims, 0);
 }
+
+/// Raw pixel value at (x, y) of a buffer.
+fn get(gs: &Gs, psm: u8, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
+    mem::read(&gs.vram, mem::locate(psm, bp * 64, bw, x, y).unwrap())
+}
+
+/// Local → local transfer (TRXDIR 2, D48).
+fn copy(gs: &mut Gs, src: (u64, u64, u64), dst: (u64, u64, u64), pos: [u64; 5], w: u64, h: u64) {
+    let [ssax, ssay, dsax, dsay, dir] = pos;
+    ad(
+        gs,
+        &[
+            (
+                reg::BITBLTBUF,
+                src.0 | src.1 << 16 | src.2 << 24 | dst.0 << 32 | dst.1 << 48 | dst.2 << 56,
+            ),
+            (
+                reg::TRXPOS,
+                ssax | ssay << 16 | dsax << 32 | dsay << 48 | dir << 59,
+            ),
+            (reg::TRXREG, w | h << 32),
+            (reg::TRXDIR, 2),
+        ],
+    );
+}
+
+#[test]
+fn local_copy_moves_a_rectangle_between_buffers() {
+    let mut gs = Gs::default();
+    let px: Vec<u8> = (0..8u32)
+        .flat_map(|i| (0x1100_0000 * i + i).to_le_bytes())
+        .collect();
+    upload(&mut gs, 0x100, 1, mem::PSMCT32 as u64, 4, 2, &px);
+    let c32 = mem::PSMCT32 as u64;
+    copy(
+        &mut gs,
+        (0x100, 1, c32),
+        (0x200, 2, c32),
+        [0, 0, 70, 5, 0],
+        4,
+        2,
+    );
+    for y in 0..2 {
+        for x in 0..4 {
+            let i = 4 * y + x;
+            let want = 0x1100_0000 * i + i;
+            assert_eq!(get(&gs, mem::PSMCT32, 0x200, 2, 70 + x, 5 + y), want);
+        }
+    }
+    // Neighbours untouched, source unchanged.
+    assert_eq!(get(&gs, mem::PSMCT32, 0x200, 2, 74, 5), 0);
+    assert_eq!(get(&gs, mem::PSMCT32, 0x100, 1, 3, 1), 0x1100_0000 * 7 + 7);
+    assert_eq!(gs.unsupported.mixed_size_copies, 0);
+}
+
+/// Shifting a row one pixel right inside one buffer: starting at the right
+/// (DIR 2) moves it, starting at the left (DIR 0) smears the first pixel.
+#[test]
+fn local_copy_order_follows_dir() {
+    let c32 = mem::PSMCT32 as u64;
+    let row: Vec<u8> = [1u32, 2, 3, 4]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    for (dir, want) in [(2, [1, 1, 2, 3, 4]), (0, [1, 1, 1, 1, 1])] {
+        let mut gs = Gs::default();
+        upload(&mut gs, 0x100, 1, c32, 4, 1, &row);
+        copy(
+            &mut gs,
+            (0x100, 1, c32),
+            (0x100, 1, c32),
+            [0, 0, 1, 0, dir],
+            4,
+            1,
+        );
+        let got: Vec<u32> = (0..5)
+            .map(|x| get(&gs, mem::PSMCT32, 0x100, 1, x, 0))
+            .collect();
+        assert_eq!(got, want, "DIR {dir}");
+    }
+    // Bottom-up (DIR 1) for a column shifted down.
+    let mut gs = Gs::default();
+    let col: Vec<u8> = [5u32, 6, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+    upload(&mut gs, 0x100, 1, c32, 1, 3, &col);
+    copy(
+        &mut gs,
+        (0x100, 1, c32),
+        (0x100, 1, c32),
+        [0, 0, 0, 1, 1],
+        1,
+        3,
+    );
+    let got: Vec<u32> = (0..4)
+        .map(|y| get(&gs, mem::PSMCT32, 0x100, 1, 0, y))
+        .collect();
+    assert_eq!(got, [5, 5, 6, 7]);
+}
+
+/// 4-bit indices keep their nibble neighbours; PSMCT24 keeps the
+/// destination's upper byte; copies between pixel sizes are reported.
+#[test]
+fn local_copy_of_4_bit_and_24_bit_pixels() {
+    let mut gs = Gs::default();
+    let t4 = mem::PSMT4 as u64;
+    // 4×1 indices 1, 2, 3, 4 (low nibble first).
+    upload(&mut gs, 0x100, 2, t4, 4, 1, &[0x21, 0x43]);
+    upload(&mut gs, 0x200, 2, t4, 4, 1, &[0xFF, 0xFF]);
+    copy(
+        &mut gs,
+        (0x100, 2, t4),
+        (0x200, 2, t4),
+        [1, 0, 1, 0, 0],
+        2,
+        1,
+    );
+    let got: Vec<u32> = (0..4)
+        .map(|x| get(&gs, mem::PSMT4, 0x200, 2, x, 0))
+        .collect();
+    assert_eq!(got, [0xF, 2, 3, 0xF]);
+
+    let c24 = mem::PSMCT24 as u64;
+    let c32 = mem::PSMCT32 as u64;
+    upload(&mut gs, 0x300, 1, c32, 1, 1, &0xAA00_0000u32.to_le_bytes());
+    upload(&mut gs, 0x400, 1, c24, 1, 1, &[0x11, 0x22, 0x33]);
+    copy(
+        &mut gs,
+        (0x400, 1, c24),
+        (0x300, 1, c24),
+        [0, 0, 0, 0, 0],
+        1,
+        1,
+    );
+    assert_eq!(get(&gs, mem::PSMCT32, 0x300, 1, 0, 0), 0xAA33_2211);
+    assert_eq!(gs.unsupported.mixed_size_copies, 0);
+    copy(
+        &mut gs,
+        (0x400, 1, c24),
+        (0x300, 1, mem::PSMCT16 as u64),
+        [0; 5],
+        1,
+        1,
+    );
+    assert_eq!(gs.unsupported.mixed_size_copies, 1);
+}
