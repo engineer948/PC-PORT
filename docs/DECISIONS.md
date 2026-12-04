@@ -540,4 +540,22 @@ specific file's header before copying (projects can contain differently licensed
 - Vulkan ray tracing extensions through `ash` (open standard), feature-gated and OFF by default; own open denoiser
   (SVGF-style). No closed components (CLAUDE.md rule 8); dxvk-remix/RT64 only as references after a license check.
 - Per-game "graphics packs": data only (FOV, sun, HUD hints, material tags), validated, signed, reviewed like community
-  patches; never in the core repo (CLAUDE.md rule 6). Depends on the community patch system (owner decision pending).
+  patches; never in the core repo (CLAUDE.md rule 6). Depends on the community patch system (D53).
+
+## D53 — 2026-12-04 — Community patch system (owner request)
+- Where: a **separate community repository** (e.g. `pc-port-patches`), never the core repo (CLAUDE.md rule 6). Created
+  by the owner or with explicit owner permission. The core repo only ships the format, the applier and a template.
+- Format: TOML, data only. A file names one game build by serial + ELF sha256 (title is a free-text label); each patch
+  is `address` + `expect` (original word) + `replace`. No scripts, no downloads, no game code, assets, logos or images.
+  `expect` makes a patch inapplicable to any other build. Strict schema, size limits, text escaped on display.
+- Review pipeline: (1) CI on every PR — schema, hash format, size limits, no binary files, `pc-port scan-injection`;
+  (2) AI review by a daily scheduled task — plausibility, suspicious or injected text, legal red flags (code, assets) —
+  comments only, never merges, notifies the owner in Turkish; it cannot test the patch in the game (contributors and
+  users report that); (3) owner approval for every merge (owner decision 2026-12-03); (4) the merged index is signed
+  with the owner's ed25519 key (open-source tooling, e.g. minisign format); the private key never enters any repo.
+- PC-PORT side: no network unless the user runs `pc-port patches update`; signature verified before use; patch applied
+  only on an exact ELF hash + `expect` match; every patch OFF by default, toggled in the F1 overlay; patch text is
+  untrusted data (same rules as binary-derived text).
+- Legal: game names only as labels; serial/hash identify the build; takedown (DMCA) process documented; contributors
+  confirm the patch is their own work. Graphics packs for the RT layer (D52) use the same pipeline.
+- Rejected: patches in the core repo (rule 6); executable patch scripts (security); unsigned downloads.

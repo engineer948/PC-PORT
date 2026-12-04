@@ -94,12 +94,19 @@ Settings live in an in-game overlay (hotkey) of every port, saved next to it; al
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
 
+## Community patch system (owner, 2026-12-04, DECISIONS D53)
+Separate community repository (never the core repo, CLAUDE.md rule 6). Patches are data only (TOML: serial + ELF sha256,
+"if this word is X, write Y"), checked by CI (schema, sizes, no binaries, scan-injection), reviewed daily by an AI
+scheduled task (comments only, never merges), approved by the owner, published as an ed25519-signed index. PC-PORT
+downloads only on explicit `pc-port patches update`, applies only on an exact hash + `expect` match, everything OFF by
+default and toggled in the F1 overlay. SCHEDULE items 36–37; graphics packs (RT data) build on it (item 38).
+
 ## Generic ray tracing layer (owner, 2026-12-04, DECISIONS D52) — after the GS → Vulkan layer and native ports
 No per-game shaders. Core: recover camera-space geometry from GS vertices (Z + Q = 1/w, FOV estimated or set),
 separate the HUD, build a BVH per frame (Vulkan ray tracing, open standard), add AO, reflections and sun shadows on top
 of the original (baked) lighting, own open denoiser. Full path tracing is not generic (baked lighting would count
 twice) and needs per-game data. Per-game "graphics packs" are data only (FOV, sun, HUD hints, material tags), go through
-the community patch pipeline (CI + AI review + owner approval + signature) and are OFF by default. SCHEDULE items 33–36.
+the community patch pipeline (CI + AI review + owner approval + signature) and are OFF by default. SCHEDULE items 33–35 and 38.
 
 ## Test ladder (owner, 2026-12-01, DECISIONS D28)
 ps2sdk samples → PS2 Doom port with Freedoom data (2D, audio, pad) → Tyra engine demos (3D via VU1) → **TyraCraft**
