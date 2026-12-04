@@ -526,3 +526,18 @@ specific file's header before copying (projects can contain differently licensed
 - getstat: `resolve_entry(.., dirs = true)` also accepts directories; the device root (`mass:/`) is the host root.
   io_stat_t = mode (FIO_S_IFDIR 0x1000 / FIO_S_IFREG 0x2000 | 0x1FF, permission bits UNVERIFIED), attr 0, size,
   zero times, hisize; written to the EE pointer. Missing → -ENOENT.
+
+## D52 — 2026-12-04 — Generic ray tracing layer (planned, owner request)
+- Goal: ray-traced effects for PS2 games that never had them, **without per-game shaders**. Generic core, per-game data
+  at most.
+- Scene recovery: GS vertices carry screen X/Y, depth Z and perspective Q (= 1/w); with the viewport and a field of view
+  (estimated from the projection, or set per game) every vertex maps back to camera space. No per-game VU1 microcode
+  analysis needed for this path. Alternative (capturing world space inside VU1 microprograms) kept for later — it is
+  per-game work.
+- HUD separation by heuristics (no depth test, front-most, orthographic, late in the frame) + optional per-game hints.
+- Effects added on top of the original image: AO, reflections, sun-direction shadows, small indirect light. Rejected
+  as generic: full path tracing — PS2 lighting is baked into textures/vertex colours, so it would be counted twice.
+- Vulkan ray tracing extensions through `ash` (open standard), feature-gated and OFF by default; own open denoiser
+  (SVGF-style). No closed components (CLAUDE.md rule 8); dxvk-remix/RT64 only as references after a license check.
+- Per-game "graphics packs": data only (FOV, sun, HUD hints, material tags), validated, signed, reviewed like community
+  patches; never in the core repo (CLAUDE.md rule 6). Depends on the community patch system (owner decision pending).

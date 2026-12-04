@@ -94,6 +94,13 @@ Settings live in an in-game overlay (hotkey) of every port, saved next to it; al
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
 
+## Generic ray tracing layer (owner, 2026-12-04, DECISIONS D52) — after the GS → Vulkan layer and native ports
+No per-game shaders. Core: recover camera-space geometry from GS vertices (Z + Q = 1/w, FOV estimated or set),
+separate the HUD, build a BVH per frame (Vulkan ray tracing, open standard), add AO, reflections and sun shadows on top
+of the original (baked) lighting, own open denoiser. Full path tracing is not generic (baked lighting would count
+twice) and needs per-game data. Per-game "graphics packs" are data only (FOV, sun, HUD hints, material tags), go through
+the community patch pipeline (CI + AI review + owner approval + signature) and are OFF by default. SCHEDULE items 33–36.
+
 ## Test ladder (owner, 2026-12-01, DECISIONS D28)
 ps2sdk samples → PS2 Doom port with Freedoom data (2D, audio, pad) → Tyra engine demos (3D via VU1) → **TyraCraft**
 (north star: built in CI early; its first stop point is always the next task) → the owner's own commercial 3D game,

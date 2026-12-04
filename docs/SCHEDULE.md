@@ -41,3 +41,7 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | 30 | 01-02 | ps2sdk samples in CI (accel E, build only) with "N of M samples work" + `missing_report` CLI/MCP (accel G) | open |
 | 31 | 01-03 | GS accuracy: mipmaps, CSM2, DATE/DATM, dithering, fog, local→host; second open-source homebrew north star | open |
 | 32 | 01-04 | Release prep for the owner (version bump, release notes, packages of user ports, AppImage) — publishing needs owner approval | open |
+| 33 | 01-05 | Generic RT 1 (D52): scene recovery from GS vertices (X, Y, Z, Q=1/w → camera space; FOV estimate/override), HUD separation, captured-scene debug view | open |
+| 34 | 01-06 | Generic RT 2: per-frame BVH (Vulkan ray tracing via `ash`, feature-gated, off by default), ambient occlusion + reflections added on top of the original image | open |
+| 35 | 01-07 | Generic RT 3: sun-direction shadows, own open denoiser (SVGF-style), texture-based material/emissive heuristics, performance budget | open |
+| 36 | 01-08 | Generic RT 4: "graphics pack" data format (FOV, sun, HUD hints, material tags — data only, no shaders), loader + validation; depends on the community patch system (owner decision pending) | open |
