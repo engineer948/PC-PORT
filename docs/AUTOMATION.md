@@ -34,7 +34,7 @@ The plan itself lives in `docs/NEXT.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md` 
   turns out large. A single big task that cannot be split sensibly is also fine (owner, 2026-12-01).
 - Subagents (owner, 2026-12-03): **unless a task is very small, always use subagents.** The orchestrator (Opus) writes
   the design (DECISIONS) and the semantic core that is easy to get wrong itself, then splits the rest into **separate
-  pieces for Sonnet subagents** — up to 3 in parallel,
+  pieces for Sonnet subagents** — at most 2 in parallel (owner 2026-12-04: usage budget),
   each on non-overlapping crates/files in its own worktree (`isolation: worktree`; tell it the exact commit to start
   from). Opus subagents only for tricky CPU semantics, failing differential tests or security review. The orchestrator
   re-runs every test itself and mutation-checks at least one agent's test before committing.
