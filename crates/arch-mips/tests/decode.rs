@@ -20,6 +20,8 @@ fn mnemonic(op: &Op) -> String {
         "sync.p" => "sync".into(),
         "qmfc2.i" => "qmfc2".into(),
         "qmtc2.i" => "qmtc2".into(),
+        // VU0 macro ops: drop the dest suffix (`vadd.xyz` -> `vadd`).
+        _ if m.starts_with('v') => m.split('.').next().unwrap().into(),
         _ => m,
     }
 }
@@ -101,12 +103,19 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         assert_eq!(encode(&op), w);
         names.insert(mnemonic(&op));
     }
+    // Every VU0 macro upper form (D51; OPMULA/OPMSUB only decode with .xyz).
+    for (op, src, acc) in vu_forms() {
+        let o = vu_op(op, src, acc, VU_DEST_XYZ, 1, 2, 3);
+        assert_eq!(decode(encode(&o)), o);
+        names.insert(mnemonic(&o));
+    }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
     // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
-    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159.
-    assert_eq!(names.len(), 159, "{names:?}");
+    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159,
+    // + 72 VU0 macro upper forms (D51) = 231.
+    assert_eq!(names.len(), 231, "{names:?}");
 }
 
 #[test]
@@ -246,7 +255,8 @@ fn reserved_words() {
         0x4501_0000 | 0x0004_0000, // BC1 with ft = 5
         0x4442_F801,    // CFC1-form with low bits set
         0xD400_0000,    // LDC1 (opcode 0x35, not on the EE)
-        0x4A00_0000,    // COP2 VU0 macro arithmetic (not yet)
+        0x4A00_0030,    // COP2 VIADD (VU0 macro integer op, not yet)
+        0x4A00_002E,    // VOPMSUB with dest != xyz (D51)
     ] {
         assert_eq!(decode(w), Op::Reserved(w), "{w:#010x}");
         assert_eq!(disasm(&decode(w), 0), format!(".word {w:#010x}"));

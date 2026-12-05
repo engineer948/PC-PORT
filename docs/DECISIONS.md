@@ -527,6 +527,30 @@ specific file's header before copying (projects can contain differently licensed
   io_stat_t = mode (FIO_S_IFDIR 0x1000 / FIO_S_IFREG 0x2000 | 0x1FF, permission bits UNVERIFIED), attr 0, size,
   zero times, hisize; written to the EE pointer. Missing → -ENOENT.
 
+## D51 — 2026-12-05 — VU0 macro mode, part 1: vector float model, shared VU op module, ADD/SUB/MUL/MADD/MSUB/OP
+- Float model: VU lanes use the **same PS2 float functions as the FPU** (`ps2float`, D49): no NaN/Inf, denormal inputs
+  → ±0, truncation, overflow → ±max, underflow → ±0; MADD/MSUB = product truncated, then sum truncated (UNVERIFIED,
+  like D49). VU-specific: per-lane dest mask (x = bit 3 … w = bit 0 of the 4-bit field at bits 24..21), broadcast
+  (`bc` = ft lane x/y/z/w), I and Q operands, a 128-bit ACC. MAC/status/clip flags are **not** modelled yet
+  (macro part 2: flags, then compiled code that reads them). Clamping of *inputs* (PCSX2-style "clamp modes") is a
+  host-float emulator workaround, not hardware behaviour → not needed with integer soft-float.
+- Shared VU op module `pc_port_ir::ps2vu`: `Vec4 = [u32; 4]`, `VuArith` (Add, Sub, Mul, Madd, Msub, Op = outer
+  product), `VuSrc` (Vec, Bc(lane), I, Q), `operand`, `lane`, `merge(dest)`, halves ↔ lanes. The MIPS oracle uses it
+  now; the VU1 interpreter (SCHEDULE 3) reuses it for its upper ops. It lives in the IR crate next to `ps2float`
+  because the IR evaluator owns the float reference; it has no MIPS knowledge.
+- Outer product: lane x = fs.y·ft.z, y = fs.z·ft.x, z = fs.x·ft.y (OPMULA → ACC, OPMSUB → fd = ACC − product). Only
+  dest = xyz decodes; any other dest → reserved (RI), so an unexpected form shows up instead of guessing w.
+- New registers (ids after `facc`): `vaccl`, `vacch` (i64 halves, like vf), `vu0i`, `vu0q` (i32 float patterns;
+  written by CTC2/VDIV in part 2). vf0 stays (0, 0, 0, 1.0) as a source and ignores writes (D35).
+- Encodings (COP2, bit 25 = CO): special1 funct (fd forms) and special2 index `((w >> 6) & 31) << 2 | (w & 3)` with
+  funct 0x3C..0x3F (ACC forms) use the same 6-bit code: bc 0x00/0x04/0x08/0x0C/0x18 (ADD/SUB/MADD/MSUB/MUL + lane),
+  q 0x20/0x24/0x21/0x25/0x1C, i 0x22/0x26/0x23/0x27/0x1E, vector 0x28/0x2C/0x29/0x2D/0x2A, OP 0x2E. From memory of
+  public R5900/VU descriptions, UNVERIFIED (Ghidra EE spec check = SCHEDULE 7). For i/q forms the ft field is ignored
+  on decode and zero in the canonical encoding.
+- Lifting: per lane on i32 values extracted from the halves (`trunc`/`lshr`), `Inst::Fp` per lane, repacked; masked
+  lanes keep the old value. No new IR instruction (rejected: a vector IR type — four scalar ops are enough for the C
+  backend and keep the evaluator simple).
+
 ## D52 — 2026-12-04 — Generic ray tracing layer (planned, owner request)
 - Goal: ray-traced effects for PS2 games that never had them, **without per-game shaders**. Generic core, per-game data
   at most.

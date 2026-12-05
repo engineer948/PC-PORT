@@ -536,7 +536,8 @@ impl Lifter {
                 let hit = self.b.cmp(cond, a, b);
                 self.trap_if(hit, TRAP_TR, at);
             }
-            Op::Reserved(_) => {
+            // Placeholder until the VU0 lifter lands (SCHEDULE 1, D51).
+            Op::Reserved(_) | Op::Vu { .. } => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }

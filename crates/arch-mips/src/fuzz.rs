@@ -510,9 +510,9 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
     }
 }
 
-/// A reserved word (COP2 / VU0 macro mode, opcode 0x12, is not implemented yet).
+/// A reserved word (opcode 0x13 = COP3, which the EE does not have).
 fn reserved_word(rng: &mut SplitMix64) -> u32 {
-    let w = (0x12 << 26) | rng.below(1 << 26) as u32;
+    let w = (0x13 << 26) | rng.below(1 << 26) as u32;
     debug_assert!(matches!(isa::decode(w), Op::Reserved(_)));
     w
 }
