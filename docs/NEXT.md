@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-04, after D49 FPU + D50 FILEIO tty)
+## Where we are (2026-12-05, after D51 VU0 macro part 1; TyraCraft state from 2026-12-04)
 TyraCraft (north star, D28/D29) boots, loads 10 IOP modules, prints its log through FILEIO (D50) and initializes its
 renderer ("RendererCore3D initialized!"), then **deadlocks in WaitSema (syscall 68) at 0x002a49e8** after 722 VSyncs;
 GIF DMA ran once (20 qwords), 0 primitives, display 512×448 set (SetGsCrt = syscall 2, unimplemented). Measure:
@@ -20,7 +20,14 @@ never committed) — scheduled sessions usually do not have it. The stop point i
    Debug: `run --json --trace-pc 0x002a49e0` (a0 = sema id), disasm the caller, look for `iSignalSema` in handlers.
    Also implement SetGsCrt (2) → store mode, it is now called.
 2. **Big tasks: `docs/SCHEDULE.md`** (one item per scheduled day, first item not `done`; AUTOMATION §4b). Next:
-   VU0 macro mode part 1.
+   **SCHEDULE 2 = VU0 macro part 2** (+ the DMA-end interrupt above if the ELF is there). Start from D51 and
+   `crates/ir/src/ps2vu.rs` (shared lane semantics; extend it, VU1 reuses it), `isa.rs` (`Op::Vu`, `vu_forms`,
+   `vu_code`: special1 funct / special2 index), `interp.rs` `vu_upper`, `lift.rs` `Lifter::vu`, `fuzz.rs`
+   `Kind::Vu`. Part 2 needs: Q writes (VDIV/VSQRT/VRSQRT, VWAITQ = no-op), VITOF/VFTOI 0/4/12/15, VMOVE/VMR32,
+   VMFIR/VMTIR + vi0..vi15 integer registers, VABS/VMAX/VMINI (+bc/i), VCLIP + clip flag, MAC/status flags
+   (design first: which instructions write them, sticky bits), CFC2/CTC2 (vi regs, I, Q, flags), VCALLMS stub.
+   Hard-coded instruction counts: fuzz.rs ×2, difftest.rs, decode.rs (231 now). Encodings in D51 are from memory
+   (UNVERIFIED until SCHEDULE 7, Ghidra EE spec).
 3. Other syscalls seen (unimplemented, return 0): SetGsCrt 2, RemoveDmacHandler 19, _DisableDmac 23,
    Set/GetOsdConfigParam 74/75, GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
 4. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.

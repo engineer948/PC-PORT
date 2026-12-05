@@ -14,13 +14,14 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
 ## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
 1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
 - Progress (2026-12-03): 1, 3, 4 done. 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves + PMFHL (129 ops);
-  MMI rest, FPU/VU0 arithmetic open. 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
+  MMI rest, VU0 macro part 2 open (FPU D49, VU0 upper float ops D51 done). 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
   7 = crt0 syscalls, SIF registers, HLE IOP SIF/RPC channel + reboot (D32, D37), library HLE for ps2sdk SBV (D40);
   HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43), INTC + deterministic VSync clock (D44); next: timers/alarms as runs need them. 8 = GS software renderer step 1 (D39):
   first image; step 2 (D45): PSMCT32/24 textures + alpha blending; step 3 (D46): depth + alpha test; step 4 (D47): all memory layouts, CLUT (CSM1) + indexed/16-bit textures,
   16-bit frame/Z; step 5 (D48): bilinear filtering, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt; mipmaps,
   VIF1→VU1 and the Vulkan layer open. 9 open.
-  5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU vector ops next. Day-by-day big tasks: NEXT.md §2.
+  5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU0 macro upper float ops done per lane on the same
+  soft-float (`ps2vu`, D51, 2026-12-05); VU0 macro part 2 (DIV/SQRT, flags, moves, CLIP) next. Day-by-day big tasks: NEXT.md §2.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
 
