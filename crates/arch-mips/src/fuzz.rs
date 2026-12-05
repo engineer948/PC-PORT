@@ -238,8 +238,8 @@ pub fn all_kinds() -> Vec<Kind> {
 }
 
 impl Kind {
-    pub fn mnemonic(self) -> &'static str {
-        match self {
+    pub fn mnemonic(self) -> String {
+        let name: &'static str = match self {
             Kind::Alu3(o) => isa::alu3_name(o),
             Kind::Shift(o) => isa::shift_name(o),
             Kind::ShiftV(o) => isa::shiftv_name(o),
@@ -259,7 +259,7 @@ impl Kind {
             Kind::Cfc1 => "cfc1",
             Kind::Ctc1 => "ctc1",
             Kind::Fpu(o) => isa::fpu_name(o),
-            Kind::Vu(o, s, a) => Box::leak(isa::vu_name(o, s, a).into_boxed_str()),
+            Kind::Vu(o, s, a) => return isa::vu_name(o, s, a),
             Kind::Bc1(o) => isa::bc1_name(o),
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
@@ -287,7 +287,8 @@ impl Kind {
             Kind::Di => "di",
             Kind::TrapR(o) => isa::trapr_name(o),
             Kind::TrapI(o) => isa::trapi_name(o),
-        }
+        };
+        name.to_string()
     }
 
     /// True for branches and jumps.
@@ -658,7 +659,7 @@ mod tests {
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
         assert_eq!(k.len(), 231);
-        let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
+        let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 231);

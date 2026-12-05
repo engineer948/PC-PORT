@@ -249,7 +249,7 @@ fn every_opcode_all_layers() {
         rep.c_error
     );
     for f in &rep.functions {
-        let name = names.iter().find(|(a, _)| *a == f.entry).unwrap().1;
+        let name = &names.iter().find(|(a, _)| *a == f.entry).unwrap().1;
         assert_eq!(f.status, FnStatus::Verified, "{name}: {f:#?}");
         assert_eq!(f.cases_run, 200, "{name}");
     }
