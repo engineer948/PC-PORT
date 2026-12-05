@@ -20,6 +20,8 @@ fn mnemonic(op: &Op) -> String {
         "sync.p" => "sync".into(),
         "qmfc2.i" => "qmfc2".into(),
         "qmtc2.i" => "qmtc2".into(),
+        // VU0 macro ops: drop the dest suffix (`vadd.xyz` -> `vadd`).
+        _ if m.starts_with('v') => m.split('.').next().unwrap().into(),
         _ => m,
     }
 }
@@ -101,12 +103,19 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         assert_eq!(encode(&op), w);
         names.insert(mnemonic(&op));
     }
+    // Every VU0 macro upper form (D51; OPMULA/OPMSUB only decode with .xyz).
+    for (op, src, acc) in vu_forms() {
+        let o = vu_op(op, src, acc, VU_DEST_XYZ, 1, 2, 3);
+        assert_eq!(decode(encode(&o)), o);
+        names.insert(mnemonic(&o));
+    }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
     // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
-    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159.
-    assert_eq!(names.len(), 159, "{names:?}");
+    // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159,
+    // + 72 VU0 macro upper forms (D51) = 231.
+    assert_eq!(names.len(), 231, "{names:?}");
 }
 
 #[test]
@@ -246,7 +255,8 @@ fn reserved_words() {
         0x4501_0000 | 0x0004_0000, // BC1 with ft = 5
         0x4442_F801,    // CFC1-form with low bits set
         0xD400_0000,    // LDC1 (opcode 0x35, not on the EE)
-        0x4A00_0000,    // COP2 VU0 macro arithmetic (not yet)
+        0x4A00_0030,    // COP2 VIADD (VU0 macro integer op, not yet)
+        0x4A00_002E,    // VOPMSUB with dest != xyz (D51)
     ] {
         assert_eq!(decode(w), Op::Reserved(w), "{w:#010x}");
         assert_eq!(disasm(&decode(w), 0), format!(".word {w:#010x}"));
@@ -331,4 +341,100 @@ fn fpu_encodings_and_disasm() {
         let w = encode(&fpu_op(op, 1, 2, 3));
         assert_eq!(decode(w), fpu_op(op, 1, 2, 3));
     }
+}
+
+// ------------------------------------------------------------------ VU0 macro
+
+#[test]
+fn vu0_macro_known_words() {
+    // COP2 word = 0x4A000000 | dest << 21 | ft << 16 | fs << 11 | low.
+    // dest bits: x = 8, y = 4, z = 2, w = 1 (so xyzw << 21 = 0x01E00000).
+    // fd forms: low = fd << 6 | code. ACC forms:
+    // low = (code >> 2) << 6 | 0x3C | (code & 3).
+    let cases: &[(u32, &str)] = &[
+        // vaddx.xy vf1, vf2, vf3x: 0x4A000000 + 0x01800000 (xy) + 3<<16 (0x30000)
+        // + 2<<11 (0x1000) + 1<<6 (0x40) + 0x00
+        (0x4B83_1040, "vaddx.xy $vf1, $vf2, $vf3x"),
+        // vmuli.xyzw vf4, vf5, I: 0x4BE00000 + 5<<11 (0x2800) + 4<<6 (0x100) + 0x1E
+        (0x4BE0_291E, "vmuli.xyzw $vf4, $vf5, I"),
+        // vmaddaq.w ACC, vf6, Q: code 0x21 -> (8 << 6 = 0x200) | 0x3C | 1 = 0x23D;
+        // 0x4A200000 (w) + 6<<11 (0x3000) + 0x23D
+        (0x4A20_323D, "vmaddaq.w ACC, $vf6, Q"),
+        // vopmula.xyz ACC, vf1, vf2: code 0x2E -> (0xB << 6 = 0x2C0) | 0x3C | 2 = 0x2FE;
+        // 0x4BC00000 (xyz) + 2<<16 (0x20000) + 1<<11 (0x800) + 0x2FE
+        (0x4BC2_0AFE, "vopmula.xyz ACC, $vf1, $vf2"),
+        // vopmsub.xyz vf3, vf2, vf1: 0x4BC00000 + 1<<16 + 2<<11 (0x1000) + 3<<6 (0xC0) + 0x2E
+        (0x4BC1_10EE, "vopmsub.xyz $vf3, $vf2, $vf1"),
+        // vsub.xyzw vf1, vf2, vf3: 0x4BE00000 + 0x30000 + 0x1000 + 0x40 + 0x2C
+        (0x4BE3_106C, "vsub.xyzw $vf1, $vf2, $vf3"),
+        // vmsubw.z vf7, vf8, vf9w: code 0x0C + 3 = 0x0F; 0x4A400000 (z)
+        // + 9<<16 (0x90000) + 8<<11 (0x4000) + 7<<6 (0x1C0) + 0x0F
+        (0x4A49_41CF, "vmsubw.z $vf7, $vf8, $vf9w"),
+        // vmaddaz.yw ACC, vf10, vf11z: code 0x08 + 2 = 0x0A -> (2 << 6 = 0x80) | 0x3C | 2 = 0xBE;
+        // 0x4A000000 + 0x00A00000 (yw) + 11<<16 (0xB0000) + 10<<11 (0x5000) + 0xBE
+        (0x4AAB_50BE, "vmaddaz.yw ACC, $vf10, $vf11z"),
+        // vsubq.y vf1, vf2, Q: 0x4A800000 (y) + 0x1000 + 0x40 + 0x24
+        (0x4A80_1064, "vsubq.y $vf1, $vf2, Q"),
+        // vaddi.x vf15, vf31, I: 0x4B000000 (x) + 31<<11 (0xF800) + 15<<6 (0x3C0) + 0x22
+        (0x4B00_FBE2, "vaddi.x $vf15, $vf31, I"),
+        // vmulaw.xyzw ACC, vf1, vf2w: code 0x18 + 3 = 0x1B -> (6 << 6 = 0x180) | 0x3C | 3 = 0x1BF;
+        // 0x4BE00000 + 0x20000 + 0x800 + 0x1BF
+        (0x4BE2_09BF, "vmulaw.xyzw ACC, $vf1, $vf2w"),
+        // vmulq.xyzw vf1, vf2, Q: 0x4BE00000 + 0x1000 + 0x40 + 0x1C
+        (0x4BE0_105C, "vmulq.xyzw $vf1, $vf2, Q"),
+        // vmsubai.xyzw ACC, vf3, I: code 0x27 -> (9 << 6 = 0x240) | 0x3C | 3 = 0x27F;
+        // 0x4BE00000 + 3<<11 (0x1800) + 0x27F
+        (0x4BE0_1A7F, "vmsubai.xyzw ACC, $vf3, I"),
+        // vmaddy.xyzw vf1, vf2, vf3y: code 0x08 + 1; 0x4BE00000 + 0x30000 + 0x1000 + 0x40 + 9
+        (0x4BE3_1049, "vmaddy.xyzw $vf1, $vf2, $vf3y"),
+        // vmadd.w vf2, vf3, vf4: 0x4A200000 + 4<<16 (0x40000) + 3<<11 (0x1800) + 2<<6 (0x80) + 0x29
+        (0x4A24_18A9, "vmadd.w $vf2, $vf3, $vf4"),
+        // vsuba.xyzw ACC, vf1, vf2: code 0x2C -> (0xB << 6 = 0x2C0) | 0x3C | 0 = 0x2FC;
+        // 0x4BE00000 + 0x20000 + 0x800 + 0x2FC
+        (0x4BE2_0AFC, "vsuba.xyzw ACC, $vf1, $vf2"),
+    ];
+    for &(w, text) in cases {
+        let op = decode(w);
+        assert!(!matches!(op, Op::Reserved(_)), "{w:#010x} reserved");
+        assert_eq!(disasm(&op, 0x1000), text, "word {w:#010x}");
+        assert_eq!(encode(&op), w, "{text}");
+        assert!(!op.is_branch(), "{text}");
+    }
+}
+
+#[test]
+fn vu0_opmula_opmsub_need_dest_xyz() {
+    // OPMULA (ACC form, low = 0x2FE) and OPMSUB (fd form, fd = 3: 0xC0 | 0x2E)
+    // with any dest other than xyz (0b1110) is reserved.
+    for dest in 0u32..16 {
+        for low in [0x2FEu32, 0x00EE] {
+            let w = 0x4A00_0000 | dest << 21 | 2 << 16 | 1 << 11 | low;
+            let op = decode(w);
+            if dest == 0b1110 {
+                assert!(matches!(op, Op::Vu { .. }), "{w:#010x}");
+            } else {
+                assert_eq!(op, Op::Reserved(w), "dest {dest:#x} low {low:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vu0_i_q_forms_ignore_ft() {
+    let mut n = 0;
+    for (op, src, acc) in vu_forms() {
+        if !matches!(src, VuSrc::I | VuSrc::Q) {
+            continue;
+        }
+        for dest in [15u8, 8, 5] {
+            let canon = encode(&vu_op(op, src, acc, dest, 3, 4, 0));
+            assert_eq!(canon & (31 << 16), 0, "{op:?} {src:?} canonical ft = 0");
+            let junk = canon | 0x15 << 16;
+            assert_ne!(junk, canon);
+            assert_eq!(decode(junk), decode(canon), "{op:?} {src:?} acc={acc}");
+            assert_eq!(encode(&decode(junk)), canon, "{op:?} {src:?} acc={acc}");
+            n += 1;
+        }
+    }
+    assert_eq!(n, 3 * 5 * 2 * 2);
 }

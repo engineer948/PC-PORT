@@ -105,6 +105,15 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   the orchestrator run fmt), code outside the agent's crate that needs the same change (native.rs resume points for
   BC1x). Mutation-check yourself: swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
 - Sonnet agents report: multi-line heredocs in Bash can be refused in their sandbox — they write a script file first.
+- **OOM with full parallelism (2026-12-05):** two worktree agents + the orchestrator each running `cargo test
+  --workspace` got processes OOM-killed. Use `cargo test -j2 --workspace -- --test-threads=2` while agents build.
+- **Float rounding tests need a case where IEEE nearest-even and truncation differ**, e.g. 1.5 × (1 + 2^-23) →
+  0x3FC00001 (truncated) vs 0x3FC00002 (IEEE); (1 + ε)² does not separate them.
+- **Permutation tables are guarded only by tests that use them:** swapping `OUTER_FS`/`OUTER_FT` entries in `ps2vu`
+  is caught only by the cross-product tests (VOPMULA/VOPMSUB). Keep a known-value test for every lane permutation.
+- **A new opcode space breaks "reserved word" fixtures:** the fuzz generator drew reserved words from COP2, which
+  became decodable with VU0 macro ops → moved to opcode 0x13 (COP3, absent on the EE). Also move decode.rs
+  `reserved_words` examples when implementing an encoding space.
 
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.

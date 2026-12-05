@@ -418,7 +418,7 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 201);
+    assert_eq!(rf.len(), 205);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
@@ -454,6 +454,22 @@ fn arch_glue() {
     assert_eq!(rf.regs[199].ty, Ty::I32);
     assert_eq!(pc_port_arch_mips::FCR31.0, 199);
     assert_eq!(pc_port_arch_mips::FACC.0, 200);
+    // VU0 ACC halves, I and Q (D51).
+    let vu: Vec<(&str, Ty)> = rf.regs[201..205]
+        .iter()
+        .map(|r| (r.name.as_str(), r.ty))
+        .collect();
+    assert_eq!(
+        vu,
+        [
+            ("vaccl", Ty::I64),
+            ("vacch", Ty::I64),
+            ("vu0i", Ty::I32),
+            ("vu0q", Ty::I32)
+        ]
+    );
+    assert_eq!(pc_port_arch_mips::VACC_LO.0, 201);
+    assert_eq!(pc_port_arch_mips::VU0_Q.0, 204);
     assert_eq!(rf.pc, PC);
     assert_eq!(arch.mem_model().size, 64 * 1024);
     assert_eq!(arch.mem_model().endian, Endian::Little);

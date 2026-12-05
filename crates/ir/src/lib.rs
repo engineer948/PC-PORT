@@ -20,6 +20,7 @@ pub mod builder;
 pub mod eval;
 pub mod func;
 pub mod ps2float;
+pub mod ps2vu;
 pub mod state;
 pub mod validate;
 

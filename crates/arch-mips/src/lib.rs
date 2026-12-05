@@ -14,7 +14,9 @@
 //! `f0..f31` (i32 bit patterns): the COP1 (FPU) registers (DECISIONS D34), then
 //! `vf0l, vf0h, .., vf31l, vf31h` (i64): the VU0 vector registers as two halves
 //! (`l` = x,y lanes, `h` = z,w lanes, D35), then `hi1`, `lo1` (i64): the upper
-//! halves of the 128-bit HI/LO (pipeline 1 of the R5900 multiplier, D36).
+//! halves of the 128-bit HI/LO (pipeline 1 of the R5900 multiplier, D36),
+//! `fcr31`, `facc` (i32, FPU, D49), `vaccl`, `vacch` (i64, VU0 ACC halves) and
+//! `vu0i`, `vu0q` (i32, VU0 I/Q, D51).
 
 pub mod discover;
 pub mod fuzz;
@@ -89,6 +91,12 @@ pub const LO1: RegId = RegId(198);
 pub const FCR31: RegId = RegId(199);
 /// The FPU accumulator ACC (`adda.s`, `madd.s`, ...), a 32-bit float pattern.
 pub const FACC: RegId = RegId(200);
+/// VU0 accumulator ACC as two halves like `vf` (D51).
+pub const VACC_LO: RegId = RegId(201);
+pub const VACC_HI: RegId = RegId(202);
+/// VU0 I and Q registers (32-bit float patterns, D51).
+pub const VU0_I: RegId = RegId(203);
+pub const VU0_Q: RegId = RegId(204);
 /// FCR31 condition bit.
 pub const FCR31_C: u32 = 1 << 23;
 /// FCR0 (implementation/revision) as read by `cfc1 rt, $0` (UNVERIFIED).
@@ -185,6 +193,18 @@ impl MipsArch {
                 ty: Ty::I32,
             });
         }
+        for name in ["vaccl", "vacch"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I64,
+            });
+        }
+        for name in ["vu0i", "vu0q"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I32,
+            });
+        }
         MipsArch {
             rf: RegFile { regs, pc: PC },
             mm: MemModel::new(MEM_SIZE, Endian::Little),
@@ -237,6 +257,27 @@ impl Arch for MipsArch {
                 let t = INTERESTING_FLOATS[((v >> 20) & 15) as usize];
                 state.set_reg(&self.rf, r, t as u64);
             }
+        }
+        // The same for VU0 lanes (vf1..vf31, ACC halves) and I/Q.
+        let pick = |v: u32| {
+            if v != 0 && (v ^ (v >> 13)) & 3 == 0 {
+                INTERESTING_FLOATS[((v >> 20) & 15) as usize]
+            } else {
+                v
+            }
+        };
+        for r in [VU0_I, VU0_Q] {
+            let v = pick(state.reg(r) as u32);
+            state.set_reg(&self.rf, r, v as u64);
+        }
+        let halves = (1..32)
+            .flat_map(|i| [vf_lo(i), vf_hi(i)])
+            .chain([VACC_LO, VACC_HI]);
+        for r in halves {
+            let v = state.reg(r);
+            let lo = pick(v as u32) as u64;
+            let hi = pick((v >> 32) as u32) as u64;
+            state.set_reg(&self.rf, r, lo | hi << 32);
         }
     }
 }

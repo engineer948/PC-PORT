@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-04, after D49 FPU + D50 FILEIO tty)
+## Where we are (2026-12-05, after D51 VU0 macro part 1; TyraCraft state from 2026-12-04)
 TyraCraft (north star, D28/D29) boots, loads 10 IOP modules, prints its log through FILEIO (D50) and initializes its
 renderer ("RendererCore3D initialized!"), then **deadlocks in WaitSema (syscall 68) at 0x002a49e8** after 722 VSyncs;
 GIF DMA ran once (20 qwords), 0 primitives, display 512×448 set (SetGsCrt = syscall 2, unimplemented). Measure:
@@ -19,22 +19,15 @@ never committed) — scheduled sessions usually do not have it. The stop point i
    when GIF/VIF DMA completes (`crates/runtime-ps2/src/devices.rs` `run_dma`, `lib.rs` `service_interrupts`).
    Debug: `run --json --trace-pc 0x002a49e0` (a0 = sema id), disasm the caller, look for `iSignalSema` in handlers.
    Also implement SetGsCrt (2) → store mode, it is now called.
-2. **Big tasks, one per scheduled day (AUTOMATION §4b; Opus designs the core, Sonnet subagents do the pieces):**
-   - 2026-12-04: VU0 macro mode — COP2 arithmetic on the EE (VADD/VSUB/VMUL/VMADD/VMSUB(+A/i/q/bc), VOPMULA/VOPMSUB,
-     VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VCLIP, CFC2/CTC2 basics) on the D49 soft-float,
-     MAC/status/clip flags as far as code reads them (design D51).
-   - 2026-12-05: VU1 micro-mode interpreter core (VU memory 16K+16K, upper/lower pairs, Q/P pipelines simplified,
-     integer ops, branches, XGKICK stub), shared VU op implementation with VU0 (design first).
-   - 2026-12-06: VIF1 (DMA channel 1: UNPACK formats, MPG, MSCAL/MSCNT/MSCALF, STCYCL/STMOD/STMASK, ITOP/BASE/OFFSET
-     double buffering, DIRECT/DIRECTHL) + XGKICK → GIF PATH1 → first 3D triangles from VU1.
-   - 2026-12-07: MMI completeness (128-bit parallel ops) verified against the Ghidra EE spec (Apache-2.0, license
-     check + quarantine first; accelerator A).
-   - 2026-12-08: GS → Vulkan layer step 1 (`ash`, window + present; hardware raster tested against the software
-     renderer).
-   - 2026-12-09: live window run loop + real-time VSync pacing + pad input (keyboard/gamepad → padman HLE).
-   - 2026-12-10: audio (audsrv/SPU2 HLE → host audio; dependency decision first).
-   - 2026-12-11: settings overlay (F1) + resolution scaling + FSR 1 (license check first).
-   - 2026-12-12: native ports through the device bus (D38) + `pc-port diverge` (accelerator B).
+2. **Big tasks: `docs/SCHEDULE.md`** (one item per scheduled day, first item not `done`; AUTOMATION §4b). Next:
+   **SCHEDULE 2 = VU0 macro part 2** (+ the DMA-end interrupt above if the ELF is there). Start from D51 and
+   `crates/ir/src/ps2vu.rs` (shared lane semantics; extend it, VU1 reuses it), `isa.rs` (`Op::Vu`, `vu_forms`,
+   `vu_code`: special1 funct / special2 index), `interp.rs` `vu_upper`, `lift.rs` `Lifter::vu`, `fuzz.rs`
+   `Kind::Vu`. Part 2 needs: Q writes (VDIV/VSQRT/VRSQRT, VWAITQ = no-op), VITOF/VFTOI 0/4/12/15, VMOVE/VMR32,
+   VMFIR/VMTIR + vi0..vi15 integer registers, VABS/VMAX/VMINI (+bc/i), VCLIP + clip flag, MAC/status flags
+   (design first: which instructions write them, sticky bits), CFC2/CTC2 (vi regs, I, Q, flags), VCALLMS stub.
+   Hard-coded instruction counts: fuzz.rs ×2, difftest.rs, decode.rs (231 now). Encodings in D51 are from memory
+   (UNVERIFIED until SCHEDULE 7, Ghidra EE spec).
 3. Other syscalls seen (unimplemented, return 0): SetGsCrt 2, RemoveDmacHandler 19, _DisableDmac 23,
    Set/GetOsdConfigParam 74/75, GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
 4. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.
@@ -63,5 +56,5 @@ cargo run -p pc-port -- disasm <elf> <addr> --count 32
 ```
 
 ## Open questions for the owner
-- Permission rule so scheduled runs may open/merge PRs (`.claude/settings.json` allow for `gh api` pulls) — asked
-  2026-12-03, not answered yet; without it a scheduled run may only push its branch.
+- None. Decided 2026-12-03: **no permission allow-rule** for PRs — the owner wants to approve every time. A scheduled
+  run whose PR creation/merge is refused pushes its branch and reports it under "ONAY GEREKİYOR" (AUTOMATION §4b).

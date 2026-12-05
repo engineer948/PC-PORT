@@ -14,13 +14,14 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
 ## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
 1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
 - Progress (2026-12-03): 1, 3, 4 done. 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves + PMFHL (129 ops);
-  MMI rest, FPU/VU0 arithmetic open. 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
+  MMI rest, VU0 macro part 2 open (FPU D49, VU0 upper float ops D51 done). 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
   7 = crt0 syscalls, SIF registers, HLE IOP SIF/RPC channel + reboot (D32, D37), library HLE for ps2sdk SBV (D40);
   HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43), INTC + deterministic VSync clock (D44); next: timers/alarms as runs need them. 8 = GS software renderer step 1 (D39):
   first image; step 2 (D45): PSMCT32/24 textures + alpha blending; step 3 (D46): depth + alpha test; step 4 (D47): all memory layouts, CLUT (CSM1) + indexed/16-bit textures,
   16-bit frame/Z; step 5 (D48): bilinear filtering, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt; mipmaps,
   VIF1→VU1 and the Vulkan layer open. 9 open.
-  5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU vector ops next. Day-by-day big tasks: NEXT.md §2.
+  5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU0 macro upper float ops done per lane on the same
+  soft-float (`ps2vu`, D51, 2026-12-05); VU0 macro part 2 (DIV/SQRT, flags, moves, CLIP) next. Day-by-day big tasks: NEXT.md §2.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
 
@@ -93,6 +94,20 @@ frame generation, which need per-frame motion vectors + depth that PS2 games do 
 Settings live in an in-game overlay (hotkey) of every port, saved next to it; all enhancements OFF by default.
 "Swapping" (like DLSS Swapper for PC games) is built in: rebuilding a port with a newer `pc-port` brings the newest
 enhancement layers; no closed-source upscaler is ever included (CLAUDE.md rule 8).
+
+## Community patch system (owner, 2026-12-04, DECISIONS D53)
+Separate community repository (never the core repo, CLAUDE.md rule 6). Patches are data only (TOML: serial + ELF sha256,
+"if this word is X, write Y"), checked by CI (schema, sizes, no binaries, scan-injection), reviewed daily by an AI
+scheduled task (comments only, never merges), approved by the owner, published as an ed25519-signed index. PC-PORT
+downloads only on explicit `pc-port patches update`, applies only on an exact hash + `expect` match, everything OFF by
+default and toggled in the F1 overlay. SCHEDULE items 36–37; graphics packs (RT data) build on it (item 38).
+
+## Generic ray tracing layer (owner, 2026-12-04, DECISIONS D52) — after the GS → Vulkan layer and native ports
+No per-game shaders. Core: recover camera-space geometry from GS vertices (Z + Q = 1/w, FOV estimated or set),
+separate the HUD, build a BVH per frame (Vulkan ray tracing, open standard), add AO, reflections and sun shadows on top
+of the original (baked) lighting, own open denoiser. Full path tracing is not generic (baked lighting would count
+twice) and needs per-game data. Per-game "graphics packs" are data only (FOV, sun, HUD hints, material tags), go through
+the community patch pipeline (CI + AI review + owner approval + signature) and are OFF by default. SCHEDULE items 33–35 and 38.
 
 ## Test ladder (owner, 2026-12-01, DECISIONS D28)
 ps2sdk samples → PS2 Doom port with Freedoom data (2D, audio, pad) → Tyra engine demos (3D via VU1) → **TyraCraft**

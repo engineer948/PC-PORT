@@ -347,6 +347,15 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             }
         }
         Op::Fpu { op, fd, fs, ft } => fpu(st, op, fd, fs, ft),
+        Op::Vu {
+            op,
+            src,
+            acc,
+            dest,
+            fd,
+            fs,
+            ft,
+        } => vu_upper(st, op, src, acc, dest, fd, fs, ft),
         Op::Mtc1 { rt, fs } => {
             let v = gpr(st, rt) as u32 as u64;
             st.regs[crate::fpr(fs).0 as usize] = v;
@@ -635,6 +644,36 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
         Fpu::CEq => set_c(st, pf::c_eq(a, b)),
         Fpu::CLt => set_c(st, pf::c_lt(a, b)),
         Fpu::CLe => set_c(st, pf::c_le(a, b)),
+    }
+}
+
+/// VU0 macro-mode upper operation (`pc_port_ir::ps2vu`, D51).
+#[allow(clippy::too_many_arguments)]
+fn vu_upper(
+    st: &mut GuestState,
+    op: isa::VuArith,
+    src: isa::VuSrc,
+    to_acc: bool,
+    dest: u8,
+    fd: u8,
+    fs: u8,
+    ft: u8,
+) {
+    use pc_port_ir::ps2vu as vu;
+    let lanes = |(lo, hi): (u64, u64)| vu::from_halves(lo, hi);
+    let s = lanes(vf(st, fs));
+    let t = lanes(vf(st, ft));
+    let acc = vu::from_halves(st.reg(crate::VACC_LO), st.reg(crate::VACC_HI));
+    let i = st.reg(crate::VU0_I) as u32;
+    let q = st.reg(crate::VU0_Q) as u32;
+    let r = vu::compute(op, src, to_acc, s, t, acc, i, q);
+    if to_acc {
+        let (lo, hi) = vu::to_halves(vu::merge(acc, r, dest));
+        set(st, crate::VACC_LO, lo);
+        set(st, crate::VACC_HI, hi);
+    } else {
+        let (lo, hi) = vu::to_halves(vu::merge(lanes(vf(st, fd)), r, dest));
+        set_vf(st, fd, lo, hi);
     }
 }
 
