@@ -4,7 +4,9 @@
 //! hand-written delay-slot edge cases.
 
 use pc_port_arch_mips::fuzz::{self, all_kinds, image_from_ops, image_from_words, Kind};
-use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br1, Br2, Mem, Op, Shift};
+use pc_port_arch_mips::isa::{
+    encode, vu_op, Alu3, AluImm, Br1, Br2, Mem, Op, Shift, VuArith, VuSrc, VU_DEST_XYZ,
+};
 use pc_port_arch_mips::lift::{lift_mutated, Mutation};
 use pc_port_arch_mips::{MipsArch, DS, NPC, PC, RA, TRAP_ADEL, TRAP_OV, TRAP_UNPREDICTABLE};
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, SplitMix64, StepResult};
@@ -230,7 +232,7 @@ fn every_opcode_all_layers() {
     let img = image_from_words(BASE, &words, &entries[1..]);
     let arch = MipsArch::new();
     let funcs = arch.discover_functions(&img);
-    assert_eq!(funcs.len(), 159);
+    assert_eq!(funcs.len(), 231);
     let rep = run(
         &arch,
         &img,
@@ -286,6 +288,19 @@ fn hard_wired_registers_all_layers() {
         mem(Mem::Sq, 0, A0),
         Op::Mtc1 { rt: 0, fs: 3 },
         Op::Mtc0 { rt: 0, rd: 12 },
+        // vf0 as fs, ft and fd of VU ops (writes to vf0 are ignored).
+        vu_op(VuArith::Add, VuSrc::Vec, false, 0xF, 1, 0, 2),
+        vu_op(VuArith::Add, VuSrc::Vec, false, 0xF, 1, 2, 0),
+        vu_op(VuArith::Mul, VuSrc::Vec, false, 0xF, 0, 1, 2),
+        vu_op(VuArith::Sub, VuSrc::Bc(3), false, 0xF, 1, 2, 0),
+        vu_op(VuArith::Mul, VuSrc::Bc(3), false, 0xF, 1, 0, 0),
+        vu_op(VuArith::Madd, VuSrc::Vec, false, 0xF, 0, 0, 0),
+        vu_op(VuArith::Madd, VuSrc::I, true, 0xF, 0, 0, 0),
+        vu_op(VuArith::Msub, VuSrc::Q, false, 0xA, 0, 0, 0),
+        vu_op(VuArith::Op, VuSrc::Vec, true, VU_DEST_XYZ, 0, 0, 1),
+        vu_op(VuArith::Op, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 0),
+        vu_op(VuArith::Op, VuSrc::Vec, false, VU_DEST_XYZ, 0, 1, 2),
+        vu_op(VuArith::Op, VuSrc::Vec, false, VU_DEST_XYZ, 3, 0, 0),
     ];
     let mut words = Vec::new();
     let mut entries = Vec::new();
@@ -826,6 +841,123 @@ fn broken_lifters_are_detected_on_random_programs() {
                 .count();
         }
         assert!(failed >= 5, "{m:?} detected in only {failed} functions");
+    }
+}
+
+/// VU0 macro-mode sequences on all layers: ACC flow (vmula/vmadda/vmadd), the
+/// cross product (vopmula + vopmsub), broadcast/I/Q forms, partial dest masks
+/// and the same register as fs/ft/fd. The per-kind test builds one instance
+/// per kind and cannot see these interactions.
+#[test]
+fn vu_sequences_all_layers() {
+    use VuArith::{Add, Madd, Msub, Mul, Sub};
+    const OP: VuArith = VuArith::Op;
+    let v = |op, src, acc, dest, fd, fs, ft| vu_op(op, src, acc, dest, fd, fs, ft);
+    let sequences: Vec<Vec<Op>> = vec![
+        // ACC flow: ACC = a*b; ACC += c*d.x; vf5 = ACC + e*f.
+        vec![
+            v(Mul, VuSrc::Vec, true, 0xF, 0, 1, 2),
+            v(Madd, VuSrc::Bc(0), true, 0xF, 0, 3, 4),
+            v(Madd, VuSrc::Vec, false, 0xF, 5, 2, 4),
+            v(Msub, VuSrc::Vec, false, 0xF, 6, 2, 4),
+        ],
+        // Partial ACC writes keep the other lanes, then are read back.
+        vec![
+            v(Add, VuSrc::Vec, true, 0xF, 0, 1, 2),
+            v(Mul, VuSrc::Bc(2), true, 0b0101, 0, 3, 4),
+            v(Madd, VuSrc::I, true, 0b1000, 0, 3, 4),
+            v(Msub, VuSrc::Q, false, 0b0110, 7, 1, 2),
+            v(Sub, VuSrc::Vec, true, 0b0011, 0, 2, 1),
+            v(Madd, VuSrc::Vec, false, 0xF, 8, 1, 1),
+        ],
+        // Cross product: OPMULA then OPMSUB with swapped operands.
+        vec![
+            v(OP, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 2),
+            v(OP, VuSrc::Vec, false, VU_DEST_XYZ, 3, 2, 1),
+        ],
+        // Cross product into one of its sources, and a self cross product.
+        vec![
+            v(OP, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 2),
+            v(OP, VuSrc::Vec, false, VU_DEST_XYZ, 1, 2, 1),
+            v(OP, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 1),
+            v(OP, VuSrc::Vec, false, VU_DEST_XYZ, 2, 2, 2),
+        ],
+        // Every broadcast lane, I and Q.
+        vec![
+            v(Add, VuSrc::Bc(0), false, 0xF, 1, 1, 2),
+            v(Sub, VuSrc::Bc(1), false, 0b1010, 2, 1, 2),
+            v(Mul, VuSrc::Bc(2), false, 0b0111, 3, 1, 2),
+            v(Mul, VuSrc::Bc(3), false, 0b1100, 4, 1, 2),
+            v(Add, VuSrc::I, false, 0xF, 5, 1, 0),
+            v(Mul, VuSrc::Q, false, 0b1001, 6, 2, 0),
+            v(Madd, VuSrc::I, false, 0xF, 7, 3, 0),
+            v(Msub, VuSrc::Q, true, 0b0001, 0, 3, 0),
+        ],
+        // Same register as fs, ft and fd.
+        vec![
+            v(Add, VuSrc::Vec, false, 0xF, 1, 1, 1),
+            v(Mul, VuSrc::Vec, false, 0b1011, 2, 2, 2),
+            v(Sub, VuSrc::Bc(1), false, 0xF, 3, 3, 3),
+            v(Madd, VuSrc::Bc(3), false, 0b0110, 4, 4, 4),
+        ],
+        // Empty destination mask: no write at all.
+        vec![
+            v(Add, VuSrc::Vec, false, 0, 1, 1, 2),
+            v(Mul, VuSrc::Vec, true, 0, 0, 1, 2),
+        ],
+        // Mix with QMTC2/QMFC2 and a branch delay slot.
+        vec![
+            Op::Qmtc2 {
+                rt: A0,
+                fd: 1,
+                il: false,
+            },
+            v(Mul, VuSrc::Bc(0), false, 0xF, 2, 1, 1),
+            Op::Qmfc2 {
+                rt: V1,
+                fd: 2,
+                il: true,
+            },
+        ],
+        vec![
+            Op::Br2 {
+                op: Br2::Beq,
+                rs: A0,
+                rt: A0,
+                off: 3,
+            },
+            v(Madd, VuSrc::Vec, false, 0xF, 1, 2, 3),
+        ],
+    ];
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for seq in &sequences {
+        entries.push(BASE + 4 * words.len() as u32);
+        for o in seq
+            .iter()
+            .copied()
+            .chain([NOP, addiu(V0, V0, 2), Op::Jr { rs: T1 }, NOP])
+        {
+            words.push(encode(&o));
+        }
+    }
+    let img = image_from_words(BASE, &words, &entries[1..]);
+    let arch = MipsArch::new();
+    let funcs = arch.discover_functions(&img);
+    assert_eq!(funcs.len(), sequences.len());
+    let rep = run(
+        &arch,
+        &img,
+        &funcs,
+        &DiffConfig {
+            cases: 300,
+            seed: 22,
+            ..Default::default()
+        },
+    );
+    assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
+    for f in &rep.functions {
+        assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
     }
 }
 

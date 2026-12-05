@@ -28,6 +28,7 @@
 
 use crate::isa::{
     self, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+    VuArith, VuSrc,
 };
 use crate::{
     DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI, TRAP_SYSCALL, TRAP_TR,
@@ -536,8 +537,16 @@ impl Lifter {
                 let hit = self.b.cmp(cond, a, b);
                 self.trap_if(hit, TRAP_TR, at);
             }
-            // Placeholder until the VU0 lifter lands (SCHEDULE 1, D51).
-            Op::Reserved(_) | Op::Vu { .. } => {
+            Op::Vu {
+                op,
+                src,
+                acc,
+                dest,
+                fd,
+                fs,
+                ft,
+            } => self.vu(op, src, acc, dest, fd, fs, ft),
+            Op::Reserved(_) => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
@@ -1027,6 +1036,101 @@ impl Lifter {
         if i != 0 {
             self.b.set_reg(crate::vf_lo(i), lo);
             self.b.set_reg(crate::vf_hi(i), hi);
+        }
+    }
+
+    /// Four i32 lanes (x, y, z, w) of a vector's two halves.
+    fn lanes(&mut self, lo: Value, hi: Value) -> [Value; 4] {
+        let mut out = Vec::with_capacity(4);
+        for h in [lo, hi] {
+            let l = self.lo32(h);
+            let sh = self.lshr_k(h, 32);
+            let u = self.lo32(sh);
+            out.push(l);
+            out.push(u);
+        }
+        [out[0], out[1], out[2], out[3]]
+    }
+
+    /// Packs four i32 lanes into (low, high) halves.
+    fn pack_lanes(&mut self, l: [Value; 4]) -> (Value, Value) {
+        let half = |lf: &mut Lifter, a: Value, b: Value| {
+            let a = lf.zx64(a);
+            let b = lf.zx64(b);
+            let b = lf.shl_k(b, 32);
+            lf.or(a, b)
+        };
+        let lo = half(self, l[0], l[1]);
+        let hi = half(self, l[2], l[3]);
+        (lo, hi)
+    }
+
+    /// VU0 macro-mode upper op; mirrors `ps2vu::compute` + `merge`. All
+    /// inputs are read before any write.
+    #[allow(clippy::too_many_arguments)]
+    fn vu(&mut self, op: VuArith, src: VuSrc, acc: bool, dest: u8, fd: u8, fs: u8, ft: u8) {
+        use pc_port_ir::ps2vu::{lane_bit, OUTER_FS, OUTER_FT};
+        use pc_port_ir::FpOp;
+        let (flo, fhi) = self.vf(fs);
+        let fsl = self.lanes(flo, fhi);
+        let (tlo, thi) = self.vf(ft);
+        let ftl = self.lanes(tlo, thi);
+        let alo = self.b.get_reg(crate::VACC_LO, Ty::I64);
+        let ahi = self.b.get_reg(crate::VACC_HI, Ty::I64);
+        let accl = self.lanes(alo, ahi);
+        let iv = self.b.get_reg(crate::VU0_I, Ty::I32);
+        let qv = self.b.get_reg(crate::VU0_Q, Ty::I32);
+        // Old destination lanes (ACC for the ACC forms, vf fd otherwise).
+        let old = if acc {
+            accl
+        } else {
+            let (dlo, dhi) = self.vf(fd);
+            self.lanes(dlo, dhi)
+        };
+        let mut res = old;
+        for l in 0..4 {
+            if dest & lane_bit(l) == 0 {
+                continue;
+            }
+            let (s, t) = if op == VuArith::Op {
+                (fsl[OUTER_FS[l]], ftl[OUTER_FT[l]])
+            } else {
+                let t = match src {
+                    VuSrc::Vec => ftl[l],
+                    VuSrc::Bc(b) => ftl[b as usize & 3],
+                    VuSrc::I => iv,
+                    VuSrc::Q => qv,
+                };
+                (fsl[l], t)
+            };
+            res[l] = match op {
+                VuArith::Add => self.b.fp(FpOp::Add, s, t),
+                VuArith::Sub => self.b.fp(FpOp::Sub, s, t),
+                VuArith::Mul => self.b.fp(FpOp::Mul, s, t),
+                VuArith::Madd => {
+                    let p = self.b.fp(FpOp::Mul, s, t);
+                    self.b.fp(FpOp::Add, accl[l], p)
+                }
+                VuArith::Msub => {
+                    let p = self.b.fp(FpOp::Mul, s, t);
+                    self.b.fp(FpOp::Sub, accl[l], p)
+                }
+                VuArith::Op => {
+                    let p = self.b.fp(FpOp::Mul, s, t);
+                    if acc {
+                        p
+                    } else {
+                        self.b.fp(FpOp::Sub, accl[l], p)
+                    }
+                }
+            };
+        }
+        let (lo, hi) = self.pack_lanes(res);
+        if acc {
+            self.b.set_reg(crate::VACC_LO, lo);
+            self.b.set_reg(crate::VACC_HI, hi);
+        } else {
+            self.set_vf(fd, lo, hi);
         }
     }
 
