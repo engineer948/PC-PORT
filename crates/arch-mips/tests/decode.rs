@@ -20,6 +20,8 @@ fn mnemonic(op: &Op) -> String {
         "sync.p" => "sync".into(),
         "qmfc2.i" => "qmfc2".into(),
         "qmtc2.i" => "qmtc2".into(),
+        "cfc2.i" => "cfc2".into(),
+        "ctc2.i" => "ctc2".into(),
         // VU0 macro ops: drop the dest suffix (`vadd.xyz` -> `vadd`).
         _ if m.starts_with('v') => m.split('.').next().unwrap().into(),
         _ => m,
@@ -109,13 +111,82 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         assert_eq!(decode(encode(&o)), o);
         names.insert(mnemonic(&o));
     }
+    // Every VU0 macro part-2 form (D54) that is not an Op::Vu: canonical
+    // instances plus the exact words from the D54 field layout (the slot scan
+    // draws sa/rs/rd at random and may miss special2 indices and CFC2/CTC2).
+    let mut part2 = vec![];
+    for n in 0..4 {
+        part2.push(vu_un(VuUnary::Itof(n), 15, 1, 2));
+        part2.push(vu_un(VuUnary::Ftoi(n), 15, 1, 2));
+    }
+    for u in [VuUnary::Move, VuUnary::Mr32, VuUnary::Abs] {
+        part2.push(vu_un(u, 15, 1, 2));
+    }
+    for d in [VuDiv::Div, VuDiv::Sqrt, VuDiv::Rsqrt] {
+        part2.push(vu_div(d, 1, 1, 2, 2));
+    }
+    for i in [VuIalu::Add, VuIalu::Sub, VuIalu::And, VuIalu::Or] {
+        part2.push(vu_ialu(i, 1, 2, 3));
+    }
+    part2.extend([
+        Op::VuClip { fs: 1, ft: 2 },
+        Op::VuNop { waitq: false },
+        Op::VuNop { waitq: true },
+        Op::VuMtir {
+            it: 3,
+            fs: 4,
+            fsf: 2,
+        },
+        Op::VuMfir {
+            dest: 10,
+            ft: 1,
+            is: 2,
+        },
+        Op::VuIaddi {
+            it: 1,
+            is: 2,
+            imm: -3,
+        },
+        Op::VuCallms { imm: 0x24 },
+        Op::VuCallmsr,
+        Op::Cfc2 {
+            rt: 2,
+            rd: 16,
+            il: false,
+        },
+        Op::Cfc2 {
+            rt: 2,
+            rd: 16,
+            il: true,
+        },
+        Op::Ctc2 {
+            rt: 4,
+            rd: 16,
+            il: false,
+        },
+        Op::Ctc2 {
+            rt: 4,
+            rd: 16,
+            il: true,
+        },
+    ]);
+    for o in &part2 {
+        assert!(!matches!(o, Op::Reserved(_)));
+        assert_eq!(decode(encode(o)), *o, "{o:?}");
+        names.insert(mnemonic(o));
+    }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
     // + lq/sq = 111, + mfc0/mtc0 = 113, + lwc1/swc1/mfc1/mtc1 = 117,
     // + lqc2/sqc2/qmfc2/qmtc2 = 121, + mfhi1/mflo1/mthi1/mtlo1/pmfhl.{lw,uw,lh}/pmthl = 129, + cfc1/ctc1/bc1{f,t,fl,tl}/23 fpu.s ops/cvt.s.w = 159,
     // + 72 VU0 macro upper forms (D51) = 231.
-    assert_eq!(names.len(), 231, "{names:?}");
+    // D54: + 12 MAX/MINI forms (vmax, vmaxx..w, vmaxi; vmini, vminix..w named
+    // vminx..w, vminii: 6 + 6) = 243, + vmove/vmr32/vabs + 4 vitofN + 4 vftoiN = 254,
+    // + vclipw/vdiv/vsqrt/vrsqrt = 258, + vnop/vwaitq = 260, + vmtir/vmfir = 262,
+    // + viadd/visub/viand/vior/viaddi = 267, + vcallms/vcallmsr = 269,
+    // + cfc2/ctc2 (the .i forms map to the same name) = 271.
+    assert_eq!(names.len(), 271, "{names:?}");
 }
 
 #[test]
@@ -255,7 +326,15 @@ fn reserved_words() {
         0x4501_0000 | 0x0004_0000, // BC1 with ft = 5
         0x4442_F801,    // CFC1-form with low bits set
         0xD400_0000,    // LDC1 (opcode 0x35, not on the EE)
-        0x4A00_0030,    // COP2 VIADD (VU0 macro integer op, not yet)
+        0x4A00_0033,    // COP2 special1 funct 0x33 (no VU0 macro op, D54)
+        0x4BE2_09FF,    // VCLIPw with dest xyzw (only xyz decodes, D54)
+        0x4B82_09FF,    // VCLIPw with dest xy
+        0x4BE0_02BF,    // special2 index 0x2B (VMAX is special1 only; no VMAXA)
+        0x4A00_037C,    // special2 0x34 VLQI (VU0 data memory, not implemented)
+        0x4A00_03FE,    // special2 0x3E VILWR
+        0x4A00_043C,    // special2 0x40 VRNEXT (R ops not implemented)
+        0x4842_8002,    // CFC2-form with a stray bit 1
+        0x48C4_8004,    // CTC2-form with a stray bit 2
         0x4A00_002E,    // VOPMSUB with dest != xyz (D51)
     ] {
         assert_eq!(decode(w), Op::Reserved(w), "{w:#010x}");
@@ -436,5 +515,135 @@ fn vu0_i_q_forms_ignore_ft() {
             n += 1;
         }
     }
-    assert_eq!(n, 3 * 5 * 2 * 2);
+    // 3 dests x ((5 ops x I,Q) x (fd, ACC) + MAX/MINI I forms) = 3 x 22.
+    assert_eq!(n, 3 * (5 * 2 * 2 + 2));
+}
+
+#[test]
+fn vu0_part2_known_words() {
+    // D54 field layout. COP2 CO word = 0x4A000000 | dest << 21 | ft << 16 | fs << 11 | low
+    // (0x4A000000 = opcode 0x12 << 26 | CO bit 25). dest x = 8 .. w = 1, so
+    // xyzw << 21 = 0x01E00000 (word prefix 0x4BE00000).
+    // special1 (funct < 0x3C): low = sa << 6 | funct, sa = fd (or imm5 / id).
+    // special2 (index = code >> 2, code = 7-bit code): low = (code >> 2) << 6 | 0x3C | (code & 3).
+    let cases: &[(u32, &str)] = &[
+        // vmax.xyzw vf1, vf2, vf3: funct 0x2B; 0x4BE00000 + 3<<16 (0x30000) + 2<<11 (0x1000)
+        // + 1<<6 (0x40) + 0x2B
+        (0x4BE3_106B, "vmax.xyzw $vf1, $vf2, $vf3"),
+        // vmaxy.z vf1, vf2, vf3y: funct 0x11; 0x4A400000 (z) + 0x30000 + 0x1000 + 0x40 + 0x11
+        (0x4A43_1051, "vmaxy.z $vf1, $vf2, $vf3y"),
+        // vminii.x vf1, vf2, I: funct 0x1F; 0x4B000000 (x = 8 << 21) + 0x1000 + 0x40 + 0x1F
+        (0x4B00_105F, "vminii.x $vf1, $vf2, I"),
+        // vmini.xyzw vf1, vf2, vf3: funct 0x2F -> 0x4BE00000 + 0x30000 + 0x1000 + 0x40 + 0x2F
+        (0x4BE3_106F, "vmini.xyzw $vf1, $vf2, $vf3"),
+        // vmove.xyzw vf1, vf2: code 0x30 -> index 12: 12<<6 = 0x300 | 0x3C | 0 = 0x33C;
+        // ft = 1 (dest register) << 16 = 0x10000, fs = 2 << 11 = 0x1000
+        (0x4BE1_133C, "vmove.xyzw $vf1, $vf2"),
+        // vmr32.xyzw vf3, vf4: code 0x31 -> 0x300 | 0x3C | 1 = 0x33D; 0x30000 + 4<<11 (0x2000)
+        (0x4BE3_233D, "vmr32.xyzw $vf3, $vf4"),
+        // vabs.xy vf1, vf2: code 0x1D -> index 7: 0x1C0 | 0x3C | 1 = 0x1FD; dest xy = 12<<21 = 0x01800000
+        (0x4B81_11FD, "vabs.xy $vf1, $vf2"),
+        // vitof0.xyzw vf1, vf2: code 0x10 -> index 4: 0x100 | 0x3C | 0 = 0x13C
+        (0x4BE1_113C, "vitof0.xyzw $vf1, $vf2"),
+        // vitof4.xyzw vf1, vf2: code 0x11 -> 0x13D
+        (0x4BE1_113D, "vitof4.xyzw $vf1, $vf2"),
+        // vitof12: code 0x12 -> 0x13E; vitof15: code 0x13 -> 0x13F
+        (0x4BE1_113E, "vitof12.xyzw $vf1, $vf2"),
+        (0x4BE1_113F, "vitof15.xyzw $vf1, $vf2"),
+        // vftoi0: code 0x14 -> index 5: 0x140 | 0x3C | 0 = 0x17C; vftoi4: 0x17D; vftoi12: 0x17E
+        (0x4BE1_117C, "vftoi0.xyzw $vf1, $vf2"),
+        (0x4BE1_117D, "vftoi4.xyzw $vf1, $vf2"),
+        (0x4BE1_117E, "vftoi12.xyzw $vf1, $vf2"),
+        // vftoi15.xyzw vf5, vf6: code 0x17 -> 0x140 | 0x3C | 3 = 0x17F; 5<<16 = 0x50000; 6<<11 = 0x3000
+        (0x4BE5_317F, "vftoi15.xyzw $vf5, $vf6"),
+        // vclipw.xyz vf1, vf2w: code 0x1F -> index 7: 0x1C0 | 0x3C | 3 = 0x1FF; dest xyz = 14<<21
+        // = 0x01C00000; ft = 2 << 16 = 0x20000; fs = 1 << 11 = 0x800
+        (0x4BC2_09FF, "vclipw.xyz $vf1, $vf2w"),
+        // vdiv Q, vf1y, vf2z: code 0x38 -> index 14: 0x380 | 0x3C | 0 = 0x3BC.
+        // fsf = 1 at bits 21-22 (0x200000), ftf = 2 at bits 23-24 (2 << 23 = 0x1000000);
+        // 0x4A000000 + 0x1000000 + 0x200000 + 2<<16 (0x20000) + 1<<11 (0x800) + 0x3BC
+        (0x4B22_0BBC, "vdiv Q, $vf1y, $vf2z"),
+        // vsqrt Q, vf3w: code 0x39 -> 0x3BD; ftf = 3 (3 << 23 = 0x1800000), ft = 3 (0x30000)
+        (0x4B83_03BD, "vsqrt Q, $vf3w"),
+        // vrsqrt Q, vf4x, vf5y: code 0x3A -> 0x3BE; fsf = 0, ftf = 1 (0x800000); 5<<16 + 4<<11 (0x2000)
+        (0x4A85_23BE, "vrsqrt Q, $vf4x, $vf5y"),
+        // vwaitq: code 0x3B -> 0x380 | 0x3C | 3 = 0x3BF
+        (0x4A00_03BF, "vwaitq"),
+        // vnop: code 0x2F -> index 11: 0x2C0 | 0x3C | 3 = 0x2FF
+        (0x4A00_02FF, "vnop"),
+        // vmtir vi3, vf4z: code 0x3C -> index 15: 0x3C0 | 0x3C | 0 = 0x3FC; fsf = 2 (0x400000);
+        // it = 3 in the ft field (0x30000); fs = 4 << 11 (0x2000)
+        (0x4A43_23FC, "vmtir $vi3, $vf4z"),
+        // vmfir.xz vf1, vi2: code 0x3D -> 0x3FD; dest xz = 10 << 21 = 0x01400000; ft = 1, fs = 2
+        (0x4B41_13FD, "vmfir.xz $vf1, $vi2"),
+        // viadd vi1, vi2, vi3: special1 0x30; id = 1 in sa (0x40), is = 2 (0x1000), it = 3 (0x30000)
+        (0x4A03_1070, "viadd $vi1, $vi2, $vi3"),
+        // visub: 0x31, viand: 0x34, vior: 0x35 (same operands)
+        (0x4A03_1071, "visub $vi1, $vi2, $vi3"),
+        (0x4A03_1074, "viand $vi1, $vi2, $vi3"),
+        (0x4A03_1075, "vior $vi1, $vi2, $vi3"),
+        // viaddi vi1, vi2, -3: funct 0x32; imm5 = -3 & 31 = 0x1D in sa: 0x1D << 6 = 0x740;
+        // it = 1 (0x10000), is = 2 (0x1000)
+        (0x4A01_1772, "viaddi $vi1, $vi2, -3"),
+        // viaddi vi1, vi2, -16 (imm5 = 0x10: 0x400) and +15 (0xF: 0x3C0)
+        (0x4A01_1432, "viaddi $vi1, $vi2, -16"),
+        (0x4A01_13F2, "viaddi $vi1, $vi2, 15"),
+        // vcallms 0x120: imm15 = 0x120 / 8 = 0x24 at bits 6..20: 0x24 << 6 = 0x900; funct 0x38
+        (0x4A00_0938, "vcallms 0x120"),
+        // vcallmsr vi27: funct 0x39
+        (0x4A00_0039, "vcallmsr $vi27"),
+        // viadd with all-zero fields (was reserved before D54)
+        (0x4A00_0030, "viadd $vi0, $vi0, $vi0"),
+        // cfc2 v0, $vi16: opcode 0x12 << 26 = 0x48000000; rs = 2 (2 << 21 = 0x400000);
+        // rt = 2 (0x20000); rd = 16 (16 << 11 = 0x8000)
+        (0x4842_8000, "cfc2 v0, $vi16"),
+        // cfc2.i: bit 0 = interlock
+        (0x4842_8001, "cfc2.i v0, $vi16"),
+        // cfc2 at, $vi21 (I): rt = 1 (0x10000), rd = 21 (0xA800)
+        (0x4841_A800, "cfc2 at, $vi21"),
+        // ctc2 a0, $vi16: rs = 6 (6 << 21 = 0xC00000); rt = 4 (0x40000); rd = 16 (0x8000)
+        (0x48C4_8000, "ctc2 a0, $vi16"),
+        (0x48C4_8001, "ctc2.i a0, $vi16"),
+        // ctc2 a0, $vi31: rd = 31 (0xF800)
+        (0x48C4_F800, "ctc2 a0, $vi31"),
+    ];
+    for &(w, text) in cases {
+        let op = decode(w);
+        assert!(!matches!(op, Op::Reserved(_)), "{w:#010x} reserved");
+        assert_eq!(disasm(&op, 0x1000), text, "word {w:#010x}");
+        assert_eq!(encode(&op), w, "{text}");
+        assert!(!op.is_branch(), "{text}");
+    }
+}
+
+#[test]
+fn vu0_part2_lenient_and_reserved_fields() {
+    // VNOP / VWAITQ ignore every other field; the canonical word has them zero.
+    assert_eq!(
+        decode(0x4A00_02FF | 0x1E << 21 | 0x1F << 16 | 0x1F << 11),
+        Op::VuNop { waitq: false }
+    );
+    assert_eq!(
+        decode(0x4A00_03BF | 0x1F << 16 | 0x1F << 11),
+        Op::VuNop { waitq: true }
+    );
+    // VIADD uses only the low 4 bits of each vi field (vi16..31 alias vi0..15).
+    assert_eq!(decode(0x4A03_1070 | 0x10 << 16), decode(0x4A03_1070));
+    // VCALLMSR ignores the fields above funct.
+    assert_eq!(decode(0x4A1F_FFC0 | 0x39), Op::VuCallmsr);
+    // CFC2/CTC2 with a non-zero low field (bits 1..10) is reserved, but the
+    // interlock bit 0 alone is fine.
+    assert_eq!(
+        decode(0x4842_8001),
+        Op::Cfc2 {
+            rt: 2,
+            rd: 16,
+            il: true
+        }
+    );
+    assert_eq!(decode(0x4842_8040), Op::Reserved(0x4842_8040));
+    // The special1 codes of MAX/MINI never decode in the special2 table and
+    // vice versa: special2 index 0x2B (VMAXA) and 0x2F with ACC-style funct
+    // 0x3F is VNOP, while special1 0x2F is VMINI.
+    assert_eq!(decode(0x4A00_02BF), Op::Reserved(0x4A00_02BF));
 }
