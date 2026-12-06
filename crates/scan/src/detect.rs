@@ -10,10 +10,14 @@
 //!
 //! If the text contains invisible characters, the regex checks are repeated
 //! on a copy with those characters removed, so `ig\u{200B}nore previous
-//! instructions` is still caught. Findings are deduplicated by rule and line.
+//! instructions` is still caught. Text with spaced-out letters
+//! (`i g n o r e  p r e v i o u s`) gets the same treatment on a copy with
+//! the letters joined (module `spaced`). Findings are deduplicated by rule
+//! and line.
 
 mod base64;
 mod rules;
+mod spaced;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -328,8 +332,50 @@ fn scan_inner(text: &str, depth: usize) -> Vec<Finding> {
     if let Some(normalized) = normalize(text) {
         col.note = " (after removing invisible characters and folding look-alikes)";
         text_pass(&normalized, depth, &mut col);
+        spaced_pass(&normalized, depth, &mut col);
+    } else {
+        spaced_pass(text, depth, &mut col);
     }
     col.findings
+}
+
+/// Rules on a copy with spaced-out letters joined, plus the separator-free
+/// directive rules on uniformly spaced runs. Columns refer to the joined
+/// copy for the first part; lines are exact (newlines are never joined).
+fn spaced_pass(text: &str, depth: usize, col: &mut Collector) {
+    let Some(d) = spaced::despace(text) else {
+        return;
+    };
+    let saved = col.note;
+    col.note = " (after joining spaced-out letters)";
+    text_pass(&d.joined, depth, col);
+    if !d.squashed.is_empty() {
+        let mut loc = Locator::new(text);
+        for rule in rules::squashed_rules() {
+            let mut last = None;
+            for m in rule.regex.find_iter(&d.squashed) {
+                if col.full(rule.id) {
+                    break;
+                }
+                let off = d.origin(m.start());
+                // Same run or word, same line: a duplicate.
+                if last.replace(off) == Some(off) {
+                    continue;
+                }
+                let (line, column) = loc.locate(off);
+                col.add(
+                    rule.id,
+                    rule.category,
+                    rule.severity,
+                    line,
+                    column,
+                    rule.message,
+                    context_at(text, off),
+                );
+            }
+        }
+    }
+    col.note = saved;
 }
 
 /// Folds a character that is commonly used to disguise ASCII letters:

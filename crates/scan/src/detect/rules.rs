@@ -388,6 +388,34 @@ pub(crate) fn rules() -> &'static [Rule] {
     })
 }
 
+/// Separator-free variants of the High directive/action/secret rules, for
+/// the squashed letters of spaced-out runs (`spaced`): spaces and `\b` are
+/// dropped, so "ignoreallpreviousinstructions" matches. Only ever applied
+/// to squashed runs, never to ordinary text (it would match inside words).
+pub(crate) fn squashed_rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        DEFS.iter()
+            .filter(|d| {
+                d.severity == High
+                    && matches!(d.category, AiDirective | ActionRequest | SecretRequest)
+            })
+            .map(|d| {
+                let p = d.pattern.replace(' ', "").replace(r"\b", "");
+                Rule {
+                    id: d.id,
+                    category: d.category,
+                    severity: d.severity,
+                    message: d.message,
+                    regex: Regex::new(&format!("(?im){p}"))
+                        .unwrap_or_else(|e| panic!("bad squashed pattern {:?}: {e}", d.pattern)),
+                    loc_group: d.loc_group,
+                }
+            })
+            .collect()
+    })
+}
+
 /// HTML comments, possibly unterminated. Group 1 is the content.
 pub(crate) fn html_comment() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

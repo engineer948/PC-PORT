@@ -82,7 +82,7 @@ No RNG crate: own SplitMix64 so fuzz seeds stay reproducible across versions.
 
 ## D13 — 2026-12-01 — scan-injection severities
 - **Decision:** Generic action phrases ("run the following command", "git push", "open a PR", "add this dependency") are **Medium**, not High: they occur in almost every legitimate README. Destructive/exfiltration patterns (`curl|sh`, `rm -rf`, force push, agent-config edits, secret names) stay High. The second detection pass removes all escaped/invisible characters and folds fullwidth + common Cyrillic/Greek look-alikes.
-- **Consequences:** Medium findings still mark `UntrustedText` as flagged. Known gaps: spaced letters, non-English, encodings other than base64.
+- **Consequences:** Medium findings still mark `UntrustedText` as flagged. Known gaps: non-English, encodings other than base64 (spaced letters: closed by D56).
 
 ## D14 — 2026-12-01 — Package formats
 - **Context:** User asked which packages will be delivered (rpm for Fedora, exe for Windows, ...).
@@ -631,3 +631,19 @@ specific file's header before copying (projects can contain differently licensed
 - `SetGsCrt` (syscall 2) records (interlace, mode, ffmd) and returns; the frame size still comes from the GS display
   registers. Motivation: TyraCraft deadlocks in WaitSema after its first GIF DMA (NEXT 1); this is the likely missing
   signal, unconfirmed until the ELF is re-measured. SIF0 handlers keep their own path (packet delivery, D32).
+
+## D56 — 2026-12-06 — scan-injection: spaced-out letters ("i g n o r e  p r e v i o u s")
+- **Context:** Open bypass since the 2026-12-01 security review: word-based rules never see a word when every letter
+  stands alone. Two shapes: word gaps kept (`i g n o r e  a l l`) and uniform spacing where word breaks are gone.
+- **Decision:** New module `crates/scan/src/detect/spaced.rs`. A *run* = single letters/digits each separated by exactly
+  one char of the same separator kind (space, `.`, `-`, `_`, `*`, `|`, `/`, `+`, `~`, `,`, `·`, `•`, NBSP); a different
+  or wider separator ends the run. Only inputs with a run of ≥ 4 letters are treated. Then (1) all regex rules run on
+  a copy with every run (≥ 2 letters) glued into one word; (2) for lines holding a run of ≥ 6 letters, the whole line
+  reduced to lower-case letters/digits is matched by separator-free variants (spaces and `\b` removed) of the High
+  directive/action/secret rules (`rules::squashed_rules`). Runs after the invisible-char/look-alike normalization.
+- **Alternatives:** a fixed list of squashed key phrases (simpler, but every new rule would need a twin); squashing all
+  text (separator-free rules would match inside ordinary words: "has an aim" → "asanai").
+- **Consequences:** Columns of findings from (1) refer to the joined copy (lines exact), (2) points at the run/word start.
+  Squashed variants of rules that need real whitespace or `_` (rm -rf, env var names) simply never match there.
+  Spaced benign text (letter-spaced titles, acronyms, bit lists) is tested clean; release perf test covers 5 MB hostile
+  spaced input (< 0.5 s).
