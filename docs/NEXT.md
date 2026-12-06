@@ -40,7 +40,8 @@ M samples work") · G `missing_report` · H MCP fix workflow (D20).
 
 ## Smaller open items
 - IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `disasm`, `run` (with frame), `list_failing`, `missing_hle`.
-- Security leftovers: spaced-letter detector bypass; L2 rest (O_NOFOLLOW/openat).
+- Security leftovers: L2 rest (O_NOFOLLOW/openat). Scanner also lives in github.com/engineer948/injectguard (MIT, D57):
+  once on crates.io, replace `crates/scan` with that dependency (pinned, DECISIONS entry).
 - GS tables (D39, D46, D47) and filtering/IMR bits (D48), the D49 float model: from memory — verify with hardware.
 - Licenses to re-check before use: parallel-GS, nxdk, libxenon, FidelityFX-SDK. Verify README MCP config paths.
 - Packaging: AppImage not produced; rpm has no install smoke test. Release notes for the next version when the owner
