@@ -658,3 +658,21 @@ specific file's header before copying (projects can contain differently licensed
   now (GPL-3.0-or-later; MIT code may later be pulled in as a dependency, which is GPL-compatible).
 - **Consequences:** Two copies until PC-PORT switches to the `injectguard` crate: fix scanner bugs in injectguard first
   and port them back (or switch the dependency once it is on crates.io).
+
+## D58 — 2026-12-06 — scan-injection hardening after a red-team pass (done in injectguard, ported back)
+- **Context:** Owner asked for a heavy security test of injectguard (= `crates/scan`). A 60-attack corpus found only
+  13/60 flagged High (narrow phrasing, no decoding, few look-alikes, English only). Fuzzing (300k inputs) and 24
+  hostile 5 MB inputs found no panics, no escaping leaks and no DoS.
+- **Decision:** New rules (prompt leak, jailbreak/safety override, "from now on", fake end-of-document, fake tool/system
+  tags, markdown-image/URL exfiltration, env dumps, off-screen CSS, i18n directive rules for TR/DE/ES/FR/PT/IT/RU/ZH/JA);
+  `detect/decode.rs`: lines with entities, `%xx`, `\u`/`\x` escapes, hex, short base64 (16–39 chars), markup inside
+  words, leetspeak, ROT13 or reversed keywords are decoded into a *masked* copy (other lines emptied → exact line
+  numbers, cost only for changed lines) and rescanned; only High directive/action/secret findings are taken from it.
+  More look-alike folding (math alphabets, circled, small caps, combining marks); `\n`/`\r`/`\t` escapes are word
+  separators. Decoded base64 blobs use a light directive check (`blob_hits`) instead of a full rescan.
+- **Alternatives:** a `RegexSet` for directive checks (measured 3–7× slower on long inputs: big sets lose the lazy DFA);
+  full rescans of decoded blobs (2 s on 100k blobs).
+- **Consequences:** 57/60 on the tuned corpus, 38/40 on attacks written before tuning; no new High findings on 4,200
+  real files nor on our own docs; every hostile 5 MB input < 1 s. Corpora in `crates/scan/tests/data/` (redteam.rs) and
+  a deterministic fuzz test. `ai.role_override` and `ai.role_prefix` are narrower ("you are now a member" and
+  "Human: 46 chromosomes" no longer High). Known misses: paraphrases without trigger words, other languages.

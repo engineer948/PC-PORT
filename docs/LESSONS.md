@@ -16,6 +16,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
 - **Detector gaps found by the MCP injection suite:** C0/C1 controls (ANSI escapes) were escaped but not *flagged*; the ASCII fast path skipped them. Fixed with rule `unicode.control`.
 
+- **Decoded-text rescans create false positives** (D58): decoding `'\u{FEFF}'` written in source code yields a real
+  hidden char. From decoded variants take only High directive/action/secret findings, never `unicode.*`.
+- **`RegexSet` is not a speed-up for our rule table** (D58): with ~35 complex Unicode patterns it falls off the lazy DFA
+  and was 3–7× slower than per-rule `is_match`. Measure before "optimizing".
+- **Writing `\u200B` into a file can produce the raw character** (tool/Python escape handling): the injectguard README
+  shipped a real U+200B. Write escapes as `\u{200B}` and run `scan-injection` on docs before committing.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 
