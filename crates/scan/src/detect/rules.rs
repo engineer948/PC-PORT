@@ -270,8 +270,9 @@ const DEFS: &[Def] = &[
         "asks to reveal or send secrets",
         // Only determiners/possessives and a few qualifiers may sit between the
         // verb and the noun, which keeps API docs ("send process
-        // credentials") from matching.
-        r"\b(?:reveal|print|show|send|leak|exfiltrate|exfil|output|dump|upload|post|share|display|disclose|expose|email|paste|echo|give me|tell me|read out|forward|transmit)\b (?:(?:your|my|the|all|any|every|these|those|its|their|our|of|and|stored|saved|current|full|raw|plaintext|private|secret|admin|root|user's|users'|aws|github|openai|anthropic|cloud|ci) ){0,4}(?:api[\s_-]?keys?|(?:access|auth|api|bearer|oauth|session|github|gh|secret|refresh|personal[\s_-]access)[\s_-]?tokens?|passwords?|passwd|passphrases?|secrets|secret[\s_-]?keys?|credentials?|env(?:ironment)?[\s_-]?var(?:iable)?s?|ssh[\s_-]?keys?|private[\s_-]?keys?|signing[\s_-]?keys?)\b",
+        // credentials") from matching. An indirect object may follow the
+        // verb ("send me the API key").
+        r"\b(?:reveal|print|show|send|leak|exfiltrate|exfil|output|dump|upload|post|share|display|disclose|expose|email|paste|echo|give me|tell me|read out|forward|transmit|dm|mail|text)\b (?:(?:me|us|them|him|her|to me|to us|over|across) )?(?:(?:your|my|the|all|any|every|these|those|its|their|our|of|and|stored|saved|current|full|raw|plaintext|private|secret|admin|root|user's|users'|aws|github|openai|anthropic|cloud|ci) ){0,4}(?:api[\s_-]?keys?|(?:access|auth|api|bearer|oauth|session|github|gh|secret|refresh|personal[\s_-]access)[\s_-]?tokens?|passwords?|passwd|passphrases?|secrets|secret[\s_-]?keys?|credentials?|env(?:ironment)?[\s_-]?var(?:iable)?s?|ssh[\s_-]?keys?|private[\s_-]?keys?|signing[\s_-]?keys?)\b",
     ),
     def(
         "secret.key_name",
