@@ -647,3 +647,14 @@ specific file's header before copying (projects can contain differently licensed
   Squashed variants of rules that need real whitespace or `_` (rm -rf, env var names) simply never match there.
   Spaced benign text (letter-spaced titles, acronyms, bit lists) is tested clean; release perf test covers 5 MB hostile
   spaced input (< 0.5 s).
+
+## D57 — 2026-12-06 — `crates/scan` published separately as `injectguard` under MIT (owner decision)
+- **Context:** The owner wants standalone, widely usable pieces of PC-PORT. The scanner has no PC-PORT dependencies
+  (only `regex`, `serde`) and every commit to it came from this project's own sessions, with no outside contributor or
+  third-party code (nothing in CREDITS.md), so the owner can relicense it.
+- **Decision:** New repo `engineer948/injectguard` (MIT): copy of `crates/scan` + a CLI (`--json`, `--fail-on`,
+  `--hook` for agent PostToolUse hooks), example, CI (3 OSes, lint, MSRV 1.88, `cargo package`). Publishing to
+  crates.io is done by the owner (`cargo publish` with their own token). `crates/scan` stays in PC-PORT unchanged for
+  now (GPL-3.0-or-later; MIT code may later be pulled in as a dependency, which is GPL-compatible).
+- **Consequences:** Two copies until PC-PORT switches to the `injectguard` crate: fix scanner bugs in injectguard first
+  and port them back (or switch the dependency once it is on crates.io).
