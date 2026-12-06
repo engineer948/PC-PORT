@@ -118,6 +118,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **PS2 float max is 0x7FFFFFFF, not 0x7F7FFFFF** (D49: exponent 255 is an ordinary exponent). 0x7F7FFFFF × 2 does
   NOT overflow; use 0x7FFFFFFF inputs to provoke O flags/saturation. (Own test expectation was wrong, 2026-12-06.)
 
+- **`vi(0)` aliases `VU0_Q`** (`vi(i) = RegId(204 + i)`, and vi0 has no storage): every vi read/write must special-case
+  vi0 first, or a read leaks Q / a write clobbers it. Guarded by semantics + `vi0_is_hard_wired_all_layers`.
+- **`every_opcode_all_layers` holds all cases in memory:** at 271 kinds one run grew to ~9 GB and was SIGKILLed with no
+  output → it runs in chunks of 70 kinds. A silent SIGKILL in tests = memory, check `dmesg`/chunk sizes first.
+- Special2 ACC codes 0x00–0x3F decode as ACC upper ops (e.g. 0x4A00003F = VADDAw): check them before using a special2
+  word as a "reserved" fixture. Expected disassembly strings use ABI register names (rt = 1 prints `at`).
+- Worktree-isolated subagent shells refuse compound commands that mention git: brief them to use single git commands.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

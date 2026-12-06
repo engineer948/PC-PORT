@@ -5,33 +5,34 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-05, after D51 VU0 macro part 1; TyraCraft state from 2026-12-04)
+## Where we are (2026-12-06, after D54 VU0 macro part 2 + D55 DMA-end interrupts; TyraCraft state from 2026-12-04)
 TyraCraft (north star, D28/D29) boots, loads 10 IOP modules, prints its log through FILEIO (D50) and initializes its
-renderer ("RendererCore3D initialized!"), then **deadlocks in WaitSema (syscall 68) at 0x002a49e8** after 722 VSyncs;
-GIF DMA ran once (20 qwords), 0 primitives, display 512×448 set (SetGsCrt = syscall 2, unimplemented). Measure:
+renderer ("RendererCore3D initialized!"), then **deadlocked in WaitSema (syscall 68) at 0x002a49e8** after 722 VSyncs
+(measured 2026-12-04); GIF DMA ran once (20 qwords), 0 primitives. Since then: DMA-end interrupts run enabled DMAC
+handlers and ack D_STAT CIS (D55), SetGsCrt is recorded — the likely fix, **unconfirmed**. Measure:
 `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 3000000000`; log + picture: `pc-port run <elf> --max-steps
 3000000000 --frame out.png`. The ELF is uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`,
 never committed) — scheduled sessions usually do not have it. The stop point is the next task (D28).
 
 ## ORDER
-1. **North-star deadlock (small, only with the ELF):** find who should signal the semaphore. Likely a DMA-end
-   interrupt: DMAC cause (INTC 1) + per-channel handlers (AddDmacHandler, D_STAT CIS bits, D_PCR CPC) are not raised
-   when GIF/VIF DMA completes (`crates/runtime-ps2/src/devices.rs` `run_dma`, `lib.rs` `service_interrupts`).
-   Debug: `run --json --trace-pc 0x002a49e0` (a0 = sema id), disasm the caller, look for `iSignalSema` in handlers.
-   Also implement SetGsCrt (2) → store mode, it is now called.
+1. **North star (small, only with the ELF):** re-measure. If it still deadlocks in WaitSema: `run --json --trace-pc
+   0x002a49e0` (a0 = sema id), disasm the caller, find who should `iSignalSema` (DMAC handler of another channel? VIF1
+   = channel 1, PATH3 GIF, an INTC cause, an alarm?). If it now stops on `trap 0x102` (VU microprogram start) or VIF
+   traffic, that is SCHEDULE 3–6 (VU1/VIF1) — expected, Tyra draws through VU1.
 2. **Big tasks: `docs/SCHEDULE.md`** (one item per scheduled day, first item not `done`; AUTOMATION §4b). Next:
-   **SCHEDULE 2 = VU0 macro part 2** (+ the DMA-end interrupt above if the ELF is there). Start from D51 and
-   `crates/ir/src/ps2vu.rs` (shared lane semantics; extend it, VU1 reuses it), `isa.rs` (`Op::Vu`, `vu_forms`,
-   `vu_code`: special1 funct / special2 index), `interp.rs` `vu_upper`, `lift.rs` `Lifter::vu`, `fuzz.rs`
-   `Kind::Vu`. Part 2 needs: Q writes (VDIV/VSQRT/VRSQRT, VWAITQ = no-op), VITOF/VFTOI 0/4/12/15, VMOVE/VMR32,
-   VMFIR/VMTIR + vi0..vi15 integer registers, VABS/VMAX/VMINI (+bc/i), VCLIP + clip flag, MAC/status flags
-   (design first: which instructions write them, sticky bits), CFC2/CTC2 (vi regs, I, Q, flags), VCALLMS stub.
-   Hard-coded instruction counts: fuzz.rs ×2, difftest.rs, decode.rs (231 now). Encodings in D51 are from memory
-   (UNVERIFIED until SCHEDULE 7, Ghidra EE spec).
-3. Other syscalls seen (unimplemented, return 0): SetGsCrt 2, RemoveDmacHandler 19, _DisableDmac 23,
-   Set/GetOsdConfigParam 74/75, GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
-4. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.
-5. FPU leftovers: FCR31 O/U/D/I flags (only if code reads them), hardware check of the D49 model (add guard bits).
+   **SCHEDULE 3 = VU1 part 1**: design first (DECISIONS): new crate (e.g. `crates/arch-vu`) or module; VU1 state
+   (vf0..31, vi0..15, ACC/I/Q/P/R, flags, 16 KiB data + 16 KiB micro memory), upper ops reuse `pc_port_ir::ps2vu`
+   (`compute_flags`, `status_fmac`, `div_unit`, `itof/ftoi`, `clip_*`) — the same semantics the EE's VU0 macro mode
+   uses (D51, D54); decode of the 64-bit upper/lower instruction pair; oracle-first (interpreter + known-value tests),
+   VU memory visible over MMIO (0x1100_8000/0x1100_C000) in `runtime-ps2/src/devices.rs`. Timing simplifications
+   (no pipeline stalls; Q/P written at once like D54) must be written down. Lower ops = SCHEDULE 4.
+3. Other syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75,
+   GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
+4. VU0 macro leftovers (only when a run needs them): VLQI/VSQI/VLQD/VSQD/VILWR/VISWR (VU0 data memory), R ops
+   (VRNEXT/VRGET/VRINIT/VRXOR), BC2F/BC2T. VCALLMS needs a VU0 micro interpreter (= the VU1 interpreter on VU0 memory).
+5. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.
+6. FPU/VU leftovers: FCR31 O/U/D/I flags (only if code reads them); hardware check of the D49/D54 models (guard bits,
+   flag rules, MADD product overflow); dead-flag elimination in lifted code (performance, SCHEDULE 29).
 
 ## Accelerators (owner 2026-12-01) — weave in where they fit
 A Ghidra EE spec · B `diverge` · C syscall name table · D incremental rebuild cache · E ps2sdk samples in CI ("N of
