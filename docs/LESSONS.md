@@ -115,6 +115,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   became decodable with VU0 macro ops → moved to opcode 0x13 (COP3, absent on the EE). Also move decode.rs
   `reserved_words` examples when implementing an encoding space.
 
+- **PS2 float max is 0x7FFFFFFF, not 0x7F7FFFFF** (D49: exponent 255 is an ordinary exponent). 0x7F7FFFFF × 2 does
+  NOT overflow; use 0x7FFFFFFF inputs to provoke O flags/saturation. (Own test expectation was wrong, 2026-12-06.)
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

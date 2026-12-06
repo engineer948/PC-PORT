@@ -53,6 +53,23 @@ pub const TRAP_FETCH: u32 = 0x101;
 /// microcode runs yet, so this stops the program visibly (D54).
 pub const TRAP_VU: u32 = 0x102;
 
+/// Short human-readable name of a trap code (for run reports).
+pub fn trap_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        TRAP_ADEL => "address error (load/fetch)",
+        TRAP_ADES => "address error (store)",
+        TRAP_SYSCALL => "syscall",
+        TRAP_BREAK => "break",
+        TRAP_RI => "reserved or unimplemented instruction",
+        TRAP_OV => "integer overflow",
+        TRAP_TR => "trap instruction",
+        TRAP_UNPREDICTABLE => "branch in a delay slot",
+        TRAP_FETCH => "fetch outside the code",
+        TRAP_VU => "VU microprogram start (not implemented yet)",
+        _ => return None,
+    })
+}
+
 /// GPR `i` (0..=31) has register id `i`.
 pub const fn gpr(i: u8) -> RegId {
     RegId(i as u32)

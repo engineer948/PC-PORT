@@ -60,7 +60,8 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
     `Terminator` = Jump, Branch, Exit{next_pc} (writes PC, leaves function), Halt, Trap{code}.
   - Semantics are normative in `crates/ir/src/func.rs` doc comment (div-by-zero, shifts ≥ width, etc.).
   - `ps2float` = the PS2 float reference for `Inst::Fp` (D49); `ps2vu` = shared VU upper-op lane semantics (operand
-    select, outer product, dest mask; D51) used by the MIPS oracle (VU0 macro mode) and later the VU1 interpreter.
+    select, outer product, dest mask; D51; MAC/status/clip flags, divide unit, ITOF/FTOI, D54) used by the MIPS
+    oracle (VU0 macro mode) and later the VU1 interpreter. `fp.addou`/`fp.mulou` give the O/U flags of add/mul.
 - `pc_port_codegen_c` — `emit_function`, `emit_module`, `harness::{emit_harness, encode_cases, decode_results}`.
   Generated function: `uint32_t pcp_fn_<name>(pcp_ctx *ctx)` returning `PCP_STATUS_{EXIT,HALT,TRAP}`;
   `pcp_ctx` = `{mem, mem_mask, trap_code, r_<reg>...}`.
