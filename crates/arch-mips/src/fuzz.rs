@@ -13,7 +13,7 @@
 use crate::isa::NoEffect;
 use crate::isa::{
     self, encode, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
-    VuArith, VuSrc,
+    VuArith, VuDiv, VuIalu, VuSrc, VuUnary,
 };
 use crate::ARCH_NAME;
 use pc_port_core::{CodeImage, Segment, SplitMix64, Symbol};
@@ -40,6 +40,21 @@ pub enum Kind {
     Ctc1,
     Fpu(Fpu),
     Vu(VuArith, VuSrc, bool),
+    /// VU0 move/convert (D54).
+    VuUn(VuUnary),
+    VuClip,
+    VuDiv(VuDiv),
+    /// `VNOP` (false) / `VWAITQ` (true).
+    VuNop(bool),
+    VuMtir,
+    VuMfir,
+    VuIalu(VuIalu),
+    VuIaddi,
+    /// Trap `TRAP_VU` (no microcode yet).
+    VuCallms,
+    VuCallmsr,
+    Cfc2,
+    Ctc2,
     Bc1(Bc1),
     Qmfc2,
     Qmtc2,
@@ -69,7 +84,7 @@ pub enum Kind {
 /// All instruction kinds (step-1 scope plus the VU0 macro forms).
 pub fn all_kinds() -> Vec<Kind> {
     use Kind as K;
-    let mut v = Vec::with_capacity(231);
+    let mut v = Vec::with_capacity(271);
     v.extend(
         [
             Alu3::Add,
@@ -156,6 +171,18 @@ pub fn all_kinds() -> Vec<Kind> {
     v.extend([K::Cfc1, K::Ctc1]);
     v.extend(Fpu::ALL.map(K::Fpu));
     v.extend(isa::vu_forms().into_iter().map(|(o, s, a)| K::Vu(o, s, a)));
+    v.extend(
+        [VuUnary::Move, VuUnary::Mr32, VuUnary::Abs]
+            .into_iter()
+            .chain((0..4).map(VuUnary::Itof))
+            .chain((0..4).map(VuUnary::Ftoi))
+            .map(K::VuUn),
+    );
+    v.push(K::VuClip);
+    v.extend([VuDiv::Div, VuDiv::Sqrt, VuDiv::Rsqrt].map(K::VuDiv));
+    v.extend([K::VuNop(false), K::VuNop(true), K::VuMtir, K::VuMfir]);
+    v.extend([VuIalu::Add, VuIalu::Sub, VuIalu::And, VuIalu::Or].map(K::VuIalu));
+    v.extend([K::VuIaddi, K::VuCallms, K::VuCallmsr, K::Cfc2, K::Ctc2]);
     v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc1));
     v.extend(
         [
@@ -260,6 +287,32 @@ impl Kind {
             Kind::Ctc1 => "ctc1",
             Kind::Fpu(o) => isa::fpu_name(o),
             Kind::Vu(o, s, a) => return isa::vu_name(o, s, a),
+            Kind::VuUn(VuUnary::Move) => "vmove",
+            Kind::VuUn(VuUnary::Mr32) => "vmr32",
+            Kind::VuUn(VuUnary::Abs) => "vabs",
+            Kind::VuUn(VuUnary::Itof(n)) => {
+                ["vitof0", "vitof4", "vitof12", "vitof15"][n as usize & 3]
+            }
+            Kind::VuUn(VuUnary::Ftoi(n)) => {
+                ["vftoi0", "vftoi4", "vftoi12", "vftoi15"][n as usize & 3]
+            }
+            Kind::VuClip => "vclip",
+            Kind::VuDiv(VuDiv::Div) => "vdiv",
+            Kind::VuDiv(VuDiv::Sqrt) => "vsqrt",
+            Kind::VuDiv(VuDiv::Rsqrt) => "vrsqrt",
+            Kind::VuNop(false) => "vnop",
+            Kind::VuNop(true) => "vwaitq",
+            Kind::VuMtir => "vmtir",
+            Kind::VuMfir => "vmfir",
+            Kind::VuIalu(VuIalu::Add) => "viadd",
+            Kind::VuIalu(VuIalu::Sub) => "visub",
+            Kind::VuIalu(VuIalu::And) => "viand",
+            Kind::VuIalu(VuIalu::Or) => "vior",
+            Kind::VuIaddi => "viaddi",
+            Kind::VuCallms => "vcallms",
+            Kind::VuCallmsr => "vcallmsr",
+            Kind::Cfc2 => "cfc2",
+            Kind::Ctc2 => "ctc2",
             Kind::Bc1(o) => isa::bc1_name(o),
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
@@ -357,6 +410,55 @@ impl Kind {
                 };
                 isa::vu_op(op, src, acc, dest, vfreg(rng), vfreg(rng), vfreg(rng))
             }
+            Kind::VuUn(op) => {
+                let dest = rng.below(16) as u8;
+                isa::vu_un(op, dest, vfreg(rng), vfreg(rng))
+            }
+            Kind::VuClip => Op::VuClip {
+                fs: vfreg(rng),
+                ft: vfreg(rng),
+            },
+            Kind::VuDiv(op) => isa::vu_div(
+                op,
+                vfreg(rng),
+                rng.below(4) as u8,
+                vfreg(rng),
+                rng.below(4) as u8,
+            ),
+            Kind::VuNop(waitq) => Op::VuNop { waitq },
+            Kind::VuMtir => Op::VuMtir {
+                it: vireg(rng),
+                fs: vfreg(rng),
+                fsf: rng.below(4) as u8,
+            },
+            Kind::VuMfir => Op::VuMfir {
+                dest: rng.below(16) as u8,
+                ft: vfreg(rng),
+                is: vireg(rng),
+            },
+            Kind::VuIalu(op) => isa::vu_ialu(op, vireg(rng), vireg(rng), vireg(rng)),
+            Kind::VuIaddi => Op::VuIaddi {
+                it: vireg(rng),
+                is: vireg(rng),
+                imm: (rng.below(32) as i8) - 16,
+            },
+            Kind::VuCallms => Op::VuCallms {
+                imm: rng.below(1 << 15) as u16,
+            },
+            Kind::VuCallmsr => Op::VuCallmsr,
+            // Control registers: mostly the defined ones (0..=22), sometimes
+            // an undefined one (23..=30). Never 31 here: it traps (tested by
+            // hand).
+            Kind::Cfc2 => Op::Cfc2 {
+                rt,
+                rd: ctrl2_reg(rng),
+                il: rng.below(2) == 1,
+            },
+            Kind::Ctc2 => Op::Ctc2 {
+                rt,
+                rd: ctrl2_reg(rng),
+                il: rng.below(2) == 1,
+            },
             Kind::Bc1(op) => Op::Bc1 { op, off },
             Kind::Mfhi1 => Op::Mfhi1 { rd },
             Kind::Mflo1 => Op::Mflo1 { rd },
@@ -445,6 +547,24 @@ fn vfreg(r: &mut SplitMix64) -> u8 {
     }
 }
 
+/// A VU0 integer register: vi0 about one time in eight, mostly vi1..vi4.
+fn vireg(r: &mut SplitMix64) -> u8 {
+    match r.below(8) {
+        0 => 0,
+        1 => r.below(16) as u8,
+        _ => 1 + r.below(4) as u8,
+    }
+}
+
+/// CFC2/CTC2 control register number (never 31).
+fn ctrl2_reg(r: &mut SplitMix64) -> u8 {
+    if r.below(8) == 0 {
+        23 + r.below(8) as u8
+    } else {
+        r.below(23) as u8
+    }
+}
+
 fn freg(r: &mut SplitMix64) -> u8 {
     if r.below(4) == 0 {
         r.below(32) as u8
@@ -528,7 +648,24 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
         }),
         // FPU arithmetic, compares and the C-bit branches.
         93..=96 => in_cat(rng, &|k| {
-            matches!(k, Kind::Fpu(_) | Kind::Vu(..) | Kind::Bc1(_))
+            matches!(
+                k,
+                Kind::Fpu(_)
+                    | Kind::Vu(..)
+                    | Kind::VuUn(_)
+                    | Kind::VuClip
+                    | Kind::VuDiv(_)
+                    | Kind::VuNop(_)
+                    | Kind::VuMtir
+                    | Kind::VuMfir
+                    | Kind::VuIalu(_)
+                    | Kind::VuIaddi
+                    | Kind::VuCallms
+                    | Kind::VuCallmsr
+                    | Kind::Cfc2
+                    | Kind::Ctc2
+                    | Kind::Bc1(_)
+            )
         }),
         // Uniform over all kinds.
         _ => kinds[rng.below(kinds.len() as u64) as usize],
@@ -658,11 +795,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 231);
+        assert_eq!(k.len(), 271);
         let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 231);
+        assert_eq!(names.len(), 271);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

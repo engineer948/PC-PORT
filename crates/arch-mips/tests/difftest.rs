@@ -201,57 +201,62 @@ fn fuzz_c_layer_batched() {
 #[test]
 fn every_opcode_all_layers() {
     let kinds = all_kinds();
+    assert_eq!(kinds.len(), 271);
     let mut rng = SplitMix64::new(4242);
-    let mut words = Vec::new();
-    let mut entries = Vec::new();
-    let mut names = Vec::new();
-    for kind in &kinds {
-        let at = BASE + 4 * words.len() as u32;
-        entries.push(at);
-        names.push((at as u64, kind.mnemonic()));
-        // [op, addiu v0 (slot), addiu v0, jr t1, nop]; branches target the jr
-        // (off 2). Not `jr ra`: after `bltzal` it would loop back forever.
-        let jump_index = match kind {
-            Kind::J => ((at + 12) >> 2) & 0x03FF_FFFF,
-            _ => 0x0080_0000, // far away: 0x02000000
-        };
-        let mut op = kind.build(&mut rng, 2, jump_index);
-        if let Op::Jr { rs } | Op::Jalr { rs, .. } = &mut op {
-            *rs = A0;
-        }
-        for o in [
-            op,
-            addiu(V0, V0, 1),
-            addiu(V0, V0, 2),
-            Op::Jr { rs: T1 },
-            NOP,
-        ] {
-            words.push(encode(&o));
-        }
-    }
-    let img = image_from_words(BASE, &words, &entries[1..]);
     let arch = MipsArch::new();
-    let funcs = arch.discover_functions(&img);
-    assert_eq!(funcs.len(), 231);
-    let rep = run(
-        &arch,
-        &img,
-        &funcs,
-        &DiffConfig {
-            cases: 200,
-            seed: 7,
-            ..Default::default()
-        },
-    );
-    assert!(
-        rep.c_error.is_none(),
-        "C toolchain error: {:?}",
-        rep.c_error
-    );
-    for f in &rep.functions {
-        let name = &names.iter().find(|(a, _)| *a == f.entry).unwrap().1;
-        assert_eq!(f.status, FnStatus::Verified, "{name}: {f:#?}");
-        assert_eq!(f.cases_run, 200, "{name}");
+    // Chunks keep the memory of the stored cases bounded (all cases of one
+    // run are held at once).
+    for chunk in kinds.chunks(70) {
+        let mut words = Vec::new();
+        let mut entries = Vec::new();
+        let mut names = Vec::new();
+        for kind in chunk {
+            let at = BASE + 4 * words.len() as u32;
+            entries.push(at);
+            names.push((at as u64, kind.mnemonic()));
+            // [op, addiu v0 (slot), addiu v0, jr t1, nop]; branches target the jr
+            // (off 2). Not `jr ra`: after `bltzal` it would loop back forever.
+            let jump_index = match kind {
+                Kind::J => ((at + 12) >> 2) & 0x03FF_FFFF,
+                _ => 0x0080_0000, // far away: 0x02000000
+            };
+            let mut op = kind.build(&mut rng, 2, jump_index);
+            if let Op::Jr { rs } | Op::Jalr { rs, .. } = &mut op {
+                *rs = A0;
+            }
+            for o in [
+                op,
+                addiu(V0, V0, 1),
+                addiu(V0, V0, 2),
+                Op::Jr { rs: T1 },
+                NOP,
+            ] {
+                words.push(encode(&o));
+            }
+        }
+        let img = image_from_words(BASE, &words, &entries[1..]);
+        let funcs = arch.discover_functions(&img);
+        assert_eq!(funcs.len(), chunk.len());
+        let rep = run(
+            &arch,
+            &img,
+            &funcs,
+            &DiffConfig {
+                cases: 200,
+                seed: 7,
+                ..Default::default()
+            },
+        );
+        assert!(
+            rep.c_error.is_none(),
+            "C toolchain error: {:?}",
+            rep.c_error
+        );
+        for f in &rep.functions {
+            let name = &names.iter().find(|(a, _)| *a == f.entry).unwrap().1;
+            assert_eq!(f.status, FnStatus::Verified, "{name}: {f:#?}");
+            assert_eq!(f.cases_run, 200, "{name}");
+        }
     }
 }
 
@@ -301,6 +306,54 @@ fn hard_wired_registers_all_layers() {
         vu_op(VuArith::Op, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 0),
         vu_op(VuArith::Op, VuSrc::Vec, false, VU_DEST_XYZ, 0, 1, 2),
         vu_op(VuArith::Op, VuSrc::Vec, false, VU_DEST_XYZ, 3, 0, 0),
+        // vf0 in the VU0 part-2 ops (D54).
+        pc_port_arch_mips::isa::vu_un(pc_port_arch_mips::isa::VuUnary::Move, 0xF, 0, 1),
+        pc_port_arch_mips::isa::vu_un(pc_port_arch_mips::isa::VuUnary::Abs, 0xF, 1, 0),
+        Op::VuMfir {
+            dest: 0xF,
+            ft: 0,
+            is: 1,
+        },
+        Op::VuMtir {
+            it: 1,
+            fs: 0,
+            fsf: 3,
+        },
+        Op::VuClip { fs: 0, ft: 0 },
+        pc_port_arch_mips::isa::vu_div(pc_port_arch_mips::isa::VuDiv::Div, 0, 3, 0, 3),
+        // vi0 as source and destination of every vi consumer/producer.
+        pc_port_arch_mips::isa::vu_ialu(pc_port_arch_mips::isa::VuIalu::Add, 1, 0, 0),
+        pc_port_arch_mips::isa::vu_ialu(pc_port_arch_mips::isa::VuIalu::Add, 0, 1, 2),
+        Op::VuIaddi {
+            it: 0,
+            is: 0,
+            imm: 5,
+        },
+        Op::VuMfir {
+            dest: 0xF,
+            ft: 2,
+            is: 0,
+        },
+        Op::VuMtir {
+            it: 0,
+            fs: 1,
+            fsf: 0,
+        },
+        Op::Cfc2 {
+            rt: T0,
+            rd: 0,
+            il: false,
+        },
+        Op::Ctc2 {
+            rt: T0,
+            rd: 0,
+            il: false,
+        },
+        Op::Cfc2 {
+            rt: 0,
+            rd: 16,
+            il: false,
+        },
     ];
     let mut words = Vec::new();
     let mut entries = Vec::new();
@@ -1027,5 +1080,371 @@ fn fpu_sequences_all_layers() {
     assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
     for f in &rep.functions {
         assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
+    }
+}
+
+/// Runs `sequences` (each followed by a jump to t1) as separate functions on
+/// all three layers; every function must verify.
+fn verify_sequences(sequences: &[Vec<Op>], cases: usize, seed: u64) {
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for seq in sequences {
+        entries.push(BASE + 4 * words.len() as u32);
+        for o in seq
+            .iter()
+            .copied()
+            .chain([NOP, addiu(V0, V0, 2), Op::Jr { rs: T1 }, NOP])
+        {
+            words.push(encode(&o));
+        }
+    }
+    let img = image_from_words(BASE, &words, &entries[1..]);
+    let arch = MipsArch::new();
+    let funcs = arch.discover_functions(&img);
+    assert_eq!(funcs.len(), sequences.len());
+    let rep = run(
+        &arch,
+        &img,
+        &funcs,
+        &DiffConfig {
+            cases,
+            seed,
+            ..Default::default()
+        },
+    );
+    assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
+    for f in &rep.functions {
+        assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
+    }
+}
+
+fn cfc2(rt: u8, rd: u8) -> Op {
+    Op::Cfc2 { rt, rd, il: false }
+}
+fn ctc2(rt: u8, rd: u8) -> Op {
+    Op::Ctc2 { rt, rd, il: false }
+}
+
+/// Sequences where VU0 flags are read back with CFC2 (MAC, status, clip, Q),
+/// written with CTC2, and the vi chain VMTIR -> VIADD -> VMFIR.
+#[test]
+fn vu_flag_sequences_all_layers() {
+    use pc_port_arch_mips::isa::{vu_div, vu_ialu, vu_un, VuDiv, VuIalu, VuUnary};
+    use VuArith::{Add, Madd, Msub, Mul, Sub};
+    let v = |op, src, acc, dest, fd, fs, ft| vu_op(op, src, acc, dest, fd, fs, ft);
+    let clip = |fs, ft| Op::VuClip { fs, ft };
+    let sequences: Vec<Vec<Op>> = vec![
+        // FMAC ops, then status and MAC.
+        vec![
+            v(Add, VuSrc::Vec, false, 0xF, 3, 1, 2),
+            cfc2(V0, 16),
+            cfc2(V1, 17),
+        ],
+        vec![
+            v(Mul, VuSrc::Vec, false, 0b1010, 3, 1, 2),
+            cfc2(V0, 16),
+            cfc2(V1, 17),
+        ],
+        vec![
+            v(Mul, VuSrc::Vec, true, 0xF, 0, 1, 2),
+            v(Madd, VuSrc::Bc(1), false, 0xF, 3, 1, 2),
+            cfc2(A2, 17),
+            v(Msub, VuSrc::Q, false, 0b0110, 4, 1, 0),
+            cfc2(A3, 16),
+            cfc2(T0, 17),
+        ],
+        vec![
+            v(Sub, VuSrc::I, false, 0b0001, 3, 1, 0),
+            v(Add, VuSrc::Vec, false, 0, 3, 1, 2),
+            cfc2(V0, 16),
+            cfc2(V1, 17),
+        ],
+        // The outer product writes flags too (xyz lanes only).
+        vec![
+            v(VuArith::Op, VuSrc::Vec, true, VU_DEST_XYZ, 0, 1, 2),
+            cfc2(V0, 17),
+            v(VuArith::Op, VuSrc::Vec, false, VU_DEST_XYZ, 3, 2, 1),
+            cfc2(V1, 17),
+            cfc2(A2, 16),
+        ],
+        // MAX/MINI and the unary ops leave the flags alone.
+        vec![
+            v(Add, VuSrc::Vec, false, 0xF, 3, 1, 2),
+            v(VuArith::Max, VuSrc::Vec, false, 0xF, 4, 1, 2),
+            vu_un(VuUnary::Abs, 0xF, 5, 1),
+            vu_un(VuUnary::Ftoi(2), 0xF, 5, 1),
+            cfc2(V0, 17),
+            cfc2(V1, 16),
+        ],
+        // Divide unit: Q, I/D flags, sticky bits.
+        vec![
+            vu_div(VuDiv::Div, 1, 0, 2, 1),
+            cfc2(V0, 22),
+            cfc2(V1, 16),
+            vu_div(VuDiv::Sqrt, 0, 0, 2, 2),
+            cfc2(A2, 22),
+            cfc2(A3, 16),
+            vu_div(VuDiv::Rsqrt, 1, 3, 2, 0),
+            cfc2(T0, 22),
+            cfc2(T1, 16),
+        ],
+        // Divide by zero (vf0.x) and 0/0.
+        vec![
+            vu_div(VuDiv::Div, 1, 1, 0, 0),
+            cfc2(V0, 16),
+            vu_div(VuDiv::Div, 0, 0, 0, 0),
+            cfc2(V1, 16),
+            vu_div(VuDiv::Rsqrt, 0, 0, 0, 1),
+            cfc2(A2, 16),
+        ],
+        // FMAC after a divide keeps I/D; the divide keeps Z/S/U/O.
+        vec![
+            vu_div(VuDiv::Div, 1, 0, 2, 1),
+            v(Mul, VuSrc::Q, false, 0xF, 3, 1, 0),
+            cfc2(V0, 16),
+            v(Add, VuSrc::Vec, false, 0xF, 3, 1, 2),
+            vu_div(VuDiv::Sqrt, 0, 0, 3, 3),
+            cfc2(V1, 16),
+        ],
+        // Clip: judgements shift up, then read back.
+        vec![clip(1, 2), clip(2, 1), cfc2(V0, 18)],
+        vec![
+            clip(1, 1),
+            clip(1, 2),
+            clip(3, 2),
+            clip(2, 3),
+            clip(1, 3),
+            clip(2, 2),
+            cfc2(V0, 18),
+        ],
+        // CTC2 clip then CLIP (shift of a written value, 24-bit mask).
+        vec![ctc2(A0, 18), clip(1, 2), cfc2(V0, 18)],
+        // CTC2 status (only bits 6..11), then FMAC, then CFC2.
+        vec![
+            ctc2(A0, 16),
+            cfc2(V0, 16),
+            v(Add, VuSrc::Vec, false, 0xF, 3, 1, 2),
+            cfc2(V1, 16),
+        ],
+        vec![
+            ctc2(A0, 16),
+            vu_div(VuDiv::Div, 1, 0, 2, 1),
+            cfc2(V0, 16),
+            ctc2(A1, 17),
+            cfc2(V1, 17),
+        ],
+        // CTC2/CFC2 of R, I, Q and undefined registers; I and Q feed FMAC ops.
+        vec![
+            ctc2(A0, 20),
+            cfc2(V0, 20),
+            ctc2(A1, 21),
+            cfc2(V1, 21),
+            v(Mul, VuSrc::I, false, 0xF, 3, 1, 0),
+            ctc2(A2, 22),
+            cfc2(A3, 22),
+            v(Add, VuSrc::Q, false, 0xF, 4, 1, 0),
+            ctc2(A0, 19),
+            cfc2(T0, 19),
+            ctc2(A0, 25),
+            cfc2(T1, 28),
+        ],
+        // vi chain: VMTIR -> VIADD -> VMFIR, VIADDI, CFC2 of vi.
+        vec![
+            Op::VuMtir {
+                it: 1,
+                fs: 1,
+                fsf: 0,
+            },
+            Op::VuMtir {
+                it: 2,
+                fs: 2,
+                fsf: 3,
+            },
+            vu_ialu(VuIalu::Add, 3, 1, 2),
+            vu_ialu(VuIalu::Sub, 4, 1, 2),
+            vu_ialu(VuIalu::And, 5, 3, 4),
+            vu_ialu(VuIalu::Or, 6, 3, 4),
+            Op::VuIaddi {
+                it: 7,
+                is: 6,
+                imm: -16,
+            },
+            Op::VuMfir {
+                dest: 0xF,
+                ft: 3,
+                is: 3,
+            },
+            Op::VuMfir {
+                dest: 0b0101,
+                ft: 4,
+                is: 7,
+            },
+            cfc2(V0, 3),
+            cfc2(V1, 7),
+        ],
+        vec![
+            ctc2(A0, 1),
+            Op::VuIaddi {
+                it: 1,
+                is: 1,
+                imm: 15,
+            },
+            Op::VuIaddi {
+                it: 2,
+                is: 1,
+                imm: 15,
+            },
+            cfc2(V0, 1),
+            cfc2(V1, 2),
+            Op::VuMfir {
+                dest: 0b1000,
+                ft: 5,
+                is: 2,
+            },
+        ],
+        // Conversions, MOVE/MR32 with partial masks, VNOP/VWAITQ.
+        vec![
+            vu_un(VuUnary::Itof(1), 0xF, 3, 1),
+            vu_un(VuUnary::Ftoi(3), 0b1011, 4, 3),
+            vu_un(VuUnary::Mr32, 0b0110, 4, 4),
+            vu_un(VuUnary::Move, 0b1001, 5, 4),
+            Op::VuNop { waitq: false },
+            Op::VuNop { waitq: true },
+        ],
+        // Flags in a branch delay slot.
+        vec![
+            Op::Br2 {
+                op: Br2::Beq,
+                rs: A0,
+                rt: A0,
+                off: 3,
+            },
+            v(Madd, VuSrc::Vec, false, 0xF, 1, 2, 3),
+            cfc2(V0, 17),
+        ],
+    ];
+    verify_sequences(&sequences, 300, 54);
+}
+
+/// vi0 reads 0 and ignores writes in every vi consumer and producer.
+#[test]
+fn vi0_is_hard_wired_all_layers() {
+    use pc_port_arch_mips::isa::{vu_ialu, VuIalu};
+    let sequences: Vec<Vec<Op>> = vec![
+        vec![vu_ialu(VuIalu::Add, 1, 0, 0), cfc2(V0, 1)],
+        vec![vu_ialu(VuIalu::Add, 1, 0, 2), cfc2(V0, 1)],
+        vec![vu_ialu(VuIalu::Or, 0, 1, 2), cfc2(V0, 0), cfc2(V1, 1)],
+        vec![vu_ialu(VuIalu::Sub, 1, 0, 2), cfc2(V0, 1)],
+        vec![
+            Op::VuIaddi {
+                it: 1,
+                is: 0,
+                imm: -3,
+            },
+            cfc2(V0, 1),
+        ],
+        vec![
+            Op::VuIaddi {
+                it: 0,
+                is: 2,
+                imm: 7,
+            },
+            cfc2(V0, 0),
+        ],
+        vec![
+            Op::VuMfir {
+                dest: 0xF,
+                ft: 3,
+                is: 0,
+            },
+            Op::Qmfc2 {
+                rt: V0,
+                fd: 3,
+                il: false,
+            },
+        ],
+        vec![
+            Op::VuMtir {
+                it: 0,
+                fs: 1,
+                fsf: 2,
+            },
+            cfc2(V0, 0),
+        ],
+        vec![ctc2(A0, 0), cfc2(V0, 0), cfc2(V1, 1)],
+        // CFC2 into $zero is dropped.
+        vec![cfc2(0, 16), cfc2(0, 5)],
+    ];
+    verify_sequences(&sequences, 100, 55);
+}
+
+/// VCALLMS, VCALLMSR and CTC2 to register 31 trap with `TRAP_VU` on all
+/// layers and leave the state unchanged.
+#[test]
+fn vu_calls_and_ctc2_31_trap_all_layers() {
+    use pc_port_arch_mips::TRAP_VU;
+    let ops = [
+        Op::VuCallms { imm: 0x123 },
+        Op::VuCallmsr,
+        ctc2(A0, 31),
+        ctc2(0, 31),
+    ];
+    let mut words = Vec::new();
+    let mut entries = Vec::new();
+    for op in ops {
+        entries.push(BASE + 4 * words.len() as u32);
+        for o in [op, addiu(V0, V0, 1), Op::Jr { rs: T1 }, NOP] {
+            words.push(encode(&o));
+        }
+    }
+    let img = image_from_words(BASE, &words, &entries[1..]);
+    let arch = MipsArch::new();
+    let funcs = arch.discover_functions(&img);
+    assert_eq!(funcs.len(), ops.len());
+    let rep = run(
+        &arch,
+        &img,
+        &funcs,
+        &DiffConfig {
+            cases: 50,
+            seed: 56,
+            ..Default::default()
+        },
+    );
+    assert!(rep.c_error.is_none(), "{:?}", rep.c_error);
+    for f in &rep.functions {
+        assert_eq!(f.status, FnStatus::Verified, "{f:#?}");
+    }
+    // Per function: single-op images, oracle == IR, outcome TRAP_VU and the
+    // registers are those of the initial state.
+    for (i, op) in ops.iter().enumerate() {
+        let img = image_from_ops(BASE, &[*op, addiu(V0, V0, 1), JR_RA, NOP], &[]);
+        let st = state(BASE, &[(A0, 5)]);
+        let (out, fin) = oracle_vs_ir(&img, &st);
+        assert_eq!(out, Outcome::Trap(TRAP_VU), "op {i}");
+        assert_eq!(fin.regs, st.regs, "op {i}: state must be unchanged");
+    }
+}
+
+/// A MAC/status lifter bug must be caught (swapped Z and S bits; dropped
+/// sticky bits), on the IR evaluator and the compiled C alike.
+#[test]
+fn broken_lifter_vu_flags_are_detected() {
+    use VuArith::{Add, Mul};
+    let ops = [
+        vu_op(Add, VuSrc::Vec, false, 0xF, 3, 1, 2),
+        cfc2(V0, 17),
+        vu_op(Mul, VuSrc::Vec, false, 0xF, 4, 1, 2),
+        cfc2(V1, 16),
+        JR_RA,
+        NOP,
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    for m in [Mutation::VuMacSwapZs, Mutation::VuDropSticky] {
+        let rep = mutant_report(m, &img, 200);
+        let f = &rep.functions[0];
+        assert_eq!(f.status, FnStatus::Failed, "{m:?}: {f:#?}");
+        assert!(f.ir_mismatches >= 5, "{m:?}: {f:#?}");
+        assert_eq!(f.c_mismatches, f.ir_mismatches, "{m:?}");
     }
 }
