@@ -117,12 +117,12 @@ fn c_source() -> String {
          FILE *fo = fopen(argv[2], \"wb\"); if (!fo) return 4;\n\
          uint32_t ab[2];\n\
          while (fread(ab, 4, 2, fi) == 2) {\n\
-         uint32_t a = ab[0], b = ab[1], r[13];\n",
+         uint32_t a = ab[0], b = ab[1], r[15];\n",
     );
     for (i, op) in FpOp::ALL.iter().enumerate() {
         s.push_str(&format!("r[{i}] = (uint32_t)pcp_f_{}(a, b);\n", op.name()));
     }
-    s.push_str("fwrite(r, 4, 13, fo);\n}\nfclose(fi); if (fclose(fo)) return 5; return 0;\n}\n");
+    s.push_str("fwrite(r, 4, 15, fo);\n}\nfclose(fi); if (fclose(fo)) return 5; return 0;\n}\n");
     s
 }
 
@@ -145,12 +145,12 @@ fn c_fp_helpers_match_rust_reference() {
     let o = cc::output_with_timeout(cmd, cc::RUN_TIMEOUT, "fp harness").unwrap();
     assert!(o.status.success(), "harness failed: {:?}", o.status);
     let out = std::fs::read(&outp).unwrap();
-    assert_eq!(out.len(), ins.len() * 13 * 4, "short output");
-    let mut mism = [0usize; 13];
+    assert_eq!(out.len(), ins.len() * FpOp::ALL.len() * 4, "short output");
+    let mut mism = [0usize; FpOp::ALL.len()];
     let mut first: Vec<String> = vec![];
     for (k, &(a, b)) in ins.iter().enumerate() {
         for (i, op) in FpOp::ALL.iter().enumerate() {
-            let o = (k * 13 + i) * 4;
+            let o = (k * FpOp::ALL.len() + i) * 4;
             let c = u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
             let rs = op.eval(a, b);
             if c != rs {

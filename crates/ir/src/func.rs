@@ -91,10 +91,14 @@ pub enum FpOp {
     CEq,
     CLt,
     CLe,
+    /// Flags of `add` (bit 0 = underflow, bit 1 = overflow; D54).
+    AddOu,
+    /// Flags of `mul` (bit 0 = underflow, bit 1 = overflow; D54).
+    MulOu,
 }
 
 impl FpOp {
-    pub const ALL: [FpOp; 13] = [
+    pub const ALL: [FpOp; 15] = [
         FpOp::Add,
         FpOp::Sub,
         FpOp::Mul,
@@ -108,6 +112,8 @@ impl FpOp {
         FpOp::CEq,
         FpOp::CLt,
         FpOp::CLe,
+        FpOp::AddOu,
+        FpOp::MulOu,
     ];
     /// Compares produce `i1`, all other ops `i32`.
     pub fn is_compare(self) -> bool {
@@ -130,6 +136,8 @@ impl FpOp {
             FpOp::CEq => "ceq",
             FpOp::CLt => "clt",
             FpOp::CLe => "cle",
+            FpOp::AddOu => "addou",
+            FpOp::MulOu => "mulou",
         }
     }
     /// The operation on raw bit patterns (the normative definition).
@@ -149,6 +157,8 @@ impl FpOp {
             FpOp::CEq => f::c_eq(a, b) as u32,
             FpOp::CLt => f::c_lt(a, b) as u32,
             FpOp::CLe => f::c_le(a, b) as u32,
+            FpOp::AddOu => f::add_flags(a, b).1,
+            FpOp::MulOu => f::mul_flags(a, b).1,
         }
     }
 }

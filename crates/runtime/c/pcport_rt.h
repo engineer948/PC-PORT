@@ -92,17 +92,25 @@ static inline int pcp_f_top(uint64_t v) {
     return p;
 }
 
-static inline uint32_t pcp_f_pack(uint32_t s, int e, uint64_t m) {
-    if (e > 255) return s | UINT32_C(0x7FFFFFFF);
-    if (e < 1) return s;
+/* *fl gets 1 = underflow (packed as +-0), 2 = overflow (saturated), else 0
+ * (D54: VU MAC flags). */
+static inline uint32_t pcp_f_packf(uint32_t s, int e, uint64_t m, uint32_t *fl) {
+    if (e > 255) { *fl = 2; return s | UINT32_C(0x7FFFFFFF); }
+    if (e < 1) { *fl = 1; return s; }
+    *fl = 0;
     return s | ((uint32_t)e << 23) | ((uint32_t)m & UINT32_C(0x7FFFFF));
 }
 
 /* v != 0; bit 23 + k of v has weight 2^(e - 127). */
-static inline uint32_t pcp_f_norm(uint32_t s, int e, uint64_t v, int k) {
+static inline uint32_t pcp_f_normf(uint32_t s, int e, uint64_t v, int k, uint32_t *fl) {
     int p = pcp_f_top(v);
     uint64_t m = p >= 23 ? v >> (p - 23) : v << (23 - p);
-    return pcp_f_pack(s, e + (p - 23 - k), m);
+    return pcp_f_packf(s, e + (p - 23 - k), m, fl);
+}
+
+static inline uint32_t pcp_f_norm(uint32_t s, int e, uint64_t v, int k) {
+    uint32_t fl;
+    return pcp_f_normf(s, e, v, k, &fl);
 }
 
 static inline int pcp_f_exp(uint32_t x) { return (int)((x >> 23) & 0xFFu); }
@@ -110,11 +118,12 @@ static inline uint64_t pcp_f_man(uint32_t x) {
     return (uint64_t)((x & UINT32_C(0x7FFFFF)) | UINT32_C(0x800000));
 }
 
-static inline uint32_t pcp_f_add(uint32_t a, uint32_t b) {
+static inline uint32_t pcp_f_addf(uint32_t a, uint32_t b, uint32_t *fl) {
     uint32_t sa = a & PCP_F_SIGN, sb = b & PCP_F_SIGN, s1, s2;
     int ea = pcp_f_exp(a), eb = pcp_f_exp(b), e1, e2;
     uint64_t ma, mb, m1, m2, big, wide, small, v;
     unsigned d;
+    *fl = 0;
     if (ea == 0 && eb == 0) return sa & sb;
     if (ea == 0) return b;
     if (eb == 0) return a;
@@ -136,16 +145,36 @@ static inline uint32_t pcp_f_add(uint32_t a, uint32_t b) {
     }
     v = s1 == s2 ? big + small : big - small;
     if (v == 0) return 0;
-    return pcp_f_norm(s1, e1, v, 32);
+    return pcp_f_normf(s1, e1, v, 32, fl);
+}
+
+static inline uint32_t pcp_f_add(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    return pcp_f_addf(a, b, &fl);
+}
+static inline uint32_t pcp_f_addou(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    (void)pcp_f_addf(a, b, &fl);
+    return fl;
 }
 
 static inline uint32_t pcp_f_sub(uint32_t a, uint32_t b) { return pcp_f_add(a, b ^ PCP_F_SIGN); }
 
-static inline uint32_t pcp_f_mul(uint32_t a, uint32_t b) {
+static inline uint32_t pcp_f_mulf(uint32_t a, uint32_t b, uint32_t *fl) {
     uint32_t s = (a ^ b) & PCP_F_SIGN;
     int ea = pcp_f_exp(a), eb = pcp_f_exp(b);
+    *fl = 0;
     if (ea == 0 || eb == 0) return s;
-    return pcp_f_norm(s, ea + eb - 127, pcp_f_man(a) * pcp_f_man(b), 23);
+    return pcp_f_normf(s, ea + eb - 127, pcp_f_man(a) * pcp_f_man(b), 23, fl);
+}
+static inline uint32_t pcp_f_mul(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    return pcp_f_mulf(a, b, &fl);
+}
+static inline uint32_t pcp_f_mulou(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    (void)pcp_f_mulf(a, b, &fl);
+    return fl;
 }
 
 static inline uint32_t pcp_f_div(uint32_t a, uint32_t b) {

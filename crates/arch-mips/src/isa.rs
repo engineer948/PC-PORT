@@ -236,7 +236,7 @@ pub fn fpu_op(op: Fpu, fd: u8, fs: u8, ft: u8) -> Op {
 
 pub use pc_port_ir::ps2vu::{VuArith, VuSrc};
 
-/// Every VU0 upper form implemented in macro mode (D51): (op, src, acc).
+/// Every VU0 upper form implemented in macro mode (D51, D54): (op, src, acc).
 pub fn vu_forms() -> Vec<(VuArith, VuSrc, bool)> {
     use VuArith::*;
     let mut v = Vec::new();
@@ -249,6 +249,12 @@ pub fn vu_forms() -> Vec<(VuArith, VuSrc, bool)> {
         }
         v.push((Op, VuSrc::Vec, acc));
     }
+    // MAX / MINI: fd forms only, no Q form (D54).
+    for op in [Max, Min] {
+        v.push((op, VuSrc::Vec, false));
+        v.extend((0..4).map(|b| (op, VuSrc::Bc(b), false)));
+        v.push((op, VuSrc::I, false));
+    }
     v
 }
 
@@ -258,27 +264,30 @@ fn vu_code(op: VuArith, src: VuSrc) -> Option<u32> {
     use VuArith::*;
     // (bc base, q, i, vector)
     let (bc, q, i, v) = match op {
-        Add => (0x00, 0x20, 0x22, 0x28),
-        Sub => (0x04, 0x24, 0x26, 0x2C),
-        Madd => (0x08, 0x21, 0x23, 0x29),
-        Msub => (0x0C, 0x25, 0x27, 0x2D),
-        Mul => (0x18, 0x1C, 0x1E, 0x2A),
+        Add => (0x00, Some(0x20), 0x22, 0x28),
+        Sub => (0x04, Some(0x24), 0x26, 0x2C),
+        Madd => (0x08, Some(0x21), 0x23, 0x29),
+        Msub => (0x0C, Some(0x25), 0x27, 0x2D),
+        Mul => (0x18, Some(0x1C), 0x1E, 0x2A),
+        Max => (0x10, None, 0x1D, 0x2B),
+        Min => (0x14, None, 0x1F, 0x2F),
         Op => {
             return (src == VuSrc::Vec).then_some(0x2E);
         }
     };
-    Some(match src {
-        VuSrc::Bc(b) => bc + (b as u32 & 3),
+    match src {
+        VuSrc::Bc(b) => Some(bc + (b as u32 & 3)),
         VuSrc::Q => q,
-        VuSrc::I => i,
-        VuSrc::Vec => v,
-    })
+        VuSrc::I => Some(i),
+        VuSrc::Vec => Some(v),
+    }
 }
 
-fn vu_decode_code(code: u32) -> Option<(VuArith, VuSrc)> {
+/// The upper form with `code`; `acc` = special2 table (no MAX/MINI there).
+fn vu_decode_code(code: u32, acc: bool) -> Option<(VuArith, VuSrc)> {
     vu_forms()
         .into_iter()
-        .filter(|f| !f.2)
+        .filter(|f| f.2 == acc)
         .map(|(op, src, _)| (op, src))
         .find(|&(op, src)| vu_code(op, src) == Some(code))
 }
@@ -311,13 +320,143 @@ fn vu_decode(w: u32) -> Option<Op> {
     } else {
         ((((w >> 6) & 31) << 2) | (funct & 3), true)
     };
-    let (op, src) = vu_decode_code(code)?;
     let dest = ((w >> 21) & 15) as u8;
-    if op == VuArith::Op && dest != VU_DEST_XYZ {
-        return None;
-    }
     let f = |sh: u32| ((w >> sh) & 31) as u8;
-    Some(vu_op(op, src, acc, dest, f(6), f(11), f(16)))
+    if let Some((op, src)) = vu_decode_code(code, acc) {
+        if op == VuArith::Op && dest != VU_DEST_XYZ {
+            return None;
+        }
+        return Some(vu_op(op, src, acc, dest, f(6), f(11), f(16)));
+    }
+    let (ft, fs, fd) = (f(16), f(11), f(6));
+    let fsf = ((w >> 21) & 3) as u8;
+    let ftf = ((w >> 23) & 3) as u8;
+    Some(if !acc {
+        match code {
+            0x30 => vu_ialu(VuIalu::Add, fd, fs, ft),
+            0x31 => vu_ialu(VuIalu::Sub, fd, fs, ft),
+            0x34 => vu_ialu(VuIalu::And, fd, fs, ft),
+            0x35 => vu_ialu(VuIalu::Or, fd, fs, ft),
+            0x32 => Op::VuIaddi {
+                it: ft & 15,
+                is: fs & 15,
+                imm: (((fd << 3) as i8) >> 3),
+            },
+            0x38 => Op::VuCallms {
+                imm: ((w >> 6) & 0x7FFF) as u16,
+            },
+            0x39 => Op::VuCallmsr,
+            _ => return None,
+        }
+    } else {
+        match code {
+            0x10..=0x13 => vu_un(VuUnary::Itof(code as u8 & 3), dest, ft, fs),
+            0x14..=0x17 => vu_un(VuUnary::Ftoi(code as u8 & 3), dest, ft, fs),
+            0x1D => vu_un(VuUnary::Abs, dest, ft, fs),
+            0x30 => vu_un(VuUnary::Move, dest, ft, fs),
+            0x31 => vu_un(VuUnary::Mr32, dest, ft, fs),
+            0x1F if dest == VU_DEST_XYZ => Op::VuClip { fs, ft },
+            0x2F => Op::VuNop { waitq: false },
+            0x3B => Op::VuNop { waitq: true },
+            0x38 => vu_div(VuDiv::Div, fs, fsf, ft, ftf),
+            0x39 => vu_div(VuDiv::Sqrt, fs, fsf, ft, ftf),
+            0x3A => vu_div(VuDiv::Rsqrt, fs, fsf, ft, ftf),
+            0x3C => Op::VuMtir {
+                it: ft & 15,
+                fs,
+                fsf,
+            },
+            0x3D => Op::VuMfir {
+                dest,
+                ft,
+                is: fs & 15,
+            },
+            _ => return None,
+        }
+    })
+}
+
+pub use pc_port_ir::ps2vu::VuDiv;
+
+/// Lane-wise VU0 move/convert ops (special2 table, `ft.dest = f(fs)`, D54).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VuUnary {
+    Move,
+    /// x ← y, y ← z, z ← w, w ← x.
+    Mr32,
+    Abs,
+    /// ITOF0/4/12/15 (index into `ps2vu::FIX_SHIFTS`).
+    Itof(u8),
+    /// FTOI0/4/12/15.
+    Ftoi(u8),
+}
+
+/// VU0 integer ALU ops on vi registers (16 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VuIalu {
+    Add,
+    Sub,
+    And,
+    Or,
+}
+
+/// Canonical `Op::VuUn`.
+pub fn vu_un(op: VuUnary, dest: u8, ft: u8, fs: u8) -> Op {
+    let op = match op {
+        VuUnary::Itof(n) => VuUnary::Itof(n & 3),
+        VuUnary::Ftoi(n) => VuUnary::Ftoi(n & 3),
+        o => o,
+    };
+    Op::VuUn {
+        op,
+        dest: dest & 15,
+        ft: ft & 31,
+        fs: fs & 31,
+    }
+}
+
+/// Canonical `Op::VuDiv` (SQRT has no fs operand: fs = fsf = 0).
+pub fn vu_div(op: VuDiv, fs: u8, fsf: u8, ft: u8, ftf: u8) -> Op {
+    let sq = op == VuDiv::Sqrt;
+    Op::VuDiv {
+        op,
+        fs: if sq { 0 } else { fs & 31 },
+        fsf: if sq { 0 } else { fsf & 3 },
+        ft: ft & 31,
+        ftf: ftf & 3,
+    }
+}
+
+/// Canonical `Op::VuIalu` (vi registers 0..15).
+pub fn vu_ialu(op: VuIalu, id: u8, is: u8, it: u8) -> Op {
+    Op::VuIalu {
+        op,
+        id: id & 15,
+        is: is & 15,
+        it: it & 15,
+    }
+}
+
+/// Special2 code of a unary op.
+fn vu_un_code(op: VuUnary) -> u32 {
+    match op {
+        VuUnary::Itof(n) => 0x10 + (n as u32 & 3),
+        VuUnary::Ftoi(n) => 0x14 + (n as u32 & 3),
+        VuUnary::Abs => 0x1D,
+        VuUnary::Move => 0x30,
+        VuUnary::Mr32 => 0x31,
+    }
+}
+
+/// COP2 CO word: special1 (`code` < 0x3C in the funct field, `sa` = bits
+/// 6..10) or special2 (`code` = 7-bit index).
+fn cop2_co(special2: bool, code: u32, hi: u32, ft: u32, fs: u32, sa: u32) -> u32 {
+    let low = if special2 {
+        ((code >> 2) << 6) | 0x3C | (code & 3)
+    } else {
+        ((sa & 31) << 6) | code
+    };
+    (OP_COP2 << 26) | (1 << 25) | ((hi & 15) << 21) | ((ft & 31) << 16) | ((fs & 31) << 11) | low
 }
 
 pub fn vu_name(op: VuArith, src: VuSrc, acc: bool) -> String {
@@ -329,6 +468,8 @@ pub fn vu_name(op: VuArith, src: VuSrc, acc: bool) -> String {
         VuArith::Msub => "vmsub",
         VuArith::Op if acc => "vopmula",
         VuArith::Op => "vopmsub",
+        VuArith::Max => "vmax",
+        VuArith::Min => "vmini",
     };
     let a = if acc && op != VuArith::Op { "a" } else { "" };
     let suffix = match src {
@@ -662,6 +803,73 @@ pub enum Op {
         fd: u8,
         fs: u8,
         ft: u8,
+    },
+    /// VU0 move/convert `ft.dest = op(fs)` (D54).
+    VuUn {
+        op: VuUnary,
+        dest: u8,
+        ft: u8,
+        fs: u8,
+    },
+    /// `VCLIPw.xyz fs, ft`: clip flag judgement of fs.xyz against |ft.w|.
+    VuClip {
+        fs: u8,
+        ft: u8,
+    },
+    /// `VDIV/VSQRT/VRSQRT Q, fs.fsf, ft.ftf` (field 0 = x .. 3 = w).
+    VuDiv {
+        op: VuDiv,
+        fs: u8,
+        fsf: u8,
+        ft: u8,
+        ftf: u8,
+    },
+    /// `VNOP` / `VWAITQ` (no effect: Q is written at once, D54).
+    VuNop {
+        waitq: bool,
+    },
+    /// `VMTIR it, fs.fsf`: vi[it] = low 16 bits of the lane.
+    VuMtir {
+        it: u8,
+        fs: u8,
+        fsf: u8,
+    },
+    /// `VMFIR.dest ft, is`: ft lanes = sext16(vi[is]).
+    VuMfir {
+        dest: u8,
+        ft: u8,
+        is: u8,
+    },
+    /// `VIADD/VISUB/VIAND/VIOR id, is, it` (16 bits).
+    VuIalu {
+        op: VuIalu,
+        id: u8,
+        is: u8,
+        it: u8,
+    },
+    /// `VIADDI it, is, imm5`.
+    VuIaddi {
+        it: u8,
+        is: u8,
+        imm: i8,
+    },
+    /// `VCALLMS imm` (start VU0 microprogram at imm·8) → `TRAP_VU`.
+    VuCallms {
+        imm: u16,
+    },
+    /// `VCALLMSR vi27` → `TRAP_VU`.
+    VuCallmsr,
+    /// `CFC2[.I] rt, vi{rd}`: rt = sext32(control register rd) (D54).
+    Cfc2 {
+        rt: u8,
+        rd: u8,
+        il: bool,
+    },
+    /// `CTC2[.I] rt, vi{rd}`: control register rd = rt (D54).
+    Ctc2 {
+        rt: u8,
+        rd: u8,
+        il: bool,
     },
     /// `EI` / `DI` (COP0 Status.EIE). No effect until interrupts are
     /// modelled (DECISIONS D27).
@@ -1072,6 +1280,16 @@ pub fn decode(w: u32) -> Op {
             fd: rd,
             il: w & 1 != 0,
         },
+        OP_COP2 if rs == 2 && w & 0x7FE == 0 => Op::Cfc2 {
+            rt,
+            rd,
+            il: w & 1 != 0,
+        },
+        OP_COP2 if rs == 6 && w & 0x7FE == 0 => Op::Ctc2 {
+            rt,
+            rd,
+            il: w & 1 != 0,
+        },
         OP_COP2 if w & (1 << 25) != 0 => vu_decode(w).unwrap_or(Op::Reserved(w)),
         OP_COP1 if rs == 0 && w & 0x7FF == 0 => Op::Mfc1 { rt, fs: rd },
         OP_COP1 if rs == 4 && w & 0x7FF == 0 => Op::Mtc1 { rt, fs: rd },
@@ -1168,6 +1386,44 @@ pub fn encode(op: &Op) -> u32 {
         Op::Mfc1 { rt, fs } => r_type(OP_COP1, 0, rt, fs, 0, 0),
         Op::Qmfc2 { rt, fd, il } => r_type(OP_COP2, 1, rt, fd, 0, il as u32),
         Op::Qmtc2 { rt, fd, il } => r_type(OP_COP2, 5, rt, fd, 0, il as u32),
+        Op::Cfc2 { rt, rd, il } => r_type(OP_COP2, 2, rt, rd, 0, il as u32),
+        Op::Ctc2 { rt, rd, il } => r_type(OP_COP2, 6, rt, rd, 0, il as u32),
+        Op::VuUn { op, dest, ft, fs } => {
+            cop2_co(true, vu_un_code(op), dest as u32, ft as u32, fs as u32, 0)
+        }
+        Op::VuClip { fs, ft } => cop2_co(true, 0x1F, VU_DEST_XYZ as u32, ft as u32, fs as u32, 0),
+        Op::VuDiv {
+            op,
+            fs,
+            fsf,
+            ft,
+            ftf,
+        } => {
+            let code = match op {
+                VuDiv::Div => 0x38,
+                VuDiv::Sqrt => 0x39,
+                VuDiv::Rsqrt => 0x3A,
+            };
+            let hi = (fsf as u32 & 3) | (ftf as u32 & 3) << 2;
+            cop2_co(true, code, hi, ft as u32, fs as u32, 0)
+        }
+        Op::VuNop { waitq } => cop2_co(true, if waitq { 0x3B } else { 0x2F }, 0, 0, 0, 0),
+        Op::VuMtir { it, fs, fsf } => cop2_co(true, 0x3C, fsf as u32 & 3, it as u32, fs as u32, 0),
+        Op::VuMfir { dest, ft, is } => cop2_co(true, 0x3D, dest as u32, ft as u32, is as u32, 0),
+        Op::VuIalu { op, id, is, it } => {
+            let code = match op {
+                VuIalu::Add => 0x30,
+                VuIalu::Sub => 0x31,
+                VuIalu::And => 0x34,
+                VuIalu::Or => 0x35,
+            };
+            cop2_co(false, code, 0, it as u32, is as u32, id as u32)
+        }
+        Op::VuIaddi { it, is, imm } => {
+            cop2_co(false, 0x32, 0, it as u32, is as u32, imm as u8 as u32 & 31)
+        }
+        Op::VuCallms { imm } => (OP_COP2 << 26) | (1 << 25) | ((imm as u32 & 0x7FFF) << 6) | 0x38,
+        Op::VuCallmsr => (OP_COP2 << 26) | (1 << 25) | 0x39,
         Op::Mtc1 { rt, fs } => r_type(OP_COP1, 4, rt, fs, 0, 0),
         Op::Cfc1 { rt, fs } => r_type(OP_COP1, 2, rt, fs, 0, 0),
         Op::Ctc1 { rt, fs } => r_type(OP_COP1, 6, rt, fs, 0, 0),
@@ -1523,6 +1779,61 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             format!("qmtc2{} {}, $vf{fd}", if il { ".i" } else { "" }, rn(rt))
         }
         Op::Mtc1 { rt, fs } => format!("mtc1 {}, $f{fs}", rn(rt)),
+        Op::Cfc2 { rt, rd, il } => {
+            format!("cfc2{} {}, $vi{rd}", if il { ".i" } else { "" }, rn(rt))
+        }
+        Op::Ctc2 { rt, rd, il } => {
+            format!("ctc2{} {}, $vi{rd}", if il { ".i" } else { "" }, rn(rt))
+        }
+        Op::VuUn { op, dest, ft, fs } => {
+            let m = match op {
+                VuUnary::Move => "vmove".to_string(),
+                VuUnary::Mr32 => "vmr32".to_string(),
+                VuUnary::Abs => "vabs".to_string(),
+                VuUnary::Itof(n) => {
+                    format!("vitof{}", pc_port_ir::ps2vu::FIX_SHIFTS[n as usize & 3])
+                }
+                VuUnary::Ftoi(n) => {
+                    format!("vftoi{}", pc_port_ir::ps2vu::FIX_SHIFTS[n as usize & 3])
+                }
+            };
+            format!("{m}.{} $vf{ft}, $vf{fs}", vu_dest_name(dest))
+        }
+        Op::VuClip { fs, ft } => format!("vclipw.xyz $vf{fs}, $vf{ft}w"),
+        Op::VuDiv {
+            op,
+            fs,
+            fsf,
+            ft,
+            ftf,
+        } => {
+            let l = |f: u8| ["x", "y", "z", "w"][f as usize & 3];
+            match op {
+                VuDiv::Div => format!("vdiv Q, $vf{fs}{}, $vf{ft}{}", l(fsf), l(ftf)),
+                VuDiv::Sqrt => format!("vsqrt Q, $vf{ft}{}", l(ftf)),
+                VuDiv::Rsqrt => format!("vrsqrt Q, $vf{fs}{}, $vf{ft}{}", l(fsf), l(ftf)),
+            }
+        }
+        Op::VuNop { waitq } => (if waitq { "vwaitq" } else { "vnop" }).to_string(),
+        Op::VuMtir { it, fs, fsf } => {
+            format!(
+                "vmtir $vi{it}, $vf{fs}{}",
+                ["x", "y", "z", "w"][fsf as usize & 3]
+            )
+        }
+        Op::VuMfir { dest, ft, is } => format!("vmfir.{} $vf{ft}, $vi{is}", vu_dest_name(dest)),
+        Op::VuIalu { op, id, is, it } => {
+            let m = match op {
+                VuIalu::Add => "viadd",
+                VuIalu::Sub => "visub",
+                VuIalu::And => "viand",
+                VuIalu::Or => "vior",
+            };
+            format!("{m} $vi{id}, $vi{is}, $vi{it}")
+        }
+        Op::VuIaddi { it, is, imm } => format!("viaddi $vi{it}, $vi{is}, {imm}"),
+        Op::VuCallms { imm } => format!("vcallms {:#x}", imm as u32 * 8),
+        Op::VuCallmsr => "vcallmsr $vi27".to_string(),
         Op::Cfc1 { rt, fs } => format!("cfc1 {}, ${fs}", rn(rt)),
         Op::Ctc1 { rt, fs } => format!("ctc1 {}, ${fs}", rn(rt)),
         Op::Bc1 { op, off } => format!("{} {:#x}", bc1_name(op), branch_target(pc32, off)),

@@ -546,7 +546,21 @@ impl Lifter {
                 fs,
                 ft,
             } => self.vu(op, src, acc, dest, fd, fs, ft),
-            Op::Reserved(_) => {
+            // TODO(D54, SCHEDULE 2): lift the VU0 macro part 2 ops; until
+            // then they trap like reserved words.
+            Op::VuUn { .. }
+            | Op::VuClip { .. }
+            | Op::VuDiv { .. }
+            | Op::VuNop { .. }
+            | Op::VuMtir { .. }
+            | Op::VuMfir { .. }
+            | Op::VuIalu { .. }
+            | Op::VuIaddi { .. }
+            | Op::VuCallms { .. }
+            | Op::VuCallmsr
+            | Op::Cfc2 { .. }
+            | Op::Ctc2 { .. }
+            | Op::Reserved(_) => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
@@ -1107,6 +1121,8 @@ impl Lifter {
                 VuArith::Add => self.b.fp(FpOp::Add, s, t),
                 VuArith::Sub => self.b.fp(FpOp::Sub, s, t),
                 VuArith::Mul => self.b.fp(FpOp::Mul, s, t),
+                VuArith::Max => self.b.fp(FpOp::Max, s, t),
+                VuArith::Min => self.b.fp(FpOp::Min, s, t),
                 VuArith::Madd => {
                     let p = self.b.fp(FpOp::Mul, s, t);
                     self.b.fp(FpOp::Add, accl[l], p)

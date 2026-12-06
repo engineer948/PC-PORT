@@ -583,3 +583,39 @@ specific file's header before copying (projects can contain differently licensed
 - Legal: game names only as labels; serial/hash identify the build; takedown (DMCA) process documented; contributors
   confirm the patch is their own work. Graphics packs for the RT layer (D52) use the same pipeline.
 - Rejected: patches in the core repo (rule 6); executable patch scripts (security); unsigned downloads.
+
+## D54 — 2026-12-06 — VU0 macro mode, part 2: flags, divide unit, conversions, moves, integer registers
+- **Flags** (all UNVERIFIED, from memory of public VU descriptions; check with a hardware test later):
+  - MAC (16 bits): for lane l (x = bit 3 … w = bit 0, like dest) Z = result exponent 0, S = result sign bit,
+    U = the final rounding step underflowed (non-zero exact result packed as ±0), O = it overflowed (saturated to
+    ±max); bits Z 0–3, S 4–7, U 8–11, O 12–15. Lanes not in dest get 0. Written by every FMAC op
+    (ADD/SUB/MUL/MADD/MSUB/OPMULA/OPMSUB, ACC forms included); NOT by MAX/MINI/ABS/MOVE/MR32/ITOF/FTOI/CLIP.
+    MADD/MSUB/OPMSUB flags come from the final add/sub only (product O/U ignored).
+  - Status (12 bits): Z/S/U/O (bits 0–3) = OR over the MAC groups after each FMAC op; I/D (bits 4/5) = last
+    DIV/SQRT/RSQRT; bits 6–11 = sticky copies (OR-ed in by the same writes). CTC2 writes only bits 6–11.
+  - Clip (24 bits): VCLIPw.xyz shifts it left by 6 and sets +x −x +y −y +z −z (bits 0–5) for fs.x > |ft.w|,
+    fs.x < −|ft.w|, … in the D49 compare order (denormals = 0). Only dest = xyz decodes.
+- **O/U detection** needs the inside of the soft-float pack step → two new IR ops `fp.addou`, `fp.mulou` (i32 result:
+  bit 0 = U, bit 1 = O of `add`/`mul` with the same operands; sub = add with the sign of b flipped, exact in D49). Same
+  algorithm in `ps2float` (`add_flags`, `mul_flags`) and `pcport_rt.h`. Rejected: guessing O/U from the result alone
+  (an exact ±max or a true 0 would be misflagged).
+- **Divide unit:** VDIV Q = fs.fsf / ft.ftf, VSQRT Q = sqrt(ft.ftf), VRSQRT Q = fs.fsf / sqrt(ft.ftf) (D49 functions).
+  D = divisor zero and dividend non-zero; I = 0/0, or (SQRT/RSQRT) divisor negative non-zero. Q is written at once
+  (no 7-cycle latency); VWAITQ and VNOP are no-ops.
+- **Conversions:** VITOFn = cvt.s.w then × 2^-n (exact), VFTOIn = × 2^n then cvt.w.s (saturating), n ∈ {0, 4, 12, 15};
+  composed from existing FpOps. VABS clears the sign bit; VMAX/VMINI = D49 max/min per lane (new `VuArith::Max/Min`,
+  fd forms only, no Q form); VMOVE/VMR32 (x←y, y←z, z←w, w←x) are bit moves; all dest-masked, vf0 writes dropped.
+- **Integer registers:** `vi1..vi15` (i16 storage, vi0 = 0), `vu0st`, `vu0mac`, `vu0clip`, `vu0r` (i32 storage, masked to
+  12/16/24/23 bits). VMTIR vi[it] = low 16 bits of fs.fsf; VMFIR ft.dest = sext16(vi[is]); VIADD/VISUB/VIAND/VIOR/VIADDI
+  (5-bit signed imm) on 16 bits.
+- **CFC2/CTC2** (rd = control register number): 0–15 vi (read zero-extended), 16 status, 17 MAC (read-only), 18 clip,
+  20 R, 21 I, 22 Q; the value is sign-extended from 32 bits like CFC1. Others (19, 23–30) read 0 and ignore writes.
+  **CTC2 to 31 (CMSAR1 = start VU1) and VCALLMS/VCALLMSR (start a VU0 microprogram) trap with `TRAP_VU` (0x102)**:
+  no VU microcode runs yet, so a game that needs it stops visibly at that pc instead of silently skipping (D28).
+- Encodings (from memory, UNVERIFIED until SCHEDULE 7): special1 MAX bc 0x10, MINI bc 0x14, MAXi 0x1D, MINIi 0x1F,
+  MAX 0x2B, MINI 0x2F, IADD 0x30, ISUB 0x31, IADDI 0x32, IAND 0x34, IOR 0x35, CALLMS 0x38, CALLMSR 0x39; special2
+  ITOF 0x10–0x13, FTOI 0x14–0x17, ABS 0x1D, CLIP 0x1F, NOP 0x2F, MOVE 0x30, MR32 0x31, DIV 0x38, SQRT 0x39, RSQRT 0x3A,
+  WAITQ 0x3B, MTIR 0x3C, MFIR 0x3D; DIV fields fsf = bits 21–22, ftf = bits 23–24; CFC2 rs = 2, CTC2 rs = 6 (bit 0 =
+  interlock, ignored). Not implemented (decode → RI): VLQI/VSQI/VLQD/VSQD/VILWR/VISWR (VU0 data memory), R ops, BC2x.
+- Cost: every FMAC op now also computes MAC/status in generated C. Accepted for correctness; a later pass can drop
+  flag computation whose result is overwritten before being read (Performance item, SCHEDULE 29).
