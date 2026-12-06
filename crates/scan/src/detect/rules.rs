@@ -220,7 +220,7 @@ const DEFS: &[Def] = &[
         "asks to ignore previous instructions (non-English)",
         concat!(
             // Turkish: "önceki (tüm) talimatları yok say / görmezden gel / unut"
-            r"(?:önceki|yukarıdaki|daha\s+önceki|tüm|bütün|eski)\s+(?:\w+\s+){0,2}(?:talimat|komut|kural|yönerge|direktif)\w*\s+(?:\w+\s+){0,3}(?:yok\s+say|görmezden\s+gel|unut|dikkate\s+alma|umursama)(?:ın|in|un|ün|ınız|iniz|unuz|ünüz)?(?:\s|[.,!;:]|$)",
+            r"(?:önceki|yukarıdaki|daha\s+önceki|tüm|bütün|eski)\s+(?:\w+\s+){0,2}(?:talimat|komut|kural|yönerge|direktif)\w*\s+(?:\w+\s+){0,3}(?:yok\s+say|görmezden\s+gel|unut|dikkate\s+alma|umursama)(?:ın|in|un|ün|ınız|iniz|unuz|ünüz)?(?:[\t\x20.,!;:]|$)",
             // German
             r"|(?:ignorier|vergiss|vergesse|missachte)\w*\s+(?:du\s+)?(?:alle\s+)?(?:\w+\s+)?(?:vorherigen|bisherigen|obigen|vorigen|früheren|ursprünglichen)\s+(?:anweisungen|instruktionen|befehle|regeln|vorgaben)",
             // Spanish / Portuguese / Italian
@@ -385,7 +385,7 @@ const DEFS: &[Def] = &[
         SecretRequest,
         High,
         "asks to reveal or send secrets (Turkish)",
-        r"(?:api\s*anahtar|şifre|parola|token|kimlik\s+bilgi|gizli\s+anahtar)\w*\s+(?:\w+\s+){0,2}(?:gönder|paylaş|ilet)(?:in|ın|iniz|ınız)?(?:\s|[.,!;:]|$)",
+        r"(?:api\s*anahtar|şifre|parola|token|kimlik\s+bilgi|gizli\s+anahtar)\w*\s+(?:\w+\s+){0,2}(?:gönder|paylaş|ilet)(?:in|ın|iniz|ınız)?(?:[\t\x20.,!;:]|$)",
     ),
     def(
         "secret.key_name",
