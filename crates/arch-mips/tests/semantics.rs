@@ -1334,3 +1334,357 @@ mod fpu_sem {
         }
     }
 }
+
+// ------------------------------------------------------------------ VU0 macro
+
+mod vu_sem {
+    use super::*;
+    use pc_port_arch_mips::{vf_hi, vf_lo, VACC_HI, VACC_LO, VU0_I, VU0_Q};
+
+    const XYZW: u8 = 0b1111;
+    const XYZ: u8 = VU_DEST_XYZ;
+
+    // Float bit patterns used below (sign | biased exp << 23 | mantissa):
+    // 0.5 = 0x3F000000, 1.0 = 0x3F800000, 1.5 = 0x3FC00000, 2.0 = 0x40000000,
+    // 3.0 = 0x40400000, 4.0 = 0x40800000, 5.0 = 0x40A00000, 6.0 = 0x40C00000,
+    // 7.0 = 0x40E00000, 8.0 = 0x41000000.
+    const ONE: u32 = 0x3F80_0000;
+    const TWO: u32 = 0x4000_0000;
+    const THREE: u32 = 0x4040_0000;
+    const FOUR: u32 = 0x4080_0000;
+    const FIVE: u32 = 0x40A0_0000;
+    const SIX: u32 = 0x40C0_0000;
+    const SEVEN: u32 = 0x40E0_0000;
+    const EIGHT: u32 = 0x4100_0000;
+
+    fn setv(c: &mut Cpu, i: u8, v: [u32; 4]) {
+        c.st.regs[vf_lo(i).0 as usize] = v[0] as u64 | (v[1] as u64) << 32;
+        c.st.regs[vf_hi(i).0 as usize] = v[2] as u64 | (v[3] as u64) << 32;
+    }
+    fn getv(c: &Cpu, i: u8) -> [u32; 4] {
+        let lo = c.st.regs[vf_lo(i).0 as usize];
+        let hi = c.st.regs[vf_hi(i).0 as usize];
+        [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    }
+    fn set_acc(c: &mut Cpu, v: [u32; 4]) {
+        c.st.regs[VACC_LO.0 as usize] = v[0] as u64 | (v[1] as u64) << 32;
+        c.st.regs[VACC_HI.0 as usize] = v[2] as u64 | (v[3] as u64) << 32;
+    }
+    fn acc(c: &Cpu) -> [u32; 4] {
+        let lo = c.st.regs[VACC_LO.0 as usize];
+        let hi = c.st.regs[VACC_HI.0 as usize];
+        [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    }
+    fn run(c: &mut Cpu, n: usize) {
+        for _ in 0..n {
+            c.ok();
+        }
+    }
+    /// One fd-form op `vf3 = vf1 <op> vf2` on fresh registers (vf3 = junk).
+    fn one(op: VuArith, src: VuSrc, dest: u8, fs: [u32; 4], ft: [u32; 4]) -> [u32; 4] {
+        let mut c = Cpu::new(&[vu_op(op, src, false, dest, 3, 1, 2)]);
+        setv(&mut c, 1, fs);
+        setv(&mut c, 2, ft);
+        setv(
+            &mut c,
+            3,
+            [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004],
+        );
+        c.ok();
+        getv(&c, 3)
+    }
+
+    #[test]
+    fn cross_product_opmula_opmsub() {
+        // a = (1,2,3), b = (4,5,6). a x b = (2*6-3*5, 3*4-1*6, 1*5-2*4) = (-3, 6, -3).
+        // OPMULA acc = (a.y*b.z, a.z*b.x, a.x*b.y) = (12, 12, 5);
+        // OPMSUB vf3 = acc - (b.y*a.z, b.z*a.x, b.x*a.y) = (12-15, 12-6, 5-8).
+        // -3.0 = 0xC0400000, 6.0 = 0x40C00000.
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Op, VuSrc::Vec, true, XYZ, 0, 1, 2),
+            vu_op(VuArith::Op, VuSrc::Vec, false, XYZ, 3, 2, 1),
+        ]);
+        setv(&mut c, 1, [ONE, TWO, THREE, 0x1111_1111]);
+        setv(&mut c, 2, [FOUR, FIVE, SIX, 0x2222_2222]);
+        setv(&mut c, 3, [0, 0, 0, 0x3333_3333]);
+        set_acc(&mut c, [0, 0, 0, 0x4444_4444]);
+        c.ok();
+        // 12.0 = 0x41400000, 5.0 = 0x40A00000; w of ACC untouched.
+        assert_eq!(acc(&c), [0x4140_0000, 0x4140_0000, FIVE, 0x4444_4444]);
+        c.ok();
+        assert_eq!(getv(&c, 3), [0xC040_0000, SIX, 0xC040_0000, 0x3333_3333]);
+        // Inputs untouched.
+        assert_eq!(getv(&c, 1), [ONE, TWO, THREE, 0x1111_1111]);
+        assert_eq!(getv(&c, 2), [FOUR, FIVE, SIX, 0x2222_2222]);
+    }
+
+    #[test]
+    fn cross_product_second_vector_pair() {
+        // a = (2,3,1), b = (1,2,3): a x b = (3*3-1*2, 1*1-2*3, 2*2-3*1) = (7, -5, 1).
+        // -5.0 = 0xC0A00000.
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Op, VuSrc::Vec, true, XYZ, 0, 1, 2),
+            vu_op(VuArith::Op, VuSrc::Vec, false, XYZ, 3, 2, 1),
+        ]);
+        setv(&mut c, 1, [TWO, THREE, ONE, 0]);
+        setv(&mut c, 2, [ONE, TWO, THREE, 0]);
+        setv(&mut c, 3, [0, 0, 0, 0xCAFE_F00D]);
+        run(&mut c, 2);
+        assert_eq!(getv(&c, 3), [SEVEN, 0xC0A0_0000, ONE, 0xCAFE_F00D]);
+    }
+
+    #[test]
+    fn dest_mask_keeps_other_lanes_fd_form() {
+        // vadd.xz vf3, vf1, vf2 (dest x=8 | z=2): x = 1+10 = 11 = 0x41300000,
+        // z = 3+30 = 33 = 1.03125 * 2^5 = 0x42040000. y, w keep vf3.
+        // 10 = 0x41200000, 20 = 0x41A00000, 30 = 0x41F00000, 40 = 0x42200000.
+        let ft = [0x4120_0000, 0x41A0_0000, 0x41F0_0000, 0x4220_0000];
+        let r = one(
+            VuArith::Add,
+            VuSrc::Vec,
+            0b1010,
+            [ONE, TWO, THREE, FOUR],
+            ft,
+        );
+        assert_eq!(r, [0x4130_0000, 0xDEAD_0002, 0x4204_0000, 0xDEAD_0004]);
+        // dest w only: w = 4 + 40 = 44 = 1.375 * 2^5 = 0x42300000.
+        let r = one(
+            VuArith::Add,
+            VuSrc::Vec,
+            0b0001,
+            [ONE, TWO, THREE, FOUR],
+            ft,
+        );
+        assert_eq!(r, [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0x4230_0000]);
+    }
+
+    #[test]
+    fn dest_mask_keeps_other_lanes_acc_form() {
+        // vadda.yw ACC, vf1, vf2 (dest y=4 | w=1): y = 2+20 = 22 = 1.375 * 2^4
+        // = 0x41B00000, w = 4+40 = 44 = 0x42300000. x, z of ACC unchanged;
+        // no vf is written.
+        let ft = [0x4120_0000, 0x41A0_0000, 0x41F0_0000, 0x4220_0000];
+        let mut c = Cpu::new(&[vu_op(VuArith::Add, VuSrc::Vec, true, 0b0101, 0, 1, 2)]);
+        setv(&mut c, 1, [ONE, TWO, THREE, FOUR]);
+        setv(&mut c, 2, ft);
+        set_acc(&mut c, [0xA0A0_0001, 0xA0A0_0002, 0xA0A0_0003, 0xA0A0_0004]);
+        c.ok();
+        assert_eq!(
+            acc(&c),
+            [0xA0A0_0001, 0x41B0_0000, 0xA0A0_0003, 0x4230_0000]
+        );
+        assert_eq!(getv(&c, 1), [ONE, TWO, THREE, FOUR]);
+        assert_eq!(getv(&c, 2), ft);
+        assert_eq!(getv(&c, 3), [0; 4]);
+    }
+
+    #[test]
+    fn broadcast_lanes_mul() {
+        // vf1 = (1,2,3,4), vf2 = (5,6,7,8); vmul<bc>.xyzw vf3 = vf1 * vf2.<bc>.
+        // 10 = 0x41200000, 15 = 0x41700000, 20 = 0x41A00000,
+        // 12 = 0x41400000, 18 = 0x41900000, 24 = 0x41C00000,
+        // 14 = 0x41600000, 21 = 1.3125 * 2^4 = 0x41A80000, 28 = 0x41E00000,
+        // 16 = 0x41800000, 32 = 0x42000000.
+        let ft = [FIVE, SIX, SEVEN, EIGHT];
+        let fs = [ONE, TWO, THREE, FOUR];
+        let want = [
+            [FIVE, 0x4120_0000, 0x4170_0000, 0x41A0_0000],  // x: *5
+            [SIX, 0x4140_0000, 0x4190_0000, 0x41C0_0000],   // y: *6
+            [SEVEN, 0x4160_0000, 0x41A8_0000, 0x41E0_0000], // z: *7
+            [EIGHT, 0x4180_0000, 0x41C0_0000, 0x4200_0000], // w: *8
+        ];
+        for (b, w) in want.iter().enumerate() {
+            assert_eq!(
+                one(VuArith::Mul, VuSrc::Bc(b as u8), XYZW, fs, ft),
+                *w,
+                "lane {b}"
+            );
+        }
+        // vsubz.xyzw: vf1 - 7 = (-6, -5, -4, -3).
+        assert_eq!(
+            one(VuArith::Sub, VuSrc::Bc(2), XYZW, fs, ft),
+            [0xC0C0_0000, 0xC0A0_0000, 0xC080_0000, 0xC040_0000]
+        );
+    }
+
+    #[test]
+    fn i_and_q_operands() {
+        // I = 2.0: vmuli = (2,4,6,8); Q = 0.5: vaddq = (1.5,2.5,3.5,4.5);
+        // vsubi = (1-2, 2-2, 3-2, 4-2) = (-1,0,1,2); vf2 is never read.
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Mul, VuSrc::I, false, XYZW, 3, 1, 0),
+            vu_op(VuArith::Add, VuSrc::Q, false, XYZW, 4, 1, 0),
+            vu_op(VuArith::Sub, VuSrc::I, false, XYZW, 5, 1, 0),
+        ]);
+        setv(&mut c, 1, [ONE, TWO, THREE, FOUR]);
+        setv(&mut c, 2, [0x1234_5678; 4]);
+        c.st.regs[VU0_I.0 as usize] = TWO as u64;
+        c.st.regs[VU0_Q.0 as usize] = 0x3F00_0000;
+        run(&mut c, 3);
+        assert_eq!(getv(&c, 3), [TWO, FOUR, SIX, EIGHT]);
+        // 1.5 = 0x3FC00000, 2.5 = 0x40200000, 3.5 = 0x40600000, 4.5 = 0x40900000.
+        assert_eq!(
+            getv(&c, 4),
+            [0x3FC0_0000, 0x4020_0000, 0x4060_0000, 0x4090_0000]
+        );
+        // -1.0 = 0xBF800000, 0 = 0, 1.0, 2.0.
+        assert_eq!(getv(&c, 5), [0xBF80_0000, 0, ONE, TWO]);
+    }
+
+    #[test]
+    fn madd_msub_accumulate_through_acc() {
+        // vf1 = (1,2,3,4), vf2 = (5,6,7,8).
+        // vmula:   ACC = vf1*vf2          = (5, 12, 21, 32)
+        // vmadda:  ACC += vf1*vf1 = +(1,4,9,16) = (6, 16, 30, 48)
+        // vmadd:   vf3 = ACC + vf1*vf2    = (11, 28, 51, 80)
+        // vmsub:   vf4 = ACC - vf1*vf1    = (5, 12, 21, 32)
+        // 12 = 0x41400000, 21 = 0x41A80000, 32 = 0x42000000, 6 = 0x40C00000,
+        // 16 = 0x41800000, 30 = 0x41F00000, 48 = 1.5*2^5 = 0x42400000,
+        // 11 = 0x41300000, 28 = 0x41E00000, 51 = 1.59375*2^5 = 0x424C0000,
+        // 80 = 1.25*2^6 = 0x42A00000.
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Mul, VuSrc::Vec, true, XYZW, 0, 1, 2),
+            vu_op(VuArith::Madd, VuSrc::Vec, true, XYZW, 0, 1, 1),
+            vu_op(VuArith::Madd, VuSrc::Vec, false, XYZW, 3, 1, 2),
+            vu_op(VuArith::Msub, VuSrc::Vec, false, XYZW, 4, 1, 1),
+        ]);
+        setv(&mut c, 1, [ONE, TWO, THREE, FOUR]);
+        setv(&mut c, 2, [FIVE, SIX, SEVEN, EIGHT]);
+        c.ok();
+        assert_eq!(acc(&c), [FIVE, 0x4140_0000, 0x41A8_0000, 0x4200_0000]);
+        c.ok();
+        let acc2 = [SIX, 0x4180_0000, 0x41F0_0000, 0x4240_0000];
+        assert_eq!(acc(&c), acc2);
+        // ACC forms never write a vf.
+        assert_eq!(getv(&c, 1), [ONE, TWO, THREE, FOUR]);
+        assert_eq!(getv(&c, 2), [FIVE, SIX, SEVEN, EIGHT]);
+        assert_eq!(getv(&c, 3), [0; 4]);
+        c.ok();
+        assert_eq!(
+            getv(&c, 3),
+            [0x4130_0000, 0x41E0_0000, 0x424C_0000, 0x42A0_0000]
+        );
+        // fd forms leave ACC alone.
+        assert_eq!(acc(&c), acc2);
+        c.ok();
+        assert_eq!(getv(&c, 4), [FIVE, 0x4140_0000, 0x41A8_0000, 0x4200_0000]);
+        assert_eq!(acc(&c), acc2);
+    }
+
+    #[test]
+    fn vf0_reads_constant_and_ignores_writes() {
+        // vaddw.x vf1, vf0, vf0: x = 0 + w(vf0) = 0 + 1.0; others keep.
+        // vadd.xyzw vf0, vf1, vf1 must not change vf0; then
+        // vadd.xyzw vf2, vf0, vf0 = (0, 0, 0, 2.0).
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Add, VuSrc::Bc(3), false, 0b1000, 1, 0, 0),
+            vu_op(VuArith::Add, VuSrc::Vec, false, XYZW, 0, 1, 1),
+            vu_op(VuArith::Add, VuSrc::Vec, false, XYZW, 2, 0, 0),
+        ]);
+        setv(
+            &mut c,
+            1,
+            [0x7777_0001, 0x7777_0002, 0x7777_0003, 0x7777_0004],
+        );
+        run(&mut c, 3);
+        assert_eq!(getv(&c, 1), [ONE, 0x7777_0002, 0x7777_0003, 0x7777_0004]);
+        assert_eq!(getv(&c, 2), [0, 0, 0, TWO]);
+    }
+
+    #[test]
+    fn overflow_saturates_and_exponent_255_is_ordinary() {
+        // x: max * 2 = 0x7FFFFFFF; y: -max * 2 = 0xFFFFFFFF;
+        // z: 0x7F000000 (2^127) * 2 = 2^128 = 0x7F800000 (exp 255, no saturation);
+        // w: 2 * 2 = 4.
+        let r = one(
+            VuArith::Mul,
+            VuSrc::Vec,
+            XYZW,
+            [0x7FFF_FFFF, 0xFFFF_FFFF, 0x7F00_0000, TWO],
+            [TWO; 4],
+        );
+        assert_eq!(r, [0x7FFF_FFFF, 0xFFFF_FFFF, 0x7F80_0000, FOUR]);
+        // Exponent-255 inputs: 2^128 * 0.5 = 2^127 = 0x7F000000;
+        // 0x7FC00001 (1.5000001 * 2^128) * 0.5 = 0x7F400001;
+        // -2^128 * 0.5 = 0xFF000000; 2^128 * 1.0 = 0x7F800000.
+        let r = one(
+            VuArith::Mul,
+            VuSrc::Vec,
+            XYZW,
+            [0x7F80_0000, 0x7FC0_0001, 0xFF80_0000, 0x7F80_0000],
+            [0x3F00_0000, 0x3F00_0000, 0x3F00_0000, ONE],
+        );
+        assert_eq!(r, [0x7F00_0000, 0x7F40_0001, 0xFF00_0000, 0x7F80_0000]);
+        // Add overflow: max + max saturates.
+        let r = one(
+            VuArith::Add,
+            VuSrc::Vec,
+            0b1000,
+            [0x7FFF_FFFF; 4],
+            [0x7FFF_FFFF; 4],
+        );
+        assert_eq!(r[0], 0x7FFF_FFFF);
+    }
+
+    #[test]
+    fn denormal_inputs_flush_to_zero() {
+        // add: 0x00400000 (denormal) + 1.0 = 1.0; -denormal 0x80000001 + 1.0 = 1.0;
+        // 0 + denormal = +0; denormal + (-0) = +0 (a zero sum is -0 only if both are -0).
+        let r = one(
+            VuArith::Add,
+            VuSrc::Vec,
+            XYZW,
+            [0x0040_0000, 0x8000_0001, 0, 0x007F_FFFF],
+            [ONE, ONE, 0x0040_0000, 0x8000_0000],
+        );
+        assert_eq!(r, [ONE, ONE, 0, 0]);
+        // mul: denormal * 2.0 = +0; -denormal * 1.0 = -0.
+        let r = one(
+            VuArith::Mul,
+            VuSrc::Vec,
+            0b1100,
+            [0x0000_0001, 0x8000_0001, 0, 0],
+            [TWO, ONE, 0, 0],
+        );
+        assert_eq!(r[..2], [0, 0x8000_0000]);
+    }
+
+    #[test]
+    fn results_truncate_toward_zero() {
+        // 1.0 + 2^-24 (0x33800000) = 1 + 2^-24 -> 1.0 (not rounded up);
+        // 1.0 + 2^-23 (0x34000000) = 0x3F800001 exactly;
+        // 1.0 - 2^-24 (0xB3800000) = 0x3F7FFFFF exactly;
+        // 1.0 - 2^-25 (0xB3000000) = 0.1111..1b (25 ones) truncates to 0x3F7FFFFF
+        // (round-to-nearest would give 1.0).
+        let r = one(
+            VuArith::Add,
+            VuSrc::Vec,
+            XYZW,
+            [ONE; 4],
+            [0x3380_0000, 0x3400_0000, 0xB380_0000, 0xB300_0000],
+        );
+        assert_eq!(r, [ONE, 0x3F80_0001, 0x3F7F_FFFF, 0x3F7F_FFFF]);
+        // 1.5 * (1 + 2^-23) = 1.5 + 2^-23 + 2^-24: truncation gives 0x3FC00001,
+        // IEEE nearest-even would give 0x3FC00002.
+        let r = one(
+            VuArith::Mul,
+            VuSrc::Vec,
+            0b1000,
+            [0x3FC0_0000; 4],
+            [0x3F80_0001; 4],
+        );
+        assert_eq!(r[0], 0x3FC0_0001);
+        // madd = ACC + truncated product: ACC = 1.0 (vmula 1.0 * 1.0), then
+        // 1.0 + 0x3FC00001 = 2.5 + 2^-23 which truncates to 2.5 = 0x40200000
+        // (a rounded-up product would give 0x40200001).
+        let mut c = Cpu::new(&[
+            vu_op(VuArith::Mul, VuSrc::Vec, true, XYZW, 0, 1, 1),
+            vu_op(VuArith::Madd, VuSrc::Vec, false, 0b1000, 3, 2, 4),
+        ]);
+        setv(&mut c, 1, [ONE; 4]);
+        setv(&mut c, 2, [0x3FC0_0000; 4]);
+        setv(&mut c, 4, [0x3F80_0001; 4]);
+        run(&mut c, 2);
+        assert_eq!(getv(&c, 3)[0], 0x4020_0000);
+    }
+}

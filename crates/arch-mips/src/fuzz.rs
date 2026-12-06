@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Random MIPS R5900 program generator for differential fuzzing.
 //!
-//! Covers all 97 step-1 mnemonics ([`all_kinds`]), weighted towards ordinary
+//! Covers all step-1 mnemonics ([`all_kinds`]), weighted towards ordinary
 //! ALU/memory/branch code. Registers come mostly from a small set (including
 //! `r0` and `ra`) to create data dependencies; memory accesses use bases that
 //! are sometimes forced to alignment so both aligned and misaligned addresses
@@ -13,6 +13,7 @@
 use crate::isa::NoEffect;
 use crate::isa::{
     self, encode, Alu3, AluImm, Bc1, Br1, Br2, Div, Fpu, Mem, Mul, Op, Shift, ShiftV, TrapI, TrapR,
+    VuArith, VuSrc,
 };
 use crate::ARCH_NAME;
 use pc_port_core::{CodeImage, Segment, SplitMix64, Symbol};
@@ -38,6 +39,7 @@ pub enum Kind {
     Cfc1,
     Ctc1,
     Fpu(Fpu),
+    Vu(VuArith, VuSrc, bool),
     Bc1(Bc1),
     Qmfc2,
     Qmtc2,
@@ -64,10 +66,10 @@ pub enum Kind {
     TrapI(TrapI),
 }
 
-/// All 97 instruction kinds of the step-1 scope.
+/// All instruction kinds (step-1 scope plus the VU0 macro forms).
 pub fn all_kinds() -> Vec<Kind> {
     use Kind as K;
-    let mut v = Vec::with_capacity(97);
+    let mut v = Vec::with_capacity(231);
     v.extend(
         [
             Alu3::Add,
@@ -153,6 +155,7 @@ pub fn all_kinds() -> Vec<Kind> {
     ]);
     v.extend([K::Cfc1, K::Ctc1]);
     v.extend(Fpu::ALL.map(K::Fpu));
+    v.extend(isa::vu_forms().into_iter().map(|(o, s, a)| K::Vu(o, s, a)));
     v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc1));
     v.extend(
         [
@@ -235,8 +238,8 @@ pub fn all_kinds() -> Vec<Kind> {
 }
 
 impl Kind {
-    pub fn mnemonic(self) -> &'static str {
-        match self {
+    pub fn mnemonic(self) -> String {
+        let name: &'static str = match self {
             Kind::Alu3(o) => isa::alu3_name(o),
             Kind::Shift(o) => isa::shift_name(o),
             Kind::ShiftV(o) => isa::shiftv_name(o),
@@ -256,6 +259,7 @@ impl Kind {
             Kind::Cfc1 => "cfc1",
             Kind::Ctc1 => "ctc1",
             Kind::Fpu(o) => isa::fpu_name(o),
+            Kind::Vu(o, s, a) => return isa::vu_name(o, s, a),
             Kind::Bc1(o) => isa::bc1_name(o),
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
@@ -283,7 +287,8 @@ impl Kind {
             Kind::Di => "di",
             Kind::TrapR(o) => isa::trapr_name(o),
             Kind::TrapI(o) => isa::trapi_name(o),
-        }
+        };
+        name.to_string()
     }
 
     /// True for branches and jumps.
@@ -344,6 +349,14 @@ impl Kind {
                 fs: [0, 31, 31, 1, rng.below(32) as u8][rng.below(5) as usize],
             },
             Kind::Fpu(op) => isa::fpu_op(op, freg(rng), freg(rng), freg(rng)),
+            Kind::Vu(op, src, acc) => {
+                let dest = if op == VuArith::Op {
+                    isa::VU_DEST_XYZ
+                } else {
+                    rng.below(16) as u8
+                };
+                isa::vu_op(op, src, acc, dest, vfreg(rng), vfreg(rng), vfreg(rng))
+            }
             Kind::Bc1(op) => Op::Bc1 { op, off },
             Kind::Mfhi1 => Op::Mfhi1 { rd },
             Kind::Mflo1 => Op::Mflo1 { rd },
@@ -419,6 +432,16 @@ fn reg(r: &mut SplitMix64) -> u8 {
         r.below(32) as u8
     } else {
         SMALL_REGS[r.below(SMALL_REGS.len() as u64) as usize]
+    }
+}
+
+/// A vector register: vf0 about one time in eight, else mostly a few low
+/// registers so operands collide often.
+fn vfreg(r: &mut SplitMix64) -> u8 {
+    match r.below(8) {
+        0 => 0,
+        1 => r.below(32) as u8,
+        _ => 1 + r.below(4) as u8,
     }
 }
 
@@ -504,15 +527,17 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
             )
         }),
         // FPU arithmetic, compares and the C-bit branches.
-        93..=96 => in_cat(rng, &|k| matches!(k, Kind::Fpu(_) | Kind::Bc1(_))),
+        93..=96 => in_cat(rng, &|k| {
+            matches!(k, Kind::Fpu(_) | Kind::Vu(..) | Kind::Bc1(_))
+        }),
         // Uniform over all kinds.
         _ => kinds[rng.below(kinds.len() as u64) as usize],
     }
 }
 
-/// A reserved word (COP2 / VU0 macro mode, opcode 0x12, is not implemented yet).
+/// A reserved word (opcode 0x13 = COP3, which the EE does not have).
 fn reserved_word(rng: &mut SplitMix64) -> u32 {
-    let w = (0x12 << 26) | rng.below(1 << 26) as u32;
+    let w = (0x13 << 26) | rng.below(1 << 26) as u32;
     debug_assert!(matches!(isa::decode(w), Op::Reserved(_)));
     w
 }
@@ -633,11 +658,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 159);
-        let mut names: Vec<&str> = k.iter().map(|k| k.mnemonic()).collect();
+        assert_eq!(k.len(), 231);
+        let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 159);
+        assert_eq!(names.len(), 231);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

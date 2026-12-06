@@ -1,9 +1,9 @@
 # STATUS
 
-_Last updated: 2026-12-04 (FPU arithmetic D49 with Sonnet subagents, FILEIO tty/getstat D50; TyraCraft past its renderer init)._
+_Last updated: 2026-12-05 (VU0 macro mode part 1, D51: 72 vector float forms on all layers, with Sonnet subagents; PR #34)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops (159 instructions, FPU arithmetic D49) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 75 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops + 72 VU0 macro float forms (231 instructions, FPU arithmetic D49, VU0 upper ops D51) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 100 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -46,7 +46,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (260 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (279 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -60,8 +60,9 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
-- FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0/VU1
-  arithmetic not yet; no indirect-jump terminator in IR.
+- FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
+  upper float ops done (D51, `ps2vu`; no MAC/status/clip flags, no DIV/SQRT/Q, conversions, moves, MAX/MINI, CLIP,
+  CFC2/CTC2 yet = SCHEDULE 2); VU1 not yet; no indirect-jump terminator in IR.
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO open/close/read/lseek read-only, CD clock (D42);
   no file writes/getstat/dopen, no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); no timers/alarms, EI/DI ignored, no interrupts in native code.
@@ -80,9 +81,13 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | runtime-ps2 | 41 (GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
-| ir | 5 · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
+| ir | 14 (incl. ps2vu ×4) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
+13. 2026-12-05 (scheduled run, SCHEDULE 1) — VU0 macro part 1 (D51): Opus wrote the design, `ps2vu` shared module,
+    decoder/encoder/disasm, oracle, ACC/I/Q registers; Sonnet A: lifter + fuzz kinds + vf0 + sequence difftests;
+    Sonnet B: hand-assembled encodings + known-value semantics (cross product, truncation, saturation). Both
+    mutation-checked by the orchestrator. ELF not available → not re-measured.
 12. 2026-12-03/04 (owner live: ELF uploaded, "start FPU, split into Sonnet agents") — re-measured (old spin = delay
     loop), FPU arithmetic D49 (Opus: reference + IR + C; Sonnet A: Rust↔C cross-check 271k pairs + fuzz; Sonnet B:
     30 COP1 instructions on all layers), FILEIO tty/getstat D50 → TyraCraft prints its log and initializes its
@@ -96,5 +101,3 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 9. 2026-12-02 (scheduled run) — HLE FILEIO server (open/close/read/lseek, read-only, ELF-folder root, D42), CD sCmd
    clock (0x80000593 fn 1, fixed date), `file_opens` in the run report + northstar; then (owner: go on) EE threads +
    semaphores (D43), INTC + VSync (D44), GS textures + alpha blending (D45), depth + alpha test (D46); ELF not available → not re-measured. CI started ~10–15 min late (GitHub queue).
-7. 2026-12-01/02 (scheduled run, then owner: "do what TyraCraft needs") — north-star steps 2–9 above (D31–D40),
-   PRs #19–#25; first image; CI lessons (fmt after scripted edits, lint with CI toolchain, rt-lib test race).

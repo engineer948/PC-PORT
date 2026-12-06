@@ -234,6 +234,122 @@ pub fn fpu_op(op: Fpu, fd: u8, fs: u8, ft: u8) -> Op {
     }
 }
 
+pub use pc_port_ir::ps2vu::{VuArith, VuSrc};
+
+/// Every VU0 upper form implemented in macro mode (D51): (op, src, acc).
+pub fn vu_forms() -> Vec<(VuArith, VuSrc, bool)> {
+    use VuArith::*;
+    let mut v = Vec::new();
+    for acc in [false, true] {
+        for op in [Add, Sub, Mul, Madd, Msub] {
+            v.push((op, VuSrc::Vec, acc));
+            v.extend((0..4).map(|b| (op, VuSrc::Bc(b), acc)));
+            v.push((op, VuSrc::I, acc));
+            v.push((op, VuSrc::Q, acc));
+        }
+        v.push((Op, VuSrc::Vec, acc));
+    }
+    v
+}
+
+/// 6-bit code of a VU upper form: special1 funct (fd forms) or special2
+/// index (ACC forms) — the two tables agree for these operations.
+fn vu_code(op: VuArith, src: VuSrc) -> Option<u32> {
+    use VuArith::*;
+    // (bc base, q, i, vector)
+    let (bc, q, i, v) = match op {
+        Add => (0x00, 0x20, 0x22, 0x28),
+        Sub => (0x04, 0x24, 0x26, 0x2C),
+        Madd => (0x08, 0x21, 0x23, 0x29),
+        Msub => (0x0C, 0x25, 0x27, 0x2D),
+        Mul => (0x18, 0x1C, 0x1E, 0x2A),
+        Op => {
+            return (src == VuSrc::Vec).then_some(0x2E);
+        }
+    };
+    Some(match src {
+        VuSrc::Bc(b) => bc + (b as u32 & 3),
+        VuSrc::Q => q,
+        VuSrc::I => i,
+        VuSrc::Vec => v,
+    })
+}
+
+fn vu_decode_code(code: u32) -> Option<(VuArith, VuSrc)> {
+    vu_forms()
+        .into_iter()
+        .filter(|f| !f.2)
+        .map(|(op, src, _)| (op, src))
+        .find(|&(op, src)| vu_code(op, src) == Some(code))
+}
+
+/// Builds `Op::Vu` in canonical form (unused fields zeroed).
+pub fn vu_op(op: VuArith, src: VuSrc, acc: bool, dest: u8, fd: u8, fs: u8, ft: u8) -> Op {
+    Op::Vu {
+        op,
+        src,
+        acc,
+        dest: dest & 15,
+        fd: if acc { 0 } else { fd },
+        fs,
+        ft: if matches!(src, VuSrc::I | VuSrc::Q) {
+            0
+        } else {
+            ft
+        },
+    }
+}
+
+/// Dest mask of the outer product forms (the only one that decodes).
+pub const VU_DEST_XYZ: u8 = 0b1110;
+
+/// Decodes a COP2 word with the CO bit (25) set; `None` = not implemented.
+fn vu_decode(w: u32) -> Option<Op> {
+    let funct = w & 0x3F;
+    let (code, acc) = if funct < 0x3C {
+        (funct, false)
+    } else {
+        ((((w >> 6) & 31) << 2) | (funct & 3), true)
+    };
+    let (op, src) = vu_decode_code(code)?;
+    let dest = ((w >> 21) & 15) as u8;
+    if op == VuArith::Op && dest != VU_DEST_XYZ {
+        return None;
+    }
+    let f = |sh: u32| ((w >> sh) & 31) as u8;
+    Some(vu_op(op, src, acc, dest, f(6), f(11), f(16)))
+}
+
+pub fn vu_name(op: VuArith, src: VuSrc, acc: bool) -> String {
+    let base = match op {
+        VuArith::Add => "vadd",
+        VuArith::Sub => "vsub",
+        VuArith::Mul => "vmul",
+        VuArith::Madd => "vmadd",
+        VuArith::Msub => "vmsub",
+        VuArith::Op if acc => "vopmula",
+        VuArith::Op => "vopmsub",
+    };
+    let a = if acc && op != VuArith::Op { "a" } else { "" };
+    let suffix = match src {
+        VuSrc::Vec => "",
+        VuSrc::Bc(b) => ["x", "y", "z", "w"][b as usize & 3],
+        VuSrc::I => "i",
+        VuSrc::Q => "q",
+    };
+    format!("{base}{a}{suffix}")
+}
+
+/// `.xyzw`-style suffix of a dest mask.
+pub fn vu_dest_name(dest: u8) -> String {
+    "xyzw"
+        .chars()
+        .enumerate()
+        .filter(|&(i, _)| dest & (8 >> i) != 0)
+        .map(|(_, c)| c)
+        .collect()
+}
+
 pub const FMT_S: u32 = 0x10;
 pub const FMT_W: u32 = 0x14;
 
@@ -531,6 +647,18 @@ pub enum Op {
     /// FPU arithmetic / compare / convert (see [`Fpu`]).
     Fpu {
         op: Fpu,
+        fd: u8,
+        fs: u8,
+        ft: u8,
+    },
+    /// VU0 macro-mode upper float operation (D51): `fd` (or ACC when `acc`)
+    /// = `op`(`fs`, operand) on the lanes selected by `dest` (x = bit 3 ..
+    /// w = bit 0). Canonical form: `fd = 0` when `acc`, `ft = 0` for I/Q.
+    Vu {
+        op: VuArith,
+        src: VuSrc,
+        acc: bool,
+        dest: u8,
         fd: u8,
         fs: u8,
         ft: u8,
@@ -944,6 +1072,7 @@ pub fn decode(w: u32) -> Op {
             fd: rd,
             il: w & 1 != 0,
         },
+        OP_COP2 if w & (1 << 25) != 0 => vu_decode(w).unwrap_or(Op::Reserved(w)),
         OP_COP1 if rs == 0 && w & 0x7FF == 0 => Op::Mfc1 { rt, fs: rd },
         OP_COP1 if rs == 4 && w & 0x7FF == 0 => Op::Mtc1 { rt, fs: rd },
         OP_COP1 if rs == 2 && w & 0x7FF == 0 => Op::Cfc1 { rt, fs: rd },
@@ -1050,6 +1179,33 @@ pub fn encode(op: &Op) -> u32 {
                 Bc1::Tl => 3,
             };
             i_type(OP_COP1, 8, c, off as u16)
+        }
+        Op::Vu {
+            op,
+            src,
+            acc,
+            dest,
+            fd,
+            fs,
+            ft,
+        } => {
+            let code = vu_code(op, src).expect("valid VU form");
+            let ft = if matches!(src, VuSrc::I | VuSrc::Q) {
+                0
+            } else {
+                ft
+            };
+            let low = if acc {
+                ((code >> 2) << 6) | 0x3C | (code & 3)
+            } else {
+                ((fd as u32 & 31) << 6) | code
+            };
+            (OP_COP2 << 26)
+                | (1 << 25)
+                | ((dest as u32 & 15) << 21)
+                | ((ft as u32 & 31) << 16)
+                | ((fs as u32 & 31) << 11)
+                | low
         }
         Op::Fpu { op, fd, fs, ft } => {
             let (fmt, funct) = fpu_enc(op);
@@ -1370,6 +1526,32 @@ pub fn disasm(op: &Op, pc: u64) -> String {
         Op::Cfc1 { rt, fs } => format!("cfc1 {}, ${fs}", rn(rt)),
         Op::Ctc1 { rt, fs } => format!("ctc1 {}, ${fs}", rn(rt)),
         Op::Bc1 { op, off } => format!("{} {:#x}", bc1_name(op), branch_target(pc32, off)),
+        Op::Vu {
+            op,
+            src,
+            acc,
+            dest,
+            fd,
+            fs,
+            ft,
+        } => {
+            let d = if acc {
+                "ACC".to_string()
+            } else {
+                format!("$vf{fd}")
+            };
+            let t = match src {
+                VuSrc::Vec => format!("$vf{ft}"),
+                VuSrc::Bc(b) => format!("$vf{ft}{}", ["x", "y", "z", "w"][b as usize & 3]),
+                VuSrc::I => "I".to_string(),
+                VuSrc::Q => "Q".to_string(),
+            };
+            format!(
+                "{}.{} {d}, $vf{fs}, {t}",
+                vu_name(op, src, acc),
+                vu_dest_name(dest)
+            )
+        }
         Op::Fpu { op, fd, fs, ft } => {
             let (d, s, t) = fpu_uses(op);
             let regs: Vec<String> = [(d, fd), (s, fs), (t, ft)]

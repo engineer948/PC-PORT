@@ -9,8 +9,9 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 1. **Integer core** (this document, §2–§7): decoder, reference interpreter, discovery, lifter, difftests — **DONE 2026-12-01**.
 2. Unaligned loads/stores (LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR) + 128-bit LQ/SQ and upper GPR halves.
 3. MMI (parallel 128-bit integer ops), MULT1/DIV1 pipeline-1 ops.
-4. COP1 FPU (PS2 single precision: no NaN/Inf/denormals, clamping) — needs IR f32 design first.
-5. COP0 basics, then VU0 macro mode; VU1 microcode is a separate architecture.
+4. COP1 FPU — done (D49, `ps2float` soft-float).
+5. COP0 basics (done, D31), then VU0 macro mode: part 1 upper float ops done (D51); part 2 = DIV/SQRT/Q, conversions,
+   moves, ABS/MAX/MINI, CLIP, flags, CFC2/CTC2. VU1 microcode is a separate architecture.
 
 ## 1. Arch id and memory model
 - `Arch::name()` = `"mips-r5900"`. Loader: ELF32 little-endian, `e_machine = 8` (MIPS) in `platform-ps2`.
@@ -74,6 +75,9 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 - `LWC1/SWC1` (0x31/0x39, aligned like LW/SW), `MFC1/MTC1` (COP1 rs 0/4): raw bit patterns in `f0..f31` (D34).
 - MMI `MFHI1/MFLO1/MTHI1/MTLO1`, `PMFHL.LW/UW/LH`, `PMTHL.LW` on `hi1`/`lo1` (D36).
 - `LQC2/SQC2` (0x36/0x3E, address & !15), `QMFC2/QMTC2` (COP2 rs 1/5, bit 0 = `.I`): `vf` halves, vf0 = (0,0,0,1.0) (D35).
+- VU0 macro upper ops (COP2 with bit 25 set, D51): `V{ADD,SUB,MUL,MADD,MSUB}[A][bc|i|q]`, `VOPMULA/VOPMSUB` (.xyz
+  only). Lanes via `ps2vu`/`ps2float`; dest mask x = bit 24 … w = bit 21; ACC forms write `vaccl/vacch`; i/q read
+  `vu0i/vu0q`; all inputs read before the write. Flags not modelled yet.
 - Branches (target = `pc + 4 + (sext(imm16) << 2)`): `BEQ BNE BLEZ BGTZ BLTZ BGEZ BLTZAL BGEZAL` + likely
   `BEQL BNEL BLEZL BGTZL BLTZL BGEZL BLTZALL BGEZALL` (compares on 64-bit values). AL variants link
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),
