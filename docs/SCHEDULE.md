@@ -10,7 +10,7 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | # | planned | item | status |
 |---|---|---|---|
 | 1 | 12-04 | VU0 macro 1: design D51 (VU float vs FPU: clamping, flags, xyzw masks, D35 layout) + shared VU op module + VADD/VSUB/VMUL/VMADD/VMSUB/VOPMULA/VOPMSUB with ACC/i/q/bc variants | done (PR #34) |
-| 2 | 12-05 | VU0 macro 2: VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VABS/VMAX/VMINI, VCLIP, MAC/status/clip flags, CFC2/CTC2, VCALLMS stub; north star: DMA-end interrupt (NEXT 1) | open |
+| 2 | 12-05 | VU0 macro 2: VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VABS/VMAX/VMINI, VCLIP, MAC/status/clip flags, CFC2/CTC2, VCALLMS stub; north star: DMA-end interrupt (NEXT 1) | done (PR #35) |
 | 3 | 12-06 | VU1 1: design (crate, timing simplifications, oracle-first) + state, decoder, upper ops on the shared module, VU memory over MMIO | open |
 | 4 | 12-07 | VU1 2: lower ops (integer, branches + delay slots, LQ/SQ/LQI/…, ILW/ISW, FDIV/FSQRT/FRSQRT Q pipeline, EFU as needed), E/I bits, microprogram tests | open |
 | 5 | 12-08 | VIF1 1: DMA channel 1, VIFcodes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*, STMASK, STROW, STCOL, MPG, DIRECT/HL), MSCAL/MSCALF/MSCNT run VU1 | open |

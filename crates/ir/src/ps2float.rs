@@ -17,7 +17,8 @@
 //! - x / 0 gives ±max with the sign of `sign(x) ^ sign(0)` (also for 0 / 0);
 //! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b) with both steps truncated.
 //!
-//! FCR31 exception flags are not modelled.
+//! FCR31 exception flags are not modelled. `add_flags` / `mul_flags` report
+//! underflow/overflow of the final pack step for the VU MAC flags (D54).
 
 const SIGN: u32 = 0x8000_0000;
 
@@ -33,15 +34,21 @@ fn parts(x: u32) -> (u32, i32, Option<u64>) {
     }
 }
 
+/// Underflow flag of the `*_flags` functions (non-zero result packed as ±0).
+pub const FLAG_U: u32 = 1;
+/// Overflow flag of the `*_flags` functions (result saturated to ±max).
+pub const FLAG_O: u32 = 2;
+
 /// Packs sign, biased exponent and a significand with its leading bit at
-/// bit 23 (already truncated); saturates / flushes out-of-range exponents.
-fn pack(s: u32, e: i32, m: u64) -> u32 {
+/// bit 23 (already truncated); saturates / flushes out-of-range exponents and
+/// reports that as [`FLAG_O`] / [`FLAG_U`].
+fn pack_f(s: u32, e: i32, m: u64) -> (u32, u32) {
     if e > 255 {
-        s | 0x7FFF_FFFF
+        (s | 0x7FFF_FFFF, FLAG_O)
     } else if e < 1 {
-        s
+        (s, FLAG_U)
     } else {
-        s | (e as u32) << 23 | (m as u32 & 0x7F_FFFF)
+        (s | (e as u32) << 23 | (m as u32 & 0x7F_FFFF), 0)
     }
 }
 
@@ -53,22 +60,33 @@ fn top(v: u64) -> i32 {
 /// Normalises `v` (≠ 0), whose bit 23 + `k` has weight 2^(e - 127), to a
 /// truncated 24-bit significand and packs it.
 fn norm(s: u32, e: i32, v: u64, k: i32) -> u32 {
+    norm_f(s, e, v, k).0
+}
+
+/// [`norm`] plus the flags of its pack step.
+fn norm_f(s: u32, e: i32, v: u64, k: i32) -> (u32, u32) {
     let p = top(v);
     let m = if p >= 23 {
         v >> (p - 23)
     } else {
         v << (23 - p)
     };
-    pack(s, e + (p - 23 - k), m)
+    pack_f(s, e + (p - 23 - k), m)
 }
 
 pub fn add(a: u32, b: u32) -> u32 {
+    add_flags(a, b).0
+}
+
+/// [`add`] and its flags: [`FLAG_U`] / [`FLAG_O`] of the final pack step
+/// (0 when an operand is zero or the exact sum is 0; D54, VU MAC flags).
+pub fn add_flags(a: u32, b: u32) -> (u32, u32) {
     let (sa, ea, ma) = parts(a);
     let (sb, eb, mb) = parts(b);
     let (ma, mb) = match (ma, mb) {
-        (None, None) => return sa & sb,
-        (None, Some(_)) => return b,
-        (Some(_), None) => return a,
+        (None, None) => return (sa & sb, 0),
+        (None, Some(_)) => return (b, 0),
+        (Some(_), None) => return (a, 0),
         (Some(x), Some(y)) => (x, y),
     };
     // Larger magnitude first.
@@ -90,9 +108,9 @@ pub fn add(a: u32, b: u32) -> u32 {
     };
     let v = if s1 == s2 { big + small } else { big - small };
     if v == 0 {
-        return 0;
+        return (0, 0);
     }
-    norm(s1, e1, v, 32)
+    norm_f(s1, e1, v, 32)
 }
 
 pub fn sub(a: u32, b: u32) -> u32 {
@@ -100,12 +118,17 @@ pub fn sub(a: u32, b: u32) -> u32 {
 }
 
 pub fn mul(a: u32, b: u32) -> u32 {
+    mul_flags(a, b).0
+}
+
+/// [`mul`] and its flags ([`FLAG_U`] / [`FLAG_O`]; 0 for a zero operand).
+pub fn mul_flags(a: u32, b: u32) -> (u32, u32) {
     let (sa, ea, ma) = parts(a);
     let (sb, eb, mb) = parts(b);
     let s = sa ^ sb;
     match (ma, mb) {
-        (Some(x), Some(y)) => norm(s, ea + eb - 127, x * y, 23),
-        _ => s,
+        (Some(x), Some(y)) => norm_f(s, ea + eb - 127, x * y, 23),
+        _ => (s, 0),
     }
 }
 

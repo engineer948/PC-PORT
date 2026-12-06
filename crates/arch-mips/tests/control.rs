@@ -418,7 +418,7 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 205);
+    assert_eq!(rf.len(), 224);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
@@ -470,6 +470,22 @@ fn arch_glue() {
     );
     assert_eq!(pc_port_arch_mips::VACC_LO.0, 201);
     assert_eq!(pc_port_arch_mips::VU0_Q.0, 204);
+    // VU0 integer registers vi1..vi15 and status/MAC/clip/R (D54).
+    for i in 1..16u8 {
+        let id = pc_port_arch_mips::vi(i).0 as usize;
+        assert_eq!(id, 204 + i as usize);
+        assert_eq!(rf.regs[id].name, format!("vi{i}"));
+        assert_eq!(rf.regs[id].ty, Ty::I16);
+    }
+    for (r, n) in [
+        (pc_port_arch_mips::VU0_STATUS, "vu0st"),
+        (pc_port_arch_mips::VU0_MAC, "vu0mac"),
+        (pc_port_arch_mips::VU0_CLIP, "vu0clip"),
+        (pc_port_arch_mips::VU0_R, "vu0r"),
+    ] {
+        assert_eq!(rf.regs[r.0 as usize].name, n);
+        assert_eq!(rf.regs[r.0 as usize].ty, Ty::I32);
+    }
     assert_eq!(rf.pc, PC);
     assert_eq!(arch.mem_model().size, 64 * 1024);
     assert_eq!(arch.mem_model().endian, Endian::Little);

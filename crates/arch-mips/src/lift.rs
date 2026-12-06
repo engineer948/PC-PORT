@@ -50,6 +50,10 @@ pub enum Mutation {
     DropTakenSlot,
     /// Evaluate conditional-branch conditions after the delay slot.
     CondAfterSlot,
+    /// Swap the Z and S bit positions of the VU0 MAC flag.
+    VuMacSwapZs,
+    /// Do not OR the sticky bits (6..9) into the VU0 status flag.
+    VuDropSticky,
 }
 
 /// Lifts one discovered function.
@@ -149,8 +153,15 @@ fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
             dynamic |= matches!(op, Op::Jr { .. } | Op::Jalr { .. });
         }
         let next = a.wrapping_add(4);
-        if matches!(op, Op::Reserved(_) | Op::Syscall { .. } | Op::Break { .. })
-            && ops.contains_key(&next)
+        if matches!(
+            op,
+            Op::Reserved(_)
+                | Op::Syscall { .. }
+                | Op::Break { .. }
+                | Op::VuCallms { .. }
+                | Op::VuCallmsr
+                | Op::Ctc2 { rd: 31, .. }
+        ) && ops.contains_key(&next)
         {
             l.insert(next);
         }
@@ -546,6 +557,75 @@ impl Lifter {
                 fs,
                 ft,
             } => self.vu(op, src, acc, dest, fd, fs, ft),
+            Op::VuUn { op, dest, ft, fs } => self.vu_unary(op, dest, ft, fs),
+            Op::VuClip { fs, ft } => self.vu_clip(fs, ft),
+            Op::VuDiv {
+                op,
+                fs,
+                fsf,
+                ft,
+                ftf,
+            } => self.vu_div(op, fs, fsf, ft, ftf),
+            Op::VuNop { .. } => {}
+            Op::VuMtir { it, fs, fsf } => {
+                let (lo, hi) = self.vf(fs);
+                let l = self.lanes(lo, hi)[fsf as usize & 3];
+                let v = self.b.cast(CastOp::Trunc, l, Ty::I16);
+                self.set_vi(it, v);
+            }
+            Op::VuMfir { dest, ft, is } => {
+                let v16 = self.vi(is);
+                let v = self.b.cast(CastOp::Sext, v16, Ty::I32);
+                let (lo, hi) = self.vf(ft);
+                let mut l = self.lanes(lo, hi);
+                for (i, x) in l.iter_mut().enumerate() {
+                    if dest & pc_port_ir::ps2vu::lane_bit(i) != 0 {
+                        *x = v;
+                    }
+                }
+                let (lo, hi) = self.pack_lanes(l);
+                self.set_vf(ft, lo, hi);
+            }
+            Op::VuIalu { op, id, is, it } => {
+                let a = self.vi(is);
+                let b = self.vi(it);
+                let bop = match op {
+                    isa::VuIalu::Add => BinOp::Add,
+                    isa::VuIalu::Sub => BinOp::Sub,
+                    isa::VuIalu::And => BinOp::And,
+                    isa::VuIalu::Or => BinOp::Or,
+                };
+                let r = self.b.bin(bop, a, b);
+                self.set_vi(id, r);
+            }
+            Op::VuIaddi { it, is, imm } => {
+                let a = self.vi(is);
+                let k = self.b.konst(Ty::I16, imm as i16 as u16 as u64);
+                let r = self.b.bin(BinOp::Add, a, k);
+                self.set_vi(it, r);
+            }
+            Op::VuCallms { .. } | Op::VuCallmsr | Op::Ctc2 { rd: 31, .. } => {
+                self.trap_now(crate::TRAP_VU, at);
+                return Ok(false);
+            }
+            Op::Cfc2 { rt, rd, .. } => {
+                let v = match rd {
+                    0..=15 => {
+                        let x = self.vi(rd);
+                        self.b.cast(CastOp::Zext, x, Ty::I32)
+                    }
+                    16 => self.b.get_reg(crate::VU0_STATUS, Ty::I32),
+                    17 => self.b.get_reg(crate::VU0_MAC, Ty::I32),
+                    18 => self.b.get_reg(crate::VU0_CLIP, Ty::I32),
+                    20 => self.b.get_reg(crate::VU0_R, Ty::I32),
+                    21 => self.b.get_reg(crate::VU0_I, Ty::I32),
+                    22 => self.b.get_reg(crate::VU0_Q, Ty::I32),
+                    _ => self.k32(0),
+                };
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Ctc2 { rt, rd, .. } => self.ctc2(rt, rd),
             Op::Reserved(_) => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
@@ -1088,6 +1168,7 @@ impl Lifter {
             self.lanes(dlo, dhi)
         };
         let mut res = old;
+        let mut mac = self.k32(0);
         for l in 0..4 {
             if dest & lane_bit(l) == 0 {
                 continue;
@@ -1107,6 +1188,8 @@ impl Lifter {
                 VuArith::Add => self.b.fp(FpOp::Add, s, t),
                 VuArith::Sub => self.b.fp(FpOp::Sub, s, t),
                 VuArith::Mul => self.b.fp(FpOp::Mul, s, t),
+                VuArith::Max => self.b.fp(FpOp::Max, s, t),
+                VuArith::Min => self.b.fp(FpOp::Min, s, t),
                 VuArith::Madd => {
                     let p = self.b.fp(FpOp::Mul, s, t);
                     self.b.fp(FpOp::Add, accl[l], p)
@@ -1124,6 +1207,35 @@ impl Lifter {
                     }
                 }
             };
+            if op.sets_flags() {
+                // O/U of the final rounding step only (D54), same operands
+                // as `ps2vu::lane_ou`.
+                let sign = self.k32(0x8000_0000);
+                let ou = match op {
+                    VuArith::Add => self.b.fp(FpOp::AddOu, s, t),
+                    VuArith::Sub => {
+                        let nt = self.b.bin(BinOp::Xor, t, sign);
+                        self.b.fp(FpOp::AddOu, s, nt)
+                    }
+                    VuArith::Mul => self.b.fp(FpOp::MulOu, s, t),
+                    VuArith::Op if acc => self.b.fp(FpOp::MulOu, s, t),
+                    VuArith::Madd => {
+                        let p = self.b.fp(FpOp::Mul, s, t);
+                        self.b.fp(FpOp::AddOu, accl[l], p)
+                    }
+                    VuArith::Msub | VuArith::Op => {
+                        let p = self.b.fp(FpOp::Mul, s, t);
+                        let np = self.b.bin(BinOp::Xor, p, sign);
+                        self.b.fp(FpOp::AddOu, accl[l], np)
+                    }
+                    VuArith::Max | VuArith::Min => unreachable!(),
+                };
+                let m = self.mac_lane(l, res[l], ou);
+                mac = self.or32(mac, m);
+            }
+        }
+        if op.sets_flags() {
+            self.set_fmac_flags(mac);
         }
         let (lo, hi) = self.pack_lanes(res);
         if acc {
@@ -1131,6 +1243,226 @@ impl Lifter {
             self.b.set_reg(crate::VACC_HI, hi);
         } else {
             self.set_vf(fd, lo, hi);
+        }
+    }
+
+    /// Reads `vi{i}` (i16; vi0 reads 0).
+    fn vi(&mut self, i: u8) -> Value {
+        if i & 15 == 0 {
+            self.b.konst(Ty::I16, 0)
+        } else {
+            self.b.get_reg(crate::vi(i & 15), Ty::I16)
+        }
+    }
+    /// Writes `vi{i}` (writes to vi0 are dropped).
+    fn set_vi(&mut self, i: u8, v: Value) {
+        if i & 15 != 0 {
+            self.b.set_reg(crate::vi(i & 15), v);
+        }
+    }
+    /// `cond ? 1 : 0` as i32.
+    fn sel01(&mut self, cond: Value) -> Value {
+        let (one, zero) = (self.k32(1), self.k32(0));
+        self.b.select(cond, one, zero)
+    }
+    fn bin_k32(&mut self, op: BinOp, v: Value, k: u32) -> Value {
+        let k = self.k32(k);
+        self.b.bin(op, v, k)
+    }
+    /// `(v & 0x7F800000) == 0` as 0/1 (float exponent zero).
+    fn exp_zero(&mut self, v: Value) -> Value {
+        let e = self.bin_k32(BinOp::And, v, 0x7F80_0000);
+        let z = self.k32(0);
+        let c = self.b.cmp(Cond::Eq, e, z);
+        self.sel01(c)
+    }
+    /// `v & mask != 0` as 0/1.
+    fn any_bits(&mut self, v: Value, mask: u32) -> Value {
+        let m = self.bin_k32(BinOp::And, v, mask);
+        let z = self.k32(0);
+        let c = self.b.cmp(Cond::Ne, m, z);
+        self.sel01(c)
+    }
+    fn or32(&mut self, a: Value, b: Value) -> Value {
+        self.b.bin(BinOp::Or, a, b)
+    }
+
+    /// MAC flag bits of lane `l` (D54), see `ps2vu::mac_lane`.
+    fn mac_lane(&mut self, l: usize, r: Value, ou: Value) -> Value {
+        let mut zb_sh = 3 - l as u32;
+        let mut sb_sh = zb_sh + 4;
+        if self.mutation == Mutation::VuMacSwapZs {
+            std::mem::swap(&mut zb_sh, &mut sb_sh);
+        }
+        let z = self.exp_zero(r);
+        let sg = self.bin_k32(BinOp::LShr, r, 31);
+        let zb = self.bin_k32(BinOp::Shl, z, zb_sh);
+        let sgb = self.bin_k32(BinOp::Shl, sg, sb_sh);
+        let u = self.bin_k32(BinOp::And, ou, 1);
+        let ub = self.bin_k32(BinOp::Shl, u, 3 - l as u32 + 8);
+        let o = self.bin_k32(BinOp::LShr, ou, 1);
+        let o = self.bin_k32(BinOp::And, o, 1);
+        let ob = self.bin_k32(BinOp::Shl, o, 3 - l as u32 + 12);
+        let a = self.or32(zb, sgb);
+        let c = self.or32(ub, ob);
+        self.or32(a, c)
+    }
+
+    /// Writes MAC and the new status for FMAC flags `mac` (`ps2vu::status_fmac`).
+    fn set_fmac_flags(&mut self, mac: Value) {
+        self.b.set_reg(crate::VU0_MAC, mac);
+        let old = self.b.get_reg(crate::VU0_STATUS, Ty::I32);
+        let mut n = self.any_bits(mac, 0xF);
+        for (k, m) in [(1, 0xF0u32), (2, 0xF00), (3, 0xF000)] {
+            let g = self.any_bits(mac, m);
+            let g = self.bin_k32(BinOp::Shl, g, k);
+            n = self.or32(n, g);
+        }
+        let keep = self.bin_k32(BinOp::And, old, 0xFF0);
+        let mut st = self.or32(keep, n);
+        if self.mutation != Mutation::VuDropSticky {
+            let sticky = self.bin_k32(BinOp::Shl, n, 6);
+            st = self.or32(st, sticky);
+        }
+        self.b.set_reg(crate::VU0_STATUS, st);
+    }
+
+    /// `VuUn`: `ft.dest = op(fs)`; mirrors `interp::vu_unary`.
+    fn vu_unary(&mut self, op: isa::VuUnary, dest: u8, ft: u8, fs: u8) {
+        use isa::VuUnary as U;
+        use pc_port_ir::ps2vu::{lane_bit, FIX_SHIFTS};
+        use pc_port_ir::FpOp;
+        let (slo, shi) = self.vf(fs);
+        let s = self.lanes(slo, shi);
+        let (olo, ohi) = self.vf(ft);
+        let mut res = self.lanes(olo, ohi);
+        for l in 0..4 {
+            if dest & lane_bit(l) == 0 {
+                continue;
+            }
+            let x = s[l];
+            res[l] = match op {
+                U::Move => x,
+                U::Mr32 => s[(l + 1) & 3],
+                U::Abs => self.bin_k32(BinOp::And, x, 0x7FFF_FFFF),
+                U::Itof(n) => {
+                    let n = FIX_SHIFTS[n as usize & 3];
+                    let f = self.b.fp(FpOp::CvtSW, x, x);
+                    if n == 0 {
+                        f
+                    } else {
+                        let k = self.k32((127 - n) << 23);
+                        self.b.fp(FpOp::Mul, f, k)
+                    }
+                }
+                U::Ftoi(n) => {
+                    let n = FIX_SHIFTS[n as usize & 3];
+                    let f = if n == 0 {
+                        x
+                    } else {
+                        let k = self.k32((127 + n) << 23);
+                        self.b.fp(FpOp::Mul, x, k)
+                    };
+                    self.b.fp(FpOp::CvtWS, f, f)
+                }
+            };
+        }
+        let (lo, hi) = self.pack_lanes(res);
+        self.set_vf(ft, lo, hi);
+    }
+
+    /// `VCLIPw.xyz`; mirrors `ps2vu::clip_bits` / `clip_update`.
+    fn vu_clip(&mut self, fs: u8, ft: u8) {
+        use pc_port_ir::FpOp;
+        let (slo, shi) = self.vf(fs);
+        let s = self.lanes(slo, shi);
+        let (tlo, thi) = self.vf(ft);
+        let w = self.lanes(tlo, thi)[3];
+        let old = self.b.get_reg(crate::VU0_CLIP, Ty::I32);
+        let pos = self.bin_k32(BinOp::And, w, 0x7FFF_FFFF);
+        let neg = self.bin_k32(BinOp::Or, pos, 0x8000_0000);
+        let mut bits = self.k32(0);
+        for (l, &x) in s.iter().enumerate().take(3) {
+            let a = self.b.fp(FpOp::CLt, pos, x);
+            let a = self.sel01(a);
+            let a = self.bin_k32(BinOp::Shl, a, 2 * l as u32);
+            let b = self.b.fp(FpOp::CLt, x, neg);
+            let b = self.sel01(b);
+            let b = self.bin_k32(BinOp::Shl, b, 2 * l as u32 + 1);
+            let ab = self.or32(a, b);
+            bits = self.or32(bits, ab);
+        }
+        let sh = self.bin_k32(BinOp::Shl, old, 6);
+        let v = self.or32(sh, bits);
+        let v = self.bin_k32(BinOp::And, v, crate::VU0_CLIP_MASK);
+        self.b.set_reg(crate::VU0_CLIP, v);
+    }
+
+    /// `VDIV/VSQRT/VRSQRT`; mirrors `ps2vu::div_unit` + `status_div`.
+    fn vu_div(&mut self, op: isa::VuDiv, fs: u8, fsf: u8, ft: u8, ftf: u8) {
+        use isa::VuDiv as D;
+        use pc_port_ir::FpOp;
+        let (slo, shi) = self.vf(fs);
+        let s = self.lanes(slo, shi)[fsf as usize & 3];
+        let (tlo, thi) = self.vf(ft);
+        let t = self.lanes(tlo, thi)[ftf as usize & 3];
+        let old = self.b.get_reg(crate::VU0_STATUS, Ty::I32);
+        let q = match op {
+            D::Div => self.b.fp(FpOp::Div, s, t),
+            D::Sqrt => self.b.fp(FpOp::Sqrt, t, t),
+            D::Rsqrt => self.b.fp(FpOp::Rsqrt, s, t),
+        };
+        let zt = self.exp_zero(t);
+        let zs = self.exp_zero(s);
+        let one = self.k32(1);
+        let nzt = self.b.bin(BinOp::Xor, zt, one);
+        let nzs = self.b.bin(BinOp::Xor, zs, one);
+        let sg = self.bin_k32(BinOp::LShr, t, 31);
+        let neg = self.b.bin(BinOp::And, nzt, sg);
+        let zz = self.b.bin(BinOp::And, zt, zs);
+        let d0 = self.b.bin(BinOp::And, zt, nzs);
+        let (inv, d) = match op {
+            D::Div => (zz, d0),
+            D::Sqrt => (neg, self.k32(0)),
+            D::Rsqrt => (self.or32(neg, zz), d0),
+        };
+        let i4 = self.bin_k32(BinOp::Shl, inv, 4);
+        let d5 = self.bin_k32(BinOp::Shl, d, 5);
+        let n = self.or32(i4, d5);
+        let keep = self.bin_k32(BinOp::And, old, 0xFCF);
+        let sticky = self.bin_k32(BinOp::Shl, n, 6);
+        let st = self.or32(keep, n);
+        let st = self.or32(st, sticky);
+        self.b.set_reg(crate::VU0_Q, q);
+        self.b.set_reg(crate::VU0_STATUS, st);
+    }
+
+    /// CTC2 to control register `rd` (not 31); mirrors `interp::ctc2`.
+    fn ctc2(&mut self, rt: u8, rd: u8) {
+        let v = self.gpr32(rt);
+        match rd {
+            0..=15 => {
+                let x = self.b.cast(CastOp::Trunc, v, Ty::I16);
+                self.set_vi(rd, x);
+            }
+            16 => {
+                let old = self.b.get_reg(crate::VU0_STATUS, Ty::I32);
+                let a = self.bin_k32(BinOp::And, old, 0x3F);
+                let b = self.bin_k32(BinOp::And, v, 0xFC0);
+                let r = self.or32(a, b);
+                self.b.set_reg(crate::VU0_STATUS, r);
+            }
+            18 => {
+                let r = self.bin_k32(BinOp::And, v, crate::VU0_CLIP_MASK);
+                self.b.set_reg(crate::VU0_CLIP, r);
+            }
+            20 => {
+                let r = self.bin_k32(BinOp::And, v, crate::VU0_R_MASK);
+                self.b.set_reg(crate::VU0_R, r);
+            }
+            21 => self.b.set_reg(crate::VU0_I, v),
+            22 => self.b.set_reg(crate::VU0_Q, v),
+            _ => {}
         }
     }
 

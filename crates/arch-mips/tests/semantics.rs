@@ -1687,4 +1687,749 @@ mod vu_sem {
         run(&mut c, 2);
         assert_eq!(getv(&c, 3)[0], 0x4020_0000);
     }
+
+    // ---------------------------------------------------------- D54: part 2
+
+    use pc_port_arch_mips::{vi, TRAP_VU, VU0_CLIP, VU0_MAC, VU0_R, VU0_STATUS};
+    use pc_port_ir::RegId;
+
+    const MAXF: u32 = 0x7FFF_FFFF;
+    const NMAXF: u32 = 0xFFFF_FFFF;
+    const NONE: u32 = 0xBF80_0000; // -1.0
+    const JUNK: [u32; 4] = [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004];
+
+    fn setr(c: &mut Cpu, r: RegId, v: u64) {
+        c.st.regs[r.0 as usize] = v;
+    }
+    fn getr(c: &Cpu, r: RegId) -> u64 {
+        c.st.regs[r.0 as usize]
+    }
+    /// `vf3 = op(vf1)` on the lanes of `dest`; vf3 starts as JUNK.
+    fn un(op: VuUnary, dest: u8, fs: [u32; 4]) -> [u32; 4] {
+        let mut c = Cpu::new(&[vu_un(op, dest, 3, 1)]);
+        setv(&mut c, 1, fs);
+        setv(&mut c, 3, JUNK);
+        c.ok();
+        getv(&c, 3)
+    }
+    /// Runs one VU0 op with vf1/vf2 and the MAC/status flags preset.
+    fn flagged(op: Op, fs: [u32; 4], ft: [u32; 4], mac: u32, status: u32) -> Cpu {
+        let mut c = Cpu::new(&[op]);
+        setv(&mut c, 1, fs);
+        setv(&mut c, 2, ft);
+        setr(&mut c, VU0_MAC, mac as u64);
+        setr(&mut c, VU0_STATUS, status as u64);
+        c.ok();
+        c
+    }
+    fn cfc2(rd: u8, setup: &[(RegId, u64)]) -> u64 {
+        let mut c = Cpu::new(&[Op::Cfc2 {
+            rt: T0,
+            rd,
+            il: false,
+        }]);
+        c.set(T0, 0x5555);
+        for &(r, v) in setup {
+            setr(&mut c, r, v);
+        }
+        c.ok();
+        c.r(T0)
+    }
+    fn ctc2(rd: u8, v: u64, setup: &[(RegId, u64)]) -> Cpu {
+        let mut c = Cpu::new(&[Op::Ctc2 {
+            rt: A0,
+            rd,
+            il: false,
+        }]);
+        c.set(A0, v);
+        for &(r, x) in setup {
+            setr(&mut c, r, x);
+        }
+        c.ok();
+        c
+    }
+
+    #[test]
+    fn mac_and_status_flags_per_lane() {
+        // vadd.xyzw vf3 = vf1 + vf2 with
+        //  x: 1.0 + -1.0 = +0          -> Z
+        //  y: -2.0 + 1.0 = -1.0        -> S
+        //  z: max + max overflows      -> O (result 0x7FFFFFFF, sign +)
+        //  w: 0x00800001 + 0x80800000 = 2^-149 (exact, non-zero, below the
+        //     smallest normal) -> packed as +0 -> Z and U.
+        // MAC bit of lane l (x -> b = 3 .. w -> b = 0): Z = b, S = b+4, U = b+8, O = b+12.
+        //  Z: x (bit 3) + w (bit 0) = 0x9;  S: y (bit 2+4) = 0x40;
+        //  U: w (bit 0+8) = 0x100;          O: z (bit 1+12) = 0x2000.
+        // MAC = 0x2149. Status bits 0..3 = Z|S|U|O = 0xF, sticky 6..9 = 0x3C0.
+        let op = vu_op(VuArith::Add, VuSrc::Vec, false, XYZW, 3, 1, 2);
+        let fs = [ONE, 0xC000_0000, MAXF, 0x0080_0001];
+        let ft = [NONE, ONE, MAXF, 0x8080_0000];
+        let c = flagged(op, fs, ft, 0xFFFF, 0);
+        assert_eq!(getv(&c, 3), [0, NONE, MAXF, 0]);
+        assert_eq!(getr(&c, VU0_MAC), 0x2149);
+        assert_eq!(getr(&c, VU0_STATUS), 0x3CF);
+        // A second op with no flags: MAC = 0, the non-sticky bits 0..3 are
+        // replaced by 0, the sticky bits 6..9 stay: status = 0x3C0.
+        let mut c2 = Cpu::new(&[op, vu_op(VuArith::Add, VuSrc::Vec, false, XYZW, 4, 5, 5)]);
+        setv(&mut c2, 1, fs);
+        setv(&mut c2, 2, ft);
+        setv(&mut c2, 5, [ONE; 4]);
+        run(&mut c2, 2);
+        assert_eq!(getv(&c2, 4), [TWO; 4]);
+        assert_eq!(getr(&c2, VU0_MAC), 0);
+        assert_eq!(getr(&c2, VU0_STATUS), 0x3C0);
+    }
+
+    #[test]
+    fn mac_covers_only_dest_lanes_and_keeps_id_bits() {
+        // vsub.x: only x counts; y (max - -max) would overflow.
+        // x = 1.0 - 2.0 = -1.0: S of lane x = bit 7 (0x80);
+        // status: S (bit 1) + sticky S (bit 7) = 0x82; I/D (0x30) and their
+        // sticky copies (0xC00) are kept; the old Z (bit 0) is replaced.
+        let op = vu_op(VuArith::Sub, VuSrc::Vec, false, 0b1000, 3, 1, 2);
+        let c = flagged(op, [ONE, MAXF, 0, ONE], [TWO, NMAXF, 0, ONE], 0x5555, 0xC31);
+        assert_eq!(getv(&c, 3)[0], NONE);
+        assert_eq!(getr(&c, VU0_MAC), 0x80);
+        assert_eq!(getr(&c, VU0_STATUS), 0xC30 | 0x82);
+    }
+
+    #[test]
+    fn acc_forms_set_flags_too() {
+        // vadda.xyzw: z = max + max overflows -> O of lane z = bit 13 = 0x2000;
+        // status O (bit 3) + sticky O (bit 9) = 0x208.
+        let op = vu_op(VuArith::Add, VuSrc::Vec, true, XYZW, 0, 1, 2);
+        let c = flagged(op, [ONE, ONE, MAXF, ONE], [ONE, ONE, MAXF, ONE], 0, 0);
+        assert_eq!(acc(&c), [TWO, TWO, MAXF, TWO]);
+        assert_eq!(getr(&c, VU0_MAC), 0x2000);
+        assert_eq!(getr(&c, VU0_STATUS), 0x208);
+    }
+
+    #[test]
+    fn madd_flags_come_from_the_final_sum() {
+        // (a) product overflows, sum does not: ACC = -max, vmadd.x max * 2.0.
+        // The product saturates to +max, ACC + product = -max + max = +0
+        // exactly: Z only (lane x Z = bit 3 = 0x8), no O. Status Z + sticky Z.
+        let mut c = Cpu::new(&[vu_op(VuArith::Madd, VuSrc::Vec, false, 0b1000, 3, 1, 2)]);
+        setv(&mut c, 1, [MAXF, 0, 0, 0]);
+        setv(&mut c, 2, [TWO, 0, 0, 0]);
+        set_acc(&mut c, [NMAXF, 0, 0, 0]);
+        c.ok();
+        assert_eq!(getv(&c, 3)[0], 0);
+        assert_eq!(getr(&c, VU0_MAC), 0x8);
+        assert_eq!(getr(&c, VU0_STATUS), 0x1 | 0x40);
+        // (b) the product is fine, the sum overflows: ACC = max, max * 1.0 = max,
+        // sum saturates: O of lane x = bit 15 = 0x8000, result 0x7FFFFFFF.
+        let mut c = Cpu::new(&[vu_op(VuArith::Madd, VuSrc::Vec, false, 0b1000, 3, 1, 2)]);
+        setv(&mut c, 1, [MAXF, 0, 0, 0]);
+        setv(&mut c, 2, [ONE, 0, 0, 0]);
+        set_acc(&mut c, [MAXF, 0, 0, 0]);
+        c.ok();
+        assert_eq!(getv(&c, 3)[0], MAXF);
+        assert_eq!(getr(&c, VU0_MAC), 0x8000);
+        assert_eq!(getr(&c, VU0_STATUS), 0x8 | 0x200);
+        // (c) MSUB, like (a): ACC = max, product max * 2.0 saturates to +max,
+        // ACC - product = +0: Z only.
+        let mut c = Cpu::new(&[vu_op(VuArith::Msub, VuSrc::Vec, false, 0b1000, 3, 1, 2)]);
+        setv(&mut c, 1, [MAXF, 0, 0, 0]);
+        setv(&mut c, 2, [TWO, 0, 0, 0]);
+        set_acc(&mut c, [MAXF, 0, 0, 0]);
+        c.ok();
+        assert_eq!(getv(&c, 3)[0], 0);
+        assert_eq!(getr(&c, VU0_MAC), 0x8);
+    }
+
+    #[test]
+    fn non_fmac_ops_leave_flags_alone() {
+        // MAX, MINI, ABS, MOVE, MR32, ITOF, FTOI and CLIP touch neither MAC nor status.
+        let ops = [
+            vu_op(VuArith::Max, VuSrc::Vec, false, XYZW, 3, 1, 2),
+            vu_op(VuArith::Min, VuSrc::Bc(1), false, XYZW, 3, 1, 2),
+            vu_un(VuUnary::Abs, XYZW, 3, 1),
+            vu_un(VuUnary::Move, XYZW, 3, 1),
+            vu_un(VuUnary::Mr32, XYZW, 3, 1),
+            vu_un(VuUnary::Itof(1), XYZW, 3, 1),
+            vu_un(VuUnary::Ftoi(1), XYZW, 3, 1),
+            Op::VuClip { fs: 1, ft: 2 },
+        ];
+        for op in ops {
+            let c = flagged(op, [MAXF, ONE, 0, 0x8000_0000], [ONE; 4], 0x1234, 0x2A5);
+            assert_eq!(getr(&c, VU0_MAC), 0x1234, "{op:?}");
+            assert_eq!(getr(&c, VU0_STATUS), 0x2A5, "{op:?}");
+        }
+    }
+
+    fn div_op(fs: u8, fsf: u8, ft: u8, ftf: u8) -> Op {
+        vu_div(VuDiv::Div, fs, fsf, ft, ftf)
+    }
+
+    #[test]
+    fn divide_unit_values_and_flags() {
+        // 1.0 / +0: D (bit 5) + sticky D (bit 11) = 0x820, Q = +max.
+        let c = flagged(div_op(1, 0, 2, 0), [ONE; 4], [0; 4], 0x77, 0);
+        assert_eq!(getr(&c, VU0_Q), MAXF as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0x820);
+        assert_eq!(getr(&c, VU0_MAC), 0x77, "DIV leaves MAC alone");
+        // -1.0 / +0 = -max.
+        let c = flagged(div_op(1, 0, 2, 0), [NONE; 4], [0; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), NMAXF as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0x820);
+        // 0 / 0: I (bit 4) + sticky I (bit 10) = 0x410, no D.
+        let c = flagged(div_op(1, 0, 2, 0), [0; 4], [0; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_STATUS), 0x410);
+        // A denormal divisor counts as zero: 1.0 / 0x00000001 -> D.
+        let c = flagged(div_op(1, 0, 2, 0), [ONE; 4], [1; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_STATUS), 0x820);
+        // Field selection and truncation: vf1 = (1,2,3,4), vf2 = (5,6,7,8);
+        // vdiv Q, vf1w, vf2y = 4/6 = 2/3 = 1.0101..b * 2^-1: 23 fraction bits
+        // 0101 0101 0101 0101 0101 010 = 0x2AAAAA, exponent 126 -> 0x3F2AAAAA
+        // (round to nearest would give 0x3F2AAAAB). The old I/D (0x30) are
+        // replaced by 0; Z/S/U/O (0xF) and the sticky bits (0xFC0) stay.
+        let c = flagged(
+            div_op(1, 3, 2, 1),
+            [ONE, TWO, THREE, FOUR],
+            [FIVE, SIX, SEVEN, EIGHT],
+            0,
+            0xFFF,
+        );
+        assert_eq!(getr(&c, VU0_Q), 0x3F2A_AAAA);
+        assert_eq!(getr(&c, VU0_STATUS), 0xFCF);
+        // Exact: vf1.y = 6 over vf2.w = 2 = 3.
+        let c = flagged(
+            div_op(1, 1, 2, 3),
+            [ONE, SIX, THREE, FOUR],
+            [FIVE, SIX, SEVEN, TWO],
+            0,
+            0,
+        );
+        assert_eq!(getr(&c, VU0_Q), THREE as u64);
+    }
+
+    #[test]
+    fn sqrt_and_rsqrt_values_and_flags() {
+        let sq = |ftf| vu_div(VuDiv::Sqrt, 0, 0, 2, ftf);
+        // sqrt(-4.0) = sqrt(|x|) = 2.0 with I (0x410).
+        let c = flagged(sq(0), [0; 4], [0xC080_0000; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), TWO as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0x410);
+        // sqrt(9.0) = 3.0 from lane y; the old I/D bits (0x30) are cleared
+        // and their sticky copies (0xC00) stay.
+        let c = flagged(sq(1), [0; 4], [0, 0x4110_0000, 0, 0], 0, 0xC30);
+        assert_eq!(getr(&c, VU0_Q), THREE as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0xC00);
+        // sqrt(+0): Q = 0, no flags.
+        let c = flagged(sq(0), [0; 4], [0; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), 0);
+        assert_eq!(getr(&c, VU0_STATUS), 0);
+        // rsqrt: Q = fs.z / sqrt(ft.w) = 8.0 / sqrt(4.0) = 4.0.
+        let rs = |fsf, ftf| vu_div(VuDiv::Rsqrt, 1, fsf, 2, ftf);
+        let c = flagged(rs(2, 3), [0, 0, EIGHT, 0], [0, 0, 0, FOUR], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), FOUR as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0);
+        // 8.0 / sqrt(-4.0) = 4.0 with I.
+        let c = flagged(rs(2, 3), [0, 0, EIGHT, 0], [0, 0, 0, 0xC080_0000], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), FOUR as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0x410);
+        // 1.0 / sqrt(0): division by zero: D (0x820), Q = +max.
+        let c = flagged(rs(0, 0), [ONE; 4], [0; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_Q), MAXF as u64);
+        assert_eq!(getr(&c, VU0_STATUS), 0x820);
+        // 0 / sqrt(0): I (0x410).
+        let c = flagged(rs(0, 0), [0; 4], [0; 4], 0, 0);
+        assert_eq!(getr(&c, VU0_STATUS), 0x410);
+    }
+
+    #[test]
+    fn q_register_feeds_q_forms_after_div() {
+        // vdiv Q, vf1x, vf2x = 1/4 = 0.25 (0x3E800000); vmulq.xyzw vf3 = vf1 * Q.
+        let mut c = Cpu::new(&[
+            div_op(1, 0, 2, 0),
+            vu_op(VuArith::Mul, VuSrc::Q, false, XYZW, 3, 1, 0),
+        ]);
+        setv(&mut c, 1, [ONE, TWO, THREE, FOUR]);
+        setv(&mut c, 2, [FOUR, 0, 0, 0]);
+        run(&mut c, 2);
+        assert_eq!(getr(&c, VU0_Q), 0x3E80_0000);
+        // 0.25, 0.5 = 0x3F000000, 0.75 = 0x3F400000, 1.0.
+        assert_eq!(getv(&c, 3), [0x3E80_0000, 0x3F00_0000, 0x3F40_0000, ONE]);
+    }
+
+    #[test]
+    fn nop_and_waitq_do_nothing() {
+        for w in [false, true] {
+            let mut c = Cpu::new(&[Op::VuNop { waitq: w }]);
+            setv(&mut c, 1, [ONE; 4]);
+            setr(&mut c, VU0_Q, 7);
+            let before = c.st.clone();
+            c.ok();
+            for r in 0..c.st.regs.len() {
+                if r == pc_port_arch_mips::PC.0 as usize || r == pc_port_arch_mips::NPC.0 as usize {
+                    continue;
+                }
+                assert_eq!(c.st.regs[r], before.regs[r], "reg {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn clip_judgement_and_shifting() {
+        // vclipw.xyz vf1, vf2w. Bits: 0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z.
+        // 1st: |w| = 2.0, fs = (3, -3, 1): +x (bit 0) and -y (bit 3) = 0x9.
+        // 2nd: w = -2.0 (|w| = 2): fs = (-5, 0.5, 2.5): -x (bit 1), +z (bit 4)
+        // = 0x12; clip = 0x9 << 6 | 0x12 = 0x240 | 0x12 = 0x252.
+        // 3rd: fs = (2, -2, 2) is exactly |w|: strict compares, nothing set;
+        // clip = 0x252 << 6 = 0x9480.
+        let mut c = Cpu::new(&[Op::VuClip { fs: 1, ft: 2 }; 3]);
+        setr(&mut c, VU0_MAC, 0x1234);
+        setv(&mut c, 1, [THREE, 0xC040_0000, ONE, 0]);
+        setv(&mut c, 2, [0, 0, 0, TWO]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0x9);
+        setv(&mut c, 1, [0xC0A0_0000, 0x3F00_0000, 0x4020_0000, 0]);
+        setv(&mut c, 2, [0, 0, 0, 0xC000_0000]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0x252);
+        setv(&mut c, 1, [TWO, 0xC000_0000, TWO, 0]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0x9480);
+        assert_eq!(getr(&c, VU0_MAC), 0x1234);
+        // The flag keeps 24 bits: all ones shifted by 6 = 0xFFFFC0.
+        let mut c = Cpu::new(&[Op::VuClip { fs: 1, ft: 2 }]);
+        setr(&mut c, VU0_CLIP, 0xFF_FFFF);
+        setv(&mut c, 2, [0, 0, 0, TWO]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0xFF_FFC0);
+        // (4, -4, 4) vs 2: +x (bit 0), -y (bit 3), +z (bit 4) = 1 | 8 | 16 = 0x19.
+        let mut c = Cpu::new(&[Op::VuClip { fs: 1, ft: 2 }]);
+        setv(&mut c, 1, [FOUR, 0xC080_0000, FOUR, 0]);
+        setv(&mut c, 2, [0, 0, 0, TWO]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0x19);
+        // (-4, 4, -4) vs 2: -x (bit 1), +y (bit 2), -z (bit 5) = 2 | 4 | 32 = 0x26.
+        let mut c = Cpu::new(&[Op::VuClip { fs: 1, ft: 2 }]);
+        setv(&mut c, 1, [0xC080_0000, FOUR, 0xC080_0000, 0]);
+        setv(&mut c, 2, [0, 0, 0, TWO]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0x26);
+        // Denormal operands count as zero: fs = (denormal, -denormal) vs w = 0.
+        let mut c = Cpu::new(&[Op::VuClip { fs: 1, ft: 2 }]);
+        setv(&mut c, 1, [1, 0x8000_0001, 0, 0]);
+        setv(&mut c, 2, [0, 0, 0, 0]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_CLIP), 0);
+    }
+
+    #[test]
+    fn itof_each_scale() {
+        // ITOF0: 1 -> 1.0, -1 -> -1.0, 0 -> 0, 0x7FFFFFFF = 2^31 - 1 truncates
+        // to 24 bits: 1.11..1b (23 ones) * 2^30 = 0x4EFFFFFF (nearest would
+        // be 0x4F000000).
+        assert_eq!(
+            un(VuUnary::Itof(0), XYZW, [1, 0xFFFF_FFFF, 0, 0x7FFF_FFFF]),
+            [ONE, NONE, 0, 0x4EFF_FFFF]
+        );
+        // ITOF4 (divide by 16): 0x18 = 24 -> 1.5; 0x1800 = 6144 -> 384 = 1.5 * 2^8
+        // (exp 135: 0x43800000 | 0x400000); 0xC000 = 49152 -> 3072 = 1.5 * 2^11
+        // (exp 138: 0x45000000 | 0x400000); -0x18 -> -1.5.
+        assert_eq!(
+            un(VuUnary::Itof(1), XYZW, [0x18, 0x1800, 0xC000, 0xFFFF_FFE8]),
+            [0x3FC0_0000, 0x43C0_0000, 0x4540_0000, 0xBFC0_0000]
+        );
+        // ITOF12 (divide by 4096): 0x18 -> 1.5 * 2^-8 (exp 119 = 0x77:
+        // 0x3B800000 | 0x400000); 0x1800 -> 1.5; 0xC000 -> 12 = 1.5 * 2^3
+        // (exp 130: 0x41000000 | 0x400000); -0x1800 -> -1.5.
+        assert_eq!(
+            un(VuUnary::Itof(2), XYZW, [0x18, 0x1800, 0xC000, 0xFFFF_E800]),
+            [0x3BC0_0000, 0x3FC0_0000, 0x4140_0000, 0xBFC0_0000]
+        );
+        // ITOF15 (divide by 32768): 0x18 -> 1.5 * 2^-11 (exp 116 = 0x74:
+        // 0x3A000000 | 0x400000); 0x1800 -> 1.5 * 2^-3 (exp 124 = 0x7C:
+        // 0x3E000000 | 0x400000); 0xC000 -> 1.5; 0x8000 -> 1.0.
+        assert_eq!(
+            un(VuUnary::Itof(3), XYZW, [0x18, 0x1800, 0xC000, 0x8000]),
+            [0x3A40_0000, 0x3E40_0000, 0x3FC0_0000, ONE]
+        );
+        // Dest mask: only y.
+        assert_eq!(
+            un(VuUnary::Itof(2), 0b0100, [0, 0x1800, 0, 0]),
+            [JUNK[0], 0x3FC0_0000, JUNK[2], JUNK[3]]
+        );
+    }
+
+    #[test]
+    fn ftoi_each_scale_and_saturation() {
+        // FTOI0 truncates toward zero: -1.5 -> -1, 1.5 -> 1, 2.5 -> 2, 0.5 -> 0.
+        assert_eq!(
+            un(
+                VuUnary::Ftoi(0),
+                XYZW,
+                [0xBFC0_0000, 0x3FC0_0000, 0x4020_0000, 0x3F00_0000]
+            ),
+            [0xFFFF_FFFF, 1, 2, 0]
+        );
+        // FTOI4 (x16): 2.5 -> 40 = 0x28; -2.5 -> -40 = 0xFFFFFFD8; 0.5 -> 8;
+        // 0.0625 (2^-4 = 0x3D800000) -> 1.
+        assert_eq!(
+            un(
+                VuUnary::Ftoi(1),
+                XYZW,
+                [0x4020_0000, 0xC020_0000, 0x3F00_0000, 0x3D80_0000]
+            ),
+            [0x28, 0xFFFF_FFD8, 8, 1]
+        );
+        // FTOI12 (x4096): 1.5 -> 6144 = 0x1800; -1.5 -> -6144 = 0xFFFFE800.
+        assert_eq!(
+            un(VuUnary::Ftoi(2), 0b1100, [0x3FC0_0000, 0xBFC0_0000, 0, 0]),
+            [0x1800, 0xFFFF_E800, JUNK[2], JUNK[3]]
+        );
+        // FTOI15 (x32768): 1.5 -> 49152 = 0xC000; 0.75 (0x3F400000) -> 24576 = 0x6000.
+        assert_eq!(
+            un(VuUnary::Ftoi(3), 0b1100, [0x3FC0_0000, 0x3F40_0000, 0, 0]),
+            [0xC000, 0x6000, JUNK[2], JUNK[3]]
+        );
+        // Saturation: FTOI0 of 2^31 (0x4F000000) -> 0x7FFFFFFF; -2^31
+        // (0xCF000000) is exactly representable -> 0x80000000; -2^32
+        // (0xCF800000) and -max -> 0x80000000; +max -> 0x7FFFFFFF.
+        assert_eq!(
+            un(
+                VuUnary::Ftoi(0),
+                XYZW,
+                [0x4F00_0000, 0xCF00_0000, 0xCF80_0000, MAXF]
+            ),
+            [0x7FFF_FFFF, 0x8000_0000, 0x8000_0000, 0x7FFF_FFFF]
+        );
+        assert_eq!(
+            un(VuUnary::Ftoi(0), 0b1000, [NMAXF, 0, 0, 0])[0],
+            0x8000_0000
+        );
+        // FTOI4 of 2^27 (0x4D000000): 2^31 saturates; of -2^27 exactly -2^31.
+        // FTOI15 of 2^16 (0x47800000): 2^31 saturates.
+        assert_eq!(
+            un(VuUnary::Ftoi(1), 0b1100, [0x4D00_0000, 0xCD00_0000, 0, 0])[..2],
+            [0x7FFF_FFFF, 0x8000_0000]
+        );
+        assert_eq!(
+            un(VuUnary::Ftoi(3), 0b1000, [0x4780_0000, 0, 0, 0])[0],
+            0x7FFF_FFFF
+        );
+        // Denormal input = 0.
+        assert_eq!(un(VuUnary::Ftoi(1), 0b1000, [1, 0, 0, 0])[0], 0);
+    }
+
+    #[test]
+    fn mr32_rotates_lanes() {
+        // (A, B, C, D) -> (B, C, D, A) (x <- y, y <- z, z <- w, w <- x).
+        let v = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        assert_eq!(
+            un(VuUnary::Mr32, XYZW, v),
+            [0x2222_2222, 0x3333_3333, 0x4444_4444, 0x1111_1111]
+        );
+        // Single lanes: x gets B, y gets C, z gets D, w gets A; others keep.
+        assert_eq!(
+            un(VuUnary::Mr32, 0b1000, v),
+            [0x2222_2222, JUNK[1], JUNK[2], JUNK[3]]
+        );
+        assert_eq!(
+            un(VuUnary::Mr32, 0b0100, v),
+            [JUNK[0], 0x3333_3333, JUNK[2], JUNK[3]]
+        );
+        assert_eq!(
+            un(VuUnary::Mr32, 0b0010, v),
+            [JUNK[0], JUNK[1], 0x4444_4444, JUNK[3]]
+        );
+        assert_eq!(
+            un(VuUnary::Mr32, 0b0001, v),
+            [JUNK[0], JUNK[1], JUNK[2], 0x1111_1111]
+        );
+        // In place: vmr32 vf1, vf1 reads before it writes.
+        let mut c = Cpu::new(&[vu_un(VuUnary::Mr32, XYZW, 1, 1)]);
+        setv(&mut c, 1, v);
+        c.ok();
+        assert_eq!(
+            getv(&c, 1),
+            [0x2222_2222, 0x3333_3333, 0x4444_4444, 0x1111_1111]
+        );
+    }
+
+    #[test]
+    fn move_abs_and_vf0() {
+        let v = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        assert_eq!(
+            un(VuUnary::Move, 0b0101, v),
+            [JUNK[0], 0x2222_2222, JUNK[2], 0x4444_4444]
+        );
+        // ABS clears bit 31 only: -1.0 -> 1.0, 1.0, -0 -> +0, 0xFFFFFFFF -> max;
+        // a denormal keeps its mantissa (pure bit operation).
+        assert_eq!(
+            un(VuUnary::Abs, XYZW, [NONE, ONE, 0x8000_0000, NMAXF]),
+            [ONE, ONE, 0, MAXF]
+        );
+        assert_eq!(un(VuUnary::Abs, 0b1000, [0x8000_0001, 0, 0, 0])[0], 1);
+        // vmove.xyzw vf0, vf1 is dropped; vmove.xyzw vf2, vf0 then gives
+        // (0, 0, 0, 1.0).
+        let mut c = Cpu::new(&[
+            vu_un(VuUnary::Move, XYZW, 0, 1),
+            vu_un(VuUnary::Move, XYZW, 2, 0),
+        ]);
+        setv(&mut c, 1, v);
+        run(&mut c, 2);
+        assert_eq!(getv(&c, 2), [0, 0, 0, ONE]);
+    }
+
+    #[test]
+    fn max_and_mini_forms() {
+        // vf1 = (1, -2, 3, -4), vf2 = (0.5, -3, 3.5, -1).
+        let fs = [ONE, 0xC000_0000, THREE, 0xC080_0000];
+        let ft = [0x3F00_0000, 0xC040_0000, 0x4060_0000, NONE];
+        // vector: max = (1, -2, 3.5, -1); mini = (0.5, -3, 3, -4).
+        assert_eq!(
+            one(VuArith::Max, VuSrc::Vec, XYZW, fs, ft),
+            [ONE, 0xC000_0000, 0x4060_0000, NONE]
+        );
+        assert_eq!(
+            one(VuArith::Min, VuSrc::Vec, XYZW, fs, ft),
+            [0x3F00_0000, 0xC040_0000, THREE, 0xC080_0000]
+        );
+        // broadcast x (0.5): max = (1, 0.5, 3, 0.5); mini = (0.5, -2, 0.5, -4).
+        assert_eq!(
+            one(VuArith::Max, VuSrc::Bc(0), XYZW, fs, ft),
+            [ONE, 0x3F00_0000, THREE, 0x3F00_0000]
+        );
+        assert_eq!(
+            one(VuArith::Min, VuSrc::Bc(0), XYZW, fs, ft),
+            [0x3F00_0000, 0xC000_0000, 0x3F00_0000, 0xC080_0000]
+        );
+        // broadcast w (-1.0): max = (1, -1, 3, -1); mini = (-1, -2, -1, -4).
+        assert_eq!(
+            one(VuArith::Max, VuSrc::Bc(3), XYZW, fs, ft),
+            [ONE, NONE, THREE, NONE]
+        );
+        assert_eq!(
+            one(VuArith::Min, VuSrc::Bc(3), XYZW, fs, ft),
+            [NONE, 0xC000_0000, NONE, 0xC080_0000]
+        );
+        // I = 2.0 (vf2 is not read): maxi = (2, 2, 3, 2); minii = (1, -2, 2, -4).
+        for (op, want) in [
+            (VuArith::Max, [TWO, TWO, THREE, TWO]),
+            (VuArith::Min, [ONE, 0xC000_0000, TWO, 0xC080_0000]),
+        ] {
+            let mut c = Cpu::new(&[vu_op(op, VuSrc::I, false, XYZW, 3, 1, 0)]);
+            setv(&mut c, 1, fs);
+            setr(&mut c, VU0_I, TWO as u64);
+            c.ok();
+            assert_eq!(getv(&c, 3), want, "{op:?}");
+        }
+        // Dest mask: max.xw keeps y, z of vf3.
+        assert_eq!(
+            one(VuArith::Max, VuSrc::Vec, 0b1001, fs, ft),
+            [ONE, JUNK[1], JUNK[2], NONE]
+        );
+    }
+
+    #[test]
+    fn vmtir_truncates_and_vmfir_sign_extends() {
+        // vmtir vi3, vf1.<f>: low 16 bits of the lane.
+        let v = [0x1234_5678, 0xFFFF_8001, 0xDEAD_BEEF, 0x0001_0000];
+        for (f, want) in [(0u8, 0x5678u64), (1, 0x8001), (2, 0xBEEF), (3, 0)] {
+            let mut c = Cpu::new(&[Op::VuMtir {
+                it: 3,
+                fs: 1,
+                fsf: f,
+            }]);
+            setv(&mut c, 1, v);
+            setr(&mut c, vi(3), 0x1111);
+            c.ok();
+            assert_eq!(getr(&c, vi(3)), want, "fsf {f}");
+        }
+        // vmtir vi0 is dropped (vi0's register slot aliases Q in the file).
+        let mut c = Cpu::new(&[Op::VuMtir {
+            it: 0,
+            fs: 1,
+            fsf: 0,
+        }]);
+        setv(&mut c, 1, v);
+        setr(&mut c, VU0_Q, 0x4242);
+        c.ok();
+        assert_eq!(getr(&c, VU0_Q), 0x4242);
+        // vmfir.xz vf2, vi4 with vi4 = 0x8001: x = z = 0xFFFF8001, y/w keep.
+        let mut c = Cpu::new(&[Op::VuMfir {
+            dest: 0b1010,
+            ft: 2,
+            is: 4,
+        }]);
+        setv(&mut c, 2, JUNK);
+        setr(&mut c, vi(4), 0x8001);
+        c.ok();
+        assert_eq!(getv(&c, 2), [0xFFFF_8001, JUNK[1], 0xFFFF_8001, JUNK[3]]);
+        // 0x7FFF stays positive; all four lanes.
+        let mut c = Cpu::new(&[Op::VuMfir {
+            dest: XYZW,
+            ft: 2,
+            is: 4,
+        }]);
+        setr(&mut c, vi(4), 0x7FFF);
+        c.ok();
+        assert_eq!(getv(&c, 2), [0x7FFF; 4]);
+        // vmfir from vi0 gives 0 even if the aliased slot holds Q.
+        let mut c = Cpu::new(&[Op::VuMfir {
+            dest: XYZW,
+            ft: 2,
+            is: 0,
+        }]);
+        setv(&mut c, 2, JUNK);
+        setr(&mut c, VU0_Q, 0x4242);
+        c.ok();
+        assert_eq!(getv(&c, 2), [0; 4]);
+        // vmfir into vf0 is dropped.
+        let mut c = Cpu::new(&[
+            Op::VuMfir {
+                dest: XYZW,
+                ft: 0,
+                is: 4,
+            },
+            vu_un(VuUnary::Move, XYZW, 2, 0),
+        ]);
+        setr(&mut c, vi(4), 0x1234);
+        run(&mut c, 2);
+        assert_eq!(getv(&c, 2), [0, 0, 0, ONE]);
+    }
+
+    fn ialu(op: VuIalu, a: u64, b: u64) -> u64 {
+        let mut c = Cpu::new(&[vu_ialu(op, 1, 2, 3)]);
+        setr(&mut c, vi(1), 0x7777);
+        setr(&mut c, vi(2), a);
+        setr(&mut c, vi(3), b);
+        c.ok();
+        getr(&c, vi(1))
+    }
+    fn iaddi(a: u64, imm: i8) -> u64 {
+        let mut c = Cpu::new(&[Op::VuIaddi { it: 1, is: 2, imm }]);
+        setr(&mut c, vi(2), a);
+        c.ok();
+        getr(&c, vi(1))
+    }
+
+    #[test]
+    fn integer_alu_ops_wrap_at_16_bits() {
+        assert_eq!(ialu(VuIalu::Add, 0x0001, 0x0002), 3);
+        assert_eq!(ialu(VuIalu::Add, 0xFFFF, 0x0002), 0x0001); // wraps
+        assert_eq!(ialu(VuIalu::Add, 0x8000, 0x8000), 0);
+        assert_eq!(ialu(VuIalu::Sub, 0x0005, 0x0003), 2);
+        assert_eq!(ialu(VuIalu::Sub, 0x0000, 0x0001), 0xFFFF); // wraps
+        assert_eq!(ialu(VuIalu::And, 0xF0F0, 0x0FF0), 0x00F0);
+        assert_eq!(ialu(VuIalu::Or, 0xF0F0, 0x0FF0), 0xFFF0);
+        // viaddi: imm5 is signed (-16..15).
+        assert_eq!(iaddi(0x0010, -16), 0);
+        assert_eq!(iaddi(0x0000, -16), 0xFFF0);
+        assert_eq!(iaddi(0x0010, 15), 0x1F);
+        assert_eq!(iaddi(0xFFFF, 15), 0x000E);
+        assert_eq!(iaddi(5, -3), 2);
+    }
+
+    #[test]
+    fn vi0_reads_zero_and_ignores_writes() {
+        // vi0 shares its register slot with Q in the register file; the
+        // interpreter must special-case it. Q = 0x1234 must not leak.
+        let mut c = Cpu::new(&[
+            Op::VuIaddi {
+                it: 1,
+                is: 0,
+                imm: 5,
+            },
+            vu_ialu(VuIalu::Add, 0, 1, 1),
+            vu_ialu(VuIalu::Or, 2, 0, 0),
+            Op::VuIaddi {
+                it: 0,
+                is: 1,
+                imm: 7,
+            },
+        ]);
+        setr(&mut c, VU0_Q, 0x1234);
+        setr(&mut c, vi(2), 0x9999);
+        run(&mut c, 4);
+        assert_eq!(getr(&c, vi(1)), 5);
+        assert_eq!(getr(&c, vi(2)), 0);
+        assert_eq!(getr(&c, VU0_Q), 0x1234);
+        // CFC2 $vi0 reads 0, CTC2 $vi0 is dropped.
+        assert_eq!(cfc2(0, &[(VU0_Q, 0x1234)]), 0);
+        let c = ctc2(0, 0xFFFF, &[(VU0_Q, 0x1234)]);
+        assert_eq!(getr(&c, VU0_Q), 0x1234);
+    }
+
+    #[test]
+    fn cfc2_reads_with_sign_extension() {
+        // status 0x800 (bit 11) is a small positive value.
+        assert_eq!(cfc2(16, &[(VU0_STATUS, 0x800)]), 0x800);
+        assert_eq!(cfc2(17, &[(VU0_MAC, 0x1234)]), 0x1234);
+        assert_eq!(cfc2(18, &[(VU0_CLIP, 0xAB_CDEF)]), 0xAB_CDEF);
+        assert_eq!(cfc2(20, &[(VU0_R, 0x7F_FFFF)]), 0x7F_FFFF);
+        // I and Q hold float patterns: sign-extended from bit 31 like CFC1.
+        assert_eq!(cfc2(21, &[(VU0_I, 0xBF80_0000)]), 0xFFFF_FFFF_BF80_0000);
+        assert_eq!(cfc2(22, &[(VU0_Q, 0x3F80_0000)]), 0x3F80_0000);
+        // vi registers read zero-extended (16 bits).
+        assert_eq!(cfc2(3, &[(vi(3), 0x8001)]), 0x8001);
+        assert_eq!(cfc2(15, &[(vi(15), 0xFFFF)]), 0xFFFF);
+        // Unmapped control registers read 0 (the destination is overwritten).
+        for rd in [19u8, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+            assert_eq!(cfc2(rd, &[]), 0, "rd {rd}");
+        }
+    }
+
+    #[test]
+    fn ctc2_writes_masked_values() {
+        // Status: only bits 6..11 (the sticky flags) are written; bits 0..5 keep.
+        let c = ctc2(16, 0xFFFF_FFFF, &[(VU0_STATUS, 0x15)]);
+        assert_eq!(getr(&c, VU0_STATUS), 0xFD5);
+        let c = ctc2(16, 0x0000_003F, &[(VU0_STATUS, 0xFC0 | 0x2A)]);
+        assert_eq!(getr(&c, VU0_STATUS), 0x2A);
+        // The MAC flag is read-only.
+        let c = ctc2(17, 0xFFFF, &[(VU0_MAC, 0x1234)]);
+        assert_eq!(getr(&c, VU0_MAC), 0x1234);
+        // Clip is 24 bits, R is 23 bits, I and Q are full words.
+        let c = ctc2(18, 0xFFFF_FFFF, &[]);
+        assert_eq!(getr(&c, VU0_CLIP), 0xFF_FFFF);
+        let c = ctc2(20, 0xFFFF_FFFF, &[]);
+        assert_eq!(getr(&c, VU0_R), 0x7F_FFFF);
+        let c = ctc2(21, 0xFFFF_FFFF_BF80_0000, &[]);
+        assert_eq!(getr(&c, VU0_I), 0xBF80_0000);
+        let c = ctc2(22, 0x4000_0000, &[]);
+        assert_eq!(getr(&c, VU0_Q), 0x4000_0000);
+        // vi: low 16 bits.
+        let c = ctc2(3, 0x1234_5678, &[]);
+        assert_eq!(getr(&c, vi(3)), 0x5678);
+        // Unmapped registers (19, 23..30) ignore writes: only pc/npc change.
+        for rd in [19u8, 23, 25, 30] {
+            let c = ctc2(rd, 0xFFFF_FFFF, &[]);
+            let mut fresh = Cpu::new(&[Op::Ctc2 {
+                rt: A0,
+                rd,
+                il: false,
+            }]);
+            fresh.set(A0, 0xFFFF_FFFF);
+            for r in 0..c.st.regs.len() {
+                if r == pc_port_arch_mips::PC.0 as usize || r == pc_port_arch_mips::NPC.0 as usize {
+                    continue;
+                }
+                assert_eq!(c.st.regs[r], fresh.st.regs[r], "rd {rd} reg {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn microprogram_starts_trap_with_state_unchanged() {
+        // VCALLMS / VCALLMSR / CTC2 $vi31 (CMSAR1) would start VU microcode.
+        let mut c = Cpu::new(&[Op::VuCallms { imm: 0x24 }]);
+        setv(&mut c, 1, [ONE; 4]);
+        setr(&mut c, vi(15), 0x40);
+        c.traps(TRAP_VU);
+        let mut c = Cpu::new(&[Op::VuCallmsr]);
+        c.traps(TRAP_VU);
+        let mut c = Cpu::new(&[Op::Ctc2 {
+            rt: A0,
+            rd: 31,
+            il: false,
+        }]);
+        c.set(A0, 0x1234);
+        c.traps(TRAP_VU);
+        assert_eq!(TRAP_VU, 0x102);
+    }
 }

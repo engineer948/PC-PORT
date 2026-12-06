@@ -282,6 +282,15 @@ pub fn interp_loop(
         if ev != 0 {
             hs.intc.gs_event(ev);
         }
+        // DMA-end interrupts of transfers this instruction finished (D55).
+        if hs.devices.dma_irq != 0 {
+            match dma_end_interrupts(image, mm, rf, st, hs, out)
+                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
+            {
+                Ok(n) => steps += n,
+                Err(o) => return (LoopEnd::Done(o), steps),
+            }
+        }
         if stop(st) {
             return (LoopEnd::Stopped, steps);
         }
@@ -338,6 +347,42 @@ pub fn service_interrupts(
             hs.intc.clock += n;
             steps += n;
         }
+    }
+    Ok(steps)
+}
+
+/// DMA-end interrupts (D55): for every channel that finished a transfer and
+/// whose D_STAT interrupt mask bit is set (`_EnableDmac`), the enabled DMAC
+/// handlers of that channel run as nested calls `handler(channel, 0, 0)`,
+/// then the channel's D_STAT status bit is acknowledged — what the kernel's
+/// DMAC interrupt handler does. Masked channels keep their status bit for
+/// polling code. Returns the handler instructions executed.
+pub fn dma_end_interrupts(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    let done = std::mem::take(&mut hs.devices.dma_irq);
+    for ch in (0..16).filter(|c| done & 1 << c != 0) {
+        if !hs.devices.dmac_enabled(ch) {
+            continue;
+        }
+        let handlers: Vec<u32> = hs
+            .dmac_handlers
+            .iter()
+            .filter(|h| h.0 == ch && h.2)
+            .map(|h| h.1)
+            .collect();
+        for h in handlers {
+            let n = call_handler(image, mm, rf, st, hs, out, h, [ch, 0, 0])?;
+            hs.intc.clock += n;
+            steps += n;
+        }
+        hs.devices.ack_dma(ch);
     }
     Ok(steps)
 }

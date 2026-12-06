@@ -56,6 +56,70 @@ fn set_vf(st: &mut GuestState, i: u8, lo: u64, hi: u64) {
     }
 }
 
+/// Reads VU0 integer register `vi{i}` (vi0 reads 0).
+fn vi(st: &GuestState, i: u8) -> u16 {
+    if i & 15 == 0 {
+        0
+    } else {
+        st.reg(crate::vi(i & 15)) as u16
+    }
+}
+
+/// Writes `vi{i}` (writes to vi0 are dropped).
+fn set_vi(st: &mut GuestState, i: u8, v: u16) {
+    if i & 15 != 0 {
+        st.regs[crate::vi(i & 15).0 as usize] = v as u64;
+    }
+}
+
+/// CFC2: value of VU0 control register `rd` (D54).
+fn cfc2_value(st: &GuestState, rd: u8) -> u32 {
+    match rd {
+        0..=15 => vi(st, rd) as u32,
+        16 => st.reg(crate::VU0_STATUS) as u32,
+        17 => st.reg(crate::VU0_MAC) as u32,
+        18 => st.reg(crate::VU0_CLIP) as u32,
+        20 => st.reg(crate::VU0_R) as u32,
+        21 => st.reg(crate::VU0_I) as u32,
+        22 => st.reg(crate::VU0_Q) as u32,
+        _ => 0,
+    }
+}
+
+/// CTC2 to control register `rd` (not 31, which traps; D54).
+fn ctc2(st: &mut GuestState, rd: u8, v: u32) {
+    let put = |st: &mut GuestState, r: pc_port_ir::RegId, v: u32| st.regs[r.0 as usize] = v as u64;
+    match rd {
+        0..=15 => set_vi(st, rd, v as u16),
+        16 => {
+            let old = st.reg(crate::VU0_STATUS) as u32;
+            put(st, crate::VU0_STATUS, (old & 0x3F) | (v & 0xFC0));
+        }
+        18 => put(st, crate::VU0_CLIP, v & crate::VU0_CLIP_MASK),
+        20 => put(st, crate::VU0_R, v & crate::VU0_R_MASK),
+        21 => put(st, crate::VU0_I, v),
+        22 => put(st, crate::VU0_Q, v),
+        _ => {}
+    }
+}
+
+/// VU0 move/convert `ft.dest = op(fs)` (D54).
+fn vu_unary(st: &mut GuestState, op: isa::VuUnary, dest: u8, ft: u8, fs: u8) {
+    use pc_port_ir::ps2vu as vu;
+    let (lo, hi) = vf(st, fs);
+    let s = vu::from_halves(lo, hi);
+    let r: vu::Vec4 = match op {
+        isa::VuUnary::Move => s,
+        isa::VuUnary::Mr32 => [s[1], s[2], s[3], s[0]],
+        isa::VuUnary::Abs => s.map(|x| x & 0x7FFF_FFFF),
+        isa::VuUnary::Itof(n) => s.map(|x| vu::itof(x, vu::FIX_SHIFTS[n as usize & 3])),
+        isa::VuUnary::Ftoi(n) => s.map(|x| vu::ftoi(x, vu::FIX_SHIFTS[n as usize & 3])),
+    };
+    let (olo, ohi) = vf(st, ft);
+    let (lo, hi) = vu::to_halves(vu::merge(vu::from_halves(olo, ohi), r, dest));
+    set_vf(st, ft, lo, hi);
+}
+
 /// PMFHL: packs (low 64, high 64) of the result from LO/HI and LO1/HI1.
 /// LW: low words; UW: upper words; LH: the low halfword of each word.
 pub fn pmfhl(fmt: u8, lo: u64, hi: u64, lo1: u64, hi1: u64) -> (u64, u64) {
@@ -356,6 +420,68 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             fs,
             ft,
         } => vu_upper(st, op, src, acc, dest, fd, fs, ft),
+        Op::VuUn { op, dest, ft, fs } => vu_unary(st, op, dest, ft, fs),
+        Op::VuClip { fs, ft } => {
+            use pc_port_ir::ps2vu as vu;
+            let (lo, hi) = vf(st, fs);
+            let w = vf(st, ft).1 >> 32;
+            let bits = vu::clip_bits(vu::from_halves(lo, hi), w as u32);
+            let c = vu::clip_update(st.reg(crate::VU0_CLIP) as u32, bits);
+            set(st, crate::VU0_CLIP, c as u64);
+        }
+        Op::VuDiv {
+            op,
+            fs,
+            fsf,
+            ft,
+            ftf,
+        } => {
+            use pc_port_ir::ps2vu as vu;
+            let s = vu::from_halves(vf(st, fs).0, vf(st, fs).1)[fsf as usize & 3];
+            let t = vu::from_halves(vf(st, ft).0, vf(st, ft).1)[ftf as usize & 3];
+            let (q, inv, d) = vu::div_unit(op, s, t);
+            set(st, crate::VU0_Q, q as u64);
+            let stv = vu::status_div(st.reg(crate::VU0_STATUS) as u32, inv, d);
+            set(st, crate::VU0_STATUS, stv as u64);
+        }
+        Op::VuNop { .. } => {}
+        Op::VuMtir { it, fs, fsf } => {
+            let (lo, hi) = vf(st, fs);
+            let lane = pc_port_ir::ps2vu::from_halves(lo, hi)[fsf as usize & 3];
+            set_vi(st, it, lane as u16);
+        }
+        Op::VuMfir { dest, ft, is } => {
+            use pc_port_ir::ps2vu as vu;
+            let v = vi(st, is) as i16 as i32 as u32;
+            let (lo, hi) = vf(st, ft);
+            let (lo, hi) = vu::to_halves(vu::merge(vu::from_halves(lo, hi), [v; 4], dest));
+            set_vf(st, ft, lo, hi);
+        }
+        Op::VuIalu { op, id, is, it } => {
+            let (a, b) = (vi(st, is), vi(st, it));
+            let r = match op {
+                isa::VuIalu::Add => a.wrapping_add(b),
+                isa::VuIalu::Sub => a.wrapping_sub(b),
+                isa::VuIalu::And => a & b,
+                isa::VuIalu::Or => a | b,
+            };
+            set_vi(st, id, r);
+        }
+        Op::VuIaddi { it, is, imm } => {
+            let r = vi(st, is).wrapping_add(imm as i16 as u16);
+            set_vi(st, it, r);
+        }
+        Op::VuCallms { .. } | Op::VuCallmsr => return Err(crate::TRAP_VU),
+        Op::Cfc2 { rt, rd, .. } => {
+            let v = cfc2_value(st, rd);
+            set_gpr(st, rt, sx32(v as u64));
+        }
+        Op::Ctc2 { rt, rd, .. } => {
+            if rd == 31 {
+                return Err(crate::TRAP_VU);
+            }
+            ctc2(st, rd, gpr(st, rt) as u32);
+        }
         Op::Mtc1 { rt, fs } => {
             let v = gpr(st, rt) as u32 as u64;
             st.regs[crate::fpr(fs).0 as usize] = v;
@@ -666,7 +792,12 @@ fn vu_upper(
     let acc = vu::from_halves(st.reg(crate::VACC_LO), st.reg(crate::VACC_HI));
     let i = st.reg(crate::VU0_I) as u32;
     let q = st.reg(crate::VU0_Q) as u32;
-    let r = vu::compute(op, src, to_acc, s, t, acc, i, q);
+    let (r, mac) = vu::compute_flags(op, src, to_acc, dest, s, t, acc, i, q);
+    if op.sets_flags() {
+        set(st, crate::VU0_MAC, mac as u64);
+        let stv = vu::status_fmac(st.reg(crate::VU0_STATUS) as u32, mac);
+        set(st, crate::VU0_STATUS, stv as u64);
+    }
     if to_acc {
         let (lo, hi) = vu::to_halves(vu::merge(acc, r, dest));
         set(st, crate::VACC_LO, lo);

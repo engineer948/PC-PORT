@@ -485,7 +485,10 @@ fn run_ps2(
     };
     let outcome = match r.outcome {
         Outcome::Exited(s) => format!("exited with status {s}"),
-        Outcome::Trap { code, pc } => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
+        Outcome::Trap { code, pc } => match pc_port_arch_mips::trap_name(code) {
+            Some(n) => format!("stopped: trap {code:#x} ({n}) at pc {pc:#010x}"),
+            None => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
+        },
         Outcome::StepLimit => format!("stopped: step limit ({max_steps}) reached"),
     };
     let unimplemented: Vec<_> = r

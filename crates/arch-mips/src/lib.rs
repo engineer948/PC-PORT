@@ -16,7 +16,9 @@
 //! (`l` = x,y lanes, `h` = z,w lanes, D35), then `hi1`, `lo1` (i64): the upper
 //! halves of the 128-bit HI/LO (pipeline 1 of the R5900 multiplier, D36),
 //! `fcr31`, `facc` (i32, FPU, D49), `vaccl`, `vacch` (i64, VU0 ACC halves) and
-//! `vu0i`, `vu0q` (i32, VU0 I/Q, D51).
+//! `vu0i`, `vu0q` (i32, VU0 I/Q, D51), then `vi1..vi15` (i16, VU0 integer
+//! registers) and `vu0st`, `vu0mac`, `vu0clip`, `vu0r` (i32: status, MAC,
+//! clip flags and R, D54).
 
 pub mod discover;
 pub mod fuzz;
@@ -47,6 +49,26 @@ pub const TRAP_TR: u32 = 13;
 pub const TRAP_UNPREDICTABLE: u32 = 0x100;
 /// Instruction fetch outside the code segments.
 pub const TRAP_FETCH: u32 = 0x101;
+/// Start of a VU microprogram (VCALLMS/VCALLMSR, CTC2 to CMSAR1): no VU
+/// microcode runs yet, so this stops the program visibly (D54).
+pub const TRAP_VU: u32 = 0x102;
+
+/// Short human-readable name of a trap code (for run reports).
+pub fn trap_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        TRAP_ADEL => "address error (load/fetch)",
+        TRAP_ADES => "address error (store)",
+        TRAP_SYSCALL => "syscall",
+        TRAP_BREAK => "break",
+        TRAP_RI => "reserved or unimplemented instruction",
+        TRAP_OV => "integer overflow",
+        TRAP_TR => "trap instruction",
+        TRAP_UNPREDICTABLE => "branch in a delay slot",
+        TRAP_FETCH => "fetch outside the code",
+        TRAP_VU => "VU microprogram start (not implemented yet)",
+        _ => return None,
+    })
+}
 
 /// GPR `i` (0..=31) has register id `i`.
 pub const fn gpr(i: u8) -> RegId {
@@ -97,6 +119,21 @@ pub const VACC_HI: RegId = RegId(202);
 /// VU0 I and Q registers (32-bit float patterns, D51).
 pub const VU0_I: RegId = RegId(203);
 pub const VU0_Q: RegId = RegId(204);
+/// VU0 integer register `vi{i}` (1..=15, 16 bits; vi0 reads 0, D54).
+pub const fn vi(i: u8) -> RegId {
+    RegId(204 + i as u32)
+}
+/// VU0 status flag (12 bits), MAC flag (16 bits), clip flag (24 bits) and R
+/// register (23 bits) (D54).
+pub const VU0_STATUS: RegId = RegId(220);
+pub const VU0_MAC: RegId = RegId(221);
+pub const VU0_CLIP: RegId = RegId(222);
+pub const VU0_R: RegId = RegId(223);
+/// Valid bits of status, MAC, clip and R.
+pub const VU0_STATUS_MASK: u32 = 0xFFF;
+pub const VU0_MAC_MASK: u32 = 0xFFFF;
+pub const VU0_CLIP_MASK: u32 = 0xFF_FFFF;
+pub const VU0_R_MASK: u32 = 0x7F_FFFF;
 /// FCR31 condition bit.
 pub const FCR31_C: u32 = 1 << 23;
 /// FCR0 (implementation/revision) as read by `cfc1 rt, $0` (UNVERIFIED).
@@ -205,6 +242,18 @@ impl MipsArch {
                 ty: Ty::I32,
             });
         }
+        for i in 1..16 {
+            regs.push(RegDesc {
+                name: format!("vi{i}"),
+                ty: Ty::I16,
+            });
+        }
+        for name in ["vu0st", "vu0mac", "vu0clip", "vu0r"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I32,
+            });
+        }
         MipsArch {
             rf: RegFile { regs, pc: PC },
             mm: MemModel::new(MEM_SIZE, Endian::Little),
@@ -269,6 +318,16 @@ impl Arch for MipsArch {
         for r in [VU0_I, VU0_Q] {
             let v = pick(state.reg(r) as u32);
             state.set_reg(&self.rf, r, v as u64);
+        }
+        // Flag registers only hold their valid bits (D54).
+        for (r, m) in [
+            (VU0_STATUS, VU0_STATUS_MASK),
+            (VU0_MAC, VU0_MAC_MASK),
+            (VU0_CLIP, VU0_CLIP_MASK),
+            (VU0_R, VU0_R_MASK),
+        ] {
+            let v = state.reg(r) & m as u64;
+            state.set_reg(&self.rf, r, v);
         }
         let halves = (1..32)
             .flat_map(|i| [vf_lo(i), vf_hi(i)])

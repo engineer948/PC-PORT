@@ -10,8 +10,9 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 2. Unaligned loads/stores (LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR) + 128-bit LQ/SQ and upper GPR halves.
 3. MMI (parallel 128-bit integer ops), MULT1/DIV1 pipeline-1 ops.
 4. COP1 FPU — done (D49, `ps2float` soft-float).
-5. COP0 basics (done, D31), then VU0 macro mode: part 1 upper float ops done (D51); part 2 = DIV/SQRT/Q, conversions,
-   moves, ABS/MAX/MINI, CLIP, flags, CFC2/CTC2. VU1 microcode is a separate architecture.
+5. COP0 basics (done, D31), then VU0 macro mode: part 1 upper float ops done (D51); part 2 (D54) = DIV/SQRT/Q,
+   conversions, moves, ABS/MAX/MINI, CLIP, MAC/status/clip flags, vi registers, CFC2/CTC2 — done. Left: VU0 data
+   memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x. VU1 microcode is a separate architecture.
 
 ## 1. Arch id and memory model
 - `Arch::name()` = `"mips-r5900"`. Loader: ELF32 little-endian, `e_machine = 8` (MIPS) in `platform-ps2`.
@@ -77,7 +78,11 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 - `LQC2/SQC2` (0x36/0x3E, address & !15), `QMFC2/QMTC2` (COP2 rs 1/5, bit 0 = `.I`): `vf` halves, vf0 = (0,0,0,1.0) (D35).
 - VU0 macro upper ops (COP2 with bit 25 set, D51): `V{ADD,SUB,MUL,MADD,MSUB}[A][bc|i|q]`, `VOPMULA/VOPMSUB` (.xyz
   only). Lanes via `ps2vu`/`ps2float`; dest mask x = bit 24 … w = bit 21; ACC forms write `vaccl/vacch`; i/q read
-  `vu0i/vu0q`; all inputs read before the write. Flags not modelled yet.
+  `vu0i/vu0q`; all inputs read before the write. FMAC ops write MAC (`vu0mac`) + status (`vu0st`) (D54).
+- VU0 macro part 2 (D54): `VMAX/VMINI[bc|i]`, `VMOVE VMR32 VABS VITOF{0,4,12,15} VFTOI{0,4,12,15}` (ft.dest = f(fs)),
+  `VCLIPw.xyz` (`vu0clip`), `VDIV/VSQRT/VRSQRT` (Q + status I/D), `VWAITQ/VNOP` (no-ops), `VMTIR/VMFIR`,
+  `VIADD/VISUB/VIAND/VIOR/VIADDI` on `vi1..vi15` (i16, vi0 = 0), `CFC2/CTC2` (COP2 rs 2/6, control register map in
+  D54). `VCALLMS/VCALLMSR` and `CTC2 $vi31` → `Trap(VU)` (0x102): VU microprograms do not run yet.
 - Branches (target = `pc + 4 + (sext(imm16) << 2)`): `BEQ BNE BLEZ BGTZ BLTZ BGEZ BLTZAL BGEZAL` + likely
   `BEQL BNEL BLEZL BGTZL BLTZL BGEZL BLTZALL BGEZALL` (compares on 64-bit values). AL variants link
   unconditionally (`r31 = pc + 8`). Jumps: `J JAL` (target = `(pc + 4) & 0xF0000000 | (index << 2)`),

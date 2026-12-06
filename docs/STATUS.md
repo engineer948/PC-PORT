@@ -1,9 +1,9 @@
 # STATUS
 
-_Last updated: 2026-12-05 (VU0 macro mode part 1, D51: 72 vector float forms on all layers, with Sonnet subagents; PR #34)._
+_Last updated: 2026-12-06 (VU0 macro mode part 2, D54: flags, divide unit, conversions, vi/control registers → 271 instructions; DMA-end interrupts D55; PR #35)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 129 ops + 72 VU0 macro float forms (231 instructions, FPU arithmetic D49, VU0 upper ops D51) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 100 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 271 instructions: 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 127 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -42,11 +42,11 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | — | (ahead of the run) GS: all memory layouts, CLUT, indexed/16-bit textures; bilinear, VRAM copies, SIGNAL/FINISH | D45–D48 |
 | 11 | 0x00210c94 was a delay loop (5 × 2^24 iterations ≈ 500M insns), not a hang: measure with ≥ 1.5G steps | — |
 | 12 | 597M insns: trap RI at 0x00224400 `C.LE.S` → FPU arithmetic (PS2 soft-float, 30 instructions); FILEIO tty log + getstat | D49, D50 |
-| now | renderer set up (log: "RendererCore3D initialized!"), 722 VSyncs, frame 512×448, 0 prims; **deadlock: WaitSema (syscall 68) at 0x002a49e8** — likely a DMA-end interrupt/handler never fires (NEXT 1) | — |
+| now | renderer set up (log: "RendererCore3D initialized!"), 722 VSyncs, frame 512×448, 0 prims; **deadlock: WaitSema (syscall 68) at 0x002a49e8** — likely a DMA-end interrupt; DMAC handlers now run on DMA end (D55), re-measure with the ELF (NEXT 1) | D55? |
 Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (279 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (311 passed, 1 ignored perf test), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -61,11 +61,12 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 
 ## What does not work / not done
 - FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
-  upper float ops done (D51, `ps2vu`; no MAC/status/clip flags, no DIV/SQRT/Q, conversions, moves, MAX/MINI, CLIP,
-  CFC2/CTC2 yet = SCHEDULE 2); VU1 not yet; no indirect-jump terminator in IR.
+  mode done except VU0 data-memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x (D54); VCALLMS/VCALLMSR and
+  CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 not yet; no indirect-jump IR terminator.
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO open/close/read/lseek read-only, CD clock (D42);
   no file writes/getstat/dopen, no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
-  (D44; idle waits skip to the next VSync); no timers/alarms, EI/DI ignored, no interrupts in native code.
+  (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); no timers/alarms, EI/DI
+  ignored, no interrupts in native code.
 - GS renderer: textures + alpha blending (D45), depth + alpha test (D46), every memory layout + CLUT (CSM1) +
   indexed/16-bit textures + 16-bit frame/Z (D47), bilinear filtering (TEX1), local→local copies, SIGNAL/FINISH/LABEL
   → CSR/SIGLBLID + GS interrupt (D48); no CSM2, mipmaps, DATE, dithering, local→host, no VIF/VU1 path (Tyra draws 3D
@@ -80,10 +81,14 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 | scan | 34 (+1 ignored perf) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 41 (GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
-| ir | 14 (incl. ps2vu ×4) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
+| runtime-ps2 | 43 (DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
+14. 2026-12-06 (scheduled run, SCHEDULE 2) — VU0 macro part 2 (D54): Opus wrote design, flag-reporting soft-float
+    (`fp.addou`/`fp.mulou`, Rust + C), `ps2vu` flags/divide/conversions, decode/encode/disasm, oracle; Sonnet A: lifter
+    + 28 fuzz kinds + flag-sequence difftests; Sonnet B: 37 hand-assembled words + 22 known-value tests. DMA-end
+    interrupts, _DisableDmac, SetGsCrt (D55). ELF not available → not re-measured.
 13. 2026-12-05 (scheduled run, SCHEDULE 1) — VU0 macro part 1 (D51): Opus wrote the design, `ps2vu` shared module,
     decoder/encoder/disasm, oracle, ACC/I/Q registers; Sonnet A: lifter + fuzz kinds + vf0 + sequence difftests;
     Sonnet B: hand-assembled encodings + known-value semantics (cross product, truncation, saturation). Both
@@ -98,6 +103,3 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 10. 2026-12-03 (scheduled run) — GS step 4 (D47): generic `mem::locate` for all 13 GS formats, CLUT loads (CLD 0–5,
     TEX2, CSM1), PSMT8/4/8H/4HL/4HH + 16-bit textures, 16-bit frame + Z16, transfers of every format; ELF not
     available → not re-measured.
-9. 2026-12-02 (scheduled run) — HLE FILEIO server (open/close/read/lseek, read-only, ELF-folder root, D42), CD sCmd
-   clock (0x80000593 fn 1, fixed date), `file_opens` in the run report + northstar; then (owner: go on) EE threads +
-   semaphores (D43), INTC + VSync (D44), GS textures + alpha blending (D45), depth + alpha test (D46); ELF not available → not re-measured. CI started ~10–15 min late (GitHub queue).
