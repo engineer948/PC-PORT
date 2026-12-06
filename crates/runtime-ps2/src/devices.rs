@@ -72,6 +72,9 @@ pub struct Devices {
     pub gs: pc_port_gpu_ps2::Gs,
     /// GS SIGNAL/FINISH events not yet seen by the INTC (CSR bit layout).
     pub gs_irq: u64,
+    /// DMA channels that completed since the run loop last looked (bit n =
+    /// channel n): the DMA-end interrupt source (D55).
+    pub dma_irq: u32,
 }
 
 impl Default for Devices {
@@ -84,6 +87,7 @@ impl Default for Devices {
             dma_transfers: [0; 10],
             gs: pc_port_gpu_ps2::Gs::default(),
             gs_irq: 0,
+            dma_irq: 0,
         }
     }
 }
@@ -225,6 +229,7 @@ impl Devices {
         self.set_reg(base, 4, (chcr & !CHCR_STR) as u64);
         let stat = self.reg(D_STAT, 4) as u32;
         self.set_reg(D_STAT, 4, (stat | 1 << ch) as u64);
+        self.dma_irq |= 1 << ch;
         self.dma_transfers[ch] += 1;
     }
 }
@@ -234,6 +239,30 @@ impl Devices {
     pub fn vsync(&mut self) {
         let csr = self.reg(GS_CSR, 8);
         self.set_reg(GS_CSR, 8, (csr | GS_CSR_VSINT) ^ GS_CSR_FIELD);
+    }
+
+    /// Sets or clears the D_STAT interrupt mask bit (CIM, bit 16 + `ch`) of a
+    /// DMA channel, as the kernel's `_EnableDmac` / `_DisableDmac` do (D55).
+    pub fn set_dmac_mask(&mut self, ch: u32, on: bool) {
+        if ch < 16 {
+            let s = self.reg(D_STAT, 4) as u32;
+            let bit = 1 << (16 + ch);
+            self.set_reg(D_STAT, 4, (if on { s | bit } else { s & !bit }) as u64);
+        }
+    }
+
+    /// Whether channel `ch`'s DMA-end interrupt is unmasked (D_STAT CIM).
+    pub fn dmac_enabled(&self, ch: u32) -> bool {
+        ch < 16 && self.reg(D_STAT, 4) as u32 & 1 << (16 + ch) != 0
+    }
+
+    /// Acknowledges channel `ch`'s DMA-end status (clears D_STAT CIS), as
+    /// the kernel's DMAC interrupt handler does after calling the handlers.
+    pub fn ack_dma(&mut self, ch: u32) {
+        if ch < 16 {
+            let s = self.reg(D_STAT, 4) as u32;
+            self.set_reg(D_STAT, 4, (s & !(1 << ch)) as u64);
+        }
     }
 
     /// Raises INTC cause `cause` in I_STAT.

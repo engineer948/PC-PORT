@@ -407,4 +407,90 @@ mod interrupts {
         assert_eq!(r.outcome, Outcome::Exited(1), "{r:?}");
         assert_eq!(r.vblanks, 0);
     }
+
+    /// Starts an empty normal-mode GIF DMA (QWC 0) from the main thread.
+    fn start_gif_dma(a: &mut Asm) {
+        a.li(1, 0x1000_A000).li(T0, 0x101); // CHCR: STR | DIR
+        a.0.push(Op::Mem {
+            op: Mem::Sw,
+            rt: T0,
+            base: 1,
+            imm: 0,
+        });
+    }
+
+    /// The program waits for a semaphore that only its DMAC handler for the
+    /// GIF channel signals (D55): the handler runs when the DMA completes,
+    /// stores its a0 (the channel) at DATA+0x10C, and the kernel then
+    /// acknowledges D_STAT CIS. Without `_EnableDmac` the program does not
+    /// wait. Exit code = handler count + (D_STAT & 4).
+    fn dma_program(enable: bool) -> Machine {
+        use pc_port_runtime_ps2::hle::{SYS_ADD_DMAC_HANDLER, SYS_ENABLE_DMAC};
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, 2)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_DMAC_HANDLER);
+        if enable {
+            main.li(A0, 2).sys(SYS_ENABLE_DMAC);
+        }
+        start_gif_dma(&mut main);
+        if enable {
+            main.mem(Mem::Lw, A0, 0x100).sys(SYS_WAIT_SEMA);
+        }
+        main.li(1, 0x1000_E010);
+        main.0.extend([
+            Op::Mem {
+                op: Mem::Lw,
+                rt: S0,
+                base: 1,
+                imm: 0,
+            },
+            Op::AluImm {
+                op: AluImm::Andi,
+                rt: S0,
+                rs: S0,
+                imm: 4,
+            },
+        ]);
+        main.mem(Mem::Lw, A0, 0x108);
+        main.0.push(Op::Alu3 {
+            op: pc_port_arch_mips::isa::Alu3::Addu,
+            rd: A0,
+            rs: A0,
+            rt: S0,
+        });
+        main.sys(SYS_EXIT);
+        let mut h = Asm::default();
+        h.mem(Mem::Sw, A0, 0x10C);
+        h.0.extend(handler().0);
+        machine(&main, &h, &data())
+    }
+
+    fn word(m: &Machine, addr: u32) -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes(m.state.mem[a..a + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn dma_end_runs_the_enabled_dmac_handler() {
+        let mut m = dma_program(true);
+        let r = m.run_interp(10_000);
+        assert_eq!(r.outcome, Outcome::Exited(1), "{r:?}");
+        assert_eq!(word(&m, DATA + 0x10C), 2, "handler a0 = channel");
+        assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    }
+
+    /// Without `_EnableDmac` the handler never runs and D_STAT CIS stays set
+    /// for polling code.
+    #[test]
+    fn dma_end_without_enable_dmac_calls_nothing() {
+        let mut m = dma_program(false);
+        let r = m.run_interp(10_000);
+        assert_eq!(r.outcome, Outcome::Exited(4), "{r:?}");
+        assert_eq!(word(&m, DATA + 0x10C), 0);
+    }
 }

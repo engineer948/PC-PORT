@@ -619,3 +619,15 @@ specific file's header before copying (projects can contain differently licensed
   interlock, ignored). Not implemented (decode → RI): VLQI/VSQI/VLQD/VSQD/VILWR/VISWR (VU0 data memory), R ops, BC2x.
 - Cost: every FMAC op now also computes MAC/status in generated C. Accepted for correctness; a later pass can drop
   flag computation whose result is overwritten before being read (Performance item, SCHEDULE 29).
+
+## D55 — 2026-12-06 — DMA-end interrupts (DMAC handlers), _DisableDmac, SetGsCrt
+- When a DMA transfer started by an instruction completes (instant DMA, D38), the run loop handles the channel right
+  after that instruction, like the kernel's DMAC interrupt handler: if the channel's D_STAT mask bit (CIM, bit 16 + ch)
+  is set, every enabled `AddDmacHandler` handler of the channel runs as a nested call `handler(ch, 0, 0)` (same
+  mechanism as INTC handlers, D44), then D_STAT CIS of the channel is cleared (acknowledged); the scheduler runs
+  afterwards so an `iSignalSema` in the handler can wake a thread. Masked channels keep CIS set for polling code.
+- `_EnableDmac(ch)` / `_DisableDmac(ch)` (syscalls 22/23) enable/disable the handlers and set/clear the CIM bit.
+  Return values 0 (UNVERIFIED). INTC cause 1 (DMAC) itself is kernel-internal and not raised to user INTC handlers.
+- `SetGsCrt` (syscall 2) records (interlace, mode, ffmd) and returns; the frame size still comes from the GS display
+  registers. Motivation: TyraCraft deadlocks in WaitSema after its first GIF DMA (NEXT 1); this is the likely missing
+  signal, unconfirmed until the ELF is re-measured. SIF0 handlers keep their own path (packet delivery, D32).

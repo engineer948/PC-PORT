@@ -30,8 +30,14 @@ pub const SYS_END_OF_HEAP: i32 = 62;
 pub const SYS_FLUSH_CACHE: i32 = 100;
 /// `AddDmacHandler(channel, handler, next)` → handler id (> 0).
 pub const SYS_ADD_DMAC_HANDLER: i32 = 18;
-/// `_EnableDmac(channel)`.
+/// `_EnableDmac(channel)`: enables the channel's handlers and its D_STAT
+/// interrupt mask bit (D55).
 pub const SYS_ENABLE_DMAC: i32 = 22;
+/// `_DisableDmac(channel)`: the reverse of `_EnableDmac`.
+pub const SYS_DISABLE_DMAC: i32 = 23;
+/// `SetGsCrt(interlace, mode, ffmd)`: the video mode is recorded, nothing
+/// else happens (the frame size comes from the GS display registers).
+pub const SYS_SET_GS_CRT: i32 = 2;
 /// `sceSifDmaStat(id)`: < 0 = transfer finished (always, in the HLE).
 pub const SYS_SIF_DMA_STAT: i32 = 118;
 /// `sceSifSetDma(transfers, count)` → transfer id (> 0); see [`crate::iop`].
@@ -111,6 +117,8 @@ pub struct HleState {
     pub dma_id: u32,
     /// DMAC interrupt handlers: (channel, handler address, enabled).
     pub dmac_handlers: Vec<(u32, u32, bool)>,
+    /// Last `SetGsCrt(interlace, mode, ffmd)` arguments.
+    pub gs_crt: Option<(u32, u32, u32)>,
     /// Memory-mapped devices (D38).
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
@@ -251,11 +259,18 @@ pub fn syscall(
             };
             st.set_reg(rf, gpr(V0), id);
         }
-        SYS_ENABLE_DMAC => {
+        SYS_ENABLE_DMAC | SYS_DISABLE_DMAC => {
             let ch = st.reg(gpr(A0)) as u32;
+            let on = key == SYS_ENABLE_DMAC;
             for h in hs.dmac_handlers.iter_mut().filter(|h| h.0 == ch) {
-                h.2 = true;
+                h.2 = on;
             }
+            hs.devices.set_dmac_mask(ch, on);
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_SET_GS_CRT => {
+            let a = |r: u8| st.reg(gpr(r)) as u32;
+            hs.gs_crt = Some((a(A0), a(A1), a(A2)));
             st.set_reg(rf, gpr(V0), 0);
         }
         SYS_SIF_DMA_STAT => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
@@ -365,6 +380,8 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_SET_DCHAIN => Some("sceSifSetDChain"),
         SYS_ADD_DMAC_HANDLER => Some("AddDmacHandler"),
         SYS_ENABLE_DMAC => Some("_EnableDmac"),
+        SYS_DISABLE_DMAC => Some("_DisableDmac"),
+        SYS_SET_GS_CRT => Some("SetGsCrt"),
         SYS_SIF_DMA_STAT => Some("sceSifDmaStat"),
         SYS_SIF_SET_DMA => Some("sceSifSetDma"),
         SYS_SIF_SET_REG => Some("sceSifSetReg"),
