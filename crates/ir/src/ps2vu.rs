@@ -365,7 +365,7 @@ mod tests {
             (0x3FC0_0000, false, false)
         );
         assert_eq!(div_unit(VuDiv::Div, ONE, 0), (0x7FFF_FFFF, false, true));
-        assert_eq!(div_unit(VuDiv::Div, 0, 0).1, true);
+        assert!(div_unit(VuDiv::Div, 0, 0).1);
         assert_eq!(div_unit(VuDiv::Sqrt, 0, 0xC080_0000), (TWO, true, false)); // sqrt(|-4|)
         assert_eq!(
             div_unit(VuDiv::Rsqrt, ONE, 0x4080_0000),
