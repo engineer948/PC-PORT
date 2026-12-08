@@ -689,6 +689,7 @@ name = "pc-port-runtime-ps2"
 version = "0.1.0"
 dependencies = [
  "pc-port-arch-mips",
+ "pc-port-arch-vu",
  "pc-port-codegen-c",
  "pc-port-core",
  "pc-port-difftest",

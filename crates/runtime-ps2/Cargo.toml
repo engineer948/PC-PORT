@@ -13,6 +13,7 @@ pc-port-ir.workspace = true
 pc-port-core.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
 pc-port-gpu-ps2 = { path = "../gpu-ps2" }
+pc-port-arch-vu = { path = "../arch-vu" }
 pc-port-codegen-c.workspace = true
 pc-port-difftest.workspace = true
 thiserror.workspace = true
