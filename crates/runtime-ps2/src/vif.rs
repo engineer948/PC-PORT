@@ -425,8 +425,8 @@ impl Vif1 {
             Stop::Ended => self.vu_stop = None,
             s => self.vu_stop = Some(s),
         }
-        // XGKICK_DRAIN
-        let _ = out;
+        // XGKICK packets (PATH1, D63) go to the GIF in kick order.
+        out.extend(vu.gif_out.drain(..).map(VifOut::Gif));
     }
 
     /// Whether the VIF is between commands (no data words outstanding).

@@ -135,7 +135,6 @@ fn rgb(f: &[u8], x: usize, y: usize) -> [u8; 3] {
 const XYZ: [[u32; 4]; 3] = [[64, 64, 0, 0], [320, 64, 0, 0], [64, 320, 0, 0]];
 
 #[test]
-#[ignore = "needs XGKICK (arch-vu, in progress)"]
 fn vu1_microprogram_draws_a_triangle_through_xgkick() {
     let (mut d, mut mem) = (Devices::default(), vec![0u8; 1 << 17]);
     run_stream(&mut d, &mut mem);
@@ -162,7 +161,6 @@ fn vu1_microprogram_draws_a_triangle_through_xgkick() {
 }
 
 #[test]
-#[ignore = "needs XGKICK (arch-vu, in progress)"]
 fn xgkick_packet_equals_the_same_packet_over_gif_dma() {
     let (mut d, mut mem) = (Devices::default(), vec![0u8; 1 << 17]);
     run_stream(&mut d, &mut mem);

@@ -37,7 +37,7 @@ fn iaddiu(it: u32, is: u32, imm: u32) -> u32 {
 fn isw_x(it: u32, is: u32, imm: u32) -> u32 {
     0x05 << 25 | 8 << 21 | it << 16 | is << 11 | imm
 }
-/// Special2 lower op `op` (0x68 XTOP, 0x69 XITOP, 0x6C XGKICK).
+/// Special2 lower op `op` (0x68 XTOP, 0x69 XITOP, 0x6C XGKICK, 0x7C ESIN).
 fn special2(op: u32, it: u32, is: u32) -> u32 {
     0x8000_0000 | it << 16 | is << 11 | (op >> 2) << 6 | 0x3C | (op & 3)
 }
@@ -507,7 +507,7 @@ fn reserved_unpack_format_stops_the_vif_and_drops_later_words() {
 #[test]
 fn unimplemented_lower_op_is_recorded_as_vu_stop() {
     let (mut d, mut mem) = setup();
-    let xg = special2(0x6C, 0, 1);
+    let xg = special2(0x7C, 0, 1); // ESIN: still unimplemented
     let mut w = vec![0, 0, 0, mpg(1, 0), xg, NOP_U, 0, 0];
     w.push(mscal(0));
     dma_normal(&mut d, &mut mem, &w);
