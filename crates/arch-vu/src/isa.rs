@@ -183,7 +183,7 @@ pub enum FlagOp {
 
 /// A decoded lower instruction (D60, D61). Field names follow the hardware
 /// fields: `ft` bits 20..16, `fs` 15..11, `it` 20..16, `is` 15..11, `id`
-/// 10..6. XGKICK and ESIN/EATAN*/EEXP are not implemented yet and decode as
+/// 10..6. ESIN/EATAN*/EEXP are not implemented yet and decode as
 /// `Unimplemented`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lower {
@@ -329,6 +329,11 @@ pub enum Lower {
     Xtop {
         it: u8,
         itop: bool,
+    },
+    /// XGKICK (special2 0x6C, VU1 only): kick the GIF packet at qword
+    /// address vi[is] & 0x3FF of data memory to PATH1.
+    Xgkick {
+        is: u8,
     },
     Unimplemented(u32),
 }
@@ -560,6 +565,7 @@ pub fn decode_lower(w: u32) -> Lower {
                         it: t & 15,
                         itop: c == 0x69,
                     },
+                    0x6C => Lower::Xgkick { is: s },
                     c @ (0x70..=0x73 | 0x76 | 0x78..=0x7A) => {
                         let op = match c {
                             0x70 => Efu::Esadd,

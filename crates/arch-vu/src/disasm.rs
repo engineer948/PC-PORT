@@ -4,8 +4,8 @@
 //!
 //! Lower words print as their operation (D60, D61: moves, integer ALU,
 //! loads/stores, branches with the signed pair offset as decoded, FDIV unit,
-//! EFU/P, R and flag ops, XTOP/XITOP), `loi <hex>` (I bit set: the lower word
-//! is the I immediate) or `lower? <hex>` (not implemented: XGKICK, ESIN,
+//! EFU/P, R and flag ops, XTOP/XITOP, XGKICK), `loi <hex>` (I bit set: the lower word
+//! is the I immediate) or `lower? <hex>` (not implemented: ESIN,
 //! EATAN*, EEXP, reserved codes).
 
 use crate::isa::{
@@ -224,6 +224,7 @@ pub fn lower_text(l: &Lower) -> String {
             FlagOp::Fmand => format!("fmand vi{it}, vi{is}"),
             FlagOp::Fmor => format!("fmor vi{it}, vi{is}"),
         },
+        Lower::Xgkick { is } => format!("xgkick vi{is}"),
         Lower::Xtop { it, itop } => {
             format!("{} vi{it}", if itop { "xitop" } else { "xtop" })
         }
@@ -409,6 +410,7 @@ mod tests {
         assert_eq!(fl(FlagOp::Fmeq, 3, 4, 0), "fmeq vi3, vi4");
         assert_eq!(fl(FlagOp::Fmand, 3, 4, 0), "fmand vi3, vi4");
         assert_eq!(fl(FlagOp::Fmor, 3, 4, 0), "fmor vi3, vi4");
+        assert_eq!(t(Lower::Xgkick { is: 5 }), "xgkick vi5");
         assert_eq!(t(Lower::Xtop { it: 2, itop: false }), "xtop vi2");
         assert_eq!(t(Lower::Xtop { it: 2, itop: true }), "xitop vi2");
     }

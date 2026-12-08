@@ -79,6 +79,8 @@ pub struct Vu {
     end_pending: bool,
     pub micro: Vec<u8>,
     pub data: Vec<u8>,
+    /// GIF qwords kicked by XGKICK (PATH1), drained by VIF1.
+    pub gif_out: Vec<[u8; 16]>,
 }
 
 impl Vu {
@@ -104,6 +106,7 @@ impl Vu {
             end_pending: false,
             micro: vec![0; n],
             data: vec![0; n],
+            gif_out: Vec::new(),
         }
     }
 
@@ -208,6 +211,9 @@ impl Vu {
             match isa::decode_lower(lw) {
                 Lower::Nop => None,
                 Lower::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
+                Lower::Xgkick { .. } if self.kind != VuKind::Vu1 => {
+                    return Err(Stop::Unimplemented { pc, lower: lw })
+                }
                 l => Some(l),
             }
         };
@@ -519,12 +525,59 @@ impl Vu {
                 };
                 self.set_vi(dst, r as u16);
             }
+            Lower::Xgkick { is } => self.xgkick(self.vi(is)),
             Lower::Xtop { it, itop } => {
                 let x = if itop { self.itop } else { self.top };
                 self.set_vi(it, x & 0x3FF);
             }
         }
         None
+    }
+
+    /// XGKICK: copies the GIF packet starting at qword `addr & 0x3FF` into
+    /// `gif_out` (whole packet at once, no timing). At most 1024 qwords.
+    fn xgkick(&mut self, addr: u16) {
+        const CAP: usize = 1024;
+        let qwords = self.data.len() / 16;
+        let mut q = (addr as usize & 0x3FF) % qwords;
+        let mut n = 0usize;
+        let take = |s: &mut Self, q: &mut usize, n: &mut usize| -> Option<[u8; 16]> {
+            if *n >= CAP {
+                return None;
+            }
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&s.data[*q * 16..*q * 16 + 16]);
+            s.gif_out.push(b);
+            *q = (*q + 1) % qwords;
+            *n += 1;
+            Some(b)
+        };
+        loop {
+            let Some(tag) = take(self, &mut q, &mut n) else {
+                return;
+            };
+            let lo = u64::from_le_bytes(tag[..8].try_into().unwrap());
+            let nloop = (lo & 0x7FFF) as usize;
+            let eop = lo >> 15 & 1 != 0;
+            let flg = lo >> 58 & 3;
+            let nreg = match (lo >> 60) as usize {
+                0 => 16,
+                r => r,
+            };
+            let data = match flg {
+                0 => nloop * nreg,
+                1 => (nloop * nreg).div_ceil(2),
+                _ => nloop,
+            };
+            for _ in 0..data {
+                if take(self, &mut q, &mut n).is_none() {
+                    return;
+                }
+            }
+            if eop {
+                return;
+            }
+        }
     }
 
     /// The qword index of an LQI/SQI/LQD/SQD access, updating vi `n`.
