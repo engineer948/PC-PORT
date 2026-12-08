@@ -31,9 +31,11 @@ crates/
   difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
+  arch-vu/     VU micro mode (VU0/VU1, D59): isa (pair decoder), interp (oracle `Vu`), disasm; upper ops via ir::ps2vu
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37),
-               devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38),
+               devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
+               at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG;
@@ -61,7 +63,7 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   - Semantics are normative in `crates/ir/src/func.rs` doc comment (div-by-zero, shifts ≥ width, etc.).
   - `ps2float` = the PS2 float reference for `Inst::Fp` (D49); `ps2vu` = shared VU upper-op lane semantics (operand
     select, outer product, dest mask; D51; MAC/status/clip flags, divide unit, ITOF/FTOI, D54) used by the MIPS
-    oracle (VU0 macro mode) and later the VU1 interpreter. `fp.addou`/`fp.mulou` give the O/U flags of add/mul.
+    oracle (VU0 macro mode) and the VU interpreter (`arch-vu`, D59). `fp.addou`/`fp.mulou` give the O/U flags of add/mul.
 - `pc_port_codegen_c` — `emit_function`, `emit_module`, `harness::{emit_harness, encode_cases, decode_results}`.
   Generated function: `uint32_t pcp_fn_<name>(pcp_ctx *ctx)` returning `PCP_STATUS_{EXIT,HALT,TRAP}`;
   `pcp_ctx` = `{mem, mem_mask, trap_code, r_<reg>...}`.

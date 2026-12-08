@@ -1,9 +1,15 @@
 # STATUS
 
-_Last updated: 2026-12-06 (scan-injection red-team hardening D58, injectguard split D57, spaced letters D56; before that VU0 macro mode part 2, D54; DMA-end interrupts D55)._
+_Last updated: 2026-12-08 (VU1 part 1: `arch-vu` interpreter D59, lower ops started D60, VU memory over MMIO; before that scan-injection hardening D56–D58)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 271 instructions: 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 127 tests): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+
+**VU1 interpreter part 1 DONE, part 2 started (D59, D60):** new crate `crates/arch-vu` (oracle): VU0/VU1 state, 64-bit
+pair decoder, all 95 upper ops on the shared `ps2vu` module (bit-identical to VU0 macro mode: random differential vs
+the EE oracle), I/E bits, pair write order; lower moves, integer ALU, LQ/SQ/LQI/SQI/LQD/SQD, ILW/ISW; disassembler. VU
+micro/data memories visible to the EE at 0x1100_0000..0x1101_0000. Not yet: lower branches, FDIV/EFU, flag/R ops,
+XGKICK; nothing starts VU1 yet (VIF1/MSCAL = SCHEDULE 5).
 
 **Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
 them (verified end to end: second build no longer falls back).
@@ -46,7 +52,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (324 passed, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (369 passed, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -62,7 +68,7 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 ## What does not work / not done
 - FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
   mode done except VU0 data-memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x (D54); VCALLMS/VCALLMSR and
-  CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 not yet; no indirect-jump IR terminator.
+  CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 interpreter partial (D59/D60, not yet started by anything); no indirect-jump IR terminator.
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO open/close/read/lseek read-only, CD clock (D42);
   no file writes/getstat/dopen, no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); no timers/alarms, EI/DI
@@ -81,10 +87,14 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 | scan | 48 (+2 ignored: perf, long fuzz) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
-| runtime-ps2 | 43 (DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| arch-vu | 39 (core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, disasm 3) |
+| runtime-ps2 | 49 (VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
 
 ## Last 5 sessions
+15. 2026-12-08 (scheduled run, SCHEDULE 3 + start of 4) — VU1 part 1 (D59): Opus wrote design, `arch-vu` state/decoder/
+    interpreter, later lower ops part 1 (D60); Sonnet A: VU memory over MMIO (runtime-ps2); Sonnet B: disassembler,
+    decoder cross-check vs EE, random differential vs EE macro mode, known values. ELF not available → not re-measured.
 14. 2026-12-06 (scheduled run, SCHEDULE 2) — VU0 macro part 2 (D54): Opus wrote design, flag-reporting soft-float
     (`fp.addou`/`fp.mulou`, Rust + C), `ps2vu` flags/divide/conversions, decode/encode/disasm, oracle; Sonnet A: lifter
     + 28 fuzz kinds + flag-sequence difftests; Sonnet B: 37 hand-assembled words + 22 known-value tests. DMA-end
@@ -100,6 +110,3 @@ Measure with `scripts/northstar.sh <elf> 1500000000` (~10 s); `pc-port disasm`, 
 11. 2026-12-03 (scheduled run) — GS step 5 (D48): bilinear filtering + TEX1 LOD choice, local→local transfers
     (TRXDIR 2, DIR order), SIGNAL/FINISH/LABEL → CSR + SIGLBLID + INTC GS cause (GS IMR); ELF not available → not
     re-measured. Then (owner uploaded the ELF): re-measured → stops on FPU `C.LE.S` after 597M insns.
-10. 2026-12-03 (scheduled run) — GS step 4 (D47): generic `mem::locate` for all 13 GS formats, CLUT loads (CLD 0–5,
-    TEX2, CSM1), PSMT8/4/8H/4HL/4HH + 16-bit textures, 16-bit frame + Z16, transfers of every format; ELF not
-    available → not re-measured.
