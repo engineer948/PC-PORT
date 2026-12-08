@@ -570,6 +570,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pc-port-arch-vu"
+version = "0.1.0"
+dependencies = [
+ "pc-port-arch-mips",
+ "pc-port-core",
+ "pc-port-ir",
+]
+
+[[package]]
 name = "pc-port-arch-x86"
 version = "0.1.0"
 
@@ -681,6 +690,7 @@ name = "pc-port-runtime-ps2"
 version = "0.1.0"
 dependencies = [
  "pc-port-arch-mips",
+ "pc-port-arch-vu",
  "pc-port-codegen-c",
  "pc-port-core",
  "pc-port-difftest",

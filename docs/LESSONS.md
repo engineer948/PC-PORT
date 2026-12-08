@@ -132,6 +132,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   word as a "reserved" fixture. Expected disassembly strings use ABI register names (rt = 1 prints `at`).
 - Worktree-isolated subagent shells refuse compound commands that mention git: brief them to use single git commands.
 
+- **Tables encoded and decoded by the same code hide table bugs** (2026-12-08): swapping two opcodes in `arch-vu`'s
+  `arith_code` passed every round-trip and known-value test built with `encode_upper`; only the cross-check against
+  the independent EE decoder and raw hand-written words caught it. Keep raw-word tests for every new encoding table.
+- Mutation runs need `cargo test --no-fail-fast`: cargo stops after the first failing test binary, hiding which other
+  tests would have caught the mutant.
+- Changing "unimplemented" fixtures: lower word 0x12345678 became ISUBIU once lower ops landed; use words in an opcode
+  space that stays unused (0xFE000000 for VU lower) as "unimplemented" fixtures.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

@@ -11,8 +11,8 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 |---|---|---|---|
 | 1 | 12-04 | VU0 macro 1: design D51 (VU float vs FPU: clamping, flags, xyzw masks, D35 layout) + shared VU op module + VADD/VSUB/VMUL/VMADD/VMSUB/VOPMULA/VOPMSUB with ACC/i/q/bc variants | done (PR #34) |
 | 2 | 12-05 | VU0 macro 2: VDIV/VSQRT/VRSQRT/VWAITQ, VITOF/VFTOI, VMOVE/VMR32/VMFIR/VMTIR, VABS/VMAX/VMINI, VCLIP, MAC/status/clip flags, CFC2/CTC2, VCALLMS stub; north star: DMA-end interrupt (NEXT 1) | done (PR #35) |
-| 3 | 12-06 | VU1 1: design (crate, timing simplifications, oracle-first) + state, decoder, upper ops on the shared module, VU memory over MMIO | open |
-| 4 | 12-07 | VU1 2: lower ops (integer, branches + delay slots, LQ/SQ/LQI/…, ILW/ISW, FDIV/FSQRT/FRSQRT Q pipeline, EFU as needed), E/I bits, microprogram tests | open |
+| 3 | 12-06 | VU1 1: design (crate, timing simplifications, oracle-first) + state, decoder, upper ops on the shared module, VU memory over MMIO | done (PR #37) |
+| 4 | 12-07 | VU1 2: lower ops (integer, branches + delay slots, LQ/SQ/LQI/…, ILW/ISW, FDIV/FSQRT/FRSQRT Q pipeline, EFU as needed), E/I bits, microprogram tests | partial (PR #37: moves, integer ALU, IADDIU/ISUBIU, LQ/SQ/LQI/SQI/LQD/SQD, ILW/ISW/ILWR/ISWR done, D60): branches + delay slots, FDIV/Q (DIV/SQRT/RSQRT/WAITQ), EFU/P, R ops, flag ops, XTOP/XITOP (XGKICK = item 6) |
 | 5 | 12-08 | VIF1 1: DMA channel 1, VIFcodes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*, STMASK, STROW, STCOL, MPG, DIRECT/HL), MSCAL/MSCALF/MSCNT run VU1 | open |
 | 6 | 12-09 | VIF1 2: UNPACK all formats + masking/modes/skip-fill + TOPS/ITOP double buffering, XGKICK → GIF PATH1 + path arbitration → first VU1 triangle | open |
 | 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | open |

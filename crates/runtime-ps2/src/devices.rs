@@ -4,11 +4,15 @@
 //! GS registers, VU memory, ...) and the DMA controller, whose transfers
 //! complete immediately. GIF data (channel 2) goes to the GS software
 //! renderer (`pc-port-gpu-ps2`, D39; the first qwords are also kept in a small
-//! log); other channels are counted.
+//! log); other channels are counted. The VU0/VU1 micro and data memories are
+//! real byte arrays (`pc-port-arch-vu`, D59) mapped at 0x1100_0000.. so the EE
+//! can load microprograms and data with plain loads/stores.
 //!
 //! Register addresses and DMA tag layout are from public PS2 hardware
 //! documentation as remembered — UNVERIFIED until checked against a hardware
-//! test (LESSONS "Unverified assumptions").
+//! test (LESSONS "Unverified assumptions"). The VU memory windows (VU0 micro
+//! 0x1100_0000 / data 0x1100_4000, 4 KiB each; VU1 micro 0x1100_8000 / data
+//! 0x1100_C000, 16 KiB each) are likewise UNVERIFIED.
 
 use pc_port_arch_mips::interp::Bus;
 use std::collections::HashMap;
@@ -57,6 +61,13 @@ pub const GS_CSR_VSINT: u64 = 1 << 3;
 /// SIGNAL/LABEL general registers (D48).
 pub const GS_SIGLBLID: u32 = 0x1200_1080;
 pub const GS_CSR_FIELD: u64 = 1 << 13;
+/// VU memory windows on the EE bus (UNVERIFIED): base addresses and sizes.
+pub const VU0_MICRO: u32 = 0x1100_0000;
+pub const VU0_DATA: u32 = 0x1100_4000;
+pub const VU1_MICRO: u32 = 0x1100_8000;
+pub const VU1_DATA: u32 = 0x1100_C000;
+const VU0_SIZE: u32 = 4 * 1024;
+const VU1_SIZE: u32 = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Devices {
@@ -75,6 +86,9 @@ pub struct Devices {
     /// DMA channels that completed since the run loop last looked (bit n =
     /// channel n): the DMA-end interrupt source (D55).
     pub dma_irq: u32,
+    /// Vector units; their memories are visible to the EE over MMIO.
+    pub vu0: pc_port_arch_vu::Vu,
+    pub vu1: pc_port_arch_vu::Vu,
 }
 
 impl Default for Devices {
@@ -88,6 +102,8 @@ impl Default for Devices {
             gs: pc_port_gpu_ps2::Gs::default(),
             gs_irq: 0,
             dma_irq: 0,
+            vu0: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu0),
+            vu1: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu1),
         }
     }
 }
@@ -102,7 +118,43 @@ fn device_addr(addr: u32) -> Option<u32> {
     (DEV_BASE..DEV_END).contains(&phys).then_some(phys)
 }
 
+/// Which VU memory a physical address falls in: (is_data, is_vu1, offset).
+fn vu_window(a: u32) -> Option<(bool, bool, u32)> {
+    [
+        (VU0_MICRO, VU0_SIZE, false, false),
+        (VU0_DATA, VU0_SIZE, true, false),
+        (VU1_MICRO, VU1_SIZE, false, true),
+        (VU1_DATA, VU1_SIZE, true, true),
+    ]
+    .into_iter()
+    .find(|&(b, sz, ..)| (b..b + sz).contains(&a))
+    .map(|(b, _, data, vu1)| (data, vu1, a - b))
+}
+
 impl Devices {
+    fn vu_read(&self, (data, vu1, off): (bool, bool, u32), n: u32) -> u64 {
+        let vu = if vu1 { &self.vu1 } else { &self.vu0 };
+        if data {
+            return vu.data_read(off, n) as u64;
+        }
+        let mask = vu.micro.len() - 1;
+        (0..n as usize).fold(0, |v, i| {
+            v | (vu.micro[(off as usize + i) & mask] as u64) << (8 * i)
+        })
+    }
+
+    fn vu_write(&mut self, (data, vu1, off): (bool, bool, u32), n: u32, v: u64) {
+        let vu = if vu1 { &mut self.vu1 } else { &mut self.vu0 };
+        if data {
+            vu.data_write(off, n, v as u128);
+            return;
+        }
+        let mask = vu.micro.len() - 1;
+        for i in 0..n as usize {
+            vu.micro[(off as usize + i) & mask] = (v >> (8 * i)) as u8;
+        }
+    }
+
     fn byte(&self, a: u32) -> u8 {
         self.pages
             .get(&(a / PAGE))
@@ -290,6 +342,9 @@ impl Bus for Devices {
             }));
         }
         let a = device_addr(addr)?;
+        if let Some(w) = vu_window(a) {
+            return Some(self.vu_read(w, n));
+        }
         if (GS_SIGLBLID..GS_SIGLBLID + 8).contains(&a) {
             let sh = 8 * (a - GS_SIGLBLID);
             return Some(self.gs.siglblid >> sh & (u64::MAX >> (64 - 8 * n.min(8))));
@@ -308,6 +363,10 @@ impl Bus for Devices {
         let Some(a) = device_addr(addr) else {
             return false;
         };
+        if let Some(w) = vu_window(a) {
+            self.vu_write(w, n, v);
+            return true;
+        }
         match a {
             // Status registers: low 16 bits write-1-to-clear, high 16 toggle.
             D_STAT | I_STAT => {
@@ -463,5 +522,104 @@ mod tests {
         assert!(d.write(&mut mem, 0x7000_0010, 4, 0xDEAD_BEEF));
         assert_eq!(d.read(&mut mem, 0x7000_0010, 4), Some(0xDEAD_BEEF));
         assert!(mem.iter().all(|&b| b == 0)); // RAM untouched
+    }
+
+    #[test]
+    fn vu1_data_window_maps_to_vu1_data() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        assert!(d.write(&mut mem, 0x1100_C010, 4, 0xDEAD_BEEF));
+        assert!(d.write(&mut mem, 0x1100_C018, 8, 0x0123_4567_89AB_CDEF));
+        assert_eq!(d.vu1.data[0x10..0x14], 0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(
+            d.vu1.data[0x18..0x20],
+            0x0123_4567_89AB_CDEFu64.to_le_bytes()
+        );
+        assert_eq!(d.read(&mut mem, 0x1100_C010, 4), Some(0xDEAD_BEEF));
+        assert_eq!(
+            d.read(&mut mem, 0x1100_C018, 8),
+            Some(0x0123_4567_89AB_CDEF)
+        );
+        assert_eq!(d.read(&mut mem, 0x1100_C011, 1), Some(0xBE));
+        assert_eq!(d.read(&mut mem, 0x1100_C012, 2), Some(0xDEAD));
+    }
+
+    #[test]
+    fn vu1_micro_window_feeds_fetch() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        // lower = low word, upper = high word of one 8-byte store.
+        assert!(d.write(&mut mem, 0x1100_8000, 8, 0x2222_2222_1111_1111));
+        assert_eq!(d.vu1.fetch(0), (0x1111_1111, 0x2222_2222));
+        assert!(d.write(&mut mem, 0x1100_8008, 4, 0x3333_3333));
+        assert_eq!(d.vu1.fetch(8).0, 0x3333_3333);
+        assert_eq!(
+            d.read(&mut mem, 0x1100_8000, 8),
+            Some(0x2222_2222_1111_1111)
+        );
+        assert!(d.vu1.data.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn vu0_and_vu1_memories_are_separate() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        d.write(&mut mem, 0x1100_4000, 4, 0xAABB_CCDD);
+        assert_eq!(d.vu0.data[..4], 0xAABB_CCDDu32.to_le_bytes());
+        assert!(d.vu1.data.iter().all(|&b| b == 0));
+        d.write(&mut mem, 0x1100_C000, 4, 0x1122_3344);
+        assert_eq!(d.read(&mut mem, 0x1100_4000, 4), Some(0xAABB_CCDD));
+        d.write(&mut mem, 0x1100_0000, 4, 0x5566_7788);
+        assert_eq!(d.vu0.micro[..4], 0x5566_7788u32.to_le_bytes());
+        assert!(d.vu0.data[4..].iter().all(|&b| b == 0));
+        assert!(d.vu1.micro.iter().all(|&b| b == 0));
+        d.write(&mut mem, 0x1100_8000, 4, 0x99);
+        assert_eq!(d.read(&mut mem, 0x1100_0000, 4), Some(0x5566_7788));
+    }
+
+    #[test]
+    fn vu_window_edges_and_gaps() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        for (last, first_after) in [
+            (0x1100_0FFFu32, 0x1100_1000u32),
+            (0x1100_4FFF, 0x1100_5000),
+            (0x1100_BFFF, 0x1100_C000),
+        ] {
+            d.write(&mut mem, last, 1, 0x5A);
+            assert_eq!(d.read(&mut mem, last, 1), Some(0x5A));
+            // The byte after is a different memory / gap, not a wrap.
+            assert_ne!(d.read(&mut mem, first_after, 1), Some(0x5A));
+        }
+        assert_eq!(d.vu0.micro[0xFFF], 0x5A);
+        assert_eq!(d.vu0.data[0xFFF], 0x5A);
+        assert_eq!(d.vu1.micro[0x3FFF], 0x5A);
+        assert_eq!(d.vu1.data[0], 0);
+        d.write(&mut mem, 0x1100_FFFF, 1, 0x77);
+        assert_eq!(d.vu1.data[0x3FFF], 0x77);
+        assert_eq!(d.read(&mut mem, 0x1100_FFFF, 1), Some(0x77));
+        // Gaps behave as sparse registers and leave the VU memories alone.
+        d.write(&mut mem, 0x1100_1000, 4, 0xCAFE_F00D);
+        assert_eq!(d.read(&mut mem, 0x1100_1000, 4), Some(0xCAFE_F00D));
+        assert_eq!(d.vu0.micro[0], 0);
+        d.write(&mut mem, 0x1100_5000, 4, 0x1234);
+        assert_eq!(d.read(&mut mem, 0x1100_5000, 4), Some(0x1234));
+        assert_eq!(d.vu0.data[0], 0);
+        assert_eq!(d.vu1.micro[0], 0);
+    }
+
+    #[test]
+    fn vu_memories_reachable_through_kseg1_and_qword_halves() {
+        let mut d = Devices::default();
+        let mut mem = vec![0u8; 1 << 16];
+        // SQ/LQ reach the Bus as two 8-byte accesses (arch-mips interp.rs).
+        let (lo, hi) = (0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64);
+        assert!(d.write(&mut mem, 0xB100_C020, 8, lo));
+        assert!(d.write(&mut mem, 0xB100_C028, 8, hi));
+        assert_eq!(d.read(&mut mem, 0x1100_C020, 8), Some(lo));
+        assert_eq!(d.read(&mut mem, 0xB100_C028, 8), Some(hi));
+        assert_eq!(d.vu1.data_read(0x20, 16), (hi as u128) << 64 | lo as u128);
+        assert!(d.write(&mut mem, 0xB100_8000, 8, 7 | 9 << 32));
+        assert_eq!(d.vu1.fetch(0), (7, 9));
     }
 }

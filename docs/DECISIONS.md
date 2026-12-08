@@ -676,3 +676,41 @@ specific file's header before copying (projects can contain differently licensed
   real files nor on our own docs; every hostile 5 MB input < 1 s. Corpora in `crates/scan/tests/data/` (redteam.rs) and
   a deterministic fuzz test. `ai.role_override` and `ai.role_prefix` are narrower ("you are now a member" and
   "Human: 46 chromosomes" no longer High). Known misses: paraphrases without trigger words, other languages.
+
+## D59 — 2026-12-08 — VU1 part 1: `arch-vu` crate, oracle first, simplified timing
+- **New crate `crates/arch-vu`** (not a module of `arch-mips`): the VU micro ISA (64-bit pairs, vi/vf files, its own
+  memories) is a different CPU; named `arch-*` because a lifter for VU microcode may follow (performance), but part 1
+  is the **reference interpreter only** (oracle). Depends only on `pc-port-ir` (for `ps2vu`/`ps2float`); `arch-mips`
+  is a dev-dependency for the cross-check tests. The same `Vu` type serves VU1 (16 KiB + 16 KiB) and VU0 micro mode
+  (4 KiB + 4 KiB, `VuKind`); runtime-ps2 owns one of each.
+- **Upper ops reuse `ps2vu::compute_flags`/`status_fmac`/`clip_*`/`itof`/`ftoi`** — bit-identical to VU0 macro mode
+  (D51, D54). The upper decoder is an independent table (same codes as macro mode); a test cross-checks it against
+  `arch-mips::isa::decode` for every code, and a random test compares the VU interpreter with the EE oracle's macro ops.
+- **Pair semantics:** lower word at +0, upper at +4. Both halves read the pre-pair state; the lower result is
+  written first, then the upper result (upper wins on the same vf — from public descriptions, UNVERIFIED). I bit: the
+  lower word is an immediate written to I after the upper op read the old I (UNVERIFIED). E bit: the next pair (delay
+  slot) still runs, then the unit stops. M/D/T bits ignored. Reserved upper or unimplemented lower word → `Stop` with
+  no state change, so a run stops visibly (D28). Part 1 decodes only the canonical lower NOP 0x8000033C.
+- **Timing simplifications (accepted for now):** one pair per step; FMAC (4 cycles), FDIV/Q (7) and EFU/P latencies
+  are 0 — every result is visible to the next pair; no stalls, no flag pipeline (MAC/status/clip read by lower ops
+  see the newest value). Correct for code that waits properly (the hardware stalls); code relying on reading stale
+  pipeline values would differ — revisit only if a run needs it.
+- **Memory:** pc = byte address, wraps at the micro-memory size; data memory is little-endian bytes, addresses wrap
+  at its size (qword addressing for LQ/SQ in part 2). EE view over MMIO (SCHEDULE 3): VU0 micro 0x1100_0000, VU0 data
+  0x1100_4000 (4 KiB each), VU1 micro 0x1100_8000, VU1 data 0x1100_C000 (16 KiB each); the VU1-registers window
+  inside VU0 data memory (0x4000+ in VU0 address space) is not modelled.
+
+## D60 — 2026-12-08 — VU1 part 2 (started): lower moves, integer ALU, loads/stores
+- Implemented lower ops (encodings from memory, UNVERIFIED; the ones shared with macro mode are cross-checked against
+  the EE decoder): MOVE/MR32/MTIR/MFIR, IADD/ISUB/IAND/IOR/IADDI (0x40-prefixed, same codes as macro mode), IADDIU/
+  ISUBIU (opcode 0x08/0x09, 15-bit immediate = dest field << 11 | bits 10..0), LQ/SQ (0x00/0x01), ILW/ISW (0x04/0x05,
+  11-bit signed qword offset), LQI/SQI/LQD/SQD (special2 0x34–0x37), ILWR/ISWR (0x3E/0x3F). Field roles: LQ-type
+  loads use `is` (15..11) as base and `ft` (20..16) as target; stores use `fs` (15..11) as source and `it` (20..16) as
+  base; ISW/ILW use `is` as base and `it` as the value register.
+- Addresses are qword indices: byte = (vi + imm) × 16, wrapped at the data-memory size (VU1 16 KiB, VU0 4 KiB).
+  ILW takes the 16 low bits of the word of the **first** dest lane (x before y …) if several are set (UNVERIFIED);
+  ISW writes vi zero-extended into every dest lane. LQI/SQI post-increment, LQD/SQD pre-decrement the 16-bit vi.
+- Order inside a pair as D59: the lower op executes on the state before the upper result is written (it reads the
+  pre-pair registers), then the upper result is applied, so the upper wins on the same vf.
+- Still `Unimplemented` (SCHEDULE 4 rest): branches + delay slots (B/BAL/JR/JALR/IBxx), FDIV unit (DIV/SQRT/RSQRT/
+  WAITQ), EFU/P (MFP, WAITP, E*), R ops, flag ops (FCxx/FSxx/FMxx), XTOP/XITOP/XGKICK.
