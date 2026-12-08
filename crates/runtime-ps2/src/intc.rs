@@ -251,6 +251,21 @@ pub fn name(num: i32) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// Device causes (VIF1 i-bit, D63) are due at once, reported once, in
+    /// cause order; out-of-range causes are ignored.
+    #[test]
+    fn raised_device_causes_are_polled_once() {
+        let mut i = Intc::default();
+        i.raise(INTC_VIF1);
+        i.raise(99);
+        assert_eq!(i.next_event(), i.clock);
+        i.gs_imr = 0;
+        i.gs_event(1);
+        assert_eq!(i.poll(), [INTC_GS, INTC_VIF1]);
+        assert!(i.poll().is_empty());
+        assert!(i.next_event() > i.clock);
+    }
+
     #[test]
     fn vsync_schedule_is_deterministic() {
         let mut i = Intc::default();

@@ -190,3 +190,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   built words with helpers — confirms the 2026-12-08 lesson on raw words; keep both kinds for every new op group.
 - VIF1 TOP is set only through OFFSET (TOPS = BASE) and MSCAL; a packet with BASE but no OFFSET gives TOP = 0 on the
   first MSCAL (D62 model; Sonnet report). A 1M-pair VU1 budget takes ~4 s in debug: tests set `Vif1::vu_budget`.
+- **New hardware behaviour breaks old fixtures silently-on-purpose** (D63): three VIF1 tests encoded "i-bit ignored"
+  and "UNPACK stops"; NOP *lower* words (0x8000_033C) read as VIFcodes carry the i-bit. When a model gains a
+  feature, grep the tests for fixtures that relied on its absence (here: set ERR.MII to keep the old meaning).
+- **Count i-bit stalls by qword, not by command:** a stall in the last qword of a DMA ends the transfer with the
+  remaining words held in the VIF, so the DMA finishes one STC earlier than "number of i-bit codes" suggests (my
+  own first expectation was wrong twice: 9, then 7 → 6 during the DMA + 1 after).
