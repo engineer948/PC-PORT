@@ -16,6 +16,7 @@
 //! canonical lower NOP; executing one stops the unit with
 //! [`Stop::Unimplemented`] (SCHEDULE 4).
 
+pub mod disasm;
 pub mod interp;
 pub mod isa;
 

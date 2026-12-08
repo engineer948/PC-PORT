@@ -574,6 +574,7 @@ name = "pc-port-arch-vu"
 version = "0.1.0"
 dependencies = [
  "pc-port-arch-mips",
+ "pc-port-core",
  "pc-port-ir",
 ]
 

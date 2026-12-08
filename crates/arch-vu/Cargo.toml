@@ -13,3 +13,4 @@ pc-port-ir.workspace = true
 
 [dev-dependencies]
 pc-port-arch-mips = { path = "../arch-mips" }
+pc-port-core.workspace = true
