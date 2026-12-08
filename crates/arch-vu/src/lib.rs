@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! PS2-compatible vector unit in micro mode (VU1, and VU0 running a
+//! microprogram), DECISIONS D59.
+//!
+//! Oracle first: [`Vu`] holds the full unit state (vf/vi registers, ACC, I,
+//! Q, P, R, flags, data and micro memory) and [`Vu::step`] executes one
+//! 64-bit instruction pair. The float semantics of the upper operations are
+//! shared with VU0 macro mode through [`pc_port_ir::ps2vu`] (D51, D54), so
+//! both units compute bit-identical lanes.
+//!
+//! Timing is simplified (D59): one pair per step, every result (FMAC, Q, P)
+//! is visible to the next pair, no stalls.
+//!
+//! Part 1 (SCHEDULE 3): state, decoder, upper operations, I/E bits, memories.
+//! Lower operations are decoded as [`isa::Lower::Unimplemented`] except the
+//! canonical lower NOP; executing one stops the unit with
+//! [`Stop::Unimplemented`] (SCHEDULE 4).
+
+pub mod interp;
+pub mod isa;
+
+pub use interp::{Stop, Vu, VuKind};

@@ -1,0 +1,15 @@
+[package]
+name = "pc-port-arch-vu"
+description = "PS2-compatible vector unit (VU0 micro mode / VU1): state, instruction decoder and reference interpreter (oracle)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pc-port-ir.workspace = true
+
+[dev-dependencies]
+pc-port-arch-mips = { path = "../arch-mips" }

@@ -570,6 +570,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pc-port-arch-vu"
+version = "0.1.0"
+dependencies = [
+ "pc-port-arch-mips",
+ "pc-port-ir",
+]
+
+[[package]]
 name = "pc-port-arch-x86"
 version = "0.1.0"
 
