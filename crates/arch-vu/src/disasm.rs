@@ -2,9 +2,8 @@
 //! Disassembler for VU micro-mode instruction pairs (VU assembler style:
 //! lowercase mnemonic, destination mask as `.xyzw` suffix).
 //!
-//! Only the upper half is fully known in part 1; lower words print as `nop`,
-//! `loi <hex>` (I bit set: the lower word is the I immediate) or
-//! `lower? <hex>` (not implemented yet, SCHEDULE 4).
+//! Lower words print as their operation (D60), `loi <hex>` (I bit set: the
+//! lower word is the I immediate) or `lower? <hex>` (not implemented yet).
 
 use crate::isa::{
     decode_lower, decode_upper, Lower, UnOp, Upper, VuArith, VuSrc, BIT_D, BIT_E, BIT_I, BIT_M,
@@ -93,6 +92,50 @@ pub fn upper(u: &Upper) -> String {
     }
 }
 
+/// Disassembles a lower instruction (D60).
+pub fn lower_text(l: &Lower) -> String {
+    use crate::isa::{Ialu, Step};
+    let d = |dest: u8| dest_suffix(dest);
+    let inc = |step: Step, n: u8| match step {
+        Step::PostInc => format!("(vi{n}++)"),
+        Step::PreDec => format!("(--vi{n})"),
+    };
+    match *l {
+        Lower::Nop => "nop".to_string(),
+        Lower::Move { dest, ft, fs } => format!("move{} vf{ft}, vf{fs}", d(dest)),
+        Lower::Mr32 { dest, ft, fs } => format!("mr32{} vf{ft}, vf{fs}", d(dest)),
+        Lower::Mtir { it, fs, fsf } => format!("mtir vi{it}, vf{fs}{}", LANES[fsf as usize & 3]),
+        Lower::Mfir { dest, ft, is } => format!("mfir{} vf{ft}, vi{is}", d(dest)),
+        Lower::Ialu { op, id, is, it } => {
+            let m = match op {
+                Ialu::Add => "iadd",
+                Ialu::Sub => "isub",
+                Ialu::And => "iand",
+                Ialu::Or => "ior",
+            };
+            format!("{m} vi{id}, vi{is}, vi{it}")
+        }
+        Lower::Iaddi { it, is, imm } => format!("iaddi vi{it}, vi{is}, {imm}"),
+        Lower::Iaddiu { it, is, imm, sub } => {
+            let m = if sub { "isubiu" } else { "iaddiu" };
+            format!("{m} vi{it}, vi{is}, {imm:#x}")
+        }
+        Lower::Lq { dest, ft, is, imm } => format!("lq{} vf{ft}, {imm}(vi{is})", d(dest)),
+        Lower::Sq { dest, fs, it, imm } => format!("sq{} vf{fs}, {imm}(vi{it})", d(dest)),
+        Lower::Lqx { step, dest, ft, is } => {
+            let m = if step == Step::PostInc { "lqi" } else { "lqd" };
+            format!("{m}{} vf{ft}, {}", d(dest), inc(step, is))
+        }
+        Lower::Sqx { step, dest, fs, it } => {
+            let m = if step == Step::PostInc { "sqi" } else { "sqd" };
+            format!("{m}{} vf{fs}, {}", d(dest), inc(step, it))
+        }
+        Lower::Ilw { dest, it, is, imm } => format!("ilw{} vi{it}, {imm}(vi{is})", d(dest)),
+        Lower::Isw { dest, it, is, imm } => format!("isw{} vi{it}, {imm}(vi{is})", d(dest)),
+        Lower::Unimplemented(w) => format!("lower? {w:#010x}"),
+    }
+}
+
 /// Disassembles a pair as `"<upper> | <lower>"` followed by the markers
 /// `[e]`, `[m]`, `[d]`, `[t]` for the set flag bits of the upper word.
 pub fn pair(lower: u32, upper_word: u32) -> String {
@@ -100,10 +143,7 @@ pub fn pair(lower: u32, upper_word: u32) -> String {
     let l = if upper_word & BIT_I != 0 {
         format!("loi {lower:#010x}")
     } else {
-        match decode_lower(lower) {
-            Lower::Nop => "nop".to_string(),
-            Lower::Unimplemented(w) => format!("lower? {w:#010x}"),
-        }
+        lower_text(&decode_lower(lower))
     };
     let mut s = format!("{u} | {l}");
     for (bit, mark) in [
@@ -189,8 +229,8 @@ mod tests {
             "nop | loi 0x3f000000"
         );
         assert_eq!(
-            pair(0x1234_5678, 0x0000_02FF | BIT_D | BIT_T),
-            "nop | lower? 0x12345678 [d] [t]"
+            pair(0xFE00_0000, 0x0000_02FF | BIT_D | BIT_T),
+            "nop | lower? 0xfe000000 [d] [t]"
         );
         assert_eq!(pair(LOWER_NOP, 0x30), "upper? 0x00000030 | nop");
     }

@@ -186,12 +186,15 @@ impl Vu {
             match isa::decode_lower(lw) {
                 Lower::Nop => None,
                 Lower::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
+                l => Some(l),
             }
         };
         let effect = self.upper(upper);
-        // Lower operations (SCHEDULE 4) execute here, before `effect` is
-        // applied, so they see the pre-pair registers.
-        debug_assert!(lower.is_none());
+        // The lower op runs before `effect` is applied, so it sees the
+        // pre-pair registers and the upper result wins on the same vf.
+        if let Some(l) = lower {
+            self.lower(l);
+        }
         self.apply(effect);
         if uw & isa::BIT_I != 0 {
             self.i = lw;
@@ -268,6 +271,121 @@ impl Vu {
                 }
             }
             Upper::Nop | Upper::Reserved(_) => Effect::default(),
+        }
+    }
+
+    /// Byte address in data memory of qword `index` (wraps).
+    fn qaddr(&self, index: u32) -> u32 {
+        index.wrapping_mul(16) & (self.data.len() as u32 - 1)
+    }
+
+    fn load_q(&self, index: u32) -> Vec4 {
+        let a = self.qaddr(index);
+        std::array::from_fn(|l| self.data_read(a + 4 * l as u32, 4) as u32)
+    }
+
+    /// Stores the lanes of `v` selected by `dest` at qword `index`.
+    fn store_q(&mut self, index: u32, v: Vec4, dest: u8) {
+        let a = self.qaddr(index);
+        for (l, &x) in v.iter().enumerate() {
+            if dest & vu::lane_bit(l) != 0 {
+                self.data_write(a + 4 * l as u32, 4, x as u128);
+            }
+        }
+    }
+
+    /// Executes a lower operation (D60) directly on the state.
+    fn lower(&mut self, l: Lower) {
+        let vi = |v: &Self, n: u8| v.vi(n) as u32;
+        let ix = |v: &Self, n: u8, imm: i16| vi(v, n).wrapping_add(imm as i32 as u32);
+        match l {
+            Lower::Nop | Lower::Unimplemented(_) => {}
+            Lower::Move { dest, ft, fs } => {
+                let r = vu::merge(self.vf(ft), self.vf(fs), dest);
+                self.set_vf(ft, r);
+            }
+            Lower::Mr32 { dest, ft, fs } => {
+                let s = self.vf(fs);
+                let r = vu::merge(self.vf(ft), [s[1], s[2], s[3], s[0]], dest);
+                self.set_vf(ft, r);
+            }
+            Lower::Mtir { it, fs, fsf } => {
+                let x = self.vf(fs)[fsf as usize & 3];
+                self.set_vi(it, x as u16);
+            }
+            Lower::Mfir { dest, ft, is } => {
+                let x = self.vi(is) as i16 as i32 as u32;
+                let r = vu::merge(self.vf(ft), [x; 4], dest);
+                self.set_vf(ft, r);
+            }
+            Lower::Ialu { op, id, is, it } => {
+                let (a, b) = (self.vi(is), self.vi(it));
+                let r = match op {
+                    isa::Ialu::Add => a.wrapping_add(b),
+                    isa::Ialu::Sub => a.wrapping_sub(b),
+                    isa::Ialu::And => a & b,
+                    isa::Ialu::Or => a | b,
+                };
+                self.set_vi(id, r);
+            }
+            Lower::Iaddi { it, is, imm } => {
+                let r = self.vi(is).wrapping_add(imm as i16 as u16);
+                self.set_vi(it, r);
+            }
+            Lower::Iaddiu { it, is, imm, sub } => {
+                let a = self.vi(is);
+                let r = if sub {
+                    a.wrapping_sub(imm)
+                } else {
+                    a.wrapping_add(imm)
+                };
+                self.set_vi(it, r);
+            }
+            Lower::Lq { dest, ft, is, imm } => {
+                let v = self.load_q(ix(self, is, imm));
+                let r = vu::merge(self.vf(ft), v, dest);
+                self.set_vf(ft, r);
+            }
+            Lower::Sq { dest, fs, it, imm } => {
+                let at = ix(self, it, imm);
+                self.store_q(at, self.vf(fs), dest);
+            }
+            Lower::Lqx { step, dest, ft, is } => {
+                let n = self.step_vi(step, is);
+                let v = self.load_q(n);
+                let r = vu::merge(self.vf(ft), v, dest);
+                self.set_vf(ft, r);
+            }
+            Lower::Sqx { step, dest, fs, it } => {
+                let n = self.step_vi(step, it);
+                self.store_q(n, self.vf(fs), dest);
+            }
+            Lower::Ilw { dest, it, is, imm } => {
+                let lane = (0..4).find(|&l| dest & vu::lane_bit(l) != 0).unwrap_or(0);
+                let x = self.load_q(ix(self, is, imm))[lane];
+                self.set_vi(it, x as u16);
+            }
+            Lower::Isw { dest, it, is, imm } => {
+                let x = self.vi(it) as u32;
+                let at = ix(self, is, imm);
+                self.store_q(at, [x; 4], dest);
+            }
+        }
+    }
+
+    /// The qword index of an LQI/SQI/LQD/SQD access, updating vi `n`.
+    fn step_vi(&mut self, step: isa::Step, n: u8) -> u32 {
+        let v = self.vi(n);
+        match step {
+            isa::Step::PostInc => {
+                self.set_vi(n, v.wrapping_add(1));
+                v as u32
+            }
+            isa::Step::PreDec => {
+                let d = v.wrapping_sub(1);
+                self.set_vi(n, d);
+                d as u32
+            }
         }
     }
 

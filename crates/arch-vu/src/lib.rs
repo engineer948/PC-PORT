@@ -12,9 +12,10 @@
 //! is visible to the next pair, no stalls.
 //!
 //! Part 1 (SCHEDULE 3): state, decoder, upper operations, I/E bits, memories.
-//! Lower operations are decoded as [`isa::Lower::Unimplemented`] except the
-//! canonical lower NOP; executing one stops the unit with
-//! [`Stop::Unimplemented`] (SCHEDULE 4).
+//! Part 2 started (D60): lower moves, integer ALU, loads/stores. Branches,
+//! the divide unit, EFU, R and flag ops and XGKICK still decode as
+//! [`isa::Lower::Unimplemented`]; executing one stops the unit with
+//! [`Stop::Unimplemented`] (SCHEDULE 4 rest).
 
 pub mod disasm;
 pub mod interp;

@@ -73,11 +73,118 @@ pub enum Upper {
     Reserved(u32),
 }
 
-/// A decoded lower instruction. Part 1 only knows the NOP; every other
-/// lower operation is SCHEDULE 4.
+/// Integer ALU operations of the lower unit (16-bit, wrapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ialu {
+    Add,
+    Sub,
+    And,
+    Or,
+}
+
+/// Address update of the LQI/SQI/LQD/SQD forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// Access at vi, then vi += 1 (LQI/SQI).
+    PostInc,
+    /// vi -= 1, then access at vi (LQD/SQD).
+    PreDec,
+}
+
+/// A decoded lower instruction (D60). Field names follow the hardware
+/// fields: `ft` bits 20..16, `fs` 15..11, `it` 20..16, `is` 15..11, `id`
+/// 10..6. Branches, the divide unit, EFU, R ops, flag ops and XGKICK are
+/// not implemented yet (SCHEDULE 4 rest) and decode as `Unimplemented`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lower {
+    /// The canonical NOP word (`MOVE.0 vf0, vf0`).
     Nop,
+    Move {
+        dest: u8,
+        ft: u8,
+        fs: u8,
+    },
+    /// ft.x = fs.y, ft.y = fs.z, ft.z = fs.w, ft.w = fs.x.
+    Mr32 {
+        dest: u8,
+        ft: u8,
+        fs: u8,
+    },
+    /// vi[it] = low 16 bits of fs.fsf.
+    Mtir {
+        it: u8,
+        fs: u8,
+        fsf: u8,
+    },
+    /// ft.dest = sign-extended vi[is].
+    Mfir {
+        dest: u8,
+        ft: u8,
+        is: u8,
+    },
+    Ialu {
+        op: Ialu,
+        id: u8,
+        is: u8,
+        it: u8,
+    },
+    /// vi[it] = vi[is] + imm (5-bit signed).
+    Iaddi {
+        it: u8,
+        is: u8,
+        imm: i8,
+    },
+    /// vi[it] = vi[is] ± imm (15-bit unsigned); `sub` = ISUBIU.
+    Iaddiu {
+        it: u8,
+        is: u8,
+        imm: u16,
+        sub: bool,
+    },
+    /// ft.dest = data[(vi[is] + imm) * 16].
+    Lq {
+        dest: u8,
+        ft: u8,
+        is: u8,
+        imm: i16,
+    },
+    /// data[(vi[it] + imm) * 16] (dest lanes) = fs.
+    Sq {
+        dest: u8,
+        fs: u8,
+        it: u8,
+        imm: i16,
+    },
+    /// LQI/LQD: ft.dest = data[vi[is] * 16] with the address update.
+    Lqx {
+        step: Step,
+        dest: u8,
+        ft: u8,
+        is: u8,
+    },
+    /// SQI/SQD: data[vi[it] * 16] = fs with the address update.
+    Sqx {
+        step: Step,
+        dest: u8,
+        fs: u8,
+        it: u8,
+    },
+    /// ILW/ILWR: vi[it] = low 16 bits of the word of the first dest lane at
+    /// qword (vi[is] + imm).
+    Ilw {
+        dest: u8,
+        it: u8,
+        is: u8,
+        imm: i16,
+    },
+    /// ISW/ISWR: every dest lane word at qword (vi[is] + imm) = vi[it]
+    /// zero-extended.
+    Isw {
+        dest: u8,
+        it: u8,
+        is: u8,
+        imm: i16,
+    },
     Unimplemented(u32),
 }
 
@@ -220,11 +327,121 @@ pub fn encode_upper(u: &Upper) -> u32 {
     }
 }
 
-/// Decodes a lower word (part 1: only the canonical NOP).
+/// Sign-extends the 11-bit immediate of LQ/SQ/ILW/ISW (bits 10..0).
+fn imm11(w: u32) -> i16 {
+    ((w as i16) << 5) >> 5
+}
+
+/// Decodes a lower word (D60). Encodings from memory of public VU
+/// descriptions, UNVERIFIED; the codes shared with macro mode (MOVE, MR32,
+/// MTIR, MFIR, IADD, ISUB, IADDI, IAND, IOR) are cross-checked against the
+/// EE decoder in tests.
 pub fn decode_lower(w: u32) -> Lower {
     if w == LOWER_NOP {
-        Lower::Nop
-    } else {
-        Lower::Unimplemented(w)
+        return Lower::Nop;
+    }
+    let dest = ((w >> 21) & 15) as u8;
+    let (t, s, d) = (field(w, 16), field(w, 11), field(w, 6));
+    let un = Lower::Unimplemented(w);
+    match w >> 25 {
+        0x40 => {
+            let funct = w & 0x3F;
+            let ialu = |op| Lower::Ialu {
+                op,
+                id: d & 15,
+                is: s & 15,
+                it: t & 15,
+            };
+            match funct {
+                0x30 => ialu(Ialu::Add),
+                0x31 => ialu(Ialu::Sub),
+                0x34 => ialu(Ialu::And),
+                0x35 => ialu(Ialu::Or),
+                0x32 => Lower::Iaddi {
+                    it: t & 15,
+                    is: s & 15,
+                    imm: ((d as i8) << 3) >> 3,
+                },
+                0x3C..=0x3F => match (((w >> 6) & 31) << 2) | (funct & 3) {
+                    0x30 => Lower::Move { dest, ft: t, fs: s },
+                    0x31 => Lower::Mr32 { dest, ft: t, fs: s },
+                    0x34 | 0x36 => Lower::Lqx {
+                        step: if w & 2 == 0 {
+                            Step::PostInc
+                        } else {
+                            Step::PreDec
+                        },
+                        dest,
+                        ft: t,
+                        is: s & 15,
+                    },
+                    0x35 | 0x37 => Lower::Sqx {
+                        step: if w & 2 == 0 {
+                            Step::PostInc
+                        } else {
+                            Step::PreDec
+                        },
+                        dest,
+                        fs: s,
+                        it: t & 15,
+                    },
+                    0x3C => Lower::Mtir {
+                        it: t & 15,
+                        fs: s,
+                        fsf: ((w >> 21) & 3) as u8,
+                    },
+                    0x3D => Lower::Mfir {
+                        dest,
+                        ft: t,
+                        is: s & 15,
+                    },
+                    0x3E => Lower::Ilw {
+                        dest,
+                        it: t & 15,
+                        is: s & 15,
+                        imm: 0,
+                    },
+                    0x3F => Lower::Isw {
+                        dest,
+                        it: t & 15,
+                        is: s & 15,
+                        imm: 0,
+                    },
+                    _ => un,
+                },
+                _ => un,
+            }
+        }
+        0x00 => Lower::Lq {
+            dest,
+            ft: t,
+            is: s & 15,
+            imm: imm11(w),
+        },
+        0x01 => Lower::Sq {
+            dest,
+            fs: s,
+            it: t & 15,
+            imm: imm11(w),
+        },
+        0x04 => Lower::Ilw {
+            dest,
+            it: t & 15,
+            is: s & 15,
+            imm: imm11(w),
+        },
+        0x05 => Lower::Isw {
+            dest,
+            it: t & 15,
+            is: s & 15,
+            imm: imm11(w),
+        },
+        op @ (0x08 | 0x09) => Lower::Iaddiu {
+            it: t & 15,
+            is: s & 15,
+            imm: (((w >> 21) & 15) << 11 | (w & 0x7FF)) as u16,
+            sub: op == 0x09,
+        },
+        _ => un,
     }
 }

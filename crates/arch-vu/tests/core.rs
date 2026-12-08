@@ -90,12 +90,12 @@ fn reserved_and_unimplemented_stop_without_changes() {
     let before = v.clone();
     assert_eq!(v.run(5), Stop::Reserved { pc: 0, upper: 0x30 });
     assert_eq!(v, before);
-    v.put_pair(0, 0x1234_5678, NOP);
+    v.put_pair(0, 0xFE00_0000, NOP);
     assert_eq!(
         v.run(5),
         Stop::Unimplemented {
             pc: 0,
-            lower: 0x1234_5678
+            lower: 0xFE00_0000
         }
     );
 }

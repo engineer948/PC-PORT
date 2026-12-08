@@ -699,3 +699,18 @@ specific file's header before copying (projects can contain differently licensed
   at its size (qword addressing for LQ/SQ in part 2). EE view over MMIO (SCHEDULE 3): VU0 micro 0x1100_0000, VU0 data
   0x1100_4000 (4 KiB each), VU1 micro 0x1100_8000, VU1 data 0x1100_C000 (16 KiB each); the VU1-registers window
   inside VU0 data memory (0x4000+ in VU0 address space) is not modelled.
+
+## D60 — 2026-12-08 — VU1 part 2 (started): lower moves, integer ALU, loads/stores
+- Implemented lower ops (encodings from memory, UNVERIFIED; the ones shared with macro mode are cross-checked against
+  the EE decoder): MOVE/MR32/MTIR/MFIR, IADD/ISUB/IAND/IOR/IADDI (0x40-prefixed, same codes as macro mode), IADDIU/
+  ISUBIU (opcode 0x08/0x09, 15-bit immediate = dest field << 11 | bits 10..0), LQ/SQ (0x00/0x01), ILW/ISW (0x04/0x05,
+  11-bit signed qword offset), LQI/SQI/LQD/SQD (special2 0x34–0x37), ILWR/ISWR (0x3E/0x3F). Field roles: LQ-type
+  loads use `is` (15..11) as base and `ft` (20..16) as target; stores use `fs` (15..11) as source and `it` (20..16) as
+  base; ISW/ILW use `is` as base and `it` as the value register.
+- Addresses are qword indices: byte = (vi + imm) × 16, wrapped at the data-memory size (VU1 16 KiB, VU0 4 KiB).
+  ILW takes the 16 low bits of the word of the **first** dest lane (x before y …) if several are set (UNVERIFIED);
+  ISW writes vi zero-extended into every dest lane. LQI/SQI post-increment, LQD/SQD pre-decrement the 16-bit vi.
+- Order inside a pair as D59: the lower op executes on the state before the upper result is written (it reads the
+  pre-pair registers), then the upper result is applied, so the upper wins on the same vf.
+- Still `Unimplemented` (SCHEDULE 4 rest): branches + delay slots (B/BAL/JR/JALR/IBxx), FDIV unit (DIV/SQRT/RSQRT/
+  WAITQ), EFU/P (MFP, WAITP, E*), R ops, flag ops (FCxx/FSxx/FMxx), XTOP/XITOP/XGKICK.
