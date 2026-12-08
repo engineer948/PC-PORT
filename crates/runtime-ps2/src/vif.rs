@@ -67,6 +67,8 @@ pub struct Vif1 {
     pub vu_stop: Option<Stop>,
     /// Microprograms started (MSCAL/MSCALF/MSCNT).
     pub vu_runs: u64,
+    /// Pair budget of one microprogram run (0 = [`VU1_STEP_BUDGET`]).
+    pub vu_budget: u64,
 }
 
 impl Vif1 {
@@ -190,7 +192,12 @@ impl Vif1 {
             }
         }
         self.vu_runs += 1;
-        match vu.run(VU1_STEP_BUDGET) {
+        let budget = if self.vu_budget == 0 {
+            VU1_STEP_BUDGET
+        } else {
+            self.vu_budget
+        };
+        match vu.run(budget) {
             Stop::Ended => self.vu_stop = None,
             s => self.vu_stop = Some(s),
         }

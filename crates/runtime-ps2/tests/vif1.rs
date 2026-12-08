@@ -520,14 +520,13 @@ fn endless_loop_hits_the_step_limit_quickly() {
     let (mut d, mut mem) = setup();
     let mut w = vec![0, 0, 0, mpg(2, 0), B_SELF, NOP_U, NOP_L, NOP_U];
     w.push(mscal(0));
-    let t = std::time::Instant::now();
+    // A small budget keeps the debug test fast (the default 1M pairs took
+    // ~4 s in debug builds).
+    d.vif1.vu_budget = 1000;
     dma_normal(&mut d, &mut mem, &w);
-    let dt = t.elapsed();
     assert_eq!(d.vif1.vu_stop, Some(Stop::StepLimit));
     assert_eq!(d.vif1.vu_runs, 1);
     assert_eq!(VU1_STEP_BUDGET, 1 << 20);
-    assert!(dt.as_secs_f64() < 10.0, "took {dt:?}");
-    eprintln!("step-limit run: {dt:?}");
 }
 
 // ---- 8. interrupt bit --------------------------------------------------

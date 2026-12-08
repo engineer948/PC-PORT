@@ -188,3 +188,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `dest = fsf | ftf << 2`, R/EFU words with `dest = fsf` (Sonnet report, 2026-12-08).
 - A decoder table mutation (FSAND ↔ FSOR) was caught only by raw-word decode tests, not by semantics tests that
   built words with helpers — confirms the 2026-12-08 lesson on raw words; keep both kinds for every new op group.
+- VIF1 TOP is set only through OFFSET (TOPS = BASE) and MSCAL; a packet with BASE but no OFFSET gives TOP = 0 on the
+  first MSCAL (D62 model; Sonnet report). A 1M-pair VU1 budget takes ~4 s in debug: tests set `Vif1::vu_budget`.

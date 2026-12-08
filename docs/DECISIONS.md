@@ -774,7 +774,7 @@ specific file's header before copying (projects can contain differently licensed
   inserts NOPs (hardware requirement). We simply consume the next words; misaligned streams are not detected.
 - **Double buffering:** MSCAL/MSCALF/MSCNT: VU1 `itop` = ITOPS, `top` = TOPS, then DBF flips and TOPS = BASE + (DBF ?
   OFST : 0) (from memory, UNVERIFIED). MSCAL/MSCALF start VU1 at imm × 8; MSCNT continues at VU1's current pc.
-- **Instant VU1:** a started microprogram runs at once to its E bit within a budget (`VU1_STEP_BUDGET` = 1M pairs);
+- **Instant VU1:** a started microprogram runs at once to its E bit within a budget (`VU1_STEP_BUDGET` = 1M pairs, `Vif1::vu_budget` overrides it);
   any other stop (unimplemented op, budget) is recorded in `Vif1::vu_stop` and VU1 stays stopped there. Correct for
   programs that synchronise with FLUSH*/WAIT; timing-dependent overlap of VIF and VU1 is not modelled.
 - **Registers:** VIF1 STAT..C3 (0x1000_3C00 + 0x10 × n: STAT, FBRST, ERR, MARK, CYCLE, MODE, NUM, MASK, CODE, ITOPS,
