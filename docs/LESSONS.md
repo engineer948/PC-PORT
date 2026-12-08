@@ -196,3 +196,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Count i-bit stalls by qword, not by command:** a stall in the last qword of a DMA ends the transfer with the
   remaining words held in the VIF, so the DMA finishes one STC earlier than "number of i-bit codes" suggests (my
   own first expectation was wrong twice: 9, then 7 → 6 during the DMA + 1 after).
+- **A subagent's "nothing outside my crate failed" is a claim** (2026-12-08): the XGKICK agent ran the workspace on
+  its own base commit, which predated the orchestrator's VIF1 changes; after the cherry-pick a runtime-ps2 test that
+  used XGKICK as its "unimplemented" fixture failed. Re-run the workspace after every cherry-pick. When an op gets
+  implemented, grep all tests for its raw words (e.g. `special2(0x6C` / `0x0EFC`) — ESIN 0x7C is the new fixture.
+- My own brief gave a wrong example word (0x8000_1B3C for XGKICK; right: `0x8000_06FC | is << 11`). Compute brief
+  example words with the formula, don't hand-concatenate field values.
+- **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
+  VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.

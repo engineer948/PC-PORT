@@ -32,12 +32,13 @@ crates/
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
   arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
-               Q/P/R/flags, `top`/`itop` for VIF1), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
+               Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
-               at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 → vif (VIF1, D62)),
-               vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, DIRECT → GIF),
+               at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
+               ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),
+               vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG;
