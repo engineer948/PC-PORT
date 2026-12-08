@@ -222,13 +222,12 @@ fn flag_words() {
 #[test]
 fn unimplemented_words_stay_unimplemented() {
     for w in [
-        0x8000_0EFCu32, // XGKICK (special2 0x6C)
-        0x8000_0FFC,    // ESIN 0x7C
-        0x8000_0FFD,    // EATAN 0x7D
-        0x8000_0F7C,    // EATANxy 0x74
-        0x8000_0F7D,    // EATANxz 0x75
-        0x8000_0FFE,    // EEXP 0x7E
-        0x3200_0000,    // opcode 0x19 (gap between FMEQ.. and FMAND)
+        0x8000_0FFC, // ESIN 0x7C
+        0x8000_0FFD, // EATAN 0x7D
+        0x8000_0F7C, // EATANxy 0x74
+        0x8000_0F7D, // EATANxz 0x75
+        0x8000_0FFE, // EEXP 0x7E
+        0x3200_0000, // opcode 0x19 (gap between FMEQ.. and FMAND)
     ] {
         assert_eq!(decode_lower(w), Lower::Unimplemented(w), "{w:#010x}");
     }
@@ -301,7 +300,8 @@ fn disasm_strings() {
     assert_eq!(t(0x2823_00FF), "fseq vi3, 0x8ff");
     assert_eq!(t(0x3003_2000), "fmeq vi3, vi4");
     assert_eq!(t(0x8003_06BD), "xitop vi3");
-    assert_eq!(t(0x8000_0EFC), "lower? 0x80000efc");
+    assert_eq!(t(0x8000_0EFC), "xgkick vi1");
+    assert_eq!(t(0x8000_0FFC), "lower? 0x80000ffc");
     // A full pair (upper = canonical NOP, E bit set).
     assert_eq!(
         pair(0x5001_17FD, 0x4000_02FF),

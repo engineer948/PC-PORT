@@ -1,16 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! VIF1 (DECISIONS D62), part 1: VIFcode state machine on a stream of 32-bit
-//! words from DMA channel 1. MPG loads VU1 micro memory, MSCAL/MSCALF/MSCNT
-//! run VU1 at once to its end (instant model), DIRECT/DIRECTHL pass qwords
-//! to the GIF (PATH2). UNPACK (SCHEDULE 6) and unknown codes stop the VIF.
+//! VIF1 (DECISIONS D62, D63): VIFcode state machine on a stream of 32-bit
+//! words from DMA channel 1 or the FIFO window. MPG loads VU1 micro memory,
+//! MSCAL/MSCALF/MSCNT run VU1 at once to its end (instant model), UNPACK
+//! writes VU1 data memory, DIRECT/DIRECTHL and XGKICK pass qwords to the
+//! GIF. A VIFcode with the i-bit stalls the VIF until FBRST.STC (D63).
 //!
 //! Codes and register semantics are from memory of public PS2 hardware
 //! descriptions, UNVERIFIED (LESSONS "Unverified assumptions").
 
 use pc_port_arch_vu::{Stop, Vu};
+use std::collections::VecDeque;
 
 /// Maximum pairs a microprogram started by VIF1 may run (instant model).
 pub const VU1_STEP_BUDGET: u64 = 1 << 20;
+/// Words kept while the VIF is stalled (D63); more are dropped and counted.
+pub const MAX_HELD: usize = 4096;
+
+/// STAT bits (D63, UNVERIFIED).
+pub const STAT_MRK: u32 = 1 << 6;
+pub const STAT_DBF: u32 = 1 << 7;
+pub const STAT_VIS: u32 = 1 << 10;
+pub const STAT_INT: u32 = 1 << 11;
+pub const STAT_ER1: u32 = 1 << 13;
+/// FBRST bits.
+pub const FBRST_RST: u32 = 1 << 0;
+pub const FBRST_STC: u32 = 1 << 3;
+/// ERR bits: mask the i-bit / treat reserved codes as NOP.
+pub const ERR_MII: u32 = 1 << 0;
+pub const ERR_ME1: u32 = 1 << 2;
 
 /// What the VIF is waiting for (the data words of a command).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -26,21 +43,52 @@ enum Pending {
     Mpg { addr: u32, left: u32 },
     /// DIRECT/DIRECTHL: `left` words of GIF data (`buf` collects a qword).
     Direct { left: u32 },
+    /// UNPACK: `left` data words still due (state in `Vif1::unpack`).
+    Unpack { left: u32 },
+}
+
+/// An UNPACK in progress (D63).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct Unpack {
+    /// Components per element (1..=4).
+    comps: u8,
+    /// Bits per component: 32, 16, 8, or 5 for V4-5.
+    width: u8,
+    masked: bool,
+    usn: bool,
+    /// First qword (ADDR, plus TOPS with FLG).
+    addr: u32,
+    /// Qwords to write / written.
+    num: u32,
+    n: u32,
+    /// Data bytes not yet consumed by an element.
+    bytes: VecDeque<u8>,
+}
+
+impl Unpack {
+    fn elem_bytes(&self) -> usize {
+        if self.width == 5 {
+            2
+        } else {
+            self.comps as usize * self.width as usize / 8
+        }
+    }
 }
 
 /// Something the VIF wants done outside itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VifOut {
-    /// A qword for the GIF (PATH2).
+    /// A qword for the GIF (PATH2 from DIRECT, PATH1 from XGKICK).
     Gif([u8; 16]),
 }
 
-/// VIF1 state (D62).
+/// VIF1 state (D62, D63).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Vif1 {
     pending: Pending,
     /// Partial qword of DIRECT data.
     buf: Vec<u8>,
+    unpack: Unpack,
     /// CYCLE: CL (bits 0..8) and WL (bits 8..16).
     pub cl: u8,
     pub wl: u8,
@@ -57,11 +105,25 @@ pub struct Vif1 {
     pub dbf: bool,
     /// MSKPATH3 state.
     pub mask_path3: bool,
+    /// ERR register (MII, ME0, ME1).
+    pub err: u32,
+    /// STAT.MRK: set by the MARK code, cleared by a MARK register write.
+    pub mark_flag: bool,
+    /// STAT.INT: an i-bit interrupt happened (cleared by FBRST.STC).
+    pub int_flag: bool,
+    /// STAT.VIS: stalled after an i-bit command until FBRST.STC.
+    pub int_stall: bool,
+    /// The current command carries the i-bit (fires when it finishes).
+    ibit: bool,
+    /// Set when an i-bit fired; taken by the device layer (INTC cause 5).
+    pub irq: bool,
+    /// Words that arrived while stalled, replayed on FBRST.STC.
+    pub held: VecDeque<u32>,
     /// Last VIFcode.
     pub code: u32,
     /// Set when an unsupported VIFcode stopped the VIF (the code word).
     pub stopped: Option<u32>,
-    /// Words dropped after a stop.
+    /// Words dropped after a stop (or beyond [`MAX_HELD`]).
     pub dropped: u64,
     /// Last VU1 run that did not end with its E bit.
     pub vu_stop: Option<Stop>,
@@ -73,14 +135,22 @@ pub struct Vif1 {
 
 impl Vif1 {
     /// Feeds one word. VU1 is started/continued through `vu`; GIF qwords
-    /// are pushed to `out`.
+    /// are pushed to `out`. While stalled (i-bit) the word is held.
     pub fn word(&mut self, w: u32, vu: &mut Vu, out: &mut Vec<VifOut>) {
         if self.stopped.is_some() {
             self.dropped += 1;
             return;
         }
+        if self.int_stall {
+            if self.held.len() < MAX_HELD {
+                self.held.push_back(w);
+            } else {
+                self.dropped += 1;
+            }
+            return;
+        }
         match self.pending {
-            Pending::Code => self.command(w, vu),
+            Pending::Code => self.command(w, vu, out),
             Pending::Mask => {
                 self.mask = w;
                 self.pending = Pending::Code;
@@ -128,12 +198,35 @@ impl Vif1 {
                     Pending::Code
                 };
             }
+            Pending::Unpack { left } => {
+                self.unpack.bytes.extend(w.to_le_bytes());
+                self.unpack_run(vu);
+                if left > 1 {
+                    self.pending = Pending::Unpack { left: left - 1 };
+                } else {
+                    // Data complete: padding bytes are dropped.
+                    self.unpack.bytes.clear();
+                    self.pending = Pending::Code;
+                }
+            }
+        }
+        self.finish_ibit();
+    }
+
+    /// An i-bit command that has finished stalls the VIF (D63).
+    fn finish_ibit(&mut self) {
+        if self.ibit && self.pending == Pending::Code && self.stopped.is_none() {
+            self.ibit = false;
+            self.int_flag = true;
+            self.int_stall = true;
+            self.irq = true;
         }
     }
 
-    fn command(&mut self, w: u32, vu: &mut Vu) {
+    fn command(&mut self, w: u32, vu: &mut Vu, out: &mut Vec<VifOut>) {
         self.code = w;
-        let cmd = (w >> 24) & 0x7F; // bit 7 = interrupt request (not modelled)
+        self.ibit = w & 0x8000_0000 != 0 && self.err & ERR_MII == 0;
+        let cmd = (w >> 24) & 0x7F;
         let num = (w >> 16) & 0xFF;
         let imm = w & 0xFFFF;
         match cmd {
@@ -151,8 +244,11 @@ impl Vif1 {
             0x04 => self.itops = (imm & 0x3FF) as u16,
             0x05 => self.mode = (imm & 3) as u8,
             0x06 => self.mask_path3 = imm & 0x8000 != 0,
-            0x07 => self.mark = imm as u16,
-            0x14 | 0x15 | 0x17 => self.run_vu(vu, (cmd != 0x17).then_some(imm * 8)),
+            0x07 => {
+                self.mark = imm as u16;
+                self.mark_flag = true;
+            }
+            0x14 | 0x15 | 0x17 => self.run_vu(vu, (cmd != 0x17).then_some(imm * 8), out),
             0x20 => self.pending = Pending::Mask,
             0x30 | 0x31 => {
                 self.pending = Pending::RowCol {
@@ -173,13 +269,141 @@ impl Vif1 {
                 self.buf.clear();
                 self.pending = Pending::Direct { left: q * 4 };
             }
+            c @ 0x60..=0x7F if c & 3 != 3 || (c >> 2) & 3 == 3 => {
+                self.unpack_start(c, num, imm, vu)
+            }
+            _ if self.err & ERR_ME1 != 0 => {}
             _ => self.stopped = Some(w),
+        }
+    }
+
+    /// UNPACK command word: set up the writes and compute the data words.
+    fn unpack_start(&mut self, cmd: u32, num: u32, imm: u32, vu: &mut Vu) {
+        let (vn, vl) = ((cmd >> 2) & 3, cmd & 3);
+        let mut addr = imm & 0x3FF;
+        if imm & 0x8000 != 0 {
+            addr += self.tops as u32;
+        }
+        self.unpack = Unpack {
+            comps: vn as u8 + 1,
+            width: [32, 16, 8, 5][vl as usize],
+            masked: cmd & 0x10 != 0,
+            usn: imm & 0x4000 != 0,
+            addr,
+            num: if num == 0 { 256 } else { num },
+            n: 0,
+            bytes: VecDeque::new(),
+        };
+        let reads = (0..self.unpack.num).filter(|&n| !self.is_fill(n)).count();
+        let words = (reads * self.unpack.elem_bytes()).div_ceil(4) as u32;
+        if words == 0 {
+            self.unpack_run(vu);
+        } else {
+            self.pending = Pending::Unpack { left: words };
+        }
+    }
+
+    /// Effective (CL, WL): 0 in either means 1/1 (D63).
+    fn cycle(&self) -> (u32, u32) {
+        if self.cl == 0 || self.wl == 0 {
+            (1, 1)
+        } else {
+            (self.cl as u32, self.wl as u32)
+        }
+    }
+
+    /// Whether write `n` is a filling write (no element read, D63).
+    fn is_fill(&self, n: u32) -> bool {
+        let (cl, wl) = self.cycle();
+        cl < wl && n % wl >= cl
+    }
+
+    /// Performs every write that the buffered data allows.
+    fn unpack_run(&mut self, vu: &mut Vu) {
+        while self.unpack.n < self.unpack.num {
+            let n = self.unpack.n;
+            let data = if self.is_fill(n) {
+                None
+            } else if self.unpack.bytes.len() >= self.unpack.elem_bytes() {
+                Some(self.unpack_element())
+            } else {
+                return;
+            };
+            self.unpack_write(vu, n, data);
+            self.unpack.n += 1;
+        }
+    }
+
+    /// Takes one element from the byte buffer: four component values with
+    /// the missing ones filled in (S → xxxx, V2 → xyxy, V3 → xyz0).
+    fn unpack_element(&mut self) -> [u32; 4] {
+        let u = &mut self.unpack;
+        let mut take = |k: usize| -> u32 {
+            (0..k).fold(0, |v, i| {
+                v | (u.bytes.pop_front().unwrap_or(0) as u32) << (8 * i)
+            })
+        };
+        let mut c = [0u32; 4];
+        if u.width == 5 {
+            let h = take(2);
+            c = [
+                (h & 0x1F) << 3,
+                ((h >> 5) & 0x1F) << 3,
+                ((h >> 10) & 0x1F) << 3,
+                ((h >> 15) & 1) << 7,
+            ];
+        } else {
+            let (width, usn, comps) = (u.width, u.usn, u.comps as usize);
+            for x in c.iter_mut().take(comps) {
+                let v = take(width as usize / 8);
+                *x = match (width, usn) {
+                    (16, false) => v as u16 as i16 as i32 as u32,
+                    (8, false) => v as u8 as i8 as i32 as u32,
+                    _ => v,
+                };
+            }
+            match comps {
+                1 => c = [c[0]; 4],
+                2 => c = [c[0], c[1], c[0], c[1]],
+                _ => {}
+            }
+        }
+        c
+    }
+
+    /// Write `n` of the current UNPACK (`data` None = filling write).
+    fn unpack_write(&mut self, vu: &mut Vu, n: u32, data: Option<[u32; 4]>) {
+        let (cl, wl) = self.cycle();
+        let qw = if cl >= wl { (n / wl) * cl + n % wl } else { n };
+        let qmask = (vu.data.len() / 16) as u32 - 1;
+        let at = (((self.unpack.addr + qw) & qmask) * 16) as usize;
+        let p = (n % wl).min(3) as usize;
+        for c in 0..4 {
+            let field = if self.unpack.masked {
+                (self.mask >> (2 * (4 * p + c))) & 3
+            } else {
+                0
+            };
+            let v = match (field, data) {
+                (0, Some(d)) => match self.mode {
+                    1 => d[c].wrapping_add(self.row[c]),
+                    2 => {
+                        self.row[c] = self.row[c].wrapping_add(d[c]);
+                        self.row[c]
+                    }
+                    _ => d[c],
+                },
+                (0 | 1, _) => self.row[c],
+                (2, _) => self.col[p],
+                _ => continue,
+            };
+            vu.data[at + 4 * c..at + 4 * c + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
 
     /// MSCAL/MSCALF (`start` = byte address) or MSCNT (`None`): hand over
     /// TOP/ITOP, flip the double buffer, run VU1 to its end (D62).
-    fn run_vu(&mut self, vu: &mut Vu, start: Option<u32>) {
+    fn run_vu(&mut self, vu: &mut Vu, start: Option<u32>, out: &mut Vec<VifOut>) {
         vu.itop = self.itops;
         vu.top = self.tops;
         self.dbf = !self.dbf;
@@ -201,6 +425,8 @@ impl Vif1 {
             Stop::Ended => self.vu_stop = None,
             s => self.vu_stop = Some(s),
         }
+        // XGKICK packets (PATH1, D63) go to the GIF in kick order.
+        out.extend(vu.gif_out.drain(..).map(VifOut::Gif));
     }
 
     /// Whether the VIF is between commands (no data words outstanding).
@@ -208,14 +434,43 @@ impl Vif1 {
         self.pending == Pending::Code
     }
 
+    /// Whether the VIF stopped consuming words (i-bit stall).
+    pub fn stalled(&self) -> bool {
+        self.int_stall
+    }
+
+    /// FBRST.RST: back to the power-on state (VU1 is not touched; the run
+    /// budget is a host setting and is kept).
+    pub fn reset(&mut self) {
+        *self = Vif1 {
+            vu_budget: self.vu_budget,
+            ..Vif1::default()
+        };
+    }
+
+    /// FBRST.STC: clears the i-bit stall, STAT.INT and a reserved-code stop,
+    /// then replays the held words (which may stall again, D63).
+    pub fn resume(&mut self, vu: &mut Vu, out: &mut Vec<VifOut>) {
+        self.int_stall = false;
+        self.int_flag = false;
+        self.stopped = None;
+        for w in std::mem::take(&mut self.held) {
+            self.word(w, vu, out);
+        }
+    }
+
     /// Register values for the EE view (D62): (offset from 0x1000_3C00,
     /// value).
     pub fn registers(&self) -> Vec<(u32, u32)> {
         let stat = (!self.idle() as u32) // VPS: waiting for data (simplified)
-            | (self.dbf as u32) << 7
-            | (self.stopped.is_some() as u32) << 13; // ER1: reserved code
+            | if self.mark_flag { STAT_MRK } else { 0 }
+            | if self.dbf { STAT_DBF } else { 0 }
+            | if self.int_stall { STAT_VIS } else { 0 }
+            | if self.int_flag { STAT_INT } else { 0 }
+            | if self.stopped.is_some() { STAT_ER1 } else { 0 };
         let mut r = vec![
             (0x00, stat),
+            (0x20, self.err),
             (0x30, self.mark as u32),
             (0x40, self.cl as u32 | (self.wl as u32) << 8),
             (0x50, self.mode as u32),
@@ -293,19 +548,19 @@ mod tests {
     }
 
     #[test]
-    fn direct_passes_qwords_and_unpack_stops() {
+    fn direct_passes_qwords_and_reserved_code_stops() {
         let (mut v, mut vu) = (Vif1::default(), Vu::new(VuKind::Vu1));
         let out = feed(
             &mut v,
             &mut vu,
-            &[0, 0, 0, 0x5000_0001, 1, 2, 3, 4, 0x6C01_0000, 9, 9],
+            &[0, 0, 0, 0x5000_0001, 1, 2, 3, 4, 0x6301_0000, 9, 9],
         );
         let mut q = [0u8; 16];
         for (i, x) in [1u32, 2, 3, 4].iter().enumerate() {
             q[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
         }
         assert_eq!(out, vec![VifOut::Gif(q)]);
-        assert_eq!(v.stopped, Some(0x6C01_0000));
+        assert_eq!(v.stopped, Some(0x6301_0000));
         assert_eq!(v.dropped, 2);
     }
 }

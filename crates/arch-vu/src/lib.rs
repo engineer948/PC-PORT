@@ -14,9 +14,11 @@
 //! Part 1 (SCHEDULE 3): state, decoder, upper operations, I/E bits, memories.
 //! Part 2 (D60, D61): lower moves, integer ALU, loads/stores, branches with
 //! MIPS-style delay slots (`pc`/`npc`), the divide unit (Q), EFU (P), R and
-//! flag ops, XTOP/XITOP. XGKICK (SCHEDULE 6) and the transcendental EFU ops
-//! (ESIN/EATAN*/EEXP) still decode as [`isa::Lower::Unimplemented`];
-//! executing one stops the unit with [`Stop::Unimplemented`].
+//! flag ops, XTOP/XITOP. XGKICK (D63) copies a whole GIF packet from data
+//! memory into [`Vu::gif_out`] on VU1; on VU0 it stops with
+//! [`Stop::Unimplemented`]. The transcendental EFU ops (ESIN/EATAN*/EEXP)
+//! still decode as [`isa::Lower::Unimplemented`]; executing one stops the
+//! unit with [`Stop::Unimplemented`].
 
 pub mod disasm;
 pub mod interp;

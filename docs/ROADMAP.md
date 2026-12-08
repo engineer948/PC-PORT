@@ -19,13 +19,13 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
   HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43), INTC + deterministic VSync clock (D44); next: timers/alarms as runs need them. 8 = GS software renderer step 1 (D39):
   first image; step 2 (D45): PSMCT32/24 textures + alpha blending; step 3 (D46): depth + alpha test; step 4 (D47): all memory layouts, CLUT (CSM1) + indexed/16-bit textures,
   16-bit frame/Z; step 5 (D48): bilinear filtering, local→local copies, SIGNAL/FINISH/LABEL + GS interrupt; mipmaps,
-  VIF1→VU1 and the Vulkan layer open; VU1 interpreter done except XGKICK/EFU transcendentals (D59–D61), VIF1 part 1 (D62). 9 open.
+  VIF1→VU1 and the Vulkan layer open; VU1 interpreter done except EFU transcendentals (D59–D61), VIF1 + XGKICK: first VU1 triangle (D62, D63). 9 open.
   5 = FPU f32 done as PS2 soft-float on i32 (`Inst::Fp`, D49); VU0 macro upper float ops done per lane on the same
   soft-float (`ps2vu`, D51, 2026-12-05); VU0 macro part 2 (flags, DIV/SQRT/Q, conversions, moves, CLIP, CFC2/CTC2) done (D54, 2026-12-06); DMA-end
   interrupts (D55). VU1 interpreter part 1 (`arch-vu`: upper ops, I/E bits, VU memory over MMIO, D59) and lower ops part 1
   (D60), 2026-12-08; lower ops part 2 (branches + delay slots, FDIV/Q, EFU/P, R and flag ops, XTOP/XITOP, D61),
-  2026-12-08. VIF1 part 1 (VIFcodes, MPG, MSCAL runs VU1, DIRECT; D62) 2026-12-08. Next: VIF1 rest + UNPACK +
-  XGKICK (SCHEDULE 5–6). Day-by-day big tasks: `docs/SCHEDULE.md`.
+  2026-12-08. VIF1 part 1 (VIFcodes, MPG, MSCAL runs VU1, DIRECT; D62) 2026-12-08. VIF1 part 2 (UNPACK, i-bit stall, FIFO,
+  PATH3 mask) + XGKICK → first VU1 triangle (D63) 2026-12-08. Next: MMI (SCHEDULE 7–8), then Vulkan. Day-by-day big tasks: `docs/SCHEDULE.md`.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
 

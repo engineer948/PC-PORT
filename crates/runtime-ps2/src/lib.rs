@@ -283,6 +283,11 @@ pub fn interp_loop(
         if ev != 0 {
             hs.intc.gs_event(ev);
         }
+        // Device interrupts (VIF1 i-bit, D63) raised by this instruction.
+        let causes = std::mem::take(&mut hs.devices.irq_causes);
+        for c in (0..32).filter(|c| causes & 1 << c != 0) {
+            hs.intc.raise(c);
+        }
         // DMA-end interrupts of transfers this instruction finished (D55).
         if hs.devices.dma_irq != 0 {
             match dma_end_interrupts(image, mm, rf, st, hs, out)
