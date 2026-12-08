@@ -30,6 +30,8 @@ pub const SYS_I_GS_PUT_IMR: i32 = -0x71;
 pub const INTC_GS: u32 = 0;
 pub const INTC_VBLANK_S: u32 = 2;
 pub const INTC_VBLANK_E: u32 = 3;
+/// VIF1 i-bit interrupt (D63, UNVERIFIED).
+pub const INTC_VIF1: u32 = 5;
 const MAX_CAUSE: u32 = 15;
 
 /// Instructions per field: 294.912 MHz / 59.94 Hz (one instruction is
@@ -108,6 +110,14 @@ impl Intc {
         }
     }
 
+    /// Queues cause `cause` (a device event such as the VIF1 i-bit, D63)
+    /// for the next poll.
+    pub fn raise(&mut self, cause: u32) {
+        if cause <= MAX_CAUSE {
+            self.pending |= 1 << cause;
+        }
+    }
+
     /// Idles until the next event (all threads wait).
     pub fn skip_to_next_event(&mut self) {
         self.clock = self.clock.max(self.next_event());
@@ -117,9 +127,8 @@ impl Intc {
     /// also raises the GS cause when the GS VSync interrupt is not masked.
     pub fn poll(&mut self) -> Vec<u32> {
         let mut causes = Vec::new();
-        if std::mem::take(&mut self.pending) & 1 << INTC_GS != 0 {
-            causes.push(INTC_GS);
-        }
+        let pending = std::mem::take(&mut self.pending);
+        causes.extend((0..=MAX_CAUSE).filter(|c| pending & 1 << c != 0));
         // Missed fields (clock jumped past them) are skipped, not replayed.
         let skip = |next: &mut u64, clock: u64| {
             *next += VSYNC_INTERVAL * ((clock - *next) / VSYNC_INTERVAL + 1);

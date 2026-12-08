@@ -276,6 +276,9 @@ fn source_chain_with_tte_executes_tag_vifcodes() {
 #[test]
 fn source_chain_without_tte_ignores_tag_vifcodes() {
     let (mut d, mut mem) = setup();
+    // ERR.MII: the NOP lower words (bit 31 set) read as VIFcodes would
+    // otherwise stall on their i-bit (D63).
+    d.write(&mut mem, REGS + 0x20, 4, 1);
     dma_chain(&mut d, &mut mem, 0x2000, &chain_segments(), false);
     let v = &d.vif1;
     // The tags' MPG/MSCAL never ran; the data qwords were read as VIFcodes
@@ -478,14 +481,15 @@ fn double_buffer_top_alternates_and_offset_resets() {
 // ---- 7. stops ----------------------------------------------------------
 
 #[test]
-fn unpack_stops_the_vif_and_drops_later_words() {
+fn reserved_unpack_format_stops_the_vif_and_drops_later_words() {
     let (mut d, mut mem) = setup();
+    // 0x63 = V1 with vl = 3 (reserved; only V4-5 exists, D63).
     dma_normal(
         &mut d,
         &mut mem,
-        &[0, 0, 0, 0x6C01_0000, 9, 9, 9, 9, code(0x07, 0, 5)],
+        &[0, 0, 0, 0x6301_0000, 9, 9, 9, 9, code(0x07, 0, 5)],
     );
-    assert_eq!(d.vif1.stopped, Some(0x6C01_0000));
+    assert_eq!(d.vif1.stopped, Some(0x6301_0000));
     assert_eq!(d.vif1.dropped, 4 + 1 + 3); // 4 data, MARK, 3 padding NOPs
     assert_eq!(d.vif1.mark, 0);
     assert_eq!(rd(&mut d, &mut mem, 0) & 1 << 13, 1 << 13);
@@ -532,7 +536,7 @@ fn endless_loop_hits_the_step_limit_quickly() {
 // ---- 8. interrupt bit --------------------------------------------------
 
 #[test]
-fn interrupt_bit_is_ignored_like_the_plain_command() {
+fn interrupt_bits_stall_until_stc_and_the_dma_resumes() {
     let (mut d, mut mem) = setup();
     let i = 0x8000_0000;
     let mut w = vec![
@@ -540,7 +544,7 @@ fn interrupt_bit_is_ignored_like_the_plain_command() {
         i | code(0x03, 0, 0x155),
         i | code(0x02, 0, 0x10), // OFFSET: TOPS = BASE
         i | code(0x07, 0, 0x99),
-        i | code(0x30, 0, 0), // STROW takes 4 data words
+        i | code(0x30, 0, 0), // STROW: fires after its 4 data words
         1,
         2,
         3,
@@ -549,7 +553,39 @@ fn interrupt_bit_is_ignored_like_the_plain_command() {
     ];
     w.extend(store7_program());
     w.push(i | mscal(0));
-    dma_normal(&mut d, &mut mem, &w);
+    let w = pad(w);
+    put_words(&mut mem, STREAM_AT, &w);
+    let ch = DMA_CHANNELS[DMA_VIF1];
+    d.write(&mut mem, ch + 0x10, 4, STREAM_AT as u64);
+    d.write(&mut mem, ch + 0x20, 4, (w.len() / 4) as u64);
+    d.write(&mut mem, ch, 4, 0x101);
+    // Stalled after the first NOP: STR stays set, STAT.VIS + INT, cause 5.
+    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0x100);
+    assert_eq!(rd(&mut d, &mut mem, 0) & 0xC00, 0xC00);
+    assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
+    assert_eq!(d.vif1.base, 0, "BASE not reached yet");
+    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
+    let mut stalls = 1;
+    while d.read(&mut mem, ch, 4).unwrap() & 0x100 != 0 {
+        d.write(&mut mem, REGS + 0x10, 4, 8); // FBRST.STC
+        if d.vif1.stalled() {
+            stalls += 1;
+            assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
+        }
+        assert!(stalls < 20);
+    }
+    // NOP, BASE, OFFSET, MARK, STROW, MPG. MPG's stall is in the last
+    // qword: the DMA ends with MSCAL + one padding word held in the VIF.
+    assert_eq!(stalls, 6);
+    assert!(d.vif1.stalled());
+    assert_eq!((d.vif1.held.len(), d.vif1.vu_runs), (2, 0));
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
+    d.write(&mut mem, REGS + 0x10, 4, 8); // MSCAL runs, stalls (7th)
+    assert!(d.vif1.stalled());
+    assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
+    d.write(&mut mem, REGS + 0x10, 4, 8);
+    assert_eq!(rd(&mut d, &mut mem, 0) & 0xC00, 0, "STC clears VIS/INT");
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
     let v = &d.vif1;
     assert!(v.stopped.is_none() && v.idle());
     assert_eq!((v.base, v.mark, v.row), (0x155, 0x99, [1, 2, 3, 4]));
