@@ -31,7 +31,8 @@ crates/
   difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
-  arch-vu/     VU micro mode (VU0/VU1, D59): isa (pair decoder), interp (oracle `Vu`), disasm; upper ops via ir::ps2vu
+  arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
+               Q/P/R/flags, `top`/`itop` for VIF1), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories

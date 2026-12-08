@@ -656,8 +656,8 @@ pub fn decode_lower(w: u32) -> Lower {
                 0x1B => (FlagOp::Fmor, 0),
                 _ => (FlagOp::Fcget, 0),
             };
-            // Clip ops other than FCGET have no register fields (imm24
-            // covers them); canonical it/is = 0 there.
+            // Clip ops other than FCGET and FSSET have no register fields;
+            // canonical it/is = 0 there.
             let clip24 = matches!(
                 op,
                 FlagOp::Fceq | FlagOp::Fcset | FlagOp::Fcand | FlagOp::Fcor
@@ -665,7 +665,11 @@ pub fn decode_lower(w: u32) -> Lower {
             let mac = matches!(op, FlagOp::Fmeq | FlagOp::Fmand | FlagOp::Fmor);
             Lower::Flag {
                 op,
-                it: if clip24 { 0 } else { t & 15 },
+                it: if clip24 || op == FlagOp::Fsset {
+                    0
+                } else {
+                    t & 15
+                },
                 is: if mac { s & 15 } else { 0 },
                 imm,
             }

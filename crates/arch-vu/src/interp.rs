@@ -577,8 +577,10 @@ impl Vu {
     }
 }
 
-/// One RNEXT step of the 23-bit R shift register (D61, UNVERIFIED): new
-/// bit 0 = bit 4 ^ bit 22, then shift left by one.
+/// One RNEXT step of the 23-bit R shift register (D61): new bit 0 = bit 4 ^
+/// bit 22, then shift left by one. Tap positions as in PCSX2
+/// (GPL-3.0-or-later, `pcsx2/VUops.cpp` `AdvanceLFSR`, see CREDITS.md); not
+/// verified on hardware.
 pub fn rnext(r: u32) -> u32 {
     let bit = ((r >> 4) ^ (r >> 22)) & 1;
     ((r << 1) | bit) & 0x7F_FFFF

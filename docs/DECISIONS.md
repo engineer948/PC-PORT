@@ -740,8 +740,9 @@ specific file's header before copying (projects can contain differently licensed
   0x75/0x7E) use undocumented series; they stay `Unimplemented` (stop visibly) until a run needs them.
 - **R register** (stored as the 23-bit mantissa; reads as 0x3F80_0000 | r): RINIT R = fs.fsf & 0x7FFFFF, RXOR
   R ^= fs.fsf & 0x7FFFFF, RGET ft.dest = R float, RNEXT advances R then ft.dest = R float. RNEXT step: 23-bit
-  shift register, new bit 0 = bit 4 ^ bit 22, shifted left by one (tap positions as commonly described for the PS2
-  VU, e.g. in PCSX2, GPL-3.0-or-later, CREDITS; UNVERIFIED). Codes 0x40 RNEXT, 0x41 RGET, 0x42 RINIT, 0x43 RXOR;
+  shift register, new bit 0 = bit 4 ^ bit 22, shifted left by one (taps confirmed against PCSX2's `AdvanceLFSR`,
+  GPL-3.0-or-later, fact only, CREDITS; not hardware-verified). PCSX2 skips the advance when ft = vf0; we always
+  advance (no evidence either way). Codes 0x40 RNEXT, 0x41 RGET, 0x42 RINIT, 0x43 RXOR;
   `fsf` = bits 22..21.
 - **Flag ops:** clip: FCEQ vi1 = (clip == imm24), FCAND vi1 = (clip & imm24 != 0), FCOR vi1 = ((clip | imm24) ==
   0xFFFFFF), FCSET clip = imm24, FCGET vi[it] = clip & 0xFFF (imm24 = bits 23..0). Status (imm12 = bit 21 << 11 |
