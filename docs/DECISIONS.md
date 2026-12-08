@@ -780,3 +780,43 @@ specific file's header before copying (projects can contain differently licensed
 - **Registers:** VIF1 STAT..C3 (0x1000_3C00 + 0x10 × n: STAT, FBRST, ERR, MARK, CYCLE, MODE, NUM, MASK, CODE, ITOPS,
   BASE, OFST, TOPS, ITOP, TOP, then R0..R3 at 0x3D00.., C0..C3 at 0x3D40..) mirror `Vif1` after every DMA so EE reads
   see them (UNVERIFIED addresses). The VIF1 FIFO window (0x1000_5000) and register writes are not modelled yet.
+
+## D63 — 2026-12-08 — VIF1 part 2: FIFO, register writes, i-bit stall, UNPACK, XGKICK, PATH3 masking
+All register/cause/format details below are from memory of public PS2 hardware descriptions, UNVERIFIED.
+- **FIFO window** 0x1000_5000..0x1000_5010: every EE store there feeds its bytes as little-endian words to
+  `Vif1::word` (an `SQ` arrives as two 8-byte writes, low half first = word order). Reads return 0.
+- **Register writes** (0x1000_3C00 block): FBRST (+0x10) bit 0 RST = `Vif1::reset` (all VIF state, not VU1);
+  bit 3 STC = clear the interrupt stall and a reserved-code stop, then resume a suspended channel-1 DMA. FBK/STP
+  bits are ignored. ERR (+0x20) is stored: bit 0 MII masks the i-bit, bit 2 ME1 turns reserved codes into NOPs.
+  MARK (+0x30) sets MARK and clears STAT.MRK (bit 6; the MARK code sets it). Other registers are read-only (the
+  write is ignored, the mirror keeps the VIF value).
+- **i-bit** (VIFcode bit 31, unless ERR.MII): when the command has finished (after its data words), STAT.INT
+  (bit 11) and STAT.VIS (bit 10) are set, INTC cause 5 (VIF1) is raised and the VIF **stalls**: further words are
+  not consumed. A channel-1 DMA stops at the qword where the stall happened: the unconsumed words of that qword are
+  kept in the VIF (`Vif1::held`), MADR/QWC/TADR + the open tag's end flag and the call stack are saved, CHCR.STR
+  stays 1 and no DMA-end status is raised. FBRST.STC replays the held words and resumes the transfer
+  (`Devices::vif1_resume`). A FIFO store during a stall is held the same way (bounded, 4096 words). The INTC side
+  is generic: `Intc::raise` queues any cause for the next poll; the run loop raises cause 5 after the instruction.
+- **UNPACK** (0x60–0x7F; vn = cmd bits 3..2, vl = bits 1..0, m = bit 4; imm: ADDR bits 9..0, USN bit 14, FLG bit
+  15; NUM = qwords written, 0 = 256). Element = vn+1 components of 32/16/8 bits (vl 0/1/2); vn = 3, vl = 3 is V4-5
+  (16 bits: R = b0..4 << 3, G = b5..9 << 3, B = b10..14 << 3, A = b15 << 7); other vl = 3 codes are reserved.
+  16/8-bit components are sign-extended unless USN. Elements are packed little-endian in the word stream; the data
+  ends at the next word boundary. Missing components: S → x,x,x,x; V2 → x,y,x,y; V3 → w = 0 (hardware: undefined).
+  **Addressing** (qword index, wraps at 1024 for VU1): FLG adds TOPS. With CL ≥ WL (or CL/WL = 0) write n goes to
+  ADDR + (n / WL) × CL + n % WL (skipping write; = ADDR + n when CL = WL); with CL < WL (filling write) it goes to
+  ADDR + n and only cycle positions < CL read an element — the others write the **ROW** registers as their data.
+  The cycle counter restarts at every UNPACK. **Mask** (only with m): field for cycle position p = min(n % WL, 3),
+  component c = MASK bits 2(4p + c): 0 data, 1 ROW[c], 2 COL[p], 3 write-protect. **Mode** (STMOD, data fields
+  only): 1 offset → data + ROW[c]; 2 difference → ROW[c] += data, write ROW[c]. Words still due are kept between
+  DMA transfers like other commands.
+- **XGKICK** (VU lower special2 0x6C, `is` = vi with a qword address): `arch-vu` copies the whole GIF packet from
+  data memory at (vi[is] & 0x3FF) × 16 at once (tags until EOP: PACKED NLOOP × NREG qwords, REGLIST NLOOP × NREG
+  dwords rounded up, IMAGE/disabled NLOOP qwords, NREG 0 = 16; addresses wrap; at most 1024 qwords per kick) into
+  `Vu::gif_out`. Snapshot at kick time = correct for programs that do not overwrite a buffer before the next
+  XGKICK (which real hardware would stall on). VIF1 drains it after each run as PATH1 qwords. VU0 has no XGKICK
+  (`Stop::Unimplemented`).
+- **Path arbitration (simplified):** every path's data arrives whole in the instant model, so packets do not
+  interleave. Only PATH3 masking is modelled: while VIF1 MSKPATH3 or GIF_MODE.M3R (0x1000_3010 bit 0) is set, a
+  started GIF DMA (channel 2) is held with STR = 1 and runs when the mask is cleared. A PATH2 packet split across
+  DIRECT commands with a PATH3 transfer in between would interleave — not modelled. VIF0 stays unmodelled (no run
+  needs it yet).
