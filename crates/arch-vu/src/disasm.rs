@@ -2,12 +2,15 @@
 //! Disassembler for VU micro-mode instruction pairs (VU assembler style:
 //! lowercase mnemonic, destination mask as `.xyzw` suffix).
 //!
-//! Lower words print as their operation (D60), `loi <hex>` (I bit set: the
-//! lower word is the I immediate) or `lower? <hex>` (not implemented yet).
+//! Lower words print as their operation (D60, D61: moves, integer ALU,
+//! loads/stores, branches with the signed pair offset as decoded, FDIV unit,
+//! EFU/P, R and flag ops, XTOP/XITOP), `loi <hex>` (I bit set: the lower word
+//! is the I immediate) or `lower? <hex>` (not implemented: XGKICK, ESIN,
+//! EATAN*, EEXP, reserved codes).
 
 use crate::isa::{
-    decode_lower, decode_upper, Lower, UnOp, Upper, VuArith, VuSrc, BIT_D, BIT_E, BIT_I, BIT_M,
-    BIT_T,
+    decode_lower, decode_upper, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuArith, VuDiv, VuSrc,
+    BIT_D, BIT_E, BIT_I, BIT_M, BIT_T,
 };
 use pc_port_ir::ps2vu::FIX_SHIFTS;
 
@@ -133,8 +136,97 @@ pub fn lower_text(l: &Lower) -> String {
         Lower::Ilw { dest, it, is, imm } => format!("ilw{} vi{it}, {imm}(vi{is})", d(dest)),
         Lower::Isw { dest, it, is, imm } => format!("isw{} vi{it}, {imm}(vi{is})", d(dest)),
         Lower::Unimplemented(w) => format!("lower? {w:#010x}"),
-        // Placeholder until the D61 mnemonics are added.
-        other => format!("{other:?}"),
+        Lower::Branch {
+            cond,
+            it,
+            is,
+            off,
+            link,
+        } => match (cond, link) {
+            (Cond::Always, false) => format!("b {off}"),
+            (Cond::Always, true) => format!("bal vi{it}, {off}"),
+            (Cond::Eq, _) => format!("ibeq vi{it}, vi{is}, {off}"),
+            (Cond::Ne, _) => format!("ibne vi{it}, vi{is}, {off}"),
+            (Cond::Ltz, _) => format!("ibltz vi{is}, {off}"),
+            (Cond::Gtz, _) => format!("ibgtz vi{is}, {off}"),
+            (Cond::Lez, _) => format!("iblez vi{is}, {off}"),
+            (Cond::Gez, _) => format!("ibgez vi{is}, {off}"),
+        },
+        Lower::Jump { it, is, link } => {
+            if link {
+                format!("jalr vi{it}, vi{is}")
+            } else {
+                format!("jr vi{is}")
+            }
+        }
+        Lower::Div {
+            op,
+            fs,
+            fsf,
+            ft,
+            ftf,
+        } => {
+            let (ft_s, ftf_s) = (ft, LANES[ftf as usize & 3]);
+            match op {
+                VuDiv::Div => format!("div q, vf{fs}{}, vf{ft_s}{ftf_s}", LANES[fsf as usize & 3]),
+                VuDiv::Sqrt => format!("sqrt q, vf{ft_s}{ftf_s}"),
+                VuDiv::Rsqrt => {
+                    format!(
+                        "rsqrt q, vf{fs}{}, vf{ft_s}{ftf_s}",
+                        LANES[fsf as usize & 3]
+                    )
+                }
+            }
+        }
+        Lower::WaitQ => "waitq".to_string(),
+        Lower::Efu { op, fs, fsf } => {
+            let m = match op {
+                Efu::Esadd => "esadd",
+                Efu::Ersadd => "ersadd",
+                Efu::Eleng => "eleng",
+                Efu::Erleng => "erleng",
+                Efu::Esum => "esum",
+                Efu::Ercpr => "ercpr",
+                Efu::Esqrt => "esqrt",
+                Efu::Ersqrt => "ersqrt",
+            };
+            if op.scalar() {
+                format!("{m} p, vf{fs}{}", LANES[fsf as usize & 3])
+            } else {
+                format!("{m} p, vf{fs}")
+            }
+        }
+        Lower::Mfp { dest, ft } => format!("mfp{} vf{ft}, p", d(dest)),
+        Lower::WaitP => "waitp".to_string(),
+        Lower::R {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        } => match op {
+            Rop::Rnext => format!("rnext{} vf{ft}, r", d(dest)),
+            Rop::Rget => format!("rget{} vf{ft}, r", d(dest)),
+            Rop::Rinit => format!("rinit r, vf{fs}{}", LANES[fsf as usize & 3]),
+            Rop::Rxor => format!("rxor r, vf{fs}{}", LANES[fsf as usize & 3]),
+        },
+        Lower::Flag { op, it, is, imm } => match op {
+            FlagOp::Fceq => format!("fceq vi1, {imm:#x}"),
+            FlagOp::Fcset => format!("fcset {imm:#x}"),
+            FlagOp::Fcand => format!("fcand vi1, {imm:#x}"),
+            FlagOp::Fcor => format!("fcor vi1, {imm:#x}"),
+            FlagOp::Fcget => format!("fcget vi{it}"),
+            FlagOp::Fseq => format!("fseq vi{it}, {imm:#x}"),
+            FlagOp::Fsset => format!("fsset {imm:#x}"),
+            FlagOp::Fsand => format!("fsand vi{it}, {imm:#x}"),
+            FlagOp::Fsor => format!("fsor vi{it}, {imm:#x}"),
+            FlagOp::Fmeq => format!("fmeq vi{it}, vi{is}"),
+            FlagOp::Fmand => format!("fmand vi{it}, vi{is}"),
+            FlagOp::Fmor => format!("fmor vi{it}, vi{is}"),
+        },
+        Lower::Xtop { it, itop } => {
+            format!("{} vi{it}", if itop { "xitop" } else { "xtop" })
+        }
     }
 }
 
@@ -235,5 +327,89 @@ mod tests {
             "nop | lower? 0xfe000000 [d] [t]"
         );
         assert_eq!(pair(LOWER_NOP, 0x30), "upper? 0x00000030 | nop");
+    }
+
+    #[test]
+    fn d61_lower_forms_print() {
+        let t = |l: Lower| lower_text(&l);
+        let br = |cond, it, is, off, link| Lower::Branch {
+            cond,
+            it,
+            is,
+            off,
+            link,
+        };
+        assert_eq!(t(br(Cond::Always, 0, 0, 12, false)), "b 12");
+        assert_eq!(t(br(Cond::Always, 15, 0, 12, true)), "bal vi15, 12");
+        assert_eq!(t(br(Cond::Eq, 1, 2, -3, false)), "ibeq vi1, vi2, -3");
+        assert_eq!(t(br(Cond::Ne, 1, 2, 5, false)), "ibne vi1, vi2, 5");
+        assert_eq!(t(br(Cond::Ltz, 0, 2, 4, false)), "ibltz vi2, 4");
+        assert_eq!(t(br(Cond::Gtz, 0, 2, 4, false)), "ibgtz vi2, 4");
+        assert_eq!(t(br(Cond::Lez, 0, 2, 4, false)), "iblez vi2, 4");
+        assert_eq!(t(br(Cond::Gez, 0, 7, -1024, false)), "ibgez vi7, -1024");
+        assert_eq!(
+            t(Lower::Jump {
+                it: 0,
+                is: 15,
+                link: false
+            }),
+            "jr vi15"
+        );
+        assert_eq!(
+            t(Lower::Jump {
+                it: 14,
+                is: 15,
+                link: true
+            }),
+            "jalr vi14, vi15"
+        );
+        let dv = |op, fs, fsf, ft, ftf| {
+            t(Lower::Div {
+                op,
+                fs,
+                fsf,
+                ft,
+                ftf,
+            })
+        };
+        assert_eq!(dv(VuDiv::Div, 1, 0, 2, 1), "div q, vf1x, vf2y");
+        assert_eq!(dv(VuDiv::Sqrt, 0, 0, 2, 3), "sqrt q, vf2w");
+        assert_eq!(dv(VuDiv::Rsqrt, 1, 0, 2, 1), "rsqrt q, vf1x, vf2y");
+        assert_eq!(t(Lower::WaitQ), "waitq");
+        let ef = |op, fs, fsf| t(Lower::Efu { op, fs, fsf });
+        assert_eq!(ef(Efu::Esadd, 3, 0), "esadd p, vf3");
+        assert_eq!(ef(Efu::Esum, 3, 0), "esum p, vf3");
+        assert_eq!(ef(Efu::Ercpr, 3, 2), "ercpr p, vf3z");
+        assert_eq!(ef(Efu::Ersqrt, 3, 2), "ersqrt p, vf3z");
+        assert_eq!(t(Lower::Mfp { dest: 14, ft: 4 }), "mfp.xyz vf4, p");
+        assert_eq!(t(Lower::WaitP), "waitp");
+        let r = |op, dest, ft, fs, fsf| {
+            t(Lower::R {
+                op,
+                dest,
+                ft,
+                fs,
+                fsf,
+            })
+        };
+        assert_eq!(r(Rop::Rnext, 15, 5, 0, 0), "rnext.xyzw vf5, r");
+        assert_eq!(r(Rop::Rget, 8, 5, 0, 0), "rget.x vf5, r");
+        assert_eq!(r(Rop::Rinit, 0, 0, 6, 1), "rinit r, vf6y");
+        assert_eq!(r(Rop::Rxor, 0, 0, 6, 1), "rxor r, vf6y");
+        let fl = |op, it, is, imm| t(Lower::Flag { op, it, is, imm });
+        assert_eq!(fl(FlagOp::Fceq, 0, 0, 0x123456), "fceq vi1, 0x123456");
+        assert_eq!(fl(FlagOp::Fcset, 0, 0, 0xABCDEF), "fcset 0xabcdef");
+        assert_eq!(fl(FlagOp::Fcand, 0, 0, 0x1), "fcand vi1, 0x1");
+        assert_eq!(fl(FlagOp::Fcor, 0, 0, 0xFFFFFF), "fcor vi1, 0xffffff");
+        assert_eq!(fl(FlagOp::Fcget, 3, 0, 0), "fcget vi3");
+        assert_eq!(fl(FlagOp::Fseq, 3, 0, 0x8FF), "fseq vi3, 0x8ff");
+        assert_eq!(fl(FlagOp::Fsset, 0, 0, 0xFC0), "fsset 0xfc0");
+        assert_eq!(fl(FlagOp::Fsand, 3, 0, 0x3F), "fsand vi3, 0x3f");
+        assert_eq!(fl(FlagOp::Fsor, 3, 0, 0x3F), "fsor vi3, 0x3f");
+        assert_eq!(fl(FlagOp::Fmeq, 3, 4, 0), "fmeq vi3, vi4");
+        assert_eq!(fl(FlagOp::Fmand, 3, 4, 0), "fmand vi3, vi4");
+        assert_eq!(fl(FlagOp::Fmor, 3, 4, 0), "fmor vi3, vi4");
+        assert_eq!(t(Lower::Xtop { it: 2, itop: false }), "xtop vi2");
+        assert_eq!(t(Lower::Xtop { it: 2, itop: true }), "xitop vi2");
     }
 }
