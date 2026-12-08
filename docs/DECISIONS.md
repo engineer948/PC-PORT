@@ -714,3 +714,43 @@ specific file's header before copying (projects can contain differently licensed
   pre-pair registers), then the upper result is applied, so the upper wins on the same vf.
 - Still `Unimplemented` (SCHEDULE 4 rest): branches + delay slots (B/BAL/JR/JALR/IBxx), FDIV unit (DIV/SQRT/RSQRT/
   WAITQ), EFU/P (MFP, WAITP, E*), R ops, flag ops (FCxx/FSxx/FMxx), XTOP/XITOP/XGKICK.
+
+## D61 — 2026-12-08 — VU1 part 2 (rest): branches + delay slots, FDIV/Q, EFU/P, R ops, flag ops, XTOP/XITOP
+- **Branches:** `Vu` gets `npc` (MIPS-style pc/npc pair). A step executes the pair at `pc`, then `pc ← npc`,
+  `npc ← taken ? target : npc + 8`; so the next pair (delay slot) always runs and a branch inside a delay slot behaves
+  like on MIPS (one pair at the first target, then the second target). Lower opcodes (bits 31..25): B 0x20,
+  BAL 0x21, JR 0x24, JALR 0x25, IBEQ 0x28, IBNE 0x29, IBLTZ 0x2C, IBGTZ 0x2D, IBLEZ 0x2E, IBGEZ 0x2F. Offset = 11-bit
+  signed pairs (bits 10..0), target = pc + 8 + off × 8. BAL/JALR link vi[it] = (pc + 16) / 8 (pair index after the
+  delay slot); JR/JALR target = vi[is] × 8. IBxx compare 16-bit signed vi[is] (and vi[it] for IBEQ/IBNE). Targets
+  wrap in micro memory. A link to vi0 is dropped.
+- **Branch hazards simplified (UNVERIFIED):** a branch reads the newest vi (also one written by the pair right
+  before it). Real hardware has special cases (integer result of the previous pair, ILW latency); revisit only if a
+  run diverges. The lower op of a pair runs before the upper result is written (D59), so vi reads are unaffected.
+- **E bit:** the pair after an E-bit pair (its delay slot, i.e. the pair at `npc`, which may be a branch target) is
+  the last one (D59). A branch in that last pair still writes its link register but the unit stops anyway
+  (`running = false`); pc/npc keep the values a further step would use. MSCAL always restarts with `start(pc)`.
+- **FDIV:** DIV/SQRT/RSQRT (special2 0x38/0x39/0x3A, fsf = bits 22..21, ftf = bits 24..23, same codes and fields as
+  macro mode, cross-checked against the EE decoder) on `ps2vu::div_unit` + `status_div`; WAITQ (0x3B) is a no-op
+  (Q latency 0, D59).
+- **EFU (P register), latency 0:** ESADD P = x²+y²+z², ERSADD 1/(x²+y²+z²), ELENG sqrt(x²+y²+z²), ERLENG
+  1/sqrt(…), ESUM x+y+z+w, ERCPR 1/fs.fsf, ESQRT sqrt(fs.fsf), ERSQRT 1/sqrt(fs.fsf), all with the D49 soft-float
+  `ps2float` add/mul/div/sqrt evaluated left to right (hardware precision of the EFU is not known, UNVERIFIED).
+  MFP ft.dest = P broadcast; WAITP no-op. Codes (special2): ESADD 0x70, ERSADD 0x71, ELENG 0x72, ERLENG 0x73, ESUM
+  0x76, ESQRT 0x78, ERSQRT 0x79, ERCPR 0x7A, WAITP 0x7B, MFP 0x64. ESIN/EATAN/EATANxy/EATANxz/EEXP (0x7C/0x7D/0x74/
+  0x75/0x7E) use undocumented series; they stay `Unimplemented` (stop visibly) until a run needs them.
+- **R register** (stored as the 23-bit mantissa; reads as 0x3F80_0000 | r): RINIT R = fs.fsf & 0x7FFFFF, RXOR
+  R ^= fs.fsf & 0x7FFFFF, RGET ft.dest = R float, RNEXT advances R then ft.dest = R float. RNEXT step: 23-bit
+  shift register, new bit 0 = bit 4 ^ bit 22, shifted left by one (tap positions as commonly described for the PS2
+  VU, e.g. in PCSX2, GPL-3.0-or-later, CREDITS; UNVERIFIED). Codes 0x40 RNEXT, 0x41 RGET, 0x42 RINIT, 0x43 RXOR;
+  `fsf` = bits 22..21.
+- **Flag ops:** clip: FCEQ vi1 = (clip == imm24), FCAND vi1 = (clip & imm24 != 0), FCOR vi1 = ((clip | imm24) ==
+  0xFFFFFF), FCSET clip = imm24, FCGET vi[it] = clip & 0xFFF (imm24 = bits 23..0). Status (imm12 = bit 21 << 11 |
+  bits 10..0): FSEQ vi[it] = (status == imm12), FSAND vi[it] = status & imm12, FSOR vi[it] = status | imm12, FSSET
+  status = (status & 0x03F) | (imm12 & 0xFC0) (only the sticky bits). MAC: FMEQ vi[it] = (mac == vi[is]), FMAND
+  vi[it] = mac & vi[is], FMOR vi[it] = mac | vi[is]. Opcodes FCEQ 0x10, FCSET 0x11, FCAND 0x12, FCOR 0x13, FSEQ 0x14,
+  FSSET 0x15, FSAND 0x16, FSOR 0x17, FMEQ 0x18, FMAND 0x1A, FMOR 0x1B, FCGET 0x1C. Flags read the newest value (no
+  flag pipeline, D59).
+- **XTOP/XITOP** (special2 0x68/0x69): vi[it] = `Vu::top` / `Vu::itop` (10-bit), fields that VIF1 sets (SCHEDULE 5;
+  0 until then). XGKICK (0x6C) stays `Unimplemented` until SCHEDULE 6.
+- All encodings from memory of public VU descriptions, UNVERIFIED until the Ghidra spec check (SCHEDULE 7). The codes
+  shared with macro mode (DIV/SQRT/RSQRT/WAITQ) are cross-checked against `arch-mips::isa::decode`.

@@ -249,11 +249,13 @@ fn raw_words_decode() {
         }
     );
     assert_eq!(decode_lower(isa::LOWER_NOP), Lower::Nop);
-    // Not yet implemented: B (0x20), DIV (special2 0x38), XGKICK (0x6C).
+    // Not yet implemented: XGKICK (0x6C), ESIN (0x7C), EEXP (0x7E); unused
+    // opcode 0x7F.
     for w in [
-        0x20 << 25,
-        lw40(0x38, true, 0, 1, 2, 0),
         lw40(0x6C, true, 0, 0, 1, 0),
+        lw40(0x7C, true, 0, 0, 1, 0),
+        lw40(0x7E, true, 0, 0, 1, 0),
+        0x7F << 25,
     ] {
         assert_eq!(decode_lower(w), Lower::Unimplemented(w));
     }

@@ -133,6 +133,8 @@ pub fn lower_text(l: &Lower) -> String {
         Lower::Ilw { dest, it, is, imm } => format!("ilw{} vi{it}, {imm}(vi{is})", d(dest)),
         Lower::Isw { dest, it, is, imm } => format!("isw{} vi{it}, {imm}(vi{is})", d(dest)),
         Lower::Unimplemented(w) => format!("lower? {w:#010x}"),
+        // Placeholder until the D61 mnemonics are added.
+        other => format!("{other:?}"),
     }
 }
 

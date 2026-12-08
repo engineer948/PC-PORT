@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VU state and reference interpreter (oracle), D59.
 
-use crate::isa::{self, Lower, UnOp, Upper};
+use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper};
+use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4};
 
 /// 1.0 as a float bit pattern (vf0.w).
@@ -65,6 +66,13 @@ pub struct Vu {
     pub clip: u32,
     /// Byte address of the next pair in micro memory (multiple of 8).
     pub pc: u32,
+    /// Byte address of the pair after `pc` (a branch delay slot sets it to
+    /// the branch target, D61).
+    pub npc: u32,
+    /// VIF1 TOP / ITOP registers read by XTOP / XITOP (10 bits; set by
+    /// VIF1, SCHEDULE 5).
+    pub top: u16,
+    pub itop: u16,
     /// Whether the unit is running (set by [`Vu::start`], cleared on end).
     pub running: bool,
     /// Set after an E-bit pair: the next pair is the last one.
@@ -89,6 +97,9 @@ impl Vu {
             status: 0,
             clip: 0,
             pc: 0,
+            npc: 8,
+            top: 0,
+            itop: 0,
             running: false,
             end_pending: false,
             micro: vec![0; n],
@@ -147,8 +158,19 @@ impl Vu {
     /// pair index ×8; callers convert).
     pub fn start(&mut self, pc: u32) {
         self.pc = pc & !7 & (self.micro.len() as u32 - 1);
+        self.npc = self.next_pc(self.pc);
         self.running = true;
         self.end_pending = false;
+    }
+
+    /// The pair address after `pc` (wraps in micro memory).
+    fn next_pc(&self, pc: u32) -> u32 {
+        pc.wrapping_add(8) & (self.micro.len() as u32 - 1)
+    }
+
+    /// The R register as a float in [1, 2).
+    pub fn r_float(&self) -> u32 {
+        ONE | (self.r & 0x7F_FFFF)
     }
 
     /// Runs at most `max_steps` pairs. Stops early at the end of the
@@ -192,14 +214,18 @@ impl Vu {
         let effect = self.upper(upper);
         // The lower op runs before `effect` is applied, so it sees the
         // pre-pair registers and the upper result wins on the same vf.
-        if let Some(l) = lower {
-            self.lower(l);
-        }
+        let target = match lower {
+            Some(l) => self.lower(l, pc),
+            None => None,
+        };
         self.apply(effect);
         if uw & isa::BIT_I != 0 {
             self.i = lw;
         }
-        self.pc = pc.wrapping_add(8) & (self.micro.len() as u32 - 1);
+        // MIPS-style delay slot (D61): the pair at `npc` always runs next;
+        // a taken branch decides the pair after it.
+        self.pc = self.npc;
+        self.npc = target.unwrap_or_else(|| self.next_pc(self.npc));
         if self.end_pending {
             self.end_pending = false;
             self.running = false;
@@ -294,8 +320,12 @@ impl Vu {
         }
     }
 
-    /// Executes a lower operation (D60) directly on the state.
-    fn lower(&mut self, l: Lower) {
+    /// Executes a lower operation (D60, D61) of the pair at `pc` directly on
+    /// the state. Returns the target byte address of a taken branch.
+    fn lower(&mut self, l: Lower, pc: u32) -> Option<u32> {
+        let mask = self.micro.len() as u32 - 1;
+        // Return pair index after the delay slot (BAL/JALR link).
+        let link = (pc.wrapping_add(16) & mask) / 8;
         let vi = |v: &Self, n: u8| v.vi(n) as u32;
         let ix = |v: &Self, n: u8, imm: i16| vi(v, n).wrapping_add(imm as i32 as u32);
         match l {
@@ -370,7 +400,131 @@ impl Vu {
                 let at = ix(self, is, imm);
                 self.store_q(at, [x; 4], dest);
             }
+            Lower::Branch {
+                cond,
+                it,
+                is,
+                off,
+                link: l,
+            } => {
+                let (a, b) = (self.vi(is) as i16, self.vi(it) as i16);
+                let taken = match cond {
+                    Cond::Always => true,
+                    Cond::Eq => a == b,
+                    Cond::Ne => a != b,
+                    Cond::Ltz => a < 0,
+                    Cond::Gtz => a > 0,
+                    Cond::Lez => a <= 0,
+                    Cond::Gez => a >= 0,
+                };
+                if l {
+                    self.set_vi(it, link as u16);
+                }
+                let t = pc.wrapping_add(8).wrapping_add((off as i32 * 8) as u32) & mask;
+                return taken.then_some(t);
+            }
+            Lower::Jump { it, is, link: l } => {
+                // Read the target before the link write (JALR vi1, vi1).
+                let t = (self.vi(is) as u32).wrapping_mul(8) & mask;
+                if l {
+                    self.set_vi(it, link as u16);
+                }
+                return Some(t);
+            }
+            Lower::Div {
+                op,
+                fs,
+                fsf,
+                ft,
+                ftf,
+            } => {
+                let s = self.vf(fs)[fsf as usize & 3];
+                let t = self.vf(ft)[ftf as usize & 3];
+                let (q, invalid, div0) = vu::div_unit(op, s, t);
+                self.q = q;
+                self.status = vu::status_div(self.status, invalid, div0);
+            }
+            Lower::WaitQ | Lower::WaitP => {}
+            Lower::Efu { op, fs, fsf } => {
+                let v = self.vf(fs);
+                let sq = |x: u32| pf::mul(x, x);
+                let len2 = || pf::add(pf::add(sq(v[0]), sq(v[1])), sq(v[2]));
+                let x = v[fsf as usize & 3];
+                self.p = match op {
+                    Efu::Esadd => len2(),
+                    Efu::Ersadd => pf::div(ONE, len2()),
+                    Efu::Eleng => pf::sqrt(len2()),
+                    Efu::Erleng => pf::rsqrt(ONE, len2()),
+                    Efu::Esum => pf::add(pf::add(pf::add(v[0], v[1]), v[2]), v[3]),
+                    Efu::Ercpr => pf::div(ONE, x),
+                    Efu::Esqrt => pf::sqrt(x),
+                    Efu::Ersqrt => pf::rsqrt(ONE, x),
+                };
+            }
+            Lower::Mfp { dest, ft } => {
+                let r = vu::merge(self.vf(ft), [self.p; 4], dest);
+                self.set_vf(ft, r);
+            }
+            Lower::R {
+                op,
+                dest,
+                ft,
+                fs,
+                fsf,
+            } => {
+                let x = self.vf(fs)[fsf as usize & 3] & 0x7F_FFFF;
+                match op {
+                    Rop::Rinit => self.r = x,
+                    Rop::Rxor => self.r = (self.r ^ x) & 0x7F_FFFF,
+                    Rop::Rget | Rop::Rnext => {
+                        if op == Rop::Rnext {
+                            self.r = rnext(self.r);
+                        }
+                        let r = vu::merge(self.vf(ft), [self.r_float(); 4], dest);
+                        self.set_vf(ft, r);
+                    }
+                }
+            }
+            Lower::Flag { op, it, is, imm } => {
+                let m = self.vi(is) as u32;
+                let (clip, st, mac) = (
+                    self.clip & 0xFF_FFFF,
+                    self.status & 0xFFF,
+                    self.mac & 0xFFFF,
+                );
+                let r = match op {
+                    FlagOp::Fcset => {
+                        self.clip = imm & 0xFF_FFFF;
+                        return None;
+                    }
+                    FlagOp::Fsset => {
+                        self.status = (self.status & 0x03F) | (imm & 0xFC0);
+                        return None;
+                    }
+                    FlagOp::Fceq => (clip == imm) as u32,
+                    FlagOp::Fcand => (clip & imm != 0) as u32,
+                    FlagOp::Fcor => ((clip | imm) == 0xFF_FFFF) as u32,
+                    FlagOp::Fcget => clip & 0xFFF,
+                    FlagOp::Fseq => (st == imm) as u32,
+                    FlagOp::Fsand => st & imm,
+                    FlagOp::Fsor => st | imm,
+                    FlagOp::Fmeq => (mac == m) as u32,
+                    FlagOp::Fmand => mac & m,
+                    FlagOp::Fmor => mac | m,
+                };
+                // FCEQ/FCAND/FCOR always write vi1.
+                let dst = match op {
+                    FlagOp::Fceq | FlagOp::Fcand | FlagOp::Fcor => 1,
+                    _ => it,
+                };
+                self.set_vi(dst, r as u16);
+            }
+            Lower::Xtop { it, itop } => {
+                let x = if itop { self.itop } else { self.top };
+                self.set_vi(it, x & 0x3FF);
+            }
         }
+        None
     }
 
     /// The qword index of an LQI/SQI/LQD/SQD access, updating vi `n`.
@@ -421,6 +575,13 @@ impl Vu {
             self.data[(a as usize + k) & mask] = (v >> (8 * k)) as u8;
         }
     }
+}
+
+/// One RNEXT step of the 23-bit R shift register (D61, UNVERIFIED): new
+/// bit 0 = bit 4 ^ bit 22, then shift left by one.
+pub fn rnext(r: u32) -> u32 {
+    let bit = ((r >> 4) ^ (r >> 22)) & 1;
+    ((r << 1) | bit) & 0x7F_FFFF
 }
 
 /// Pending writes of an upper operation.

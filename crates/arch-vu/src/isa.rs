@@ -19,7 +19,7 @@
 //! Fields order of the unary forms (ITOF/FTOI/ABS): `ft` = destination,
 //! `fs` = source, like macro mode.
 
-pub use pc_port_ir::ps2vu::{VuArith, VuSrc};
+pub use pc_port_ir::ps2vu::{VuArith, VuDiv, VuSrc};
 
 /// Upper-word flag bits.
 pub const BIT_I: u32 = 1 << 31;
@@ -91,10 +91,100 @@ pub enum Step {
     PreDec,
 }
 
-/// A decoded lower instruction (D60). Field names follow the hardware
+/// Condition of a PC-relative branch (D61). Signed 16-bit compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cond {
+    /// B / BAL.
+    Always,
+    /// IBEQ: vi[it] == vi[is].
+    Eq,
+    /// IBNE: vi[it] != vi[is].
+    Ne,
+    /// IBLTZ: vi[is] < 0.
+    Ltz,
+    /// IBGTZ: vi[is] > 0.
+    Gtz,
+    /// IBLEZ: vi[is] <= 0.
+    Lez,
+    /// IBGEZ: vi[is] >= 0.
+    Gez,
+}
+
+/// Elementary-function unit operations that write P (D61).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Efu {
+    /// x² + y² + z² of fs.
+    Esadd,
+    /// 1 / (x² + y² + z²).
+    Ersadd,
+    /// sqrt(x² + y² + z²).
+    Eleng,
+    /// 1 / sqrt(x² + y² + z²).
+    Erleng,
+    /// x + y + z + w.
+    Esum,
+    /// 1 / fs.fsf.
+    Ercpr,
+    /// sqrt(fs.fsf).
+    Esqrt,
+    /// 1 / sqrt(fs.fsf).
+    Ersqrt,
+}
+
+impl Efu {
+    /// Whether the op reads one lane (`fsf`) instead of the vector.
+    pub fn scalar(self) -> bool {
+        matches!(self, Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt)
+    }
+}
+
+/// Random-number register operations (D61).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rop {
+    /// Advance R, then ft.dest = R.
+    Rnext,
+    /// ft.dest = R.
+    Rget,
+    /// R = fs.fsf (23 bits).
+    Rinit,
+    /// R ^= fs.fsf (23 bits).
+    Rxor,
+}
+
+/// Flag-register operations (D61). `imm` is 24 bits for clip ops, 12 bits
+/// for status ops, unused for MAC ops (they use vi[is]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FlagOp {
+    /// vi1 = (clip == imm24).
+    Fceq,
+    /// clip = imm24.
+    Fcset,
+    /// vi1 = (clip & imm24 != 0).
+    Fcand,
+    /// vi1 = ((clip | imm24) == 0xFFFFFF).
+    Fcor,
+    /// vi[it] = clip & 0xFFF.
+    Fcget,
+    /// vi[it] = (status == imm12).
+    Fseq,
+    /// status = (status & 0x3F) | (imm12 & 0xFC0).
+    Fsset,
+    /// vi[it] = status & imm12.
+    Fsand,
+    /// vi[it] = status | imm12.
+    Fsor,
+    /// vi[it] = (mac == vi[is]).
+    Fmeq,
+    /// vi[it] = mac & vi[is].
+    Fmand,
+    /// vi[it] = mac | vi[is].
+    Fmor,
+}
+
+/// A decoded lower instruction (D60, D61). Field names follow the hardware
 /// fields: `ft` bits 20..16, `fs` 15..11, `it` 20..16, `is` 15..11, `id`
-/// 10..6. Branches, the divide unit, EFU, R ops, flag ops and XGKICK are
-/// not implemented yet (SCHEDULE 4 rest) and decode as `Unimplemented`.
+/// 10..6. XGKICK and ESIN/EATAN*/EEXP are not implemented yet and decode as
+/// `Unimplemented`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lower {
     /// The canonical NOP word (`MOVE.0 vf0, vf0`).
@@ -184,6 +274,61 @@ pub enum Lower {
         it: u8,
         is: u8,
         imm: i16,
+    },
+    /// B/BAL/IBxx: if `cond` holds, jump to pc + 8 + off × 8 after the
+    /// delay slot; `link` (BAL) writes vi[it] = return pair index.
+    Branch {
+        cond: Cond,
+        it: u8,
+        is: u8,
+        off: i16,
+        link: bool,
+    },
+    /// JR/JALR: jump to vi[is] × 8; `link` (JALR) writes vi[it].
+    Jump {
+        it: u8,
+        is: u8,
+        link: bool,
+    },
+    /// DIV/SQRT/RSQRT: Q = f(fs.fsf, ft.ftf), status D/I.
+    Div {
+        op: VuDiv,
+        fs: u8,
+        fsf: u8,
+        ft: u8,
+        ftf: u8,
+    },
+    WaitQ,
+    /// EFU op: P = f(fs) (or f(fs.fsf) for scalar ops).
+    Efu {
+        op: Efu,
+        fs: u8,
+        fsf: u8,
+    },
+    /// ft.dest = P.
+    Mfp {
+        dest: u8,
+        ft: u8,
+    },
+    WaitP,
+    /// R ops: RNEXT/RGET use dest/ft, RINIT/RXOR use fs/fsf.
+    R {
+        op: Rop,
+        dest: u8,
+        ft: u8,
+        fs: u8,
+        fsf: u8,
+    },
+    Flag {
+        op: FlagOp,
+        it: u8,
+        is: u8,
+        imm: u32,
+    },
+    /// XTOP (`itop` false) / XITOP: vi[it] = TOP / ITOP.
+    Xtop {
+        it: u8,
+        itop: bool,
     },
     Unimplemented(u32),
 }
@@ -385,6 +530,58 @@ pub fn decode_lower(w: u32) -> Lower {
                         fs: s,
                         it: t & 15,
                     },
+                    c @ 0x38..=0x3A => {
+                        let op = [VuDiv::Div, VuDiv::Sqrt, VuDiv::Rsqrt][c as usize - 0x38];
+                        // SQRT has no fs operand: canonical fs = fsf = 0.
+                        let sq = op == VuDiv::Sqrt;
+                        Lower::Div {
+                            op,
+                            fs: if sq { 0 } else { s },
+                            fsf: if sq { 0 } else { ((w >> 21) & 3) as u8 },
+                            ft: t,
+                            ftf: ((w >> 23) & 3) as u8,
+                        }
+                    }
+                    0x3B => Lower::WaitQ,
+                    c @ 0x40..=0x43 => {
+                        let op = [Rop::Rnext, Rop::Rget, Rop::Rinit, Rop::Rxor][c as usize - 0x40];
+                        // Canonical: unused fields zero.
+                        let writes = matches!(op, Rop::Rnext | Rop::Rget);
+                        Lower::R {
+                            op,
+                            dest: if writes { dest } else { 0 },
+                            ft: if writes { t } else { 0 },
+                            fs: if writes { 0 } else { s },
+                            fsf: if writes { 0 } else { ((w >> 21) & 3) as u8 },
+                        }
+                    }
+                    0x64 => Lower::Mfp { dest, ft: t },
+                    c @ (0x68 | 0x69) => Lower::Xtop {
+                        it: t & 15,
+                        itop: c == 0x69,
+                    },
+                    c @ (0x70..=0x73 | 0x76 | 0x78..=0x7A) => {
+                        let op = match c {
+                            0x70 => Efu::Esadd,
+                            0x71 => Efu::Ersadd,
+                            0x72 => Efu::Eleng,
+                            0x73 => Efu::Erleng,
+                            0x76 => Efu::Esum,
+                            0x78 => Efu::Esqrt,
+                            0x79 => Efu::Ersqrt,
+                            _ => Efu::Ercpr,
+                        };
+                        Lower::Efu {
+                            op,
+                            fs: s,
+                            fsf: if op.scalar() {
+                                ((w >> 21) & 3) as u8
+                            } else {
+                                0
+                            },
+                        }
+                    }
+                    0x7B => Lower::WaitP,
                     0x3C => Lower::Mtir {
                         it: t & 15,
                         fs: s,
@@ -441,6 +638,67 @@ pub fn decode_lower(w: u32) -> Lower {
             is: s & 15,
             imm: (((w >> 21) & 15) << 11 | (w & 0x7FF)) as u16,
             sub: op == 0x09,
+        },
+        op @ (0x10..=0x18 | 0x1A..=0x1C) => {
+            let imm24 = w & 0xFF_FFFF;
+            let imm12 = ((w >> 21) & 1) << 11 | (w & 0x7FF);
+            let (op, imm) = match op {
+                0x10 => (FlagOp::Fceq, imm24),
+                0x11 => (FlagOp::Fcset, imm24),
+                0x12 => (FlagOp::Fcand, imm24),
+                0x13 => (FlagOp::Fcor, imm24),
+                0x14 => (FlagOp::Fseq, imm12),
+                0x15 => (FlagOp::Fsset, imm12),
+                0x16 => (FlagOp::Fsand, imm12),
+                0x17 => (FlagOp::Fsor, imm12),
+                0x18 => (FlagOp::Fmeq, 0),
+                0x1A => (FlagOp::Fmand, 0),
+                0x1B => (FlagOp::Fmor, 0),
+                _ => (FlagOp::Fcget, 0),
+            };
+            // Clip ops other than FCGET have no register fields (imm24
+            // covers them); canonical it/is = 0 there.
+            let clip24 = matches!(
+                op,
+                FlagOp::Fceq | FlagOp::Fcset | FlagOp::Fcand | FlagOp::Fcor
+            );
+            let mac = matches!(op, FlagOp::Fmeq | FlagOp::Fmand | FlagOp::Fmor);
+            Lower::Flag {
+                op,
+                it: if clip24 { 0 } else { t & 15 },
+                is: if mac { s & 15 } else { 0 },
+                imm,
+            }
+        }
+        op @ (0x20 | 0x21 | 0x28 | 0x29 | 0x2C..=0x2F) => {
+            let cond = match op {
+                0x20 | 0x21 => Cond::Always,
+                0x28 => Cond::Eq,
+                0x29 => Cond::Ne,
+                0x2C => Cond::Ltz,
+                0x2D => Cond::Gtz,
+                0x2E => Cond::Lez,
+                _ => Cond::Gez,
+            };
+            let uses_it = matches!(cond, Cond::Eq | Cond::Ne) || op == 0x21;
+            let uses_is = cond != Cond::Always;
+            Lower::Branch {
+                cond,
+                it: if uses_it { t & 15 } else { 0 },
+                is: if uses_is { s & 15 } else { 0 },
+                off: imm11(w),
+                link: op == 0x21,
+            }
+        }
+        0x24 => Lower::Jump {
+            it: 0,
+            is: s & 15,
+            link: false,
+        },
+        0x25 => Lower::Jump {
+            it: t & 15,
+            is: s & 15,
+            link: true,
         },
         _ => un,
     }
