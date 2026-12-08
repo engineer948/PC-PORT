@@ -178,3 +178,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
   initialized". Read it first when a run stops — it says what the game was doing.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.
+
+- **Chain the gates with `&&` before `git push`** (2026-12-08): a `clippy; commit; push` line pushed a commit that
+  failed `chunks_exact_to_as_chunks` — `;` does not stop on failure. Write `fmt && clippy && test && commit && push`.
+- **Branch/delay-slot mutants are caught only by programs that branch over code with side effects**: both "no delay
+  slot" and "link = pc + 8" were caught by `arch-vu/tests/branch.rs`, but only because each skipped pair increments a
+  distinct vi. Keep one "never runs" pair with a side effect after every branch in such tests.
+- VU special2 lower words pack `fsf` (bits 22..21) and `ftf` (24..23) into the dest field; build DIV words with
+  `dest = fsf | ftf << 2`, R/EFU words with `dest = fsf` (Sonnet report, 2026-12-08).
+- A decoder table mutation (FSAND ↔ FSOR) was caught only by raw-word decode tests, not by semantics tests that
+  built words with helpers — confirms the 2026-12-08 lesson on raw words; keep both kinds for every new op group.
