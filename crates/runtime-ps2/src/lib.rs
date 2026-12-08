@@ -28,6 +28,7 @@ pub mod libhle;
 pub mod native;
 pub mod port;
 pub mod threads;
+pub mod vif;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
 use pc_port_core::{Arch, CodeImage, StepResult};

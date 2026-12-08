@@ -755,3 +755,28 @@ specific file's header before copying (projects can contain differently licensed
   0 until then). XGKICK (0x6C) stays `Unimplemented` until SCHEDULE 6.
 - All encodings from memory of public VU descriptions, UNVERIFIED until the Ghidra spec check (SCHEDULE 7). The codes
   shared with macro mode (DIV/SQRT/RSQRT/WAITQ) are cross-checked against `arch-mips::isa::decode`.
+
+## D62 — 2026-12-08 — VIF1 part 1: word-stream state machine, instant VU1 runs
+- **Module `runtime-ps2/src/vif.rs`** (`Vif1`), owned by `Devices`. DMA channel 1 data goes to it as a stream of
+  32-bit words (qword = 4 words, little-endian), like GIF data goes to the GS. In source-chain mode with CHCR.TTE
+  (bit 6) the upper 64 bits of each DMA tag qword (two words) are fed to VIF1 before the tag's data (common packet
+  style: VIFcodes in the tag). Without TTE the tag is not transferred.
+- **VIFcode** = cmd bits 31..24 (bit 7 = interrupt request, stripped; the interrupt/stall itself is not modelled
+  yet), NUM 23..16, IMMEDIATE 15..0. A command waiting for data words keeps its state between DMA transfers (a packet
+  may be split). Implemented: NOP 0x00, STCYCL 0x01 (CL = imm & 0xFF, WL = imm >> 8), OFFSET 0x02 (OFST = imm &
+  0x3FF, DBF = 0, TOPS = BASE), BASE 0x03, ITOP 0x04 (ITOPS), STMOD 0x05 (imm & 3), MSKPATH3 0x06 (bit 15), MARK
+  0x07, FLUSHE 0x10 / FLUSH 0x11 / FLUSHA 0x13 (no-ops: VU1 runs to completion at once), MSCAL 0x14, MSCALF 0x15,
+  MSCNT 0x17, STMASK 0x20 (1 word), STROW 0x30 / STCOL 0x31 (4 words), MPG 0x4A (NUM pairs, 0 = 256, into micro
+  memory at imm × 8), DIRECT 0x50 / DIRECTHL 0x51 (imm qwords, 0 = 65536, to the GIF = PATH2; no path arbitration
+  yet). UNPACK 0x60–0x7F (SCHEDULE 6) and unknown codes stop the VIF: the rest of the stream is dropped and counted,
+  `Vif1::stopped` keeps the code (visible stop, D28).
+- **Alignment:** MPG data must start on a 64-bit boundary and DIRECT data on a qword boundary; the packet builder
+  inserts NOPs (hardware requirement). We simply consume the next words; misaligned streams are not detected.
+- **Double buffering:** MSCAL/MSCALF/MSCNT: VU1 `itop` = ITOPS, `top` = TOPS, then DBF flips and TOPS = BASE + (DBF ?
+  OFST : 0) (from memory, UNVERIFIED). MSCAL/MSCALF start VU1 at imm × 8; MSCNT continues at VU1's current pc.
+- **Instant VU1:** a started microprogram runs at once to its E bit within a budget (`VU1_STEP_BUDGET` = 1M pairs);
+  any other stop (unimplemented op, budget) is recorded in `Vif1::vu_stop` and VU1 stays stopped there. Correct for
+  programs that synchronise with FLUSH*/WAIT; timing-dependent overlap of VIF and VU1 is not modelled.
+- **Registers:** VIF1 STAT..C3 (0x1000_3C00 + 0x10 × n: STAT, FBRST, ERR, MARK, CYCLE, MODE, NUM, MASK, CODE, ITOPS,
+  BASE, OFST, TOPS, ITOP, TOP, then R0..R3 at 0x3D00.., C0..C3 at 0x3D40..) mirror `Vif1` after every DMA so EE reads
+  see them (UNVERIFIED addresses). The VIF1 FIFO window (0x1000_5000) and register writes are not modelled yet.
