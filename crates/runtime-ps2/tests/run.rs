@@ -579,3 +579,35 @@ fn loadfile_rpc_loads_an_irx_sent_over_sif_dma() {
     assert_eq!(r.iop_modules.len(), 1);
     assert_eq!(r.iop_modules[0].name, b"padman");
 }
+
+/// EE `SW` into VU1 data memory (MMIO, D59), `LQ` the qword back, `SQ` it to
+/// RAM, then exit with the word: the 128-bit path through the VU window.
+#[test]
+fn lq_sq_through_vu1_data_window() {
+    const T2: u8 = 10;
+    let mem = |op, rt, base, imm| Op::Mem { op, rt, base, imm };
+    let mut ops = vec![
+        Op::Lui {
+            rt: T0,
+            imm: 0x1100,
+        },
+        imm(AluImm::Ori, T0, T0, 0xC000u16 as i16),
+        Op::Lui {
+            rt: T1,
+            imm: 0x1234,
+        },
+        imm(AluImm::Ori, T1, T1, 0x5678),
+        mem(Mem::Sw, T1, T0, 0x28),
+        mem(Mem::Lq, T2, T0, 0x20),
+        Op::Lui {
+            rt: A0,
+            imm: 0x0020,
+        },
+        mem(Mem::Sq, T2, A0, 0x10),
+        mem(Mem::Lw, A0, A0, 0x18),
+    ];
+    ops.extend([li(V1, SYS_EXIT as i16), SYSCALL]);
+    let mut m = machine(&ops, &[0u8; 64]);
+    let r = m.run_interp(1_000);
+    assert_eq!(r.outcome, Outcome::Exited(0x1234_5678));
+}
