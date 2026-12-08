@@ -234,8 +234,8 @@ impl Devices {
     /// Feeds little-endian words to VIF1 (D62).
     fn vif1_words(&mut self, bytes: &[u8]) {
         let mut out = Vec::new();
-        for w in bytes.chunks_exact(4) {
-            let w = u32::from_le_bytes(w.try_into().unwrap());
+        for w in bytes.as_chunks::<4>().0 {
+            let w = u32::from_le_bytes(*w);
             self.vif1.word(w, &mut self.vu1, &mut out);
         }
         for crate::vif::VifOut::Gif(q) in out {
