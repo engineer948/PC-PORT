@@ -39,11 +39,16 @@ pub const DMA_CHANNELS: [u32; 10] = [
     0x1000_D400, // 9 toSPR
 ];
 pub const DMA_GIF: usize = 2;
+pub const DMA_VIF1: usize = 1;
+/// VIF1 register block (D62, UNVERIFIED).
+pub const VIF1_REGS: u32 = 0x1000_3C00;
 pub const D_STAT: u32 = 0x1000_E010;
 pub const I_STAT: u32 = 0x1000_F000;
 pub const I_MASK: u32 = 0x1000_F010;
 const CHCR_STR: u32 = 1 << 8;
 const CHCR_TIE: u32 = 1 << 7;
+/// Tag transfer enable: the upper 64 bits of a chain tag go to the VIF.
+const CHCR_TTE: u32 = 1 << 6;
 /// Maximum DMA tags followed per transfer / GIF qwords kept per run.
 const MAX_TAGS: u32 = 1 << 16;
 pub const MAX_GIF_LOG: usize = 4096;
@@ -89,6 +94,8 @@ pub struct Devices {
     /// Vector units; their memories are visible to the EE over MMIO.
     pub vu0: pc_port_arch_vu::Vu,
     pub vu1: pc_port_arch_vu::Vu,
+    /// VIF1, fed by DMA channel 1 (D62).
+    pub vif1: crate::vif::Vif1,
 }
 
 impl Default for Devices {
@@ -104,6 +111,7 @@ impl Default for Devices {
             dma_irq: 0,
             vu0: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu0),
             vu1: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu1),
+            vif1: crate::vif::Vif1::default(),
         }
     }
 }
@@ -204,16 +212,44 @@ impl Devices {
         for i in 0..qwc {
             let q = self.dma_qword(mem, addr.wrapping_add(16 * i));
             self.dma_qwords[ch] += 1;
-            if ch == DMA_GIF {
-                self.gs.gif_qword(&q);
-                if self.gif_log.len() < MAX_GIF_LOG {
-                    self.gif_log.push(q);
-                }
+            match ch {
+                DMA_GIF => self.gif(q),
+                DMA_VIF1 => self.vif1_words(&q),
+                _ => {}
             }
         }
-        if ch == DMA_GIF {
+        if ch == DMA_GIF || ch == DMA_VIF1 {
             self.gs_events();
         }
+    }
+
+    /// One qword into the GIF (PATH3 from channel 2, PATH2 from VIF1).
+    fn gif(&mut self, q: [u8; 16]) {
+        self.gs.gif_qword(&q);
+        if self.gif_log.len() < MAX_GIF_LOG {
+            self.gif_log.push(q);
+        }
+    }
+
+    /// Feeds little-endian words to VIF1 (D62).
+    fn vif1_words(&mut self, bytes: &[u8]) {
+        let mut out = Vec::new();
+        for w in bytes.as_chunks::<4>().0 {
+            let w = u32::from_le_bytes(*w);
+            self.vif1.word(w, &mut self.vu1, &mut out);
+        }
+        for crate::vif::VifOut::Gif(q) in out {
+            self.gif(q);
+        }
+    }
+
+    /// Mirrors the VIF1 state into its EE-visible registers (D62).
+    fn vif1_mirror(&mut self) {
+        for (off, v) in self.vif1.registers() {
+            self.set_reg(VIF1_REGS + off, 4, v as u64);
+        }
+        self.set_reg(VIF1_REGS + 0xD0, 4, self.vu1.itop as u64);
+        self.set_reg(VIF1_REGS + 0xE0, 4, self.vu1.top as u64);
     }
 
     /// Moves GS SIGNAL/FINISH events into CSR and the pending INTC set.
@@ -267,6 +303,10 @@ impl Devices {
                     }, // ret
                     _ => (after, after, true), // end
                 };
+                if ch == DMA_VIF1 && chcr & CHCR_TTE != 0 {
+                    let q = self.dma_qword(mem, tadr);
+                    self.vif1_words(&q[8..]);
+                }
                 self.sink(ch, mem, data, n);
                 madr = data.wrapping_add(16 * n);
                 tadr = next;
@@ -283,6 +323,9 @@ impl Devices {
         self.set_reg(D_STAT, 4, (stat | 1 << ch) as u64);
         self.dma_irq |= 1 << ch;
         self.dma_transfers[ch] += 1;
+        if ch == DMA_VIF1 {
+            self.vif1_mirror();
+        }
     }
 }
 
