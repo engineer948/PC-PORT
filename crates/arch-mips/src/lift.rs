@@ -640,7 +640,16 @@ impl Lifter {
                 self.set_gpr(rt, v);
             }
             Op::Ctc2 { rt, rd, .. } => self.ctc2(rt, rd),
-            Op::Reserved(_) => {
+            // MMI part 2 (D66): not lifted yet.
+            Op::Reserved(_)
+            | Op::Pperm { .. }
+            | Op::Pshift { .. }
+            | Op::Philo { .. }
+            | Op::Qfsrv { .. }
+            | Op::Mfsa { .. }
+            | Op::Mtsa { .. }
+            | Op::Mtsab { .. }
+            | Op::Mtsah { .. } => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
@@ -892,6 +901,12 @@ impl Lifter {
     }
 
     fn mul(&mut self, op: Mul, rd: u8, rs: u8, rt: u8) {
+        let (op, p1) = op.split();
+        let (hi_r, lo_r) = if p1 {
+            (crate::HI1, crate::LO1)
+        } else {
+            (HI, LO)
+        };
         let a = self.gpr32(rs);
         let b = self.gpr32(rt);
         let signed = matches!(op, Mul::Mult | Mul::Madd);
@@ -902,8 +917,8 @@ impl Lifter {
         };
         let mut result = self.b.bin(BinOp::Mul, a, b);
         if matches!(op, Mul::Madd | Mul::Maddu) {
-            let hi = self.b.get_reg(HI, Ty::I64);
-            let lo = self.b.get_reg(LO, Ty::I64);
+            let hi = self.b.get_reg(hi_r, Ty::I64);
+            let lo = self.b.get_reg(lo_r, Ty::I64);
             let hi32 = self.lo32(hi);
             let lo32 = self.lo32(lo);
             let hi64 = self.zx64(hi32);
@@ -919,12 +934,18 @@ impl Lifter {
         let sh = self.b.bin(BinOp::LShr, result, k32);
         let r_hi = self.lo32(sh);
         let hi = self.sx64(r_hi);
-        self.b.set_reg(LO, lo);
-        self.b.set_reg(HI, hi);
+        self.b.set_reg(lo_r, lo);
+        self.b.set_reg(hi_r, hi);
         self.set_gpr(rd, lo);
     }
 
     fn div(&mut self, op: Div, rs: u8, rt: u8) {
+        let (op, p1) = op.split();
+        let (hi_r, lo_r) = if p1 {
+            (crate::HI1, crate::LO1)
+        } else {
+            (HI, LO)
+        };
         let a = self.gpr32(rs);
         let b = self.gpr32(rt);
         let (q, r) = match op {
@@ -944,12 +965,12 @@ impl Lifter {
                 (q, r)
             }
             // IR udiv/urem by zero = all ones / dividend = the oracle's values.
-            Div::Divu => (self.b.bin(BinOp::UDiv, a, b), self.b.bin(BinOp::URem, a, b)),
+            _ => (self.b.bin(BinOp::UDiv, a, b), self.b.bin(BinOp::URem, a, b)),
         };
         let lo = self.sx64(q);
         let hi = self.sx64(r);
-        self.b.set_reg(LO, lo);
-        self.b.set_reg(HI, hi);
+        self.b.set_reg(lo_r, lo);
+        self.b.set_reg(hi_r, hi);
     }
 
     /// Effective address (i32): low 32 bits of `base + sext(imm)`.

@@ -190,6 +190,35 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     let plzcw = Op::Plzcw { rd: 3, rs: 4 };
     assert_eq!(decode(encode(&plzcw)), plzcw);
     names.insert(mnemonic(&plzcw));
+    // MMI part 2 (D66): sub-op tables, QFSRV and PMFHL.SLW/SH.
+    let mut part3: Vec<Op> = Vec::new();
+    for op in pc_port_arch_mips::mmi2::ALL_PERM {
+        part3.push(Op::Pperm {
+            op,
+            rd: 1,
+            rs: 2,
+            rt: 3,
+        });
+    }
+    for op in pc_port_arch_mips::mmi2::ALL_HILO {
+        part3.push(Op::Philo {
+            op,
+            rd: 1,
+            rs: 2,
+            rt: 3,
+        });
+    }
+    part3.push(Op::Qfsrv {
+        rd: 1,
+        rs: 2,
+        rt: 3,
+    });
+    part3.push(Op::Pmfhl { rd: 1, fmt: 2 });
+    part3.push(Op::Pmfhl { rd: 1, fmt: 4 });
+    for o in &part3 {
+        assert_eq!(decode(encode(o)), *o, "{o:?}");
+        names.insert(mnemonic(o));
+    }
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
@@ -202,7 +231,9 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // + viadd/visub/viand/vior/viaddi = 267, + vcallms/vcallmsr = 269,
     // + cfc2/ctc2 (the .i forms map to the same name) = 271,
     // + 32 MMI part 1 + plzcw (D65) = 304.
-    assert_eq!(names.len(), 304, "{names:?}");
+    // D66: + mult1/multu1/madd1/maddu1/div1/divu1 + pmfhl.slw/sh + 28 perm
+    // + 6 immediate shifts + 17 hi/lo + qfsrv + mfsa/mtsa/mtsab/mtsah = 368.
+    assert_eq!(names.len(), 368, "{names:?}");
 }
 
 #[test]
@@ -326,14 +357,19 @@ fn encodings_by_hand() {
 fn reserved_words() {
     for w in [
         0x0000_0001u32, // SPECIAL funct 1 (MOVCI on MIPS IV, not R5900 integer core)
-        0x0000_0028,    // MFSA (R5900, out of step-1 scope)
-        0x0000_0029,    // MTSA
+        0x0000_0005,    // SPECIAL funct 5
+        0x0000_003D,    // SPECIAL funct 0x3D
         0x0000_0035,    // SPECIAL funct 0x35
         0x0000_0039,    // SPECIAL funct 0x39
-        0x0418_0000,    // REGIMM MTSAB
+        0x041A_0000,    // REGIMM rt=0x1A (after MTSAB/MTSAH)
         0x040D_0000,    // REGIMM rt=0x0D
         0x7000_0002,    // MMI funct 2
-        0x7000_0018,    // MULT1 (step 3)
+        0x7000_0005,    // MMI funct 5
+        0x7000_02C8,    // MMI0 sub-op 0x0B
+        0x7000_0328,    // MMI1 sub-op 0x0C
+        0x7000_0049,    // MMI2 sub-op 0x01
+        0x7000_0069,    // MMI3 sub-op 0x01
+        0x7000_0035,    // MMI funct 0x35 (between PSLLH and PSRLH)
         0x4002_C801,    // COP0 MFC0-form with low bits set (MFPS/MFPC family)
         0x4600_0008,    // COP1 fmt S funct 0x08 (ROUND.L.S, not on the R5900)
         0x4600_003F,    // COP1 fmt S funct 0x3F (C.NGT.S, not on the R5900)

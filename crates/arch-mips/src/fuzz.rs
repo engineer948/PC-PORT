@@ -280,6 +280,8 @@ impl Kind {
             Kind::Mul(o) => isa::mul_name(o),
             Kind::Div(Div::Div) => "div",
             Kind::Div(Div::Divu) => "divu",
+            Kind::Div(Div::Div1) => "div1",
+            Kind::Div(Div::Divu1) => "divu1",
             Kind::Mfhi => "mfhi",
             Kind::Mflo => "mflo",
             Kind::Mthi => "mthi",
