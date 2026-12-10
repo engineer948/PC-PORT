@@ -14,10 +14,12 @@ per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed).
 Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 3000000000` (~25 s release; not while agents build).
 
 ## ORDER
-1. **North star (only with the ELF + its asset folder):** ask the owner to upload TyraCraft's asset folder
-   (`textures/`, … as shipped next to the ELF; never committed, `.quarantine/`). Check how `host:` paths map to
-   `HostFiles` (D42, `runtime-ps2/src/fileio.rs`) and how `run` is pointed at the folder; then the next stop.
-   Without the folder: nothing to do for the north star.
+1. **North star (ELF + assets in `.quarantine/`):** assets = github.com/Wellinator/tyracraft release v0.86.140
+   `ASSETS.7z` (owner's link; extract into `.quarantine/tyracraft-assets/`, copy the ELF next to it, never commit).
+   Stop: save-dir creation over **fileXio** (RPC server 0x80000001: fn 11 polled 34931×, fn 7, fn 9). Identify the
+   functions from ps2sdk `ee/rpc/filexio` (AFL-2.0, facts only), decide host write access for `host:saves/` (D42 is
+   read-only: a sandboxed writable save dir next to the port, DECISIONS entry), then why the frame stays black
+   (8737 prims, 0 textured). Run: `pc-port run .quarantine/tyracraft-assets/tyracraft.elf --max-steps 3000000000`.
 2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`). Next: **SCHEDULE 9 Vulkan 1** (design + dependencies:
    ash, windowing — licenses read from LICENSE files, pinned, DECISIONS entry; CI system packages; window presenting
    the software frame; headless path kept for tests/CI).
