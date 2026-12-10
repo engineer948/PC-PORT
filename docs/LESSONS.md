@@ -150,6 +150,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `Timers` clamps time to never go backwards. The `threads.rs` test `Asm` helper puts WORKER at CODE + 0x400, which
   main overflows at ~40 syscall sequences — use CODE + 0x1000 in bigger guest programs.
 
+- **Mutating a clamp's compare (Sgt → Sge) is an equivalent mutant** (at the bound both give the bound): mutate
+  clamps by removing them or changing the bound. MMI encodings are shared by oracle, lifter and fuzz (`mmi::encoding`),
+  so only the raw-word table in `tests/mmi.rs` catches a swapped encoding — keep it pinned (Sonnet report, D65).
+- PCEQ test vectors: lanes left 0 on both sides compare equal (all-ones) — fill every lane in hand expectations.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.

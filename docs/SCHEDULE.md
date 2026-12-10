@@ -15,8 +15,8 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | 4 | 12-07 | VU1 2: lower ops (integer, branches + delay slots, LQ/SQ/LQI/…, ILW/ISW, FDIV/FSQRT/FRSQRT Q pipeline, EFU as needed), E/I bits, microprogram tests | done (PR #37 part 1 D60, PR #38 rest D61; XGKICK = item 6, ESIN/EATAN/EEXP when a run needs them) |
 | 5 | 12-08 | VIF1 1: DMA channel 1, VIFcodes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*, STMASK, STROW, STCOL, MPG, DIRECT/HL), MSCAL/MSCALF/MSCNT run VU1 | done (PR #38 part 1 D62, PR #39 rest D63: FIFO window, register writes, i-bit stall + DMA suspend/resume → INTC 5; VIF0 not needed yet) |
 | 6 | 12-09 | VIF1 2: UNPACK all formats + masking/modes/skip-fill + TOPS/ITOP double buffering, XGKICK → GIF PATH1 + path arbitration → first VU1 triangle | done (PR #39, D63; arbitration = PATH3 masking only) |
-| 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | open |
-| 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, PLZCW, SA register + QFSRV/MTSA* | open |
+| 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | done (PR #40, D65; + PLZCW from item 8; north star first: EE timers D64) |
+| 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, (PLZCW done in D65), SA register + QFSRV/MTSA* | open |
 | 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | open |
 | 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | open |
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | open |
