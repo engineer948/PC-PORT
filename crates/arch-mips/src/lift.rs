@@ -460,6 +460,20 @@ impl Lifter {
             }
             Op::Pmfhl { rd, fmt } => self.pmfhl(rd, fmt),
             Op::Pmthl { rs } => self.pmthl(rs),
+            Op::Mmi { op, rd, rs, rt } => self.mmi(op, rd, rs, rt),
+            Op::Plzcw { rd, rs } => {
+                let x = self.gpr(rs);
+                let lo = self.lo32(x);
+                let hi = self.lshr_k(x, 32);
+                let hi = self.lo32(hi);
+                let a = self.lzc_minus1(lo);
+                let b = self.lzc_minus1(hi);
+                let a = self.zx64(a);
+                let b = self.zx64(b);
+                let b = self.shl_k(b, 32);
+                let v = self.or(a, b);
+                self.set_gpr(rd, v);
+            }
             Op::Mfc1 { rt, fs } => {
                 let v = self.b.get_reg(crate::fpr(fs), Ty::I32);
                 let v = self.sx64(v);
@@ -1524,6 +1538,139 @@ impl Lifter {
         let h = self.pmfhl_pack(fmt, lo1, hi1);
         self.set_gpr(rd, l);
         self.b.set_reg(crate::gpr_hi(rd), h);
+    }
+
+    /// Upper 64 bits of GPR `r` (r0 reads 0).
+    fn gpr_hi(&mut self, r: u8) -> Value {
+        if r == 0 {
+            self.k64(0)
+        } else {
+            self.b.get_reg(crate::gpr_hi(r), Ty::I64)
+        }
+    }
+
+    /// MMI lane op (D65): both 64-bit halves, same formulas as `mmi::half`.
+    fn mmi(&mut self, op: crate::mmi::Pmmi, rd: u8, rs: u8, rt: u8) {
+        if rd == 0 {
+            return;
+        }
+        let (al, bl) = (self.gpr(rs), self.gpr(rt));
+        let (ah, bh) = (self.gpr_hi(rs), self.gpr_hi(rt));
+        let l = self.mmi_half(op, al, bl);
+        let h = self.mmi_half(op, ah, bh);
+        self.set_gpr(rd, l);
+        self.b.set_reg(crate::gpr_hi(rd), h);
+    }
+
+    fn mmi_half(&mut self, op: crate::mmi::Pmmi, a: Value, b: Value) -> Value {
+        use crate::mmi::{LaneKind as K, Logic};
+        let (kind, bits) = match crate::mmi::shape(op) {
+            Ok(s) => s,
+            Err(l) => {
+                return match l {
+                    Logic::And => self.b.bin(BinOp::And, a, b),
+                    Logic::Or => self.b.bin(BinOp::Or, a, b),
+                    Logic::Xor => self.b.bin(BinOp::Xor, a, b),
+                    Logic::Nor => {
+                        let o = self.b.bin(BinOp::Or, a, b);
+                        self.b.un(UnOp::Not, o)
+                    }
+                };
+            }
+        };
+        let ty = match bits {
+            8 => Ty::I8,
+            16 => Ty::I16,
+            _ => Ty::I32,
+        };
+        let mask = u64::MAX >> (64 - bits);
+        let mut acc = self.k64(0);
+        for k in 0..64 / bits as u64 {
+            let s = k * bits as u64;
+            let x = self.lshr_k(a, s);
+            let x = self.b.cast(CastOp::Trunc, x, ty);
+            let y = self.lshr_k(b, s);
+            let y = self.b.cast(CastOp::Trunc, y, ty);
+            let r = match kind {
+                K::Add => self.b.bin(BinOp::Add, x, y),
+                K::Sub => self.b.bin(BinOp::Sub, x, y),
+                K::AddSat | K::SubSat => {
+                    // Exact in 64 bits, then clamp to the lane's signed range.
+                    let (sx, sy) = (self.sx64(x), self.sx64(y));
+                    let op = if kind == K::AddSat {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    let w = self.b.bin(op, sx, sy);
+                    let max = self.k64(mask >> 1);
+                    let min = self.k64(!(mask >> 1));
+                    let gt = self.b.cmp(Cond::Sgt, w, max);
+                    let w = self.b.select(gt, max, w);
+                    let lt = self.b.cmp(Cond::Slt, w, min);
+                    let w = self.b.select(lt, min, w);
+                    self.b.cast(CastOp::Trunc, w, ty)
+                }
+                K::AddUSat => {
+                    let (zx, zy) = (self.zx64(x), self.zx64(y));
+                    let w = self.b.bin(BinOp::Add, zx, zy);
+                    let m = self.k64(mask);
+                    let gt = self.b.cmp(Cond::Ugt, w, m);
+                    let w = self.b.select(gt, m, w);
+                    self.b.cast(CastOp::Trunc, w, ty)
+                }
+                K::SubUSat => {
+                    let d = self.b.bin(BinOp::Sub, x, y);
+                    let zero = self.b.konst(ty, 0);
+                    let lt = self.b.cmp(Cond::Ult, x, y);
+                    self.b.select(lt, zero, d)
+                }
+                K::Gt | K::Eq => {
+                    let c = if kind == K::Gt { Cond::Sgt } else { Cond::Eq };
+                    let c = self.b.cmp(c, x, y);
+                    let ones = self.b.konst(ty, mask);
+                    let zero = self.b.konst(ty, 0);
+                    self.b.select(c, ones, zero)
+                }
+                K::Max | K::Min => {
+                    let c = if kind == K::Max { Cond::Sgt } else { Cond::Slt };
+                    let c = self.b.cmp(c, x, y);
+                    self.b.select(c, x, y)
+                }
+            };
+            let r = self.zx64(r);
+            let r = self.shl_k(r, s);
+            acc = self.or(acc, r);
+        }
+        acc
+    }
+
+    /// Number of leading bits of the i32 `x` equal to its sign bit, minus 1
+    /// (PLZCW lane; branch-free binary search with selects).
+    fn lzc_minus1(&mut self, x: Value) -> Value {
+        let zero = self.k32(0);
+        let neg = self.b.cmp(Cond::Slt, x, zero);
+        let inv = self.b.un(UnOp::Not, x);
+        let mut v = self.b.select(neg, inv, x);
+        // v >= 0 here (bit 31 clear), so its leading-zero count is 1..=32.
+        let mut n = self.k32(0);
+        for sh in [16u32, 8, 4, 2, 1] {
+            // If the top `sh` bits are all zero: count them and shift them out.
+            let top = self.k32(32 - sh);
+            let t = self.b.bin(BinOp::LShr, v, top);
+            let z = self.b.cmp(Cond::Eq, t, zero);
+            let shk = self.k32(sh);
+            let shifted = self.b.bin(BinOp::Shl, v, shk);
+            v = self.b.select(z, shifted, v);
+            let n2 = self.b.bin(BinOp::Add, n, shk);
+            n = self.b.select(z, n2, n);
+        }
+        // n = clz(v) for v != 0; v == 0 gives 31 after the search, real 32.
+        let is0 = self.b.cmp(Cond::Eq, v, zero);
+        let one = self.k32(1);
+        let n1 = self.b.bin(BinOp::Add, n, one);
+        let n = self.b.select(is0, n1, n);
+        self.b.bin(BinOp::Sub, n, one)
     }
 
     fn pmthl(&mut self, rs: u8) {

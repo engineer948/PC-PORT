@@ -28,6 +28,7 @@ pub mod libhle;
 pub mod native;
 pub mod port;
 pub mod threads;
+pub mod timers;
 pub mod vif;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
@@ -243,7 +244,7 @@ pub fn interp_loop(
             continue;
         }
         // Interrupts due now (VSync, D44), between two instructions.
-        if hs.intc.clock >= hs.intc.next_event() {
+        if hs.intc.clock >= next_event(hs) {
             match service_interrupts(image, mm, rf, st, hs, out)
                 .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
             {
@@ -253,6 +254,7 @@ pub fn interp_loop(
         }
         steps += 1;
         hs.intc.clock += 1;
+        hs.devices.clock = hs.intc.clock;
         // COP0 Count follows the instruction clock (D31: time belongs to the runtime).
         st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
         match interp::step_bus(mm, image, st, &mut hs.devices) {
@@ -304,6 +306,11 @@ pub fn interp_loop(
     (LoopEnd::Done(Outcome::StepLimit), steps)
 }
 
+/// Clock of the next interrupt event: VSync/INTC (D44) or a timer (D64).
+pub fn next_event(hs: &hle::HleState) -> u64 {
+    hs.intc.next_event().min(hs.devices.timers.next)
+}
+
 /// Idle VSync events allowed while every thread waits (about 10 s of guest
 /// time) before the run is reported as deadlocked.
 pub const MAX_IDLE_EVENTS: u32 = 1200;
@@ -325,7 +332,7 @@ pub fn schedule(
         if hs.threads.dispatch(st).is_ok() {
             return Ok(steps);
         }
-        hs.intc.skip_to_next_event();
+        hs.intc.clock = hs.intc.clock.max(next_event(hs));
         steps += service_interrupts(image, mm, rf, st, hs, out)?;
     }
     Err(deadlock(st))
@@ -343,6 +350,12 @@ pub fn service_interrupts(
     out: &mut dyn FnMut(&[u8]),
 ) -> Result<u64, Outcome> {
     let mut steps = 0;
+    // Timer events due by now (D64) join the device causes.
+    hs.devices.sync_timers(hs.intc.clock);
+    let causes = std::mem::take(&mut hs.devices.irq_causes);
+    for c in (0..32).filter(|c| causes & 1 << c != 0) {
+        hs.intc.raise(c);
+    }
     for cause in hs.intc.poll() {
         if cause == intc::INTC_VBLANK_S {
             hs.devices.vsync();
@@ -485,6 +498,7 @@ fn call_handler(
             });
         }
         steps += 1;
+        hs.devices.clock = hs.intc.clock + steps;
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Trap(TRAP_SYSCALL) => {

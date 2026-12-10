@@ -64,6 +64,9 @@ pub enum Kind {
     Mtlo1,
     Pmfhl(u8),
     Pmthl,
+    /// MMI part 1 lane ops (D65).
+    Mmi(crate::mmi::Pmmi),
+    Plzcw,
     Mem(Mem),
     Br2(Br2),
     Br1(Br1),
@@ -84,7 +87,7 @@ pub enum Kind {
 /// All instruction kinds (step-1 scope plus the VU0 macro forms).
 pub fn all_kinds() -> Vec<Kind> {
     use Kind as K;
-    let mut v = Vec::with_capacity(271);
+    let mut v = Vec::with_capacity(304);
     v.extend(
         [
             Alu3::Add,
@@ -168,6 +171,8 @@ pub fn all_kinds() -> Vec<Kind> {
         K::Pmfhl(3),
         K::Pmthl,
     ]);
+    v.extend(crate::mmi::ALL.map(K::Mmi));
+    v.push(K::Plzcw);
     v.extend([K::Cfc1, K::Ctc1]);
     v.extend(Fpu::ALL.map(K::Fpu));
     v.extend(isa::vu_forms().into_iter().map(|(o, s, a)| K::Vu(o, s, a)));
@@ -324,6 +329,8 @@ impl Kind {
             Kind::Pmfhl(1) => "pmfhl.uw",
             Kind::Pmfhl(_) => "pmfhl.lh",
             Kind::Pmthl => "pmthl.lw",
+            Kind::Mmi(o) => crate::mmi::name(o),
+            Kind::Plzcw => "plzcw",
             Kind::Mem(o) => isa::mem_name(o),
             Kind::Br2(o) => isa::br2_name(o),
             Kind::Br1(o) => isa::br1_name(o),
@@ -466,6 +473,8 @@ impl Kind {
             Kind::Mtlo1 => Op::Mtlo1 { rs },
             Kind::Pmfhl(fmt) => Op::Pmfhl { rd, fmt },
             Kind::Pmthl => Op::Pmthl { rs },
+            Kind::Mmi(op) => Op::Mmi { op, rd, rs, rt },
+            Kind::Plzcw => Op::Plzcw { rd, rs },
             Kind::Qmfc2 => Op::Qmfc2 {
                 rt,
                 fd: rd,
@@ -631,6 +640,8 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Mtlo1
                     | Kind::Pmfhl(_)
                     | Kind::Pmthl
+                    | Kind::Mmi(_)
+                    | Kind::Plzcw
             )
         }),
         66..=83 => in_cat(rng, &|k| {
@@ -795,11 +806,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 271);
+        assert_eq!(k.len(), 304);
         let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 271);
+        assert_eq!(names.len(), 304);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

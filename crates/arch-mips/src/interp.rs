@@ -383,6 +383,15 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
                 st.regs[crate::gpr_hi(rd).0 as usize] = h;
             }
         }
+        Op::Mmi { op, rd, rs, rt } => {
+            let l = crate::mmi::half(op, gpr(st, rs), gpr(st, rt));
+            let h = crate::mmi::half(op, gpr_hi(st, rs), gpr_hi(st, rt));
+            if rd != 0 {
+                set_gpr(st, rd, l);
+                st.regs[crate::gpr_hi(rd).0 as usize] = h;
+            }
+        }
+        Op::Plzcw { rd, rs } => set_gpr(st, rd, crate::mmi::plzcw(gpr(st, rs))),
         Op::Pmthl { rs } => {
             // LW: word 0 → LO[31:0], 1 → HI[31:0], 2 → LO1[31:0], 3 → HI1[31:0];
             // the upper words of LO/HI/LO1/HI1 are kept.

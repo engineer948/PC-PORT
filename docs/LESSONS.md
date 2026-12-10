@@ -140,6 +140,21 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Changing "unimplemented" fixtures: lower word 0x12345678 became ISUBIU once lower ops landed; use words in an opcode
   space that stays unused (0xFE000000 for VU lower) as "unimplemented" fixtures.
 
+- **A "deadlock" can be a timer sleep** (2026-12-10): TyraCraft's WaitSema stop at 0x002a49e8 (open for 6 days) was
+  an alarm-based sleep: create sema → arm a timer alarm whose callback runs `iSignalSema` → WaitSema. Find the
+  sema's creator (`--trace-pc` the WaitSema wrapper, disassemble the caller) and look for MMIO stores near it
+  (0x1000_0000..0x1000_1830 = timers) before assuming a missing signal path (D64).
+- **Ghidra upstream has no R5900/EE language**; the EE spec is the ghidra-emotionengine extension. Use it for
+  encodings and operand order only: its saturation macros and MADD semantics are wrong (D65).
+- Timer model edge (Sonnet report): with COMP = 0 the 0xFFFF → 0 wrap is also a compare match (EQUF + OVFF).
+  `Timers` clamps time to never go backwards. The `threads.rs` test `Asm` helper puts WORKER at CODE + 0x400, which
+  main overflows at ~40 syscall sequences — use CODE + 0x1000 in bigger guest programs.
+
+- **Mutating a clamp's compare (Sgt → Sge) is an equivalent mutant** (at the bound both give the bound): mutate
+  clamps by removing them or changing the bound. MMI encodings are shared by oracle, lifter and fuzz (`mmi::encoding`),
+  so only the raw-word table in `tests/mmi.rs` catches a swapped encoding — keep it pinned (Sonnet report, D65).
+- PCEQ test vectors: lanes left 0 on both sides compare equal (all-ones) — fill every lane in hand expectations.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
@@ -151,7 +166,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Don't copy GPL-2.0-only code (RPCS3).
 
 ## Unverified assumptions (test before relying on them)
-- **R5900 (from the oracle subagent, 2026-12-01):** encodings MADD = 0x1C/funct 0x00, MADDU = 0x1C/funct 0x01; SYNC.P stype 0x10;
+- **R5900 (from the oracle subagent, 2026-12-01):** (MADD/MADDU funct 0x00/0x01 confirmed by the Ghidra EE spec, D65) SYNC.P stype 0x10;
   DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
   must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
 - **EE threads (D43):** main thread priority 0 (inferred from ps2sdk `InitThread`, which starts a priority-0 thread and

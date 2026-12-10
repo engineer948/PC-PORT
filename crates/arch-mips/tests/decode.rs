@@ -175,6 +175,21 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         assert_eq!(decode(encode(o)), *o, "{o:?}");
         names.insert(mnemonic(o));
     }
+    // MMI part 1 (D65): the sub-op sits in the sa field, which the slot scan
+    // randomizes, so add every op explicitly (raw words are in tests/mmi.rs).
+    for op in pc_port_arch_mips::mmi::ALL {
+        let o = Op::Mmi {
+            op,
+            rd: 1,
+            rs: 2,
+            rt: 3,
+        };
+        assert_eq!(decode(encode(&o)), o, "{o:?}");
+        names.insert(mnemonic(&o));
+    }
+    let plzcw = Op::Plzcw { rd: 3, rs: 4 };
+    assert_eq!(decode(encode(&plzcw)), plzcw);
+    names.insert(mnemonic(&plzcw));
     // The §4 list: 16 alu3 + 9 shift + 6 shiftv + 9 aluimm + lui + 4 mul + 2 div
     // + 4 hi/lo moves + 19 mem (incl. LWL/LWR/SWL/SWR, LDL/LDR/SDL/SDR) + 4 br2 + 12 br1
     // + j/jal + jr/jalr + syscall/break/sync + pref/cache/ei/di + 6 trap-reg + 6 trap-imm
@@ -185,8 +200,9 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // vminx..w, vminii: 6 + 6) = 243, + vmove/vmr32/vabs + 4 vitofN + 4 vftoiN = 254,
     // + vclipw/vdiv/vsqrt/vrsqrt = 258, + vnop/vwaitq = 260, + vmtir/vmfir = 262,
     // + viadd/visub/viand/vior/viaddi = 267, + vcallms/vcallmsr = 269,
-    // + cfc2/ctc2 (the .i forms map to the same name) = 271.
-    assert_eq!(names.len(), 271, "{names:?}");
+    // + cfc2/ctc2 (the .i forms map to the same name) = 271,
+    // + 32 MMI part 1 + plzcw (D65) = 304.
+    assert_eq!(names.len(), 304, "{names:?}");
 }
 
 #[test]

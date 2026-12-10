@@ -30,7 +30,7 @@ crates/
   scan/        heuristic prompt-injection detector + UntrustedText sanitizer
   difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
-  arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz
+  arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz; mmi (MMI lane ops oracle, D65)
   arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
                Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
@@ -38,6 +38,7 @@ crates/
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
                ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),
+               timers (EE T0..T3 on the instruction clock, lazy; INTC causes 9..12; `lib::next_event` = min(VSync, timer), D64),
                vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)

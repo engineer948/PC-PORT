@@ -820,3 +820,43 @@ All register/cause/format details below are from memory of public PS2 hardware d
   started GIF DMA (channel 2) is held with STR = 1 and runs when the mask is cleared. A PATH2 packet split across
   DIRECT commands with a PATH3 transfer in between would interleave — not modelled. VIF0 stays unmodelled (no run
   needs it yet).
+
+## D64 — 2026-12-10 — EE timers T0..T3 on the instruction clock (north star: WaitSema deadlock)
+- **Cause found:** TyraCraft's 0x002a49e8 "deadlock" was a sleep: a ps2sdk-style alarm library (stripped binary,
+  identified by behaviour only) creates a semaphore, arms an alarm whose callback calls `iSignalSema`, and waits.
+  The alarm runs on EE Timer 1 (compare interrupt, INTC cause 10); Timer 2 (BUSCLK/256, overflow interrupt, cause
+  11) is a free-running 64-bit time base. No timers existed → nobody ever signalled.
+- **Model** (`runtime-ps2/src/timers.rs`; register details from memory, UNVERIFIED): timer n at 0x1000_0000 +
+  n × 0x800 (COUNT +0, MODE +0x10, COMP +0x20, HOLD +0x30 for T0/T1). MODE: CLKS 0..1 (BUSCLK = instruction clock
+  / 2, /16, /256, H-BLANK = 262 lines per VSync interval), ZRET 6, CUE 7, CMPE 8, OVFE 9, EQUF 10 / OVFF 11
+  (write 1 to clear). Gating (bits 2..5) is ignored. COUNT is 16 bits; a tick that makes COUNT == COMP sets EQUF
+  and with ZRET resets COUNT to 0 (period = COMP ticks); wrapping 0xFFFF → 0 sets OVFF. An interrupt (cause 9 + n)
+  is raised only on a flag's 0 → 1 edge while its enable bit is set; writing MODE keeps COUNT.
+- **Lazy, deterministic:** timers are advanced only when touched (register access, `Devices::sync_timers` before
+  every interrupt poll) from the run loop's instruction clock (`Devices::clock`, also advanced inside nested
+  handlers). `Timers::next` caches the clock of the next possible timer interrupt; `lib::next_event` = min(VSync
+  events, timer) drives both the per-instruction check and the idle skip, so a sleeping program wakes at the right
+  instruction count without host time. Alternative (tick every instruction) rejected: cost on a 600M-instruction run.
+- Not modelled: gate modes, HOLD latching on SBUS interrupts, native ports (no MMIO, D38).
+
+## D65 — 2026-12-10 — MMI part 1: lane add/sub/saturation, compares, max/min, logic; PLZCW (SCHEDULE 7)
+- **Fact source:** Ghidra upstream has no R5900 language; the EE SLEIGH spec is the separate ghidra-emotionengine
+  extension (Apache-2.0 repository LICENSE, `.sinc` files without per-file headers; quarantined, `scan-injection`
+  clean except two whitespace "low" findings in cop0.sinc). Used for **encodings and operand order only** (CREDITS):
+  MMI0..3 = funct 0x08/0x28/0x09/0x29 of opcode 0x1C, sub-op in bits 10..6. It confirms LESSONS' MADD/MADDU funct
+  0x00/0x01. Its semantics are not trusted: the saturation macros compare lane sums in lane width (unsigned
+  subtraction never clamps to 0) and MADD adds `lo | hi`. SYNC is decoded with any stype there (our SYNC.P = stype
+  0x10 is neither confirmed nor contradicted).
+- **Model:** `Op::Mmi { op: Pmmi, rd, rs, rt }` for 32 lane ops (PADD/PSUB W/H/B; PADDS/PSUBS W/H/B signed-saturating;
+  PADDU/PSUBU W/H/B unsigned-saturating, sub clamps at 0; PCGT W/H/B signed, PCEQ W/H/B → all-ones/zero lanes;
+  PMAX/PMIN W/H signed; PAND/POR/PXOR/PNOR) and `Op::Plzcw { rd, rs }`. Every lane op is lane-local, so the oracle
+  (`arch-mips/src/mmi.rs::half`) runs once per 64-bit half of the D30 register pair; rd = r0 writes nothing, r0
+  reads 0 in both halves. PLZCW: per 32-bit word of rs[63:0], leading bits equal to the sign bit minus 1; writes
+  rd[63:0] only (upper half kept, as every non-128-bit op, D30). Pulled forward from SCHEDULE 8 because TyraCraft
+  stopped on it (`0x70801804 plzcw v1, a0` at 0x001cf108).
+- **Lifter:** per lane `lshr` + `trunc` to I8/I16/I32, the op in lane width (wrapping add/sub, compares, selects);
+  saturation computed exactly in i64 after sext/zext and clamped with compare + select; results `zext` + `shl` + `or`
+  back into the half. PLZCW uses a branch-free 5-step binary search with selects (no IR clz op). Alternative (IR
+  vector type / i128) rejected again: every op stays expressible on i64 halves (D30), all layers unchanged.
+- Left for SCHEDULE 8: PABS, PADSBH, PEXT*/PPAC*/PINT*/PCPY*/PEXCH*/PROT3W/PREVH, multiplies/divides/MADD lanes,
+  shifts, MULT1/DIV1/MADD1, SA register + QFSRV/MTSA*, PMFHL.SLW/SH, PMFHI/PMFLO/PMTHI/PMTLO.

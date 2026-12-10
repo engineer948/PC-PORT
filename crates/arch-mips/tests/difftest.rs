@@ -8,6 +8,7 @@ use pc_port_arch_mips::isa::{
     encode, vu_op, Alu3, AluImm, Br1, Br2, Mem, Op, Shift, VuArith, VuSrc, VU_DEST_XYZ,
 };
 use pc_port_arch_mips::lift::{lift_mutated, Mutation};
+use pc_port_arch_mips::mmi::Pmmi;
 use pc_port_arch_mips::{MipsArch, DS, NPC, PC, RA, TRAP_ADEL, TRAP_OV, TRAP_UNPREDICTABLE};
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, SplitMix64, StepResult};
 use pc_port_difftest::{random_state, run, run_oracle, DiffConfig, DiffReport, FnStatus};
@@ -201,7 +202,7 @@ fn fuzz_c_layer_batched() {
 #[test]
 fn every_opcode_all_layers() {
     let kinds = all_kinds();
-    assert_eq!(kinds.len(), 271);
+    assert_eq!(kinds.len(), 304);
     let mut rng = SplitMix64::new(4242);
     let arch = MipsArch::new();
     // Chunks keep the memory of the stored cases bounded (all cases of one
@@ -354,6 +355,39 @@ fn hard_wired_registers_all_layers() {
             rd: 16,
             il: false,
         },
+        // MMI (D65): r0 (both halves) as source and destination.
+        Op::Mmi {
+            op: Pmmi::Paddw,
+            rd: T0,
+            rs: 0,
+            rt: A0,
+        },
+        Op::Mmi {
+            op: Pmmi::Psubsb,
+            rd: T0,
+            rs: A0,
+            rt: 0,
+        },
+        Op::Mmi {
+            op: Pmmi::Pnor,
+            rd: T0,
+            rs: 0,
+            rt: 0,
+        },
+        Op::Mmi {
+            op: Pmmi::Pcgtb,
+            rd: T0,
+            rs: 0,
+            rt: A0,
+        },
+        Op::Mmi {
+            op: Pmmi::Psubuh,
+            rd: 0,
+            rs: A0,
+            rt: A1,
+        },
+        Op::Plzcw { rd: T0, rs: 0 },
+        Op::Plzcw { rd: 0, rs: A0 },
     ];
     let mut words = Vec::new();
     let mut entries = Vec::new();
