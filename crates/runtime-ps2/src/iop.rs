@@ -132,6 +132,8 @@ pub struct HleIop {
     /// FILEIO writes to fd 1/2 waiting to be shown: (head bytes sent in the
     /// packet, EE address of the rest, its length). Drained with `ee_writes`.
     pub tty: Vec<(Vec<u8>, u32, u32)>,
+    /// Pad driver HLE (D67).
+    pub pads: crate::pad::Pads,
 }
 
 fn word(p: &[u8], i: usize) -> u32 {
@@ -320,6 +322,13 @@ impl HleIop {
                 Some(vec![self.files.lseek(fd, off, self.read32(args + 8)) as u32])
             }
             // Reply: result 1 (ok), then the 8-byte BCD clock.
+            (crate::pad::SID_PAD, crate::pad::PAD_RPC_FUNC) => {
+                let req: Vec<u32> = (0..32).map(|i| self.read32(args + 4 * i)).collect();
+                let (reply, writes) = self.pads.call(&req);
+                self.ee_writes.extend(writes);
+                Some(reply)
+            }
+            (crate::pad::SID_PAD2, _) => Some(vec![]),
             (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
                 let c = FIXED_CLOCK;
                 let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
