@@ -25,6 +25,7 @@ pub mod fuzz;
 pub mod interp;
 pub mod isa;
 pub mod lift;
+pub mod mmi;
 
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, StepResult};
 use pc_port_ir::{Endian, Function, GuestState, MemModel, RegDesc, RegFile, RegId, Ty};

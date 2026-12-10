@@ -774,6 +774,19 @@ pub enum Op {
     Pmthl {
         rs: u8,
     },
+    /// MMI lane-wise op `rd = op(rs, rt)` on 128-bit GPRs (D65).
+    Mmi {
+        op: crate::mmi::Pmmi,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    /// MMI `PLZCW rd, rs` (D65): leading sign-bit count − 1 per word of the
+    /// low 64 bits; rd's upper 64 bits are kept.
+    Plzcw {
+        rd: u8,
+        rs: u8,
+    },
     /// `CFC1 rt, fs`: FCR31 (fs = 31) or the constant FCR0 (fs = 0; value
     /// UNVERIFIED); other control registers read 0.
     Cfc1 {
@@ -1243,7 +1256,11 @@ pub fn decode(w: u32) -> Op {
             0x13 => Op::Mtlo1 { rs },
             0x30 if matches!(sa, 0 | 1 | 3) => Op::Pmfhl { rd, fmt: sa },
             0x31 if sa == 0 => Op::Pmthl { rs },
-            _ => Op::Reserved(w),
+            0x04 => Op::Plzcw { rd, rs },
+            f => match crate::mmi::from_encoding(f, sa as u32) {
+                Some(op) => Op::Mmi { op, rd, rs, rt },
+                None => Op::Reserved(w),
+            },
         },
         0x20 => mem(Mem::Lb),
         0x21 => mem(Mem::Lh),
@@ -1357,6 +1374,11 @@ pub fn encode(op: &Op) -> u32 {
         Op::Mtlo1 { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x13),
         Op::Pmfhl { rd, fmt } => r_type(OP_MMI, 0, 0, rd, fmt as u32, 0x30),
         Op::Pmthl { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x31),
+        Op::Mmi { op, rd, rs, rt } => {
+            let (f, sub) = crate::mmi::encoding(op);
+            r_type(OP_MMI, rs, rt, rd, sub, f)
+        }
+        Op::Plzcw { rd, rs } => r_type(OP_MMI, rs, 0, rd, 0, 0x04),
         Op::Mthi { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x11),
         Op::Mflo { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x12),
         Op::Mtlo { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x13),
@@ -1717,6 +1739,16 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             format!("pmfhl.{f} {}", rn(rd))
         }
         Op::Pmthl { rs } => format!("pmthl.lw {}", rn(rs)),
+        Op::Mmi { op, rd, rs, rt } => {
+            format!(
+                "{} {}, {}, {}",
+                crate::mmi::name(op),
+                rn(rd),
+                rn(rs),
+                rn(rt)
+            )
+        }
+        Op::Plzcw { rd, rs } => format!("plzcw {}, {}", rn(rd), rn(rs)),
         Op::Mflo { rd } => format!("mflo {}", rn(rd)),
         Op::Mthi { rs } => format!("mthi {}", rn(rs)),
         Op::Mtlo { rs } => format!("mtlo {}", rn(rs)),
