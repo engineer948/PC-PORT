@@ -860,3 +860,52 @@ All register/cause/format details below are from memory of public PS2 hardware d
   vector type / i128) rejected again: every op stays expressible on i64 halves (D30), all layers unchanged.
 - Left for SCHEDULE 8: PABS, PADSBH, PEXT*/PPAC*/PINT*/PCPY*/PEXCH*/PROT3W/PREVH, multiplies/divides/MADD lanes,
   shifts, MULT1/DIV1/MADD1, SA register + QFSRV/MTSA*, PMFHL.SLW/SH, PMFHI/PMFLO/PMTHI/PMTLO.
+
+## D66 — 2026-12-10 — MMI part 2: permutes, shifts, HI/LO lane multiply/divide, SA register (SCHEDULE 8)
+- **Encodings** re-checked against ghidra-emotionengine commit 1973825 (quarantined again, `scan-injection` clean;
+  facts only, CREDITS): MMI funct 0x18..0x1B/0x20/0x21 = MULT1/MULTU1/DIV1/DIVU1/MADD1/MADDU1, 0x34/36/37/3C/3E/3F =
+  PSLLH/PSRLH/PSRAH/PSLLW/PSRLW/PSRAW, PMFHL fmt 0..4 = LW/UW/SLW/LH/SH; MFSA/MTSA = SPECIAL funct 0x28/0x29;
+  MTSAB/MTSAH = REGIMM rt 0x18/0x19. Sub-op tables in `arch-mips/src/mmi2.rs`. PMULTW is missing in that spec and
+  takes MMI2 0x0C (PMULTUW is MMI3 0x0C); the spec spells PHMSBH "phmsdh".
+- **Model (oracle `mmi2.rs`, on `u128` values):** `Op::Pperm` (28 ops `rd = f(rs, rt)`: PEXTL/PEXTU W/H/B
+  interleave rt-first, PPAC W/H/B take even lanes (rt → low 64), PEXT5/PPAC5 1-5-5-5 ↔ 8-8-8-8, PINTH/PINTEH,
+  PCPYLD/PCPYUD/PCPYH, PEXCH/PEXCW/PEXEH/PEXEW/PREVH/PROT3W, PABSW/PABSH (MIN → MAX), PADSBH (h0..3 sub, h4..7 add),
+  PSLLVW/PSRLVW/PSRAVW: word 0 of each 64-bit half shifted by rs word & 31, result sign-extended to 64);
+  `Op::Pshift` (immediate, halfword amount `sa & 15`); `Op::Philo` (17 ops on the 128-bit pair LO|LO1, HI|HI1:
+  PMULTW/PMULTUW/PMADDW/PMADDUW/PMSUBW per pipe on word 2i, LO/HI = sext of the result's low/high word, rd half = the
+  64-bit result; PDIVW/PDIVUW same DIV rules as DIV/DIVU, no rd; PDIVBW: 4 words ÷ sext(rt.h0), LO/HI words = q/r;
+  PMULTH/PMADDH/PMSUBH product k → LO/HI word (k/4·2 + k%2), HI when k%4 ≥ 2, rd = LO.w0, HI.w0, LO.w2, HI.w2;
+  PHMADH/PHMSBH even word = p(2m+1) ± p(2m), odd word = p(2m+1) resp. !p(2m+1) (manuals: undefined; our choice,
+  UNVERIFIED); PMFHI/PMFLO/PMTHI/PMTLO 128-bit moves). Pipeline-1 MULT1/DIV1/MADD1 are `Mul`/`Div` variants
+  (`split()` → base op + pipe flag) on HI1/LO1. PMFHL.SLW: `HI.w0:LO.w0` as i64 saturated to i32, sign-extended;
+  PMFHL.SH: sat16 of LO.w0, LO.w1, HI.w0, HI.w1 per pipe.
+- **SA register:** new register `sa` (RegId 224, i32) holding a **byte count 0..15**; MTSAB = `(rs ^ imm) & 15`,
+  MTSAH = `((rs ^ imm) & 7) * 2`, MTSA = `rs & 15`, MFSA = SA; QFSRV = low 128 bits of `(rs:rt) >> 8·SA`. Ghidra
+  models SA as a bit count (×8); the hardware representation seen through MFSA is UNVERIFIED. Only MFSA → MTSA
+  round trips (context switches) observe it, and those stay consistent in our model.
+- **Lifter:** all on the two i64 halves (D30), no IR vector type; products/divides in i64/i32 with the same
+  select-based divide-by-zero handling as DIV.
+- Split (owner orchestration rule): oracle, decoder, interpreter, register, MULT1/DIV1 lifting = orchestrator;
+  lifter for the new op groups + fuzz kinds = Sonnet A; independent known-value tests = Sonnet B.
+- Result (2026-12-10): lifter + fuzz kinds (Sonnet, 368 kinds × 200 states all layers, 600 once locally), 28
+  independent tests in `tests/mmi2.rs` (Sonnet). Spec readings the tests pinned: "LO.w0/w1" in PMULTH/PMFHL.SH are
+  pipe-local (LO bits 31..0 / 63..32, then LO1); PDIV* write no rd; PMFHL.SLW's rd upper half per pipe = pipe 1.
+
+## D67 — 2026-12-10 — padman HLE (old protocol): one connected DualShock 2 per port (north star)
+- **Why now:** TyraCraft's own assertion screen "padPortOpen failed!" (the owner uploaded the ELF this session, so the
+  north-star item went first, AUTOMATION §4b). The game binds the old padman server 0x8000010f (its libpad predates
+  or skips the new 0x80000100 server) and calls RPC function 1 with the command in word 0 of a 128-byte buffer.
+- **Facts** from ps2sdk `ee/rpc/pad/src/libpad.c` (AFL-2.0, quarantined, `scan-injection` clean, facts only,
+  CREDITS): commands 0x80000100 OPEN .. 0x8000010e END; results in word 3 (open/close/portmax/slotmax/btnmask),
+  word 4 (set-button-info), word 5 (mode/actuator queries); open args = port, slot, -, pad area (16-byte aligned);
+  the IOP DMAs a 64-byte `pad_data_old` record (frame u32, state, reqState, ok, data[32] @8, length @40) into one of
+  two records; libpad reads the one with the larger frame; STABLE = 6, COMPLETE = 0.
+- **Model (`runtime-ps2/src/pad.rs`):** ports 0/1, slot 0 open; each open writes the first record at once and every
+  VSync (`service_interrupts`) writes the next record into the other half: state STABLE, reqState COMPLETE, data =
+  `00 id btn_lo btn_hi` (+ 4 stick bytes 0x80 for DualShock), id 0x41 digital until `padSetMainMode(1)` → 0x73.
+  `padInfoMode`: CURID = id >> 4, CUREXID = current mode-table entry (4 / 7; games test nonzero for "DualShock"),
+  CUROFFS, TABLE(-1) = 2, TABLE(0/1) = 4/7. No actuators, no pressure mode. Input is `Pads::input` (all released
+  until SCHEDULE 13 adds host keyboard/gamepad). New-padman protocol (0x80000100, `pad_data_new` 256 bytes) not
+  modelled: add it when a program binds it. All behaviour beyond the libpad facts (e.g. CUREXID value) UNVERIFIED.
+- Alternative "fake padGetState in the EE library (D40 signature stub)" rejected: the RPC level serves every libpad
+  version and keeps the game's own library code running (D17).

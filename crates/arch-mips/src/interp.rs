@@ -121,10 +121,12 @@ fn vu_unary(st: &mut GuestState, op: isa::VuUnary, dest: u8, ft: u8, fs: u8) {
 }
 
 /// PMFHL: packs (low 64, high 64) of the result from LO/HI and LO1/HI1.
-/// LW: low words; UW: upper words; LH: the low halfword of each word.
+/// LW: low words; UW: upper words; LH: the low halfword of each word;
+/// SLW/SH: saturated (D66, `mmi2::pmfhl_sat`).
 pub fn pmfhl(fmt: u8, lo: u64, hi: u64, lo1: u64, hi1: u64) -> (u64, u64) {
     let pack = |l: u64, h: u64| -> u64 {
         match fmt {
+            2 | 4 => crate::mmi2::pmfhl_sat(fmt, l, h),
             0 => (l & 0xFFFF_FFFF) | (h << 32),
             1 => (l >> 32) | (h & 0xFFFF_FFFF_0000_0000),
             _ => {
@@ -142,6 +144,19 @@ pub fn pmfhl(fmt: u8, lo: u64, hi: u64, lo1: u64, hi1: u64) -> (u64, u64) {
 fn set_gpr(st: &mut GuestState, i: u8, v: u64) {
     if i != 0 {
         st.regs[i as usize] = v;
+    }
+}
+
+/// The 128-bit GPR `i` (r0 reads 0).
+fn gpr128(st: &GuestState, i: u8) -> u128 {
+    gpr(st, i) as u128 | (gpr_hi(st, i) as u128) << 64
+}
+
+/// Writes all 128 bits of GPR `i` (r0: nothing).
+fn set_gpr128(st: &mut GuestState, i: u8, v: u128) {
+    if i != 0 {
+        set_gpr(st, i, v as u64);
+        st.regs[crate::gpr_hi(i).0 as usize] = (v >> 64) as u64;
     }
 }
 
@@ -327,51 +342,70 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         }
         Op::Lui { rt, imm } => set_gpr(st, rt, sx32((imm as u64) << 16)),
         Op::Mul { op, rd, rs, rt } => {
+            let (op, p1) = op.split();
+            let (hi_r, lo_r) = if p1 { (HI1, LO1) } else { (HI, LO) };
             let a = gpr(st, rs) as u32;
             let b = gpr(st, rt) as u32;
             let product: u64 = match op {
                 Mul::Mult | Mul::Madd => ((a as i32 as i64) * (b as i32 as i64)) as u64,
-                Mul::Multu | Mul::Maddu => (a as u64) * (b as u64),
+                _ => (a as u64) * (b as u64),
             };
             let result = match op {
-                Mul::Mult | Mul::Multu => product,
                 Mul::Madd | Mul::Maddu => {
-                    let acc = ((st.reg(HI) as u32 as u64) << 32) | (st.reg(LO) as u32 as u64);
+                    let acc = ((st.reg(hi_r) as u32 as u64) << 32) | (st.reg(lo_r) as u32 as u64);
                     acc.wrapping_add(product)
                 }
+                _ => product,
             };
             let lo = sx32(result);
             let hi = sx32(result >> 32);
-            set(st, LO, lo);
-            set(st, HI, hi);
+            set(st, lo_r, lo);
+            set(st, hi_r, hi);
             set_gpr(st, rd, lo);
         }
         Op::Div { op, rs, rt } => {
-            let (lo, hi) = match op {
-                Div::Div => {
-                    let a = gpr(st, rs) as u32 as i32;
-                    let b = gpr(st, rt) as u32 as i32;
-                    if b == 0 {
-                        // UNVERIFIED (docs/ARCH_MIPS.md §4).
-                        (if a < 0 { 1i32 } else { -1i32 }, a)
-                    } else {
-                        // wrapping_*: INT_MIN / -1 = INT_MIN rem 0.
-                        (a.wrapping_div(b), a.wrapping_rem(b))
-                    }
-                }
-                Div::Divu => {
-                    let a = gpr(st, rs) as u32;
-                    let b = gpr(st, rt) as u32;
-                    match (a.checked_div(b), a.checked_rem(b)) {
-                        (Some(q), Some(r)) => (q as i32, r as i32),
-                        // UNVERIFIED (docs/ARCH_MIPS.md §4).
-                        _ => (-1i32, a as i32),
-                    }
-                }
+            let (op, p1) = op.split();
+            let (hi_r, lo_r) = if p1 { (HI1, LO1) } else { (HI, LO) };
+            let (a, b) = (gpr(st, rs) as u32, gpr(st, rt) as u32);
+            // Divide-by-zero results UNVERIFIED (docs/ARCH_MIPS.md §4).
+            let (q, r) = if op == Div::Div {
+                let (q, r) = crate::mmi2::sdiv32(a as i32, b as i32);
+                (q as u32, r as u32)
+            } else {
+                crate::mmi2::udiv32(a, b)
             };
-            set(st, LO, lo as i64 as u64);
-            set(st, HI, hi as i64 as u64);
+            set(st, lo_r, q as i32 as i64 as u64);
+            set(st, hi_r, r as i32 as i64 as u64);
         }
+        Op::Pperm { op, rd, rs, rt } => {
+            let v = crate::mmi2::perm(op, gpr128(st, rs), gpr128(st, rt));
+            set_gpr128(st, rd, v);
+        }
+        Op::Pshift { op, rd, rt, sa } => {
+            let v = crate::mmi2::shift(op, gpr128(st, rt), sa);
+            set_gpr128(st, rd, v);
+        }
+        Op::Philo { op, rd, rs, rt } => {
+            let lo = st.reg(LO) as u128 | (st.reg(LO1) as u128) << 64;
+            let hi = st.reg(HI) as u128 | (st.reg(HI1) as u128) << 64;
+            let r = crate::mmi2::hilo(op, gpr128(st, rs), gpr128(st, rt), lo, hi);
+            st.regs[LO.0 as usize] = r.lo as u64;
+            st.regs[LO1.0 as usize] = (r.lo >> 64) as u64;
+            st.regs[HI.0 as usize] = r.hi as u64;
+            st.regs[HI1.0 as usize] = (r.hi >> 64) as u64;
+            if let Some(v) = r.rd {
+                set_gpr128(st, rd, v);
+            }
+        }
+        Op::Qfsrv { rd, rs, rt } => {
+            let sa = st.reg(crate::SA) as u32;
+            let v = crate::mmi2::qfsrv(gpr128(st, rs), gpr128(st, rt), sa);
+            set_gpr128(st, rd, v);
+        }
+        Op::Mfsa { rd } => set_gpr(st, rd, st.reg(crate::SA) & crate::mmi2::SA_MASK as u64),
+        Op::Mtsa { rs } => set(st, crate::SA, gpr(st, rs) & crate::mmi2::SA_MASK as u64),
+        Op::Mtsab { rs, imm } => set(st, crate::SA, crate::mmi2::mtsab(gpr(st, rs), imm) as u64),
+        Op::Mtsah { rs, imm } => set(st, crate::SA, crate::mmi2::mtsah(gpr(st, rs), imm) as u64),
         Op::Mfhi1 { rd } => set_gpr(st, rd, st.reg(HI1)),
         Op::Mflo1 { rd } => set_gpr(st, rd, st.reg(LO1)),
         Op::Mthi1 { rs } => st.regs[HI1.0 as usize] = gpr(st, rs),

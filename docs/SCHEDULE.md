@@ -16,12 +16,12 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | 5 | 12-08 | VIF1 1: DMA channel 1, VIFcodes (NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH*, STMASK, STROW, STCOL, MPG, DIRECT/HL), MSCAL/MSCALF/MSCNT run VU1 | done (PR #38 part 1 D62, PR #39 rest D63: FIFO window, register writes, i-bit stall + DMA suspend/resume → INTC 5; VIF0 not needed yet) |
 | 6 | 12-09 | VIF1 2: UNPACK all formats + masking/modes/skip-fill + TOPS/ITOP double buffering, XGKICK → GIF PATH1 + path arbitration → first VU1 triangle | done (PR #39, D63; arbitration = PATH3 masking only) |
 | 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | done (PR #40, D65; + PLZCW from item 8; north star first: EE timers D64) |
-| 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, (PLZCW done in D65), SA register + QFSRV/MTSA* | open |
+| 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, (PLZCW done in D65), SA register + QFSRV/MTSA* | done (PR #41, D66; north star first: pad HLE D67) |
 | 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | open |
 | 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | open |
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | open |
 | 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | open |
-| 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | open |
+| 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | partial: padman HLE (old protocol, connected DualShock, `Pads::input`) done in D67; left: keyboard + gamepad host input, new-padman protocol (0x80000100), key bindings |
 | 14 | 12-17 | Audio 1: audsrv RPC HLE, host audio output (dependency decision), `--audio-out out.wav` | open |
 | 15 | 12-18 | Audio 2: minimal SPU2 (voices, ADPCM decode, volume) for libsd/freesd users | open |
 | 16 | 12-19 | Settings overlay 1: F1 overlay, config file next to the port, internal resolution scaling | open |

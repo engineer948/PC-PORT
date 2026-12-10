@@ -78,6 +78,24 @@ pub enum Mul {
     Multu,
     Madd,
     Maddu,
+    /// Pipeline-1 forms (MMI funct 0x18/0x19/0x20/0x21): the same on HI1/LO1.
+    Mult1,
+    Multu1,
+    Madd1,
+    Maddu1,
+}
+
+impl Mul {
+    /// (pipeline-0 form, is pipeline 1).
+    pub fn split(self) -> (Mul, bool) {
+        match self {
+            Mul::Mult1 => (Mul::Mult, true),
+            Mul::Multu1 => (Mul::Multu, true),
+            Mul::Madd1 => (Mul::Madd, true),
+            Mul::Maddu1 => (Mul::Maddu, true),
+            m => (m, false),
+        }
+    }
 }
 
 /// Divides: `op rs, rt`.
@@ -85,6 +103,20 @@ pub enum Mul {
 pub enum Div {
     Div,
     Divu,
+    /// Pipeline-1 forms (MMI funct 0x1A/0x1B): the same on HI1/LO1.
+    Div1,
+    Divu1,
+}
+
+impl Div {
+    /// (pipeline-0 form, is pipeline 1).
+    pub fn split(self) -> (Div, bool) {
+        match self {
+            Div::Div1 => (Div::Div, true),
+            Div::Divu1 => (Div::Divu, true),
+            d => (d, false),
+        }
+    }
 }
 
 /// Loads and stores: `op rt, imm(base)`.
@@ -765,8 +797,8 @@ pub enum Op {
     Mtlo1 {
         rs: u8,
     },
-    /// MMI `PMFHL.fmt rd` (fmt 0 = LW, 1 = UW, 3 = LH; the saturating
-    /// forms 2/4 are not implemented) and `PMTHL.LW rs`.
+    /// MMI `PMFHL.fmt rd` (fmt 0 = LW, 1 = UW, 2 = SLW, 3 = LH, 4 = SH;
+    /// D36, D66) and `PMTHL.LW rs`.
     Pmfhl {
         rd: u8,
         fmt: u8,
@@ -780,6 +812,49 @@ pub enum Op {
         rd: u8,
         rs: u8,
         rt: u8,
+    },
+    /// MMI part 2 (D66): `rd = op(rs, rt)` permutes/packs/abs/variable shifts.
+    Pperm {
+        op: crate::mmi2::Pperm,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    /// MMI immediate shift `rd = rt op sa` (PSLLH .. PSRAW).
+    Pshift {
+        op: crate::mmi2::Pshift,
+        rd: u8,
+        rt: u8,
+        sa: u8,
+    },
+    /// MMI op on the 128-bit HI/LO pair (PMULTW .. PMTLO).
+    Philo {
+        op: crate::mmi2::Philo,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    /// `QFSRV rd, rs, rt`: funnel shift of rs:rt right by SA bytes.
+    Qfsrv {
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    /// `MFSA rd` / `MTSA rs`: move the SA register (byte count, D66).
+    Mfsa {
+        rd: u8,
+    },
+    Mtsa {
+        rs: u8,
+    },
+    /// `MTSAB rs, imm` / `MTSAH rs, imm` (REGIMM rt = 0x18 / 0x19).
+    Mtsab {
+        rs: u8,
+        imm: u16,
+    },
+    Mtsah {
+        rs: u8,
+        imm: u16,
     },
     /// MMI `PLZCW rd, rs` (D65): leading sign-bit count − 1 per word of the
     /// low 64 bits; rd's upper 64 bits are kept.
@@ -996,13 +1071,20 @@ fn mul_enc(op: Mul) -> (u32, u32) {
         Mul::Multu => (OP_SPECIAL, 0x19),
         Mul::Madd => (OP_MMI, 0x00),
         Mul::Maddu => (OP_MMI, 0x01),
+        Mul::Mult1 => (OP_MMI, 0x18),
+        Mul::Multu1 => (OP_MMI, 0x19),
+        Mul::Madd1 => (OP_MMI, 0x20),
+        Mul::Maddu1 => (OP_MMI, 0x21),
     }
 }
 
-fn div_funct(op: Div) -> u32 {
+/// (primary opcode, funct) of a divide.
+fn div_enc(op: Div) -> (u32, u32) {
     match op {
-        Div::Div => 0x1A,
-        Div::Divu => 0x1B,
+        Div::Div => (OP_SPECIAL, 0x1A),
+        Div::Divu => (OP_SPECIAL, 0x1B),
+        Div::Div1 => (OP_MMI, 0x1A),
+        Div::Divu1 => (OP_MMI, 0x1B),
     }
 }
 
@@ -1168,6 +1250,8 @@ pub fn decode(w: u32) -> Op {
             },
             0x20 => alu3(Alu3::Add),
             0x21 => alu3(Alu3::Addu),
+            0x28 => Op::Mfsa { rd },
+            0x29 => Op::Mtsa { rs },
             0x22 => alu3(Alu3::Sub),
             0x23 => alu3(Alu3::Subu),
             0x24 => alu3(Alu3::And),
@@ -1209,6 +1293,8 @@ pub fn decode(w: u32) -> Op {
             0x11 => br1(Br1::Bgezal),
             0x12 => br1(Br1::Bltzall),
             0x13 => br1(Br1::Bgezall),
+            0x18 => Op::Mtsab { rs, imm },
+            0x19 => Op::Mtsah { rs, imm },
             _ => Op::Reserved(w),
         },
         OP_J => Op::J {
@@ -1254,13 +1340,45 @@ pub fn decode(w: u32) -> Op {
             0x11 => Op::Mthi1 { rs },
             0x12 => Op::Mflo1 { rd },
             0x13 => Op::Mtlo1 { rs },
-            0x30 if matches!(sa, 0 | 1 | 3) => Op::Pmfhl { rd, fmt: sa },
+            0x18 | 0x19 | 0x20 | 0x21 => Op::Mul {
+                op: match funct {
+                    0x18 => Mul::Mult1,
+                    0x19 => Mul::Multu1,
+                    0x20 => Mul::Madd1,
+                    _ => Mul::Maddu1,
+                },
+                rd,
+                rs,
+                rt,
+            },
+            0x1A => Op::Div {
+                op: Div::Div1,
+                rs,
+                rt,
+            },
+            0x1B => Op::Div {
+                op: Div::Divu1,
+                rs,
+                rt,
+            },
+            0x30 if sa <= 4 => Op::Pmfhl { rd, fmt: sa },
             0x31 if sa == 0 => Op::Pmthl { rs },
             0x04 => Op::Plzcw { rd, rs },
-            f => match crate::mmi::from_encoding(f, sa as u32) {
-                Some(op) => Op::Mmi { op, rd, rs, rt },
-                None => Op::Reserved(w),
-            },
+            f => {
+                if let Some(op) = crate::mmi2::shift_from_funct(f) {
+                    Op::Pshift { op, rd, rt, sa }
+                } else if let Some(op) = crate::mmi::from_encoding(f, sa as u32) {
+                    Op::Mmi { op, rd, rs, rt }
+                } else if let Some(op) = crate::mmi2::perm_from_encoding(f, sa as u32) {
+                    Op::Pperm { op, rd, rs, rt }
+                } else if let Some(op) = crate::mmi2::hilo_from_encoding(f, sa as u32) {
+                    Op::Philo { op, rd, rs, rt }
+                } else if (f, sa as u32) == crate::mmi2::QFSRV_ENC {
+                    Op::Qfsrv { rd, rs, rt }
+                } else {
+                    Op::Reserved(w)
+                }
+            }
         },
         0x20 => mem(Mem::Lb),
         0x21 => mem(Mem::Lh),
@@ -1366,7 +1484,29 @@ pub fn encode(op: &Op) -> u32 {
             let (opc, f) = mul_enc(op);
             r_type(opc, rs, rt, rd, 0, f)
         }
-        Op::Div { op, rs, rt } => r_type(OP_SPECIAL, rs, rt, 0, 0, div_funct(op)),
+        Op::Div { op, rs, rt } => {
+            let (opc, f) = div_enc(op);
+            r_type(opc, rs, rt, 0, 0, f)
+        }
+        Op::Pperm { op, rd, rs, rt } => {
+            let (f, sub) = crate::mmi2::perm_encoding(op);
+            r_type(OP_MMI, rs, rt, rd, sub, f)
+        }
+        Op::Pshift { op, rd, rt, sa } => {
+            r_type(OP_MMI, 0, rt, rd, sa as u32, crate::mmi2::shift_funct(op))
+        }
+        Op::Philo { op, rd, rs, rt } => {
+            let (f, sub) = crate::mmi2::hilo_encoding(op);
+            r_type(OP_MMI, rs, rt, rd, sub, f)
+        }
+        Op::Qfsrv { rd, rs, rt } => {
+            let (f, sub) = crate::mmi2::QFSRV_ENC;
+            r_type(OP_MMI, rs, rt, rd, sub, f)
+        }
+        Op::Mfsa { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x28),
+        Op::Mtsa { rs } => r_type(OP_SPECIAL, rs, 0, 0, 0, 0x29),
+        Op::Mtsab { rs, imm } => i_type(OP_REGIMM, rs, 0x18, imm),
+        Op::Mtsah { rs, imm } => i_type(OP_REGIMM, rs, 0x19, imm),
         Op::Mfhi { rd } => r_type(OP_SPECIAL, 0, 0, rd, 0, 0x10),
         Op::Mfhi1 { rd } => r_type(OP_MMI, 0, 0, rd, 0, 0x10),
         Op::Mthi1 { rs } => r_type(OP_MMI, rs, 0, 0, 0, 0x11),
@@ -1611,6 +1751,10 @@ pub fn mul_name(op: Mul) -> &'static str {
         Mul::Multu => "multu",
         Mul::Madd => "madd",
         Mul::Maddu => "maddu",
+        Mul::Mult1 => "mult1",
+        Mul::Multu1 => "multu1",
+        Mul::Madd1 => "madd1",
+        Mul::Maddu1 => "maddu1",
     }
 }
 
@@ -1726,11 +1870,43 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             let m = match op {
                 Div::Div => "div",
                 Div::Divu => "divu",
+                Div::Div1 => "div1",
+                Div::Divu1 => "divu1",
             };
             format!("{m} {}, {}", rn(rs), rn(rt))
         }
         Op::Mfhi { rd } => format!("mfhi {}", rn(rd)),
         Op::Mfhi1 { rd } => format!("mfhi1 {}", rn(rd)),
+        Op::Pperm { op, rd, rs, rt } => {
+            let n = crate::mmi2::perm_name(op);
+            if crate::mmi2::perm_is_unary(op) {
+                format!("{n} {}, {}", rn(rd), rn(rt))
+            } else {
+                format!("{n} {}, {}, {}", rn(rd), rn(rs), rn(rt))
+            }
+        }
+        Op::Pshift { op, rd, rt, sa } => {
+            format!(
+                "{} {}, {}, {sa}",
+                crate::mmi2::shift_name(op),
+                rn(rd),
+                rn(rt)
+            )
+        }
+        Op::Philo { op, rd, rs, rt } => {
+            let n = crate::mmi2::hilo_name(op);
+            match crate::mmi2::hilo_operands(op) {
+                (false, _, _) => format!("{n} {}", rn(rd)),
+                (true, false, _) => format!("{n} {}", rn(rs)),
+                (true, true, false) => format!("{n} {}, {}", rn(rs), rn(rt)),
+                _ => format!("{n} {}, {}, {}", rn(rd), rn(rs), rn(rt)),
+            }
+        }
+        Op::Qfsrv { rd, rs, rt } => format!("qfsrv {}, {}, {}", rn(rd), rn(rs), rn(rt)),
+        Op::Mfsa { rd } => format!("mfsa {}", rn(rd)),
+        Op::Mtsa { rs } => format!("mtsa {}", rn(rs)),
+        Op::Mtsab { rs, imm } => format!("mtsab {}, {imm:#x}", rn(rs)),
+        Op::Mtsah { rs, imm } => format!("mtsah {}, {imm:#x}", rn(rs)),
         Op::Mflo1 { rd } => format!("mflo1 {}", rn(rd)),
         Op::Mthi1 { rs } => format!("mthi1 {}", rn(rs)),
         Op::Mtlo1 { rs } => format!("mtlo1 {}", rn(rs)),
@@ -1997,7 +2173,8 @@ mod tests {
         assert_eq!(disasm(&decode(0x48A2_0801), 0), "qmtc2.i v0, $vf1");
         // The fifth TyraCraft stop: pmfhl.lw v0.
         assert_eq!(disasm(&decode(0x7000_1030), 0), "pmfhl.lw v0");
-        assert_eq!(decode(0x7000_10B0), Op::Reserved(0x7000_10B0)); // pmfhl.slw: not yet
+        assert_eq!(disasm(&decode(0x7000_10B0), 0), "pmfhl.slw v0");
+        assert_eq!(decode(0x7000_1170), Op::Reserved(0x7000_1170)); // pmfhl fmt 5
                                                                     // MFPS-style variants (low bits set) stay reserved.
         assert_eq!(decode(0x4002_C801), Op::Reserved(0x4002_C801));
     }

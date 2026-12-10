@@ -14,7 +14,7 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
 ## Phase 1 — PS2 (MIPS R5900 + VU0/VU1), toolchain: ps2sdk
 1. ELF loader (public ELF spec). 2. R5900 reference interpreter: MIPS III/IV subset + R5900 extensions (128-bit GPRs, MMI, LQ/SQ), branch delay slots, branch-likely, COP1 FPU (non-IEEE: no NaN/Inf, clamping), COP0 basics. 3. Function discovery (jal targets, symbol table, jump tables). 4. Lifter with delay-slot handling. 5. IR extensions: i128 or vector ops, f32 with explicit PS2 FPU semantics. 6. Runtime: memory map (RAM 32 MiB, scratchpad, mirrors), threads. 7. HLE: EE kernel syscalls used by ps2sdk homebrew. 8. GS → Vulkan, VU1 microcode (interpreter first). 9. Pad/audio.
 - Progress (2026-12-03): 1, 3, 4 done. 2 = integer core + LQ/SQ + MFC0/MTC0 + FPU/VU0 moves + PMFHL (129 ops);
-  MMI rest open (FPU D49, VU0 macro mode D51 + D54 done, 271 instructions, 2026-12-06). 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
+  MMI complete D65/D66 (FPU D49, VU0 macro mode D51 + D54 done, 271 instructions, 2026-12-06). 6 = 32 MiB RAM + MMIO device bus, DMAC, scratchpad (D38), EE threads + semaphores (D43).
   7 = crt0 syscalls, SIF registers, HLE IOP SIF/RPC channel + reboot (D32, D37), library HLE for ps2sdk SBV (D40);
   HLE RPC servers LOADFILE + IOP heap + RDATA (D41), FILEIO read-only + CD clock (D42), threads + semaphores (D43), INTC + deterministic VSync clock (D44); EE timers T0..T3 (D64, 2026-12-10). 8 = GS software renderer step 1 (D39):
   first image; step 2 (D45): PSMCT32/24 textures + alpha blending; step 3 (D46): depth + alpha test; step 4 (D47): all memory layouts, CLUT (CSM1) + indexed/16-bit textures,
@@ -25,7 +25,7 @@ Test corpus = homebrew built from source with open toolchains (never commercial 
   interrupts (D55). VU1 interpreter part 1 (`arch-vu`: upper ops, I/E bits, VU memory over MMIO, D59) and lower ops part 1
   (D60), 2026-12-08; lower ops part 2 (branches + delay slots, FDIV/Q, EFU/P, R and flag ops, XTOP/XITOP, D61),
   2026-12-08. VIF1 part 1 (VIFcodes, MPG, MSCAL runs VU1, DIRECT; D62) 2026-12-08. VIF1 part 2 (UNPACK, i-bit stall, FIFO,
-  PATH3 mask) + XGKICK → first VU1 triangle (D63) 2026-12-08. MMI part 1 + PLZCW (D65, 304 instructions) 2026-12-10. Next: pad HLE (north star), MMI part 2 (SCHEDULE 8), then Vulkan. Day-by-day big tasks: `docs/SCHEDULE.md`.
+  PATH3 mask) + XGKICK → first VU1 triangle (D63) 2026-12-08. MMI part 1 + PLZCW (D65, 304 instructions) 2026-12-10. MMI part 2 (D66, 368 instructions: MMI complete) + padman HLE (D67, TyraCraft passes pad init) 2026-12-10. Next: Vulkan (SCHEDULE 9); north star needs the game's asset folder + audsrv HLE. Day-by-day big tasks: `docs/SCHEDULE.md`.
 - **Accept:** per-instruction difftests for every implemented opcode; ps2sdk samples built in CI;
   first homebrew (text/console output) runs natively; a 2D graphics homebrew renders.
 

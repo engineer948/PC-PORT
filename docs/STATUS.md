@@ -1,9 +1,9 @@
 # STATUS
 
-_Last updated: 2026-12-10 (EE timers D64 → TyraCraft deadlock fixed; MMI part 1 + PLZCW D65, 304 instructions)._
+_Last updated: 2026-12-10 (MMI part 2 D66 → R5900 MMI complete, 368 instructions; pad HLE D67 → TyraCraft passes pad init)._
 
 ## Phase
-**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 304 instructions: MMI part 1 = 32 lane ops + PLZCW (D65), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 142 tests incl. MMI ×15): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
+**Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
 
 **VU1 interpreter DONE (D59–D61, XGKICK D63):** crate `crates/arch-vu` (oracle): VU0/VU1 state, 64-bit pair decoder,
 all 95 upper ops on the shared `ps2vu` module (bit-identical to VU0 macro mode), I/E bits, pair write order; lower
@@ -55,11 +55,12 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 12 | 597M insns: trap RI at 0x00224400 `C.LE.S` → FPU arithmetic (PS2 soft-float, 30 instructions); FILEIO tty log + getstat | D49, D50 |
 | 13 | 597M insns, 722 VSyncs: WaitSema "deadlock" at 0x002a49e8 = alarm sleep on Timer 1 → EE timers T0..T3 | D64 |
 | 14 | 597M: trap RI `plzcw` at 0x001cf108 → MMI part 1 + PLZCW | D65 |
-| now | runs 3G insns (no stop), 640×448, 35 prims: game's own **assertion screen "padPortOpen failed!"**; unanswered RPC servers 0x8000010f fn 1, 0x0870884e fn 0/8/3/22 → pad HLE (NEXT 1) | — |
+| 15 | 3G insns: assertion "padPortOpen failed!" → padman HLE (old protocol 0x8000010f), then "not a dual shock controller" → mode table + ext-id | D67 |
+| now | runs 3G insns, init passes renderer/audio/pad; **assertion "Failed to load host:textures/gui/splash/tyracraft.png"** (png_loader.cpp:39): needs the game's asset folder next to the ELF (owner); audsrv RPC 0x0870884e fn 0/8/3/22 unanswered ("AUDSRV returned error") | — |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (532 passed, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (567 passed, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.

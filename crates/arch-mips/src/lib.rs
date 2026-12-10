@@ -18,7 +18,8 @@
 //! `fcr31`, `facc` (i32, FPU, D49), `vaccl`, `vacch` (i64, VU0 ACC halves) and
 //! `vu0i`, `vu0q` (i32, VU0 I/Q, D51), then `vi1..vi15` (i16, VU0 integer
 //! registers) and `vu0st`, `vu0mac`, `vu0clip`, `vu0r` (i32: status, MAC,
-//! clip flags and R, D54).
+//! clip flags and R, D54), then `sa` (i32, the SA register as a byte count,
+//! D66).
 
 pub mod discover;
 pub mod fuzz;
@@ -26,6 +27,7 @@ pub mod interp;
 pub mod isa;
 pub mod lift;
 pub mod mmi;
+pub mod mmi2;
 
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, StepResult};
 use pc_port_ir::{Endian, Function, GuestState, MemModel, RegDesc, RegFile, RegId, Ty};
@@ -130,6 +132,9 @@ pub const VU0_STATUS: RegId = RegId(220);
 pub const VU0_MAC: RegId = RegId(221);
 pub const VU0_CLIP: RegId = RegId(222);
 pub const VU0_R: RegId = RegId(223);
+/// The R5900 SA register (QFSRV shift amount), held as a byte count 0..=15
+/// (D66).
+pub const SA: RegId = RegId(224);
 /// Valid bits of status, MAC, clip and R.
 pub const VU0_STATUS_MASK: u32 = 0xFFF;
 pub const VU0_MAC_MASK: u32 = 0xFFFF;
@@ -249,7 +254,7 @@ impl MipsArch {
                 ty: Ty::I16,
             });
         }
-        for name in ["vu0st", "vu0mac", "vu0clip", "vu0r"] {
+        for name in ["vu0st", "vu0mac", "vu0clip", "vu0r", "sa"] {
             regs.push(RegDesc {
                 name: name.into(),
                 ty: Ty::I32,
@@ -326,6 +331,7 @@ impl Arch for MipsArch {
             (VU0_MAC, VU0_MAC_MASK),
             (VU0_CLIP, VU0_CLIP_MASK),
             (VU0_R, VU0_R_MASK),
+            (SA, mmi2::SA_MASK),
         ] {
             let v = state.reg(r) & m as u64;
             state.set_reg(&self.rf, r, v);

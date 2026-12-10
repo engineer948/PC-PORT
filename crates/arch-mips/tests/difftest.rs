@@ -202,7 +202,7 @@ fn fuzz_c_layer_batched() {
 #[test]
 fn every_opcode_all_layers() {
     let kinds = all_kinds();
-    assert_eq!(kinds.len(), 304);
+    assert_eq!(kinds.len(), 368);
     let mut rng = SplitMix64::new(4242);
     let arch = MipsArch::new();
     // Chunks keep the memory of the stored cases bounded (all cases of one

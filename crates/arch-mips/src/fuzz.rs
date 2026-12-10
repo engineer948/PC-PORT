@@ -67,6 +67,15 @@ pub enum Kind {
     /// MMI part 1 lane ops (D65).
     Mmi(crate::mmi::Pmmi),
     Plzcw,
+    /// MMI part 2 (D66).
+    Pperm(crate::mmi2::Pperm),
+    Pshift(crate::mmi2::Pshift),
+    Philo(crate::mmi2::Philo),
+    Qfsrv,
+    Mfsa,
+    Mtsa,
+    Mtsab,
+    Mtsah,
     Mem(Mem),
     Br2(Br2),
     Br1(Br1),
@@ -87,7 +96,7 @@ pub enum Kind {
 /// All instruction kinds (step-1 scope plus the VU0 macro forms).
 pub fn all_kinds() -> Vec<Kind> {
     use Kind as K;
-    let mut v = Vec::with_capacity(304);
+    let mut v = Vec::with_capacity(368);
     v.extend(
         [
             Alu3::Add,
@@ -149,8 +158,20 @@ pub fn all_kinds() -> Vec<Kind> {
         .map(K::AluImm),
     );
     v.push(K::Lui);
-    v.extend([Mul::Mult, Mul::Multu, Mul::Madd, Mul::Maddu].map(K::Mul));
-    v.extend([Div::Div, Div::Divu].map(K::Div));
+    v.extend(
+        [
+            Mul::Mult,
+            Mul::Multu,
+            Mul::Madd,
+            Mul::Maddu,
+            Mul::Mult1,
+            Mul::Multu1,
+            Mul::Madd1,
+            Mul::Maddu1,
+        ]
+        .map(K::Mul),
+    );
+    v.extend([Div::Div, Div::Divu, Div::Div1, Div::Divu1].map(K::Div));
     v.extend([
         K::Mfhi,
         K::Mflo,
@@ -168,11 +189,17 @@ pub fn all_kinds() -> Vec<Kind> {
         K::Mtlo1,
         K::Pmfhl(0),
         K::Pmfhl(1),
+        K::Pmfhl(2),
         K::Pmfhl(3),
+        K::Pmfhl(4),
         K::Pmthl,
     ]);
     v.extend(crate::mmi::ALL.map(K::Mmi));
     v.push(K::Plzcw);
+    v.extend(crate::mmi2::ALL_PERM.map(K::Pperm));
+    v.extend(crate::mmi2::ALL_SHIFT.map(K::Pshift));
+    v.extend(crate::mmi2::ALL_HILO.map(K::Philo));
+    v.extend([K::Qfsrv, K::Mfsa, K::Mtsa, K::Mtsab, K::Mtsah]);
     v.extend([K::Cfc1, K::Ctc1]);
     v.extend(Fpu::ALL.map(K::Fpu));
     v.extend(isa::vu_forms().into_iter().map(|(o, s, a)| K::Vu(o, s, a)));
@@ -280,6 +307,8 @@ impl Kind {
             Kind::Mul(o) => isa::mul_name(o),
             Kind::Div(Div::Div) => "div",
             Kind::Div(Div::Divu) => "divu",
+            Kind::Div(Div::Div1) => "div1",
+            Kind::Div(Div::Divu1) => "divu1",
             Kind::Mfhi => "mfhi",
             Kind::Mflo => "mflo",
             Kind::Mthi => "mthi",
@@ -327,10 +356,20 @@ impl Kind {
             Kind::Mtlo1 => "mtlo1",
             Kind::Pmfhl(0) => "pmfhl.lw",
             Kind::Pmfhl(1) => "pmfhl.uw",
+            Kind::Pmfhl(2) => "pmfhl.slw",
+            Kind::Pmfhl(4) => "pmfhl.sh",
             Kind::Pmfhl(_) => "pmfhl.lh",
             Kind::Pmthl => "pmthl.lw",
             Kind::Mmi(o) => crate::mmi::name(o),
             Kind::Plzcw => "plzcw",
+            Kind::Pperm(o) => crate::mmi2::perm_name(o),
+            Kind::Pshift(o) => crate::mmi2::shift_name(o),
+            Kind::Philo(o) => crate::mmi2::hilo_name(o),
+            Kind::Qfsrv => "qfsrv",
+            Kind::Mfsa => "mfsa",
+            Kind::Mtsa => "mtsa",
+            Kind::Mtsab => "mtsab",
+            Kind::Mtsah => "mtsah",
             Kind::Mem(o) => isa::mem_name(o),
             Kind::Br2(o) => isa::br2_name(o),
             Kind::Br1(o) => isa::br1_name(o),
@@ -475,6 +514,25 @@ impl Kind {
             Kind::Pmthl => Op::Pmthl { rs },
             Kind::Mmi(op) => Op::Mmi { op, rd, rs, rt },
             Kind::Plzcw => Op::Plzcw { rd, rs },
+            Kind::Pperm(op) => Op::Pperm { op, rd, rs, rt },
+            Kind::Pshift(op) => Op::Pshift {
+                op,
+                rd,
+                rt,
+                sa: rng.below(32) as u8,
+            },
+            Kind::Philo(op) => Op::Philo { op, rd, rs, rt },
+            Kind::Qfsrv => Op::Qfsrv { rd, rs, rt },
+            Kind::Mfsa => Op::Mfsa { rd },
+            Kind::Mtsa => Op::Mtsa { rs },
+            Kind::Mtsab => Op::Mtsab {
+                rs,
+                imm: imm16(rng),
+            },
+            Kind::Mtsah => Op::Mtsah {
+                rs,
+                imm: imm16(rng),
+            },
             Kind::Qmfc2 => Op::Qmfc2 {
                 rt,
                 fd: rd,
@@ -642,6 +700,14 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Pmthl
                     | Kind::Mmi(_)
                     | Kind::Plzcw
+                    | Kind::Pperm(_)
+                    | Kind::Pshift(_)
+                    | Kind::Philo(_)
+                    | Kind::Qfsrv
+                    | Kind::Mfsa
+                    | Kind::Mtsa
+                    | Kind::Mtsab
+                    | Kind::Mtsah
             )
         }),
         66..=83 => in_cat(rng, &|k| {
@@ -806,11 +872,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 304);
+        assert_eq!(k.len(), 368);
         let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 304);
+        assert_eq!(names.len(), 368);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

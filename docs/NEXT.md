@@ -5,33 +5,32 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-10, after D64 EE timers + D65 MMI part 1)
-TyraCraft (north star, D28/D29) no longer deadlocks: the WaitSema stop was an alarm sleep on EE Timer 1 (D64). With
-PLZCW (D65) it runs 3G instructions, draws its own **assertion screen "padPortOpen failed!" (src/pad/pad.cpp:38)**
-at 640×448 (35 primitives) and keeps re-sending GIF DMA (6.3M transfers). Unanswered IOP RPCs: server 0x8000010f
-fn 1 (padman, by id range — check), server 0x0870884e fn 0/8/3/22 (identify from ps2sdk, facts only). The ELF is
-uploaded by the owner per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed).
-Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 3000000000` (~25 s release), frame: `run --frame f.png`.
+## Where we are (2026-12-10, after D66 MMI part 2 + D67 pad HLE)
+R5900 MMI is complete (368 instructions, all layers fuzzed). TyraCraft (north star, D28/D29) now passes renderer,
+audio and **pad init** (padman HLE, D67) and stops on its own assertion screen **"Failed to load
+host:textures/gui/splash/tyracraft.png"** (png_loader.cpp:39): it reads its asset folder through FILEIO `host:`.
+audsrv (RPC server 0x0870884e, fn 0/8/3/22) is unanswered ("AUDSRV returned error"). The ELF is uploaded by the owner
+per session (sha256 f4f62a54…7b1eb, `.quarantine/`, never committed).
+Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 3000000000` (~25 s release; not while agents build).
 
 ## ORDER
-1. **North star (only with the ELF): pad HLE** — the next stop. Identify both RPC servers from ps2sdk (padman EE
-   client `ee/rpc/pad/src/libpad.c`, server ids, function numbers, reply layouts; AFL-2.0 → facts only, CREDITS) and
-   answer padInit/padPortOpen/padGetState with "pad connected, no buttons" (DMA buffer the game reads; libpad polls
-   a 256-byte-aligned EE buffer). This is the first part of SCHEDULE 13; do it as a north-star item.
-2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`). Next: **SCHEDULE 8 MMI 2** (PLZCW already done in D65):
-   PMULT*/PDIV*/PMADD*/PHMADH…, MULT1/DIV1/MADD1, PSLL*/PSRL*/PSRA* + variable shifts, PEXT*/PPAC*/PINT*/PCPY*/
-   PEXCH*/PROT3W/PREVH, PABS*/PADSBH, SA register + QFSRV/MTSA*, PMFHL.SLW/SH, PMFHI/PMFLO/PMTHI/PMTLO. Encodings: the
-   ghidra-emotionengine table in `arch-mips/src/mmi.rs` style (CREDITS); semantics NOT from its macros (D65). Pattern:
-   `mmi.rs` oracle + `lift.rs` lane builder (`mmi_half`); update the hard-coded counts (fuzz.rs ×2, decode.rs,
-   difftest.rs) and reserved-word fixtures (LESSONS).
-3. VIF/VU leftovers (when a run needs them): VIF0 + VU0 microprograms, real path arbitration, ESIN/EATAN*/EEXP,
-   hardware check of D63 details.
-4. Other syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75,
+1. **North star (only with the ELF + its asset folder):** ask the owner to upload TyraCraft's asset folder
+   (`textures/`, … as shipped next to the ELF; never committed, `.quarantine/`). Check how `host:` paths map to
+   `HostFiles` (D42, `runtime-ps2/src/fileio.rs`) and how `run` is pointed at the folder; then the next stop.
+   Without the folder: nothing to do for the north star.
+2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`). Next: **SCHEDULE 9 Vulkan 1** (design + dependencies:
+   ash, windowing — licenses read from LICENSE files, pinned, DECISIONS entry; CI system packages; window presenting
+   the software frame; headless path kept for tests/CI).
+3. audsrv HLE (SCHEDULE 14, pulled forward if the north star needs it): identify fn 0/8/3/22 from ps2sdk
+   `ee/rpc/audsrv` (AFL-2.0 → facts only, CREDITS) and answer init/format/volume with success.
+4. Pad leftovers (SCHEDULE 13): host keyboard/gamepad → `Pads::input`, new-padman protocol (0x80000100,
+   `pad_data_new`), key bindings next to the port.
+5. VIF/VU leftovers (when a run needs them): VIF0 + VU0 microprograms, real path arbitration, ESIN/EATAN*/EEXP.
+6. Other syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75,
    GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.
-5. Timer leftovers (D64): gate modes, HOLD latching, timers in native ports; hardware check of register/bit layout.
-6. VU0 macro leftovers: VLQI/VSQI/VLQD/VSQD/VILWR/VISWR, R ops, BC2F/BC2T; VCALLMS → `Devices::vu0`.
-7. GS leftovers when a run needs them: mipmaps, CSM2 CLUT, DATE/DATM, dithering, fog, local→host.
-8. FPU/VU leftovers: FCR31 O/U/D/I flags; hardware check of D49/D54; dead-flag elimination (SCHEDULE 29).
+7. Timer leftovers (D64), VU0 macro leftovers (VLQI/VSQI/…, R ops, BC2F/BC2T), GS leftovers (mipmaps, CSM2,
+   DATE/DATM, dithering, fog, local→host), FPU flags; hardware checks of D49/D54/D63/D66 (SA representation,
+   PHMADH/PHMSBH odd words).
 
 ## Accelerators (owner 2026-12-01) — weave in where they fit
 A Ghidra EE spec · B `diverge` · C syscall name table · D incremental rebuild cache · E ps2sdk samples in CI ("N of

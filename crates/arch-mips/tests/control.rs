@@ -418,7 +418,7 @@ fn arch_glue() {
     let arch = MipsArch::new();
     assert_eq!(arch.name(), "mips-r5900");
     let rf = arch.reg_file();
-    assert_eq!(rf.len(), 224);
+    assert_eq!(rf.len(), 225);
     for (i, r) in rf.regs[..32].iter().enumerate() {
         assert_eq!(r.name, format!("r{i}"));
         assert_eq!(r.ty, Ty::I64);
@@ -482,6 +482,7 @@ fn arch_glue() {
         (pc_port_arch_mips::VU0_MAC, "vu0mac"),
         (pc_port_arch_mips::VU0_CLIP, "vu0clip"),
         (pc_port_arch_mips::VU0_R, "vu0r"),
+        (pc_port_arch_mips::SA, "sa"),
     ] {
         assert_eq!(rf.regs[r.0 as usize].name, n);
         assert_eq!(rf.regs[r.0 as usize].ty, Ty::I32);

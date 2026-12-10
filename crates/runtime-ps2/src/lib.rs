@@ -26,6 +26,7 @@ pub mod intc;
 pub mod iop;
 pub mod libhle;
 pub mod native;
+pub mod pad;
 pub mod port;
 pub mod threads;
 pub mod timers;
@@ -359,6 +360,13 @@ pub fn service_interrupts(
     for cause in hs.intc.poll() {
         if cause == intc::INTC_VBLANK_S {
             hs.devices.vsync();
+            // The pad driver's per-frame DMA into the game's pad areas (D67).
+            let mask = mm.mask();
+            for (addr, data) in hs.iop.pads.vsync() {
+                for (k, b) in data.iter().enumerate() {
+                    st.mem[(addr.wrapping_add(k as u32) as u64 & mask) as usize] = *b;
+                }
+            }
         }
         hs.devices.raise(cause);
         for (addr, arg) in hs.intc.handlers_for(cause) {

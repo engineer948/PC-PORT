@@ -30,11 +30,11 @@ crates/
   scan/        heuristic prompt-injection detector + UntrustedText sanitizer
   difftest/    generic differential tester (any Arch); cc.rs finds/invokes the C compiler
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
-  arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz; mmi (MMI lane ops oracle, D65)
+  arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz; mmi (MMI lane ops oracle, D65), mmi2 (MMI part 2 oracle: permutes, shifts, HI/LO ops, SA, D66)
   arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
                Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
-               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37),
+               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE server + per-VSync pad records, D67),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
                ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),
