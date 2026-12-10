@@ -778,4 +778,31 @@ mod tests {
         assert!(st.is_none());
         assert!(iop.rpc_calls.is_empty());
     }
+
+    #[test]
+    fn padman_rpc_open_replies_and_writes_the_pad_record() {
+        use crate::pad::*;
+        let mut iop = HleIop::default();
+        let sd = bind(&mut iop, SID_PAD);
+        call(
+            &mut iop,
+            sd,
+            PAD_RPC_FUNC,
+            &[CMD_OPEN, 0, 0, 0, 0x0010_0000],
+            0x2000,
+            128,
+        );
+        assert!(iop.rpc_calls.is_empty(), "pad RPC must be served");
+        // Pad record (frame 1 → second half), then the 128-byte reply.
+        assert_eq!(iop.ee_writes.len(), 2, "{:?}", iop.ee_writes);
+        let (rec_addr, rec) = &iop.ee_writes[0];
+        assert_eq!(*rec_addr, 0x0010_0040);
+        assert_eq!(rec[4], PAD_STATE_STABLE);
+        let (addr, data) = &iop.ee_writes[1];
+        assert_eq!((*addr, data.len()), (0x2000, 128));
+        // Result word 3.
+        assert_eq!(data[12..16], 1u32.to_le_bytes());
+        // Per-VSync records keep coming for the open pad.
+        assert_eq!(iop.pads.vsync()[0].0, 0x0010_0000);
+    }
 }

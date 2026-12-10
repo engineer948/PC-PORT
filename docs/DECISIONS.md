@@ -887,3 +887,25 @@ All register/cause/format details below are from memory of public PS2 hardware d
   select-based divide-by-zero handling as DIV.
 - Split (owner orchestration rule): oracle, decoder, interpreter, register, MULT1/DIV1 lifting = orchestrator;
   lifter for the new op groups + fuzz kinds = Sonnet A; independent known-value tests = Sonnet B.
+- Result (2026-12-10): lifter + fuzz kinds (Sonnet, 368 kinds × 200 states all layers, 600 once locally), 28
+  independent tests in `tests/mmi2.rs` (Sonnet). Spec readings the tests pinned: "LO.w0/w1" in PMULTH/PMFHL.SH are
+  pipe-local (LO bits 31..0 / 63..32, then LO1); PDIV* write no rd; PMFHL.SLW's rd upper half per pipe = pipe 1.
+
+## D67 — 2026-12-10 — padman HLE (old protocol): one connected DualShock 2 per port (north star)
+- **Why now:** TyraCraft's own assertion screen "padPortOpen failed!" (the owner uploaded the ELF this session, so the
+  north-star item went first, AUTOMATION §4b). The game binds the old padman server 0x8000010f (its libpad predates
+  or skips the new 0x80000100 server) and calls RPC function 1 with the command in word 0 of a 128-byte buffer.
+- **Facts** from ps2sdk `ee/rpc/pad/src/libpad.c` (AFL-2.0, quarantined, `scan-injection` clean, facts only,
+  CREDITS): commands 0x80000100 OPEN .. 0x8000010e END; results in word 3 (open/close/portmax/slotmax/btnmask),
+  word 4 (set-button-info), word 5 (mode/actuator queries); open args = port, slot, -, pad area (16-byte aligned);
+  the IOP DMAs a 64-byte `pad_data_old` record (frame u32, state, reqState, ok, data[32] @8, length @40) into one of
+  two records; libpad reads the one with the larger frame; STABLE = 6, COMPLETE = 0.
+- **Model (`runtime-ps2/src/pad.rs`):** ports 0/1, slot 0 open; each open writes the first record at once and every
+  VSync (`service_interrupts`) writes the next record into the other half: state STABLE, reqState COMPLETE, data =
+  `00 id btn_lo btn_hi` (+ 4 stick bytes 0x80 for DualShock), id 0x41 digital until `padSetMainMode(1)` → 0x73.
+  `padInfoMode`: CURID = id >> 4, CUREXID = current mode-table entry (4 / 7; games test nonzero for "DualShock"),
+  CUROFFS, TABLE(-1) = 2, TABLE(0/1) = 4/7. No actuators, no pressure mode. Input is `Pads::input` (all released
+  until SCHEDULE 13 adds host keyboard/gamepad). New-padman protocol (0x80000100, `pad_data_new` 256 bytes) not
+  modelled: add it when a program binds it. All behaviour beyond the libpad facts (e.g. CUREXID value) UNVERIFIED.
+- Alternative "fake padGetState in the EE library (D40 signature stub)" rejected: the RPC level serves every libpad
+  version and keeps the game's own library code running (D17).

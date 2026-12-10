@@ -155,6 +155,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   so only the raw-word table in `tests/mmi.rs` catches a swapped encoding — keep it pinned (Sonnet report, D65).
 - PCEQ test vectors: lanes left 0 on both sides compare equal (all-ones) — fill every lane in hand expectations.
 
+- **Parallel agent builds + a release run can OOM the sandbox** (2026-12-10): two worktree `cargo test` runs plus a
+  3G-step TyraCraft run got killed. Run the north-star measurement when agents are idle, and the big fuzz (difftest
+  `every_opcode_all_layers`) tops out near 600 cases per kind in memory here (Sonnet report).
+- **Trace an HLE server's requests before guessing** (D67): a temporary `eprintln!` of the request words showed
+  TyraCraft's exact libpad sequence (OPEN, INFO_MODE table -1/0/1, then CUREXID) in one run; remove it before commit.
+- PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66).
+- `Cpu::set_hilo` in the arch-mips test helpers covers HI/LO only; set HI1/LO1 registers directly.
+
 ## Past bugs
 - 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
 - 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
