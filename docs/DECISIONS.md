@@ -820,3 +820,21 @@ All register/cause/format details below are from memory of public PS2 hardware d
   started GIF DMA (channel 2) is held with STR = 1 and runs when the mask is cleared. A PATH2 packet split across
   DIRECT commands with a PATH3 transfer in between would interleave — not modelled. VIF0 stays unmodelled (no run
   needs it yet).
+
+## D64 — 2026-12-10 — EE timers T0..T3 on the instruction clock (north star: WaitSema deadlock)
+- **Cause found:** TyraCraft's 0x002a49e8 "deadlock" was a sleep: a ps2sdk-style alarm library (stripped binary,
+  identified by behaviour only) creates a semaphore, arms an alarm whose callback calls `iSignalSema`, and waits.
+  The alarm runs on EE Timer 1 (compare interrupt, INTC cause 10); Timer 2 (BUSCLK/256, overflow interrupt, cause
+  11) is a free-running 64-bit time base. No timers existed → nobody ever signalled.
+- **Model** (`runtime-ps2/src/timers.rs`; register details from memory, UNVERIFIED): timer n at 0x1000_0000 +
+  n × 0x800 (COUNT +0, MODE +0x10, COMP +0x20, HOLD +0x30 for T0/T1). MODE: CLKS 0..1 (BUSCLK = instruction clock
+  / 2, /16, /256, H-BLANK = 262 lines per VSync interval), ZRET 6, CUE 7, CMPE 8, OVFE 9, EQUF 10 / OVFF 11
+  (write 1 to clear). Gating (bits 2..5) is ignored. COUNT is 16 bits; a tick that makes COUNT == COMP sets EQUF
+  and with ZRET resets COUNT to 0 (period = COMP ticks); wrapping 0xFFFF → 0 sets OVFF. An interrupt (cause 9 + n)
+  is raised only on a flag's 0 → 1 edge while its enable bit is set; writing MODE keeps COUNT.
+- **Lazy, deterministic:** timers are advanced only when touched (register access, `Devices::sync_timers` before
+  every interrupt poll) from the run loop's instruction clock (`Devices::clock`, also advanced inside nested
+  handlers). `Timers::next` caches the clock of the next possible timer interrupt; `lib::next_event` = min(VSync
+  events, timer) drives both the per-instruction check and the idle skip, so a sleeping program wakes at the right
+  instruction count without host time. Alternative (tick every instruction) rejected: cost on a 600M-instruction run.
+- Not modelled: gate modes, HOLD latching on SBUS interrupts, native ports (no MMIO, D38).

@@ -108,6 +108,11 @@ pub struct Devices {
     vif1_dma_suspended: Option<(bool, Vec<u32>)>,
     /// A GIF DMA (channel 2) started while PATH3 was masked (D63).
     pub path3_held: bool,
+    /// EE timers T0..T3 (D64).
+    pub timers: crate::timers::Timers,
+    /// Instruction clock of the access being executed (set by the run loop;
+    /// the timers count from it, D64).
+    pub clock: u64,
 }
 
 impl Default for Devices {
@@ -127,6 +132,8 @@ impl Default for Devices {
             irq_causes: 0,
             vif1_dma_suspended: None,
             path3_held: false,
+            timers: crate::timers::Timers::default(),
+            clock: 0,
         }
     }
 }
@@ -462,6 +469,14 @@ impl Devices {
         }
     }
 
+    /// Advances the timers to `clock` and moves their raised causes into
+    /// `irq_causes` (D64).
+    pub fn sync_timers(&mut self, clock: u64) {
+        self.clock = self.clock.max(clock);
+        self.timers.sync(self.clock);
+        self.irq_causes |= std::mem::take(&mut self.timers.irq);
+    }
+
     /// Raises INTC cause `cause` in I_STAT.
     pub fn raise(&mut self, cause: u32) {
         let s = self.reg(I_STAT, 4);
@@ -493,6 +508,11 @@ impl Bus for Devices {
         if (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
             return Some(0);
         }
+        if let Some((t, r)) = crate::timers::decode(a & !3) {
+            let v = self.timers.read(t, r, self.clock) as u64;
+            self.irq_causes |= std::mem::take(&mut self.timers.irq);
+            return Some(v >> (8 * (a & 3)) & (u64::MAX >> (64 - 8 * n.min(8))));
+        }
         if (GS_SIGLBLID..GS_SIGLBLID + 8).contains(&a) {
             let sh = 8 * (a - GS_SIGLBLID);
             return Some(self.gs.siglblid >> sh & (u64::MAX >> (64 - 8 * n.min(8))));
@@ -521,6 +541,11 @@ impl Bus for Devices {
             self.gs_events();
             self.vif1_mirror();
             self.path3_check(mem);
+            return true;
+        }
+        if let Some((t, r)) = crate::timers::decode(a) {
+            self.timers.write(t, r, v as u32, self.clock);
+            self.irq_causes |= std::mem::take(&mut self.timers.irq);
             return true;
         }
         if (VIF1_REGS..VIF1_REGS + 0x180).contains(&a) && n >= 4 {
