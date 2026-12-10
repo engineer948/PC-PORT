@@ -640,16 +640,36 @@ impl Lifter {
                 self.set_gpr(rt, v);
             }
             Op::Ctc2 { rt, rd, .. } => self.ctc2(rt, rd),
-            // MMI part 2 (D66): not lifted yet.
-            Op::Reserved(_)
-            | Op::Pperm { .. }
-            | Op::Pshift { .. }
-            | Op::Philo { .. }
-            | Op::Qfsrv { .. }
-            | Op::Mfsa { .. }
-            | Op::Mtsa { .. }
-            | Op::Mtsab { .. }
-            | Op::Mtsah { .. } => {
+            // MMI part 2 (D66).
+            Op::Pperm { op, rd, rs, rt } => self.pperm(op, rd, rs, rt),
+            Op::Pshift { op, rd, rt, sa } => self.pshift(op, rd, rt, sa),
+            Op::Philo { op, rd, rs, rt } => self.philo(op, rd, rs, rt),
+            Op::Qfsrv { rd, rs, rt } => self.qfsrv(rd, rs, rt),
+            Op::Mfsa { rd } => {
+                let sa = self.b.get_reg(crate::SA, Ty::I32);
+                let sa = self.zx64(sa);
+                let v = self.and_k(sa, crate::mmi2::SA_MASK as u64);
+                self.set_gpr(rd, v);
+            }
+            Op::Mtsa { rs } => {
+                let v = self.gpr(rs);
+                let v = self.and_k(v, crate::mmi2::SA_MASK as u64);
+                self.set_sa(v);
+            }
+            Op::Mtsab { rs, imm } => {
+                let v = self.gpr(rs);
+                let v = self.xor_k(v, imm as u64);
+                let v = self.and_k(v, 15);
+                self.set_sa(v);
+            }
+            Op::Mtsah { rs, imm } => {
+                let v = self.gpr(rs);
+                let v = self.xor_k(v, imm as u64);
+                let v = self.and_k(v, 7);
+                let v = self.shl_k(v, 1);
+                self.set_sa(v);
+            }
+            Op::Reserved(_) => {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
@@ -939,6 +959,28 @@ impl Lifter {
         self.set_gpr(rd, lo);
     }
 
+    /// 32-bit divide with the oracle's rules (`mmi2::sdiv32`/`udiv32`).
+    fn divrem32(&mut self, signed: bool, a: Value, b: Value) -> (Value, Value) {
+        if signed {
+            // IR sdiv/srem already give MIN/-1 = MIN rem 0 and x%0 = x;
+            // only the quotient on divide-by-zero differs (oracle:
+            // `a < 0 ? 1 : -1`, IR: -1).
+            let q = self.b.bin(BinOp::SDiv, a, b);
+            let r = self.b.bin(BinOp::SRem, a, b);
+            let zero = self.k32(0);
+            let bz = self.b.cmp(Cond::Eq, b, zero);
+            let an = self.is_neg(a);
+            let one = self.k32(1);
+            let m1 = self.k32(u32::MAX);
+            let qz = self.b.select(an, one, m1);
+            let q = self.b.select(bz, qz, q);
+            (q, r)
+        } else {
+            // IR udiv/urem by zero = all ones / dividend = the oracle's values.
+            (self.b.bin(BinOp::UDiv, a, b), self.b.bin(BinOp::URem, a, b))
+        }
+    }
+
     fn div(&mut self, op: Div, rs: u8, rt: u8) {
         let (op, p1) = op.split();
         let (hi_r, lo_r) = if p1 {
@@ -948,25 +990,7 @@ impl Lifter {
         };
         let a = self.gpr32(rs);
         let b = self.gpr32(rt);
-        let (q, r) = match op {
-            Div::Div => {
-                // IR sdiv/srem already give MIN/-1 = MIN rem 0 and x%0 = x;
-                // only the quotient on divide-by-zero differs (oracle:
-                // `a < 0 ? 1 : -1`, IR: -1).
-                let q = self.b.bin(BinOp::SDiv, a, b);
-                let r = self.b.bin(BinOp::SRem, a, b);
-                let zero = self.k32(0);
-                let bz = self.b.cmp(Cond::Eq, b, zero);
-                let an = self.is_neg(a);
-                let one = self.k32(1);
-                let m1 = self.k32(u32::MAX);
-                let qz = self.b.select(an, one, m1);
-                let q = self.b.select(bz, qz, q);
-                (q, r)
-            }
-            // IR udiv/urem by zero = all ones / dividend = the oracle's values.
-            _ => (self.b.bin(BinOp::UDiv, a, b), self.b.bin(BinOp::URem, a, b)),
-        };
+        let (q, r) = self.divrem32(op == Div::Div, a, b);
         let lo = self.sx64(q);
         let hi = self.sx64(r);
         self.b.set_reg(lo_r, lo);
@@ -1531,6 +1555,29 @@ impl Lifter {
                 let b = self.and_k(h, 0xFFFF_FFFF_0000_0000);
                 self.or(a, b)
             }
+            2 => {
+                // SLW: (h.w0:l.w0) as i64 saturated to i32.
+                let a = self.and_k(l, 0xFFFF_FFFF);
+                let b = self.and_k(h, 0xFFFF_FFFF);
+                let b = self.shl_k(b, 32);
+                let v = self.or(a, b);
+                self.clamp_k(v, i32::MIN as i64, i32::MAX as i64)
+            }
+            4 => {
+                // SH: sat16 of l.w0, l.w1, h.w0, h.w1.
+                let mut acc = self.k64(0);
+                for (i, src) in [l, h].into_iter().enumerate() {
+                    for j in 0..2u64 {
+                        let x = self.lshr_k(src, 32 * j);
+                        let x = self.sext_lane(x, 32);
+                        let x = self.clamp_k(x, i16::MIN as i64, i16::MAX as i64);
+                        let x = self.and_k(x, 0xFFFF);
+                        let x = self.shl_k(x, 16 * (2 * i as u64 + j));
+                        acc = self.or(acc, x);
+                    }
+                }
+                acc
+            }
             _ => {
                 let a = self.and_k(l, 0xFFFF);
                 let b = self.lshr_k(l, 32);
@@ -1692,6 +1739,394 @@ impl Lifter {
         let n1 = self.b.bin(BinOp::Add, n, one);
         let n = self.b.select(is0, n1, n);
         self.b.bin(BinOp::Sub, n, one)
+    }
+
+    // ---- MMI part 2 (D66): 128-bit values are `[lo, hi]` pairs of i64 ----
+
+    fn xor_k(&mut self, v: Value, k: u64) -> Value {
+        let k = self.k64(k);
+        self.b.bin(BinOp::Xor, v, k)
+    }
+    fn ashr_k(&mut self, v: Value, n: u64) -> Value {
+        let n = self.k64(n);
+        self.b.bin(BinOp::AShr, v, n)
+    }
+    /// Sign-extends the low `bits` of `v` to 64 bits.
+    fn sext_lane(&mut self, v: Value, bits: u64) -> Value {
+        if bits == 64 {
+            return v;
+        }
+        let v = self.shl_k(v, 64 - bits);
+        self.ashr_k(v, 64 - bits)
+    }
+    /// Signed clamp of an i64 to `[min, max]`.
+    fn clamp_k(&mut self, v: Value, min: i64, max: i64) -> Value {
+        let (min, max) = (self.k64(min as u64), self.k64(max as u64));
+        let gt = self.b.cmp(Cond::Sgt, v, max);
+        let v = self.b.select(gt, max, v);
+        let lt = self.b.cmp(Cond::Slt, v, min);
+        self.b.select(lt, min, v)
+    }
+    /// SA = low 32 bits of the (already masked) i64 `v`.
+    fn set_sa(&mut self, v: Value) {
+        let v = self.lo32(v);
+        self.b.set_reg(crate::SA, v);
+    }
+    fn r128(&mut self, r: u8) -> [Value; 2] {
+        [self.gpr(r), self.gpr_hi(r)]
+    }
+    fn set128(&mut self, rd: u8, v: [Value; 2]) {
+        if rd != 0 {
+            self.set_gpr(rd, v[0]);
+            self.b.set_reg(crate::gpr_hi(rd), v[1]);
+        }
+    }
+    /// The `128 / bits` lanes of `v`, each zero-extended to i64.
+    fn lanes_of(&mut self, v: [Value; 2], bits: u64) -> Vec<Value> {
+        let mut out = Vec::new();
+        for k in 0..128 / bits {
+            let (h, s) = ((k * bits / 64) as usize, k * bits % 64);
+            let mut x = v[h];
+            if s > 0 {
+                x = self.lshr_k(x, s);
+            }
+            if bits < 64 {
+                x = self.and_k(x, u64::MAX >> (64 - bits));
+            }
+            out.push(x);
+        }
+        out
+    }
+    /// Packs lanes (lane 0 first; each masked to `bits`) into 128 bits.
+    fn build(&mut self, bits: u64, lanes: &[Value]) -> [Value; 2] {
+        let mut acc = [self.k64(0), self.k64(0)];
+        for (k, &l) in lanes.iter().enumerate() {
+            let k = k as u64;
+            let (h, s) = ((k * bits / 64) as usize, k * bits % 64);
+            let mut x = l;
+            if bits < 64 {
+                x = self.and_k(x, u64::MAX >> (64 - bits));
+            }
+            if s > 0 {
+                x = self.shl_k(x, s);
+            }
+            acc[h] = self.or(acc[h], x);
+        }
+        acc
+    }
+    /// Result lane j = lane `idx[j]` of `v`.
+    fn pick(&mut self, bits: u64, v: [Value; 2], idx: &[usize]) -> [Value; 2] {
+        let l = self.lanes_of(v, bits);
+        let o: Vec<Value> = idx.iter().map(|&i| l[i]).collect();
+        self.build(bits, &o)
+    }
+    /// `(x >> sh) & mask) << dst`.
+    fn bitfield(&mut self, x: Value, sh: u64, mask: u64, dst: u64) -> Value {
+        let x = self.lshr_k(x, sh);
+        let x = self.and_k(x, mask);
+        self.shl_k(x, dst)
+    }
+
+    fn pperm(&mut self, op: crate::mmi2::Pperm, rd: u8, rs: u8, rt: u8) {
+        use crate::mmi2::Pperm::*;
+        if rd == 0 {
+            return;
+        }
+        let (s, t) = (self.r128(rs), self.r128(rt));
+        let out = match op {
+            Pextlw | Pextlh | Pextlb | Pextuw | Pextuh | Pextub => {
+                let (bits, half) = match op {
+                    Pextlw => (32, 0),
+                    Pextlh => (16, 0),
+                    Pextlb => (8, 0),
+                    Pextuw => (32, 1),
+                    Pextuh => (16, 1),
+                    _ => (8, 1),
+                };
+                let (tl, sl) = (self.lanes_of(t, bits), self.lanes_of(s, bits));
+                let n = (64 / bits) as usize;
+                let v: Vec<Value> = (0..n)
+                    .flat_map(|k| [tl[half * n + k], sl[half * n + k]])
+                    .collect();
+                self.build(bits, &v)
+            }
+            Ppacw | Ppach | Ppacb => {
+                let bits = match op {
+                    Ppacw => 32,
+                    Ppach => 16,
+                    _ => 8,
+                };
+                let (tl, sl) = (self.lanes_of(t, bits), self.lanes_of(s, bits));
+                let n = (64 / bits) as usize;
+                let v: Vec<Value> = (0..n)
+                    .map(|k| tl[2 * k])
+                    .chain((0..n).map(|k| sl[2 * k]))
+                    .collect();
+                self.build(bits, &v)
+            }
+            Pext5 | Ppac5 => {
+                let tl = self.lanes_of(t, 32);
+                let mut o = Vec::new();
+                for &x in &tl {
+                    let parts = if op == Pext5 {
+                        [(0, 0x1F, 3), (5, 0x1F, 11), (10, 0x1F, 19), (15, 1, 31)]
+                    } else {
+                        [(3, 0x1F, 0), (11, 0x1F, 5), (19, 0x1F, 10), (31, 1, 15)]
+                    };
+                    let mut acc = self.k64(0);
+                    for (sh, m, d) in parts {
+                        let f = self.bitfield(x, sh, m, d);
+                        acc = self.or(acc, f);
+                    }
+                    o.push(acc);
+                }
+                self.build(32, &o)
+            }
+            Pinth | Pinteh => {
+                let (tl, sl) = (self.lanes_of(t, 16), self.lanes_of(s, 16));
+                let v: Vec<Value> = if op == Pinth {
+                    (0..4).flat_map(|k| [tl[k], sl[k + 4]]).collect()
+                } else {
+                    (0..4).flat_map(|k| [tl[2 * k], sl[2 * k]]).collect()
+                };
+                self.build(16, &v)
+            }
+            Pcpyld => [t[0], s[0]],
+            Pcpyud => [s[1], t[1]],
+            Pcpyh => self.pick(16, t, &[0, 0, 0, 0, 4, 4, 4, 4]),
+            Pexch => self.pick(16, t, &[0, 2, 1, 3, 4, 6, 5, 7]),
+            Pexeh => self.pick(16, t, &[2, 1, 0, 3, 6, 5, 4, 7]),
+            Prevh => self.pick(16, t, &[3, 2, 1, 0, 7, 6, 5, 4]),
+            Pexcw => self.pick(32, t, &[0, 2, 1, 3]),
+            Pexew => self.pick(32, t, &[2, 1, 0, 3]),
+            Prot3w => self.pick(32, t, &[1, 2, 0, 3]),
+            Pabsw | Pabsh => {
+                let bits = if op == Pabsw { 32 } else { 16 };
+                let tl = self.lanes_of(t, bits);
+                let max = (1i64 << (bits - 1)) - 1;
+                let mut o = Vec::new();
+                for &x in &tl {
+                    let x = self.sext_lane(x, bits);
+                    let zero = self.k64(0);
+                    let neg = self.b.bin(BinOp::Sub, zero, x);
+                    let isn = self.is_neg(x);
+                    let a = self.b.select(isn, neg, x);
+                    // |MIN| = 2^(bits-1) saturates to the maximum.
+                    o.push(self.clamp_k(a, i64::MIN, max));
+                }
+                self.build(bits, &o)
+            }
+            Padsbh => {
+                let (tl, sl) = (self.lanes_of(t, 16), self.lanes_of(s, 16));
+                let o: Vec<Value> = (0..8)
+                    .map(|k| {
+                        let bop = if k < 4 { BinOp::Sub } else { BinOp::Add };
+                        self.b.bin(bop, sl[k], tl[k])
+                    })
+                    .collect();
+                self.build(16, &o)
+            }
+            Psllvw | Psrlvw | Psravw => {
+                let mut o = [self.k64(0); 2];
+                for i in 0..2 {
+                    let x = self.lo32(t[i]);
+                    let sh = self.lo32(s[i]);
+                    let m = self.k32(31);
+                    let sh = self.b.bin(BinOp::And, sh, m);
+                    let bop = match op {
+                        Psllvw => BinOp::Shl,
+                        Psrlvw => BinOp::LShr,
+                        _ => BinOp::AShr,
+                    };
+                    let r = self.b.bin(bop, x, sh);
+                    o[i] = self.sx64(r);
+                }
+                o
+            }
+        };
+        self.set128(rd, out);
+    }
+
+    fn pshift(&mut self, op: crate::mmi2::Pshift, rd: u8, rt: u8, sa: u8) {
+        use crate::mmi2::Pshift::*;
+        if rd == 0 {
+            return;
+        }
+        let (bits, s) = match op {
+            Psllh | Psrlh | Psrah => (16, (sa & 15) as u64),
+            _ => (32, (sa & 31) as u64),
+        };
+        let t = self.r128(rt);
+        let tl = self.lanes_of(t, bits);
+        let mut o = Vec::new();
+        for &x in &tl {
+            o.push(match op {
+                Psllh | Psllw => self.shl_k(x, s),
+                Psrlh | Psrlw => self.lshr_k(x, s),
+                _ => {
+                    let x = self.sext_lane(x, bits);
+                    self.ashr_k(x, s)
+                }
+            });
+        }
+        let out = self.build(bits, &o);
+        self.set128(rd, out);
+    }
+
+    fn philo(&mut self, op: crate::mmi2::Philo, rd: u8, rs: u8, rt: u8) {
+        use crate::mmi2::Philo::*;
+        let (s, t) = (self.r128(rs), self.r128(rt));
+        let lo = [
+            self.b.get_reg(LO, Ty::I64),
+            self.b.get_reg(crate::LO1, Ty::I64),
+        ];
+        let hi = [
+            self.b.get_reg(HI, Ty::I64),
+            self.b.get_reg(crate::HI1, Ty::I64),
+        ];
+        let (mut nlo, mut nhi) = (lo, hi);
+        let mut nrd: Option<[Value; 2]> = None;
+        match op {
+            Pmfhi => nrd = Some(hi),
+            Pmflo => nrd = Some(lo),
+            Pmthi => nhi = s,
+            Pmtlo => nlo = s,
+            Pmultw | Pmultuw | Pmaddw | Pmadduw | Pmsubw => {
+                let (sl, tl) = (self.lanes_of(s, 32), self.lanes_of(t, 32));
+                let unsigned = matches!(op, Pmultuw | Pmadduw);
+                let mut r = [self.k64(0); 2];
+                for i in 0..2 {
+                    let (mut a, mut b) = (sl[2 * i], tl[2 * i]);
+                    if !unsigned {
+                        a = self.sext_lane(a, 32);
+                        b = self.sext_lane(b, 32);
+                    }
+                    let prod = self.b.bin(BinOp::Mul, a, b);
+                    let res = if matches!(op, Pmaddw | Pmadduw | Pmsubw) {
+                        let h = self.and_k(hi[i], 0xFFFF_FFFF);
+                        let h = self.shl_k(h, 32);
+                        let l = self.and_k(lo[i], 0xFFFF_FFFF);
+                        let acc = self.or(h, l);
+                        let bop = if op == Pmsubw { BinOp::Sub } else { BinOp::Add };
+                        self.b.bin(bop, acc, prod)
+                    } else {
+                        prod
+                    };
+                    nlo[i] = self.sext_lane(res, 32);
+                    let up = self.lshr_k(res, 32);
+                    nhi[i] = self.sext_lane(up, 32);
+                    r[i] = res;
+                }
+                nrd = Some(r);
+            }
+            Pdivw | Pdivuw => {
+                let (sl, tl) = (self.lanes_of(s, 32), self.lanes_of(t, 32));
+                for i in 0..2 {
+                    let (a, b) = (self.lo32(sl[2 * i]), self.lo32(tl[2 * i]));
+                    let (q, r) = self.divrem32(op == Pdivw, a, b);
+                    nlo[i] = self.sx64(q);
+                    nhi[i] = self.sx64(r);
+                }
+            }
+            Pdivbw => {
+                let sl = self.lanes_of(s, 32);
+                let b16 = self.b.cast(CastOp::Trunc, t[0], Ty::I16);
+                let b = self.b.cast(CastOp::Sext, b16, Ty::I32);
+                let (mut ql, mut rl) = (Vec::new(), Vec::new());
+                for &x in &sl {
+                    let a = self.lo32(x);
+                    let (q, r) = self.divrem32(true, a, b);
+                    ql.push(self.zx64(q));
+                    rl.push(self.zx64(r));
+                }
+                nlo = self.build(32, &ql);
+                nhi = self.build(32, &rl);
+            }
+            Pmulth | Pmaddh | Pmsubh | Phmadh | Phmsbh => {
+                let (sh, th) = (self.lanes_of(s, 16), self.lanes_of(t, 16));
+                let mut p = Vec::new();
+                for k in 0..8 {
+                    let a = self.sext_lane(sh[k], 16);
+                    let b = self.sext_lane(th[k], 16);
+                    p.push(self.b.bin(BinOp::Mul, a, b));
+                }
+                let lw = self.lanes_of(lo, 32);
+                let hw = self.lanes_of(hi, 32);
+                let (mut nlw, mut nhw) = (lw.clone(), hw.clone());
+                if matches!(op, Pmulth | Pmaddh | Pmsubh) {
+                    for (k, &pk) in p.iter().enumerate() {
+                        let in_lo = k % 4 < 2;
+                        let j = k / 4 * 2 + k % 2;
+                        let old = if in_lo { lw[j] } else { hw[j] };
+                        let new = match op {
+                            Pmaddh => self.b.bin(BinOp::Add, old, pk),
+                            Pmsubh => self.b.bin(BinOp::Sub, old, pk),
+                            _ => pk,
+                        };
+                        if in_lo {
+                            nlw[j] = new;
+                        } else {
+                            nhw[j] = new;
+                        }
+                    }
+                } else {
+                    for m in 0..4 {
+                        let (a, b) = (p[2 * m + 1], p[2 * m]);
+                        let (even, odd) = if op == Phmadh {
+                            (self.b.bin(BinOp::Add, a, b), a)
+                        } else {
+                            (self.b.bin(BinOp::Sub, a, b), self.b.un(UnOp::Not, a))
+                        };
+                        let dst = if m % 2 == 0 { &mut nlw } else { &mut nhw };
+                        let j = m / 2 * 2;
+                        dst[j] = even;
+                        dst[j + 1] = odd;
+                    }
+                }
+                nlo = self.build(32, &nlw);
+                nhi = self.build(32, &nhw);
+                nrd = Some(self.build(32, &[nlw[0], nhw[0], nlw[2], nhw[2]]));
+            }
+        }
+        self.b.set_reg(LO, nlo[0]);
+        self.b.set_reg(crate::LO1, nlo[1]);
+        self.b.set_reg(HI, nhi[0]);
+        self.b.set_reg(crate::HI1, nhi[1]);
+        if let Some(v) = nrd {
+            self.set128(rd, v);
+        }
+    }
+
+    fn qfsrv(&mut self, rd: u8, rs: u8, rt: u8) {
+        if rd == 0 {
+            return;
+        }
+        let (s, t) = (self.r128(rs), self.r128(rt));
+        let sa = self.b.get_reg(crate::SA, Ty::I32);
+        let n = self.zx64(sa);
+        let n = self.and_k(n, 15);
+        // 256-bit rs:rt as words w0..w3, shifted right by n bytes: a word
+        // shift q (0/1) and a bit shift b (0..=56).
+        let q = self.lshr_k(n, 3);
+        let q = self.and_k(q, 1);
+        let b = self.and_k(n, 7);
+        let b = self.shl_k(b, 3);
+        let c63 = self.k64(63);
+        let inv = self.b.bin(BinOp::Sub, c63, b);
+        let w = [t[0], t[1], s[0], s[1]];
+        // funnel(x, y) = (x >> b) | (y << (64 - b)), 0 extra term for b = 0.
+        let mut f = Vec::new();
+        for i in 0..3 {
+            let lo = self.b.bin(BinOp::LShr, w[i], b);
+            let y = self.shl_k(w[i + 1], 1);
+            let hi = self.b.bin(BinOp::Shl, y, inv);
+            f.push(self.or(lo, hi));
+        }
+        let zero = self.k64(0);
+        let odd = self.b.cmp(Cond::Ne, q, zero);
+        let lo = self.b.select(odd, f[1], f[0]);
+        let hi = self.b.select(odd, f[2], f[1]);
+        self.set128(rd, [lo, hi]);
     }
 
     fn pmthl(&mut self, rs: u8) {
