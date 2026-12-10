@@ -838,3 +838,25 @@ All register/cause/format details below are from memory of public PS2 hardware d
   events, timer) drives both the per-instruction check and the idle skip, so a sleeping program wakes at the right
   instruction count without host time. Alternative (tick every instruction) rejected: cost on a 600M-instruction run.
 - Not modelled: gate modes, HOLD latching on SBUS interrupts, native ports (no MMIO, D38).
+
+## D65 — 2026-12-10 — MMI part 1: lane add/sub/saturation, compares, max/min, logic; PLZCW (SCHEDULE 7)
+- **Fact source:** Ghidra upstream has no R5900 language; the EE SLEIGH spec is the separate ghidra-emotionengine
+  extension (Apache-2.0 repository LICENSE, `.sinc` files without per-file headers; quarantined, `scan-injection`
+  clean except two whitespace "low" findings in cop0.sinc). Used for **encodings and operand order only** (CREDITS):
+  MMI0..3 = funct 0x08/0x28/0x09/0x29 of opcode 0x1C, sub-op in bits 10..6. It confirms LESSONS' MADD/MADDU funct
+  0x00/0x01. Its semantics are not trusted: the saturation macros compare lane sums in lane width (unsigned
+  subtraction never clamps to 0) and MADD adds `lo | hi`. SYNC is decoded with any stype there (our SYNC.P = stype
+  0x10 is neither confirmed nor contradicted).
+- **Model:** `Op::Mmi { op: Pmmi, rd, rs, rt }` for 32 lane ops (PADD/PSUB W/H/B; PADDS/PSUBS W/H/B signed-saturating;
+  PADDU/PSUBU W/H/B unsigned-saturating, sub clamps at 0; PCGT W/H/B signed, PCEQ W/H/B → all-ones/zero lanes;
+  PMAX/PMIN W/H signed; PAND/POR/PXOR/PNOR) and `Op::Plzcw { rd, rs }`. Every lane op is lane-local, so the oracle
+  (`arch-mips/src/mmi.rs::half`) runs once per 64-bit half of the D30 register pair; rd = r0 writes nothing, r0
+  reads 0 in both halves. PLZCW: per 32-bit word of rs[63:0], leading bits equal to the sign bit minus 1; writes
+  rd[63:0] only (upper half kept, as every non-128-bit op, D30). Pulled forward from SCHEDULE 8 because TyraCraft
+  stopped on it (`0x70801804 plzcw v1, a0` at 0x001cf108).
+- **Lifter:** per lane `lshr` + `trunc` to I8/I16/I32, the op in lane width (wrapping add/sub, compares, selects);
+  saturation computed exactly in i64 after sext/zext and clamped with compare + select; results `zext` + `shl` + `or`
+  back into the half. PLZCW uses a branch-free 5-step binary search with selects (no IR clz op). Alternative (IR
+  vector type / i128) rejected again: every op stays expressible on i64 halves (D30), all layers unchanged.
+- Left for SCHEDULE 8: PABS, PADSBH, PEXT*/PPAC*/PINT*/PCPY*/PEXCH*/PROT3W/PREVH, multiplies/divides/MADD lanes,
+  shifts, MULT1/DIV1/MADD1, SA register + QFSRV/MTSA*, PMFHL.SLW/SH, PMFHI/PMFLO/PMTHI/PMTLO.
