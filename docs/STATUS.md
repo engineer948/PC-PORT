@@ -56,7 +56,8 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 13 | 597M insns, 722 VSyncs: WaitSema "deadlock" at 0x002a49e8 = alarm sleep on Timer 1 → EE timers T0..T3 | D64 |
 | 14 | 597M: trap RI `plzcw` at 0x001cf108 → MMI part 1 + PLZCW | D65 |
 | 15 | 3G insns: assertion "padPortOpen failed!" → padman HLE (old protocol 0x8000010f), then "not a dual shock controller" → mode table + ext-id | D67 |
-| now | runs 3G insns, init passes renderer/audio/pad; **assertion "Failed to load host:textures/gui/splash/tyracraft.png"** (png_loader.cpp:39): needs the game's asset folder next to the ELF (owner); audsrv RPC 0x0870884e fn 0/8/3/22 unanswered ("AUDSRV returned error") | — |
+| 16 | "Failed to load host:textures/…" → owner's link to the matching ASSETS.7z (v0.86.140, quarantined, extracted next to the ELF) | — |
+| now | 3G insns, 879 VSyncs, 2055 thread switches, 42 host files loaded, 8737 prims (frame still black, 0 textured): "Pad is ready!", then **"Can't access host:saves/ — Creating Save directory…"**: fileXio RPC server 0x80000001 fn 11 ×34931, fn 7, fn 9 unanswered (FILEIO is read-only, D42); audsrv fn 0/8/3/22/23 unanswered | — |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
