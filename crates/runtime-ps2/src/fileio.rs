@@ -760,4 +760,494 @@ mod tests {
         assert_eq!(h.close(fds[5]), 0);
         assert_eq!(h.open(b"top.txt", 1), fds[5]);
     }
+
+    // ---- D69: save-root overlay -------------------------------------------
+
+    const WR: u32 = FIO_O_WRONLY;
+    const RDWR: u32 = 3;
+
+    /// Fresh fixture: assets `DATA/F.BIN` ("0123456789"), `top.txt` ("hi"),
+    /// an empty `EMPTYD/`; the save root does not exist yet.
+    fn pair(tag: &str) -> (HostFiles, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("pcport-fio-w-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let assets = base.join("assets");
+        let saves = base.join("save");
+        std::fs::create_dir_all(assets.join("DATA")).unwrap();
+        std::fs::create_dir_all(assets.join("EMPTYD")).unwrap();
+        std::fs::write(assets.join("DATA").join("F.BIN"), b"0123456789").unwrap();
+        std::fs::write(assets.join("top.txt"), b"hi").unwrap();
+        let h = HostFiles {
+            root: Some(assets.clone()),
+            save_root: Some(saves.clone()),
+            ..HostFiles::default()
+        };
+        (h, assets, saves)
+    }
+
+    fn slurp(h: &mut HostFiles, fd: i32) -> Vec<u8> {
+        assert!(h.lseek(fd, 0, 0) >= 0);
+        h.read(fd, 1 << 20).unwrap()
+    }
+
+    fn list(h: &mut HostFiles, name: &[u8]) -> Vec<String> {
+        let fd = h.dopen(name);
+        assert!(fd >= DFD_BASE, "dopen {fd}");
+        let mut v = Vec::new();
+        while let Some((n, ent)) = h.dread(fd).unwrap() {
+            let end = ent[IO_STAT_SIZE..].iter().position(|&b| b == 0).unwrap();
+            assert_eq!(n as usize, end);
+            v.push(String::from_utf8(ent[IO_STAT_SIZE..IO_STAT_SIZE + end].to_vec()).unwrap());
+        }
+        assert_eq!(h.dclose(fd), 0);
+        v
+    }
+
+    #[test]
+    fn save_root_is_created_lazily_and_reads_never_create_it() {
+        let (mut h, _a, saves) = pair("lazy");
+        let fd = h.open(b"host:top.txt", 1);
+        assert_eq!(slurp(&mut h, fd), b"hi");
+        assert!(h.getstat(b"host:DATA").is_ok());
+        assert_eq!(list(&mut h, b"host:"), ["DATA", "EMPTYD", "top.txt"]);
+        assert_eq!(h.open(b"host:nope", 1), -ENOENT);
+        assert!(!saves.exists(), "reads must not create it");
+        assert_eq!(h.mkdir(b"host:SAVES"), 0);
+        assert!(saves.join("SAVES").is_dir());
+        assert_eq!(h.created, 1);
+    }
+
+    #[test]
+    fn lookup_prefers_the_save_root() {
+        let (mut h, assets, saves) = pair("order");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("top.txt"), b"SAVED").unwrap();
+        let fd = h.open(b"top.txt", 1);
+        assert_eq!(slurp(&mut h, fd), b"SAVED");
+        let st = h.getstat(b"top.txt").unwrap();
+        assert_eq!(st[8..12], 5u32.to_le_bytes());
+        // Save-only file is visible, asset-only file still is too.
+        std::fs::write(saves.join("only.bin"), b"x").unwrap();
+        assert!(h.open(b"only.bin", 1) >= FD_BASE);
+        assert!(h.open(b"DATA/F.BIN", 1) >= FD_BASE);
+        assert_eq!(std::fs::read(assets.join("top.txt")).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn write_open_copies_the_asset_file_and_leaves_the_asset_untouched() {
+        let (mut h, assets, saves) = pair("cow");
+        let fd = h.open(b"host:DATA/F.BIN", WR);
+        assert_eq!(fd, FD_BASE);
+        assert_eq!(h.write(fd, 2), 2);
+        assert_eq!(h.write_data(fd, b"AB"), Ok(2));
+        // Asset byte-identical, copy modified, parent dir mirrored.
+        assert_eq!(
+            std::fs::read(assets.join("DATA/F.BIN")).unwrap(),
+            b"0123456789"
+        );
+        let copy = saves.join("DATA").join("F.BIN");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"AB23456789");
+        // Both a directory and a file were created; 10 copied + 2 written.
+        assert_eq!(h.created, 2);
+        assert_eq!(h.written, 12);
+        // A read-only open now sees the save copy, and getstat its size.
+        let r = h.open(b"host:DATA/F.BIN", 1);
+        assert_eq!(slurp(&mut h, r), b"AB23456789");
+        assert_eq!(
+            h.getstat(b"DATA/F.BIN").unwrap()[8..12],
+            10u32.to_le_bytes()
+        );
+        // Removing the copy exposes the untouched asset again.
+        assert_eq!(h.remove(b"host:DATA/F.BIN", false), 0);
+        let r2 = h.open(b"host:DATA/F.BIN", 1);
+        assert_eq!(slurp(&mut h, r2), b"0123456789");
+    }
+
+    #[test]
+    fn trunc_skips_the_copy_and_creat_makes_new_files() {
+        let (mut h, assets, saves) = pair("trunc");
+        let fd = h.open(b"DATA/F.BIN", WR | FIO_O_TRUNC);
+        assert!(fd >= FD_BASE);
+        assert_eq!(std::fs::read(saves.join("DATA/F.BIN")).unwrap(), b"");
+        assert_eq!(h.written, 0, "nothing copied");
+        assert_eq!(
+            std::fs::read(assets.join("DATA/F.BIN")).unwrap(),
+            b"0123456789"
+        );
+        // New file in a mirrored dir, and in the save root top level.
+        let n = h.open(b"DATA/NEW.BIN", WR | FIO_O_CREAT);
+        assert!(n >= FD_BASE);
+        assert_eq!(h.write_data(n, b"zz"), Ok(2));
+        assert_eq!(std::fs::read(saves.join("DATA/NEW.BIN")).unwrap(), b"zz");
+        assert!(!assets.join("DATA/NEW.BIN").exists());
+        // Re-open with TRUNC empties an existing save file.
+        let t = h.open(b"DATA/NEW.BIN", WR | FIO_O_TRUNC);
+        assert!(t >= FD_BASE);
+        assert_eq!(std::fs::read(saves.join("DATA/NEW.BIN")).unwrap(), b"");
+        // O_CREAT|O_RDONLY also counts as a change.
+        assert!(h.open(b"x.bin", FIO_O_RDONLY | FIO_O_CREAT) >= FD_BASE);
+        assert!(saves.join("x.bin").is_file());
+    }
+
+    #[test]
+    fn open_for_change_error_rules() {
+        let (mut h, _a, saves) = pair("operr");
+        let excl = WR | FIO_O_CREAT | FIO_O_EXCL;
+        assert_eq!(h.open(b"top.txt", excl), -EEXIST); // asset file visible
+        assert_eq!(h.open(b"top.txt", WR | FIO_O_CREAT | FIO_O_EXCL), -EEXIST);
+        assert!(h.open(b"fresh.bin", excl) >= FD_BASE);
+        assert_eq!(h.open(b"fresh.bin", excl), -EEXIST); // now in save root
+        assert_eq!(h.open(b"missing.bin", WR), -ENOENT); // no CREAT
+        assert_eq!(h.open(b"nodir/f.bin", WR | FIO_O_CREAT), -ENOENT);
+        assert_eq!(h.open(b"DATA", WR), -EISDIR);
+        assert_eq!(h.open(b"DATA", WR | FIO_O_CREAT), -EISDIR);
+        assert_eq!(h.open(b"top.txt", 0), -EINVAL); // no access bits
+        assert_eq!(h.open(b"top.txt", 1 | 0x4000_0000), -EINVAL); // unknown flag
+        assert_eq!(h.open(b"mc0:x", WR | FIO_O_CREAT), -ENOENT);
+        assert!(!saves.join("nodir").exists());
+    }
+
+    #[test]
+    fn read_only_roots_and_cdrom_give_erofs() {
+        let (mut h, assets, _s) = pair("erofs");
+        h.save_root = None;
+        assert_eq!(h.open(b"top.txt", WR), -EROFS);
+        assert_eq!(h.open(b"top.txt", 3), -EROFS);
+        assert_eq!(h.open(b"new", WR | FIO_O_CREAT), -EROFS);
+        assert_eq!(h.open(b"top.txt", FIO_O_RDONLY | FIO_O_TRUNC), -EROFS);
+        assert_eq!(h.mkdir(b"newdir"), -EROFS);
+        assert_eq!(h.remove(b"top.txt", false), -EROFS);
+        assert_eq!(h.remove(b"EMPTYD", true), -EROFS);
+        assert!(assets.join("top.txt").is_file() && assets.join("EMPTYD").is_dir());
+        // With a save root, the cdrom device is still read-only.
+        let (mut h, _a, saves) = pair("erofs-cd");
+        assert_eq!(h.open(b"cdrom0:\\TOP.TXT;1", WR), -ENOENT); // no such file
+        assert_eq!(h.open(b"cdrom0:top.txt", WR), -EROFS);
+        assert_eq!(h.open(b"cdrom0:new.bin", WR | FIO_O_CREAT), -EROFS);
+        assert_eq!(h.mkdir(b"cdrom0:newdir"), -EROFS);
+        assert_eq!(h.remove(b"cdrom0:top.txt", false), -EROFS);
+        assert!(!saves.exists());
+    }
+
+    #[test]
+    fn read_and_write_access_modes_are_enforced() {
+        let (mut h, _a, _s) = pair("modes");
+        let w = h.open(b"DATA/F.BIN", WR);
+        assert_eq!(h.read(w, 1), Err(EBADF)); // write-only fd
+        let r = h.open(b"top.txt", 1);
+        assert_eq!(h.write(r, 1), -EBADF); // read-only fd
+        assert_eq!(h.write_data(r, b"x"), Err(EBADF));
+        assert_eq!(h.write(99, 1), -EBADF);
+        assert_eq!(h.write(1, 77), 77); // tty fds accept everything
+        assert_eq!(h.write(2, 5), 5);
+        // O_RDWR reads and writes.
+        let rw = h.open(b"DATA/F.BIN", RDWR);
+        assert_eq!(h.read(rw, 3).unwrap(), b"012");
+        assert_eq!(h.write_data(rw, b"XY"), Ok(2)); // at pos 3
+        assert_eq!(slurp(&mut h, rw), b"012XY56789");
+        assert!(h.is_host_file(rw) && !h.is_host_file(1) && !h.is_host_file(0x100));
+    }
+
+    #[test]
+    fn append_always_writes_at_the_end() {
+        let (mut h, _a, saves) = pair("append");
+        let fd = h.open(b"DATA/F.BIN", WR | FIO_O_APPEND);
+        assert_eq!(h.lseek(fd, 0, 0), 0);
+        assert_eq!(h.write_data(fd, b"ab"), Ok(2));
+        assert_eq!(h.lseek(fd, 0, 0), 0); // seek back; still appends
+        assert_eq!(h.write_data(fd, b"cd"), Ok(2));
+        assert_eq!(
+            std::fs::read(saves.join("DATA/F.BIN")).unwrap(),
+            b"0123456789abcd"
+        );
+        assert_eq!(h.lseek(fd, 0, 2), 14);
+        assert_eq!(h.lseek(fd, 0, 1), 14);
+    }
+
+    #[test]
+    fn writes_grow_size_and_position() {
+        let (mut h, _a, saves) = pair("grow");
+        let fd = h.open(b"g.bin", RDWR | FIO_O_CREAT);
+        assert_eq!(h.lseek(fd, 0, 2), 0);
+        assert_eq!(h.write_data(fd, b"hello"), Ok(5));
+        assert_eq!(h.lseek(fd, 0, 1), 5);
+        assert_eq!(h.lseek(fd, 0, 2), 5);
+        assert_eq!(h.lseek(fd, 8, 0), 8); // seek past the end, then write
+        assert_eq!(h.write_data(fd, b"!"), Ok(1));
+        assert_eq!(h.lseek(fd, 0, 2), 9);
+        assert_eq!(std::fs::read(saves.join("g.bin")).unwrap(), b"hello\0\0\0!");
+        assert_eq!(slurp(&mut h, fd), b"hello\0\0\0!");
+        assert_eq!(h.written, 6);
+        assert_eq!(h.getstat(b"g.bin").unwrap()[8..12], 9u32.to_le_bytes());
+    }
+
+    #[test]
+    fn mkdir_rules() {
+        let (mut h, assets, saves) = pair("mkdir");
+        assert_eq!(h.mkdir(b"host:NEW"), 0);
+        assert_eq!(h.mkdir(b"host:NEW"), -EEXIST); // in save root
+        assert_eq!(h.mkdir(b"host:DATA"), -EEXIST); // in asset root only
+        assert_eq!(h.mkdir(b"host:top.txt"), -EEXIST); // a file
+        assert_eq!(h.mkdir(b"host:"), -EEXIST); // device root
+        assert_eq!(h.mkdir(b"host:nope/sub"), -ENOENT);
+        assert_eq!(h.mkdir(b"host:../x"), -EACCES);
+        // New dir inside an asset dir: the parent is mirrored.
+        assert_eq!(h.mkdir(b"host:DATA/SUB"), 0);
+        assert!(saves.join("DATA/SUB").is_dir());
+        assert!(!assets.join("DATA/SUB").exists());
+        assert_eq!(h.mkdir(b"host:NEW/INNER"), 0);
+        assert_eq!(h.created, 4); // NEW, DATA (mirror), DATA/SUB, NEW/INNER
+        assert_eq!(list(&mut h, b"DATA"), ["F.BIN", "SUB"]);
+    }
+
+    #[test]
+    fn remove_and_rmdir_only_touch_save_entries() {
+        let (mut h, assets, saves) = pair("remove");
+        // Asset-only entries are read-only.
+        assert_eq!(h.remove(b"top.txt", false), -EROFS);
+        assert_eq!(h.remove(b"EMPTYD", true), -EROFS);
+        assert!(assets.join("top.txt").is_file());
+        assert!(assets.join("EMPTYD").is_dir());
+        assert_eq!(h.remove(b"missing", false), -ENOENT);
+        assert_eq!(h.remove(b"missing", true), -ENOENT);
+        // Save entries.
+        assert_eq!(h.mkdir(b"D"), 0);
+        let fd = h.open(b"D/f", WR | FIO_O_CREAT);
+        assert!(fd >= FD_BASE);
+        assert_eq!(h.remove(b"D", true), -ENOTEMPTY);
+        assert_eq!(h.remove(b"D", false), -EISDIR);
+        assert_eq!(h.remove(b"D/f", true), -ENOTDIR);
+        assert_eq!(h.remove(b"D/f", false), 0);
+        assert!(!saves.join("D/f").exists());
+        assert_eq!(h.remove(b"D/f", false), -ENOENT);
+        assert_eq!(h.remove(b"D", true), 0);
+        assert!(!saves.join("D").exists());
+        assert_eq!(h.remove(b"host:../x", false), -EACCES);
+    }
+
+    #[test]
+    fn dopen_merges_sorts_and_hides_overridden_entries() {
+        let (mut h, _a, saves) = pair("dopen");
+        // Save side: a bigger top.txt (hides the asset one), plus names that
+        // sort before/after the asset ones ('C' < 'D' < 'E' < 'a' < 't').
+        std::fs::create_dir_all(saves.join("Cdir")).unwrap();
+        std::fs::write(saves.join("top.txt"), b"SAVED!").unwrap();
+        std::fs::write(saves.join("a.bin"), b"").unwrap();
+        // Odd names are skipped.
+        std::fs::write(saves.join("bad*name"), b"").unwrap();
+        std::fs::write(saves.join("q?"), b"").unwrap();
+        std::fs::write(saves.join("tab\there"), b"").unwrap();
+        std::fs::write(saves.join("sp ace"), b"").unwrap();
+        let names = list(&mut h, b"host:/");
+        assert_eq!(
+            names,
+            ["Cdir", "DATA", "EMPTYD", "a.bin", "sp ace", "top.txt"]
+        );
+        // The save entry's size wins.
+        let fd = h.dopen(b"");
+        let mut sizes = std::collections::HashMap::new();
+        while let Some((_, ent)) = h.dread(fd).unwrap() {
+            let end = ent[IO_STAT_SIZE..].iter().position(|&b| b == 0).unwrap();
+            let n = String::from_utf8_lossy(&ent[IO_STAT_SIZE..IO_STAT_SIZE + end]).into_owned();
+            sizes.insert(n, u32::from_le_bytes(ent[8..12].try_into().unwrap()));
+        }
+        assert_eq!(sizes["top.txt"], 6);
+        assert_eq!(h.dclose(fd), 0);
+        // A directory that exists in both roots lists the union once.
+        std::fs::create_dir_all(saves.join("DATA")).unwrap();
+        std::fs::write(saves.join("DATA/G.BIN"), b"g").unwrap();
+        std::fs::write(saves.join("DATA/F.BIN"), b"over").unwrap();
+        assert_eq!(list(&mut h, b"DATA"), ["F.BIN", "G.BIN"]);
+        assert!(list(&mut h, b"EMPTYD").is_empty());
+    }
+
+    #[test]
+    fn dopen_errors_and_fd_lifecycle() {
+        let (mut h, _a, _s) = pair("dfd");
+        assert_eq!(h.dopen(b"top.txt"), -ENOTDIR);
+        assert_eq!(h.dopen(b"DATA/F.BIN"), -ENOTDIR);
+        assert_eq!(h.dopen(b"nothing"), -ENOENT);
+        assert_eq!(h.dopen(b"host:../x"), -EACCES);
+        assert_eq!(h.dopen(b"mc0:"), -ENOENT);
+        let fd = h.dopen(b"DATA");
+        assert_eq!(fd, DFD_BASE);
+        assert_eq!(h.dopen(b"EMPTYD"), DFD_BASE + 1);
+        // File fds and directory fds are separate spaces.
+        let f = h.open(b"top.txt", 1);
+        assert_eq!(f, FD_BASE);
+        assert_eq!(h.dread(f), Err(EBADF));
+        assert_eq!(h.dclose(f), -EBADF);
+        assert_eq!(h.close(fd), -EBADF);
+        assert_eq!(h.read(fd, 1), Err(EBADF));
+        assert_eq!(h.dread(-1), Err(EBADF));
+        assert_eq!(h.dread(DFD_BASE + 30), Err(EBADF));
+        // dread: entry, then end, repeatedly.
+        let (n, ent) = h.dread(fd).unwrap().unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(h.dread(fd), Ok(None));
+        assert_eq!(h.dread(fd), Ok(None));
+        // Stat bytes: regular file rwx, size 10, fixed times, name at 40.
+        assert_eq!(ent[0..4], 0x17u32.to_le_bytes());
+        assert_eq!(ent[8..12], 10u32.to_le_bytes());
+        for t in [12, 20, 28] {
+            assert_eq!(ent[t..t + 8], [0, 0, 0, 0, 1, 1, 0xD0, 0x07]);
+        }
+        assert_eq!(&ent[40..46], b"F.BIN\0");
+        assert_eq!(ent.len(), IO_DIRENT_SIZE);
+        assert!(ent[46..].iter().all(|&b| b == 0));
+        // Directory entries have FIO_SO_IFDIR and size 0.
+        let rd = h.dopen(b"");
+        let (_, d) = h.dread(rd).unwrap().unwrap();
+        assert_eq!(&d[40..44], b"DATA");
+        assert_eq!(d[0..4], 0x27u32.to_le_bytes());
+        assert_eq!(d[8..12], [0; 4]);
+        // Close, double close, reuse of the slot.
+        assert_eq!(h.dclose(fd), 0);
+        assert_eq!(h.dclose(fd), -EBADF);
+        assert_eq!(h.dread(fd), Err(EBADF));
+        assert_eq!(h.dopen(b"DATA"), fd);
+    }
+
+    #[test]
+    fn dir_slots_are_capped() {
+        let (mut h, _a, _s) = pair("dcap");
+        let fds: Vec<i32> = (0..MAX_OPEN).map(|_| h.dopen(b"DATA")).collect();
+        assert!(fds.iter().all(|&fd| fd >= DFD_BASE));
+        assert_eq!(h.dopen(b"DATA"), -EMFILE);
+        assert_eq!(h.dclose(fds[3]), 0);
+        assert_eq!(h.dopen(b"DATA"), fds[3]);
+        // reset forgets directories and files, keeps roots and counters.
+        let fd = h.open(b"top.txt", 1);
+        h.reset();
+        assert_eq!(h.dread(fds[0]), Err(EBADF));
+        assert_eq!(h.read(fd, 1), Err(EBADF));
+        assert!(h.root.is_some() && h.save_root.is_some());
+        assert_eq!(h.opens.len(), 1);
+    }
+
+    #[test]
+    fn save_limits_give_enospc() {
+        let (mut h, assets, _s) = pair("limits");
+        let fd = h.open(b"lim.bin", WR | FIO_O_CREAT);
+        assert_eq!(h.write(fd, MAX_SAVE_FILE as u32), MAX_SAVE_FILE as i32);
+        assert_eq!(h.write(fd, MAX_SAVE_FILE as u32 + 1), -ENOSPC);
+        // Position counts: next write would pass the file limit.
+        assert_eq!(h.lseek(fd, 1 << 20, 0), 1 << 20);
+        assert_eq!(h.write(fd, MAX_SAVE_FILE as u32), -ENOSPC);
+        assert_eq!(h.write(fd, MAX_SAVE_FILE as u32 - (1 << 20)), 63 << 20);
+        // Append counts from the end of the file.
+        let ap = h.open(b"DATA/F.BIN", WR | FIO_O_APPEND);
+        assert_eq!(
+            h.write(ap, MAX_SAVE_FILE as u32 - 10),
+            64 * 1024 * 1024 - 10
+        );
+        assert_eq!(h.write(ap, MAX_SAVE_FILE as u32 - 9), -ENOSPC);
+        // Total byte budget (also guards write_data).
+        h.written = MAX_SAVE_TOTAL - 1;
+        assert_eq!(h.write(fd, 2), -ENOSPC);
+        assert_eq!(h.write_data(fd, b"ab"), Err(EBADF));
+        assert_eq!(h.write(fd, 1), 1);
+        assert_eq!(h.write_data(fd, b"a"), Ok(1));
+        assert_eq!(h.written, MAX_SAVE_TOTAL);
+        assert_eq!(h.write(fd, 1), -ENOSPC);
+        // Copy on write is charged too, and refused when over budget.
+        h.written = MAX_SAVE_TOTAL - 5;
+        assert_eq!(h.open(b"top.txt", WR), 3 + 2); // 2 bytes fit
+        std::fs::write(assets.join("ten.bin"), b"0123456789").unwrap();
+        assert_eq!(h.open(b"ten.bin", WR), -ENOSPC); // 10 do not
+                                                     // An asset file over the per-file limit cannot be copied.
+        let big = std::fs::File::create(assets.join("big.bin")).unwrap();
+        big.set_len(MAX_SAVE_FILE + 1).unwrap();
+        h.written = 0;
+        assert_eq!(h.open(b"big.bin", WR), -ENOSPC);
+        // ...but reading it and truncating it are fine.
+        assert!(h.open(b"big.bin", 1) >= FD_BASE);
+        assert!(h.open(b"big.bin", WR | FIO_O_TRUNC) >= FD_BASE);
+    }
+
+    #[test]
+    fn created_counter_limits_files_and_dirs() {
+        let (mut h, _a, _s) = pair("created");
+        h.created = MAX_CREATED - 1;
+        assert_eq!(h.mkdir(b"one"), 0);
+        assert_eq!(h.created, MAX_CREATED);
+        assert_eq!(h.mkdir(b"two"), -ENOSPC);
+        assert_eq!(h.open(b"f", WR | FIO_O_CREAT), -ENOSPC);
+        assert_eq!(h.open(b"top.txt", WR), -ENOSPC); // copy would be a new file
+        assert_eq!(h.open(b"DATA/F.BIN", WR), -ENOSPC); // mirroring DATA
+                                                        // Opening an existing save file creates nothing.
+        h.created = 0;
+        assert!(h.open(b"f", WR | FIO_O_CREAT) >= FD_BASE);
+        h.created = MAX_CREATED;
+        assert!(h.open(b"f", WR) >= FD_BASE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_the_save_root_never_reach_outside() {
+        use std::os::unix::fs::symlink;
+        let (mut h, _a, saves) = pair("symlink");
+        let base = saves.parent().unwrap().to_owned();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim"), b"SECRET").unwrap();
+        std::fs::create_dir_all(&saves).unwrap();
+        symlink(outside.join("victim"), saves.join("flink")).unwrap();
+        symlink(&outside, saves.join("dlink")).unwrap();
+        symlink(outside.join("nowhere"), saves.join("dangling")).unwrap();
+        let untouched = || {
+            assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"SECRET");
+            let mut names: Vec<_> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["victim"]);
+        };
+        // Open for write (several flag mixes): never succeeds.
+        for mode in [
+            WR,
+            WR | FIO_O_TRUNC,
+            WR | FIO_O_CREAT,
+            WR | FIO_O_CREAT | FIO_O_TRUNC,
+            RDWR | FIO_O_APPEND,
+        ] {
+            for name in [&b"flink"[..], b"dangling", b"dlink/victim", b"dlink/new"] {
+                let r = h.open(name, mode);
+                assert!(r < 0, "{} {mode:#x} -> {r}", String::from_utf8_lossy(name));
+            }
+        }
+        assert_eq!(h.open(b"flink", WR | FIO_O_CREAT), -EACCES);
+        assert_eq!(h.open(b"dlink/new", WR | FIO_O_CREAT), -EACCES);
+        // Reading through the link is refused too.
+        assert!(h.open(b"flink", 1) < 0);
+        assert!(h.open(b"dlink/victim", 1) < 0);
+        // mkdir through / onto a link.
+        assert_eq!(h.mkdir(b"dlink/sub"), -EACCES);
+        assert_eq!(h.mkdir(b"dlink"), -EACCES);
+        assert_eq!(h.mkdir(b"flink"), -EACCES);
+        assert_eq!(h.mkdir(b"dangling"), -EACCES);
+        // remove / rmdir of links and of entries behind them.
+        for dir in [false, true] {
+            assert_eq!(h.remove(b"flink", dir), -EACCES);
+            assert_eq!(h.remove(b"dlink", dir), -EACCES);
+            assert_eq!(h.remove(b"dlink/victim", dir), -EACCES);
+        }
+        untouched();
+        assert!(saves.join("flink").symlink_metadata().is_ok());
+        assert!(saves.join("dlink").symlink_metadata().is_ok());
+        // Listing skips the links; getstat refuses them.
+        assert_eq!(list(&mut h, b""), ["DATA", "EMPTYD", "top.txt"]);
+        assert_eq!(h.getstat(b"flink"), Err(EACCES));
+        assert_eq!(h.dopen(b"dlink"), -EACCES);
+        // A file swapped for a link after open is caught on every access.
+        let fd = h.open(b"swap", RDWR | FIO_O_CREAT);
+        assert_eq!(h.write_data(fd, b"ok"), Ok(2));
+        std::fs::remove_file(saves.join("swap")).unwrap();
+        symlink(outside.join("victim"), saves.join("swap")).unwrap();
+        assert_eq!(h.write_data(fd, b"EVIL"), Err(EACCES));
+        assert_eq!(h.lseek(fd, 0, 0), 0);
+        assert_eq!(h.read(fd, 1), Err(EACCES));
+        untouched();
+    }
 }
