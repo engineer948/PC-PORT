@@ -6,6 +6,8 @@ slips, the order never changes). Every session: Opus orchestrates, writes the de
 core; everything else goes to Sonnet subagents in worktrees (AUTOMATION §3). Mark the item `done` (with PR number) or
 `partial: <what is left>` here before finishing. The owner may reorder or edit items at any time.
 North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first when the ELF is in `.quarantine/`.
+**Owner 2026-12-11: before item 11, do `docs/NEXT.md` item 1 (TyraCraft opens and is playable in the window:
+host input, button script, live real-time loop, audsrv) — with or without the ELF; it pulls items 12, 13, 14 forward.**
 
 | # | planned | item | status |
 |---|---|---|---|
