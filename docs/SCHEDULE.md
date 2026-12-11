@@ -17,7 +17,7 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | 6 | 12-09 | VIF1 2: UNPACK all formats + masking/modes/skip-fill + TOPS/ITOP double buffering, XGKICK → GIF PATH1 + path arbitration → first VU1 triangle | done (PR #39, D63; arbitration = PATH3 masking only) |
 | 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | done (PR #40, D65; + PLZCW from item 8; north star first: EE timers D64) |
 | 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, (PLZCW done in D65), SA register + QFSRV/MTSA* | done (PR #41, D66; north star first: pad HLE D67) |
-| 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | open |
+| 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | done (PR #43, D68) |
 | 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | open |
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | open |
 | 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | open |

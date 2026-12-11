@@ -44,11 +44,15 @@ crates/
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG;
                fed live by runtime-ps2::devices (MMIO bus D38: DMAC/GIF, scratchpad) and iop (HLE IOP, D32)
+  gpu-vk/      Vulkan presentation (D68): `Gpu` (instance/device, offscreen render + readback for tests),
+               `WindowPresenter` (surface + FIFO swapchain); staging → frame image → clear → NEAREST blit into
+               `fit_rect` (letterbox); ash with the loader opened at run time (no Vulkan → headless still works)
   port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
   mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
-  cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`
+  cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`; window.rs = `run --window`
+               (winit event loop, one `Session` chunk of VSYNC_INTERVAL per presented frame, D68)
 examples/toy/  toy assembly examples
 docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG, AUTOMATION) + website index.html
 ```
@@ -75,6 +79,7 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   (`verified` = oracle==IR==C; `ir_only`; `failed`; `lift_error`; `unchecked`) and the first `Mismatch` (layer, register diffs, memory diffs).
 - `pc_port_runtime_ps2::Machine` — `new(CodeImage)` loads segments into RAM, sets pc/npc/sp;
   `run_interp(max_steps) -> RunReport {outcome: Exited|Trap|StepLimit, steps, stdout, unimplemented}`. CLI: `pc-port run <elf>`.
+  `Session::new(&machine)` + `run(&mut machine, n)` = resumable run (chunks ≡ one run, D68); `frame()`, `report()`.
 - `pc_port_runtime_ps2::native` — `discover_native` (entries + resume points), `emit_native_program(image) -> NativeProgram
   {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc, rt_lib)`. CLI: `pc-port build <elf> [-o out] [--rt-lib path]`.
 - `pcport_rt` C ABI: `pcp_rt_new(segs, n, entry)`, `pcp_rt_ram`, `pcp_rt_syscall`, `pcp_rt_interp(.., is_entry, ..)`,

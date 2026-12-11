@@ -5,8 +5,9 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-10, after D66 MMI part 2 + D67 pad HLE)
-R5900 MMI is complete (368 instructions, all layers fuzzed). TyraCraft (north star, D28/D29) now passes renderer,
+## Where we are (2026-12-11, after D68 Vulkan 1)
+`pc-port run <elf> --window` shows the GS software frame live through Vulkan (crate `gpu-vk`, winit, resumable
+`runtime-ps2::Session`; D68); offscreen tests run on Mesa lavapipe in Linux CI. R5900 MMI is complete (368 instructions). TyraCraft (north star, D28/D29) now passes renderer,
 audio and **pad init** (padman HLE, D67) and stops on its own assertion screen **"Failed to load
 host:textures/gui/splash/tyracraft.png"** (png_loader.cpp:39): it reads its asset folder through FILEIO `host:`.
 audsrv (RPC server 0x0870884e, fn 0/8/3/22) is unanswered ("AUDSRV returned error"). The ELF is uploaded by the owner
@@ -20,9 +21,13 @@ Measure: `PCPORT_FROM_SOURCE=1 scripts/northstar.sh <elf> 3000000000` (~25 s rel
    functions from ps2sdk `ee/rpc/filexio` (AFL-2.0, facts only), decide host write access for `host:saves/` (D42 is
    read-only: a sandboxed writable save dir next to the port, DECISIONS entry), then why the frame stays black
    (8737 prims, 0 textured). Run: `pc-port run .quarantine/tyracraft-assets/tyracraft.elf --max-steps 3000000000`.
-2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`). Next: **SCHEDULE 9 Vulkan 1** (design + dependencies:
-   ash, windowing — licenses read from LICENSE files, pinned, DECISIONS entry; CI system packages; window presenting
-   the software frame; headless path kept for tests/CI).
+2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`). Next: **SCHEDULE 10 Vulkan 2** — hardware raster of
+   sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with `gpu-ps2` per primitive.
+   Needs shaders: decide the SPIR-V source (prebuilt `.spv` committed from GLSL via glslang in CI, or a pure-Rust
+   compiler crate such as naga — license check, DECISIONS entry). Build on `gpu-vk` (`Gpu`, `record_frame`,
+   `render_offscreen` readback; tests skip without Vulkan, `PCPORT_REQUIRE_VULKAN=1` on Linux CI). Install lavapipe +
+   validation layer + Xvfb locally first (LESSONS 2026-12-11). Window leftovers: 4:3 display aspect (SCHEDULE 17),
+   pacing (12), the deb/rpm packages do not declare libxkbcommon-x11 / libvulkan1 (only needed for `--window`).
 3. audsrv HLE (SCHEDULE 14, pulled forward if the north star needs it): identify fn 0/8/3/22 from ps2sdk
    `ee/rpc/audsrv` (AFL-2.0 → facts only, CREDITS) and answer init/format/volume with success.
 4. Pad leftovers (SCHEDULE 13): host keyboard/gamepad → `Pads::input`, new-padman protocol (0x80000100,

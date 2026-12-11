@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-10 (MMI part 2 D66 → R5900 MMI complete, 368 instructions; pad HLE D67 → TyraCraft passes pad init)._
+_Last updated: 2026-12-11 (Vulkan 1, D68: `pc-port run --window` shows the GS software frame through Vulkan; offscreen tests on lavapipe in CI)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -9,6 +9,12 @@ _Last updated: 2026-12-10 (MMI part 2 D66 → R5900 MMI complete, 368 instructio
 all 95 upper ops on the shared `ps2vu` module (bit-identical to VU0 macro mode), I/E bits, pair write order; lower
 moves, integer ALU, loads/stores, branches with MIPS-style delay slots (pc/npc), FDIV/Q, EFU/P (no ESIN/EATAN/EEXP),
 R and flag ops, XTOP/XITOP, XGKICK (GIF packet → `Vu::gif_out`); disassembler. VU memories visible to the EE at 0x1100_0000..0x1101_0000.
+
+**Vulkan presentation DONE (D68, SCHEDULE 9):** crate `gpu-vk` (ash, loader opened at run time) blits the GS software
+frame into a winit window (FIFO swapchain, letterbox, NEAREST) — `pc-port run <elf> --window` runs one VSync interval
+per chunk through the resumable `runtime-ps2::Session` (chunks ≡ one run, tested). Same commands offscreen with
+readback → 13 tests on Mesa lavapipe in CI (Linux, `PCPORT_REQUIRE_VULKAN=1`); skipped on Windows/macOS runners.
+Smoke-tested under Xvfb with the validation layer (clean). No hardware raster yet, no real-time pacing (SCHEDULE 10–12).
 
 **VIF1 DONE (D62, D63) — first VU1 triangle end to end:** `runtime-ps2/src/vif.rs`: DMA channel 1 (normal + chain,
 TTE) and FIFO window 0x1000_5000 → VIFcode state machine; MPG, MSCAL/MSCALF/MSCNT run VU1 at once (TOPS/ITOP double
@@ -87,7 +93,7 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
   → CSR/SIGLBLID + GS interrupt (D48); no CSM2, mipmaps, DATE, dithering, local→host. PATH1/2/3 all feed the GIF
   (D63); packets are atomic only because the model is instant (no real arbitration).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
-  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); no Vulkan yet.
+  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan only presents the software frame (D68).
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
@@ -97,10 +103,15 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
-| runtime-ps2 | 143 (timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
-| ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 6 (stdio MCP, `run`, `build`, `disasm` + stop pc, …) |
+| gpu-vk | 13 (fit_rect known values + property, format pick, frame checks; offscreen: identity, k×k scale, letterbox/pillarbox, size changes, bad input, GS frame) |
+| runtime-ps2 | 147 (Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 8 (stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, …) |
 
 ## Last 5 sessions
+19. 2026-12-11 (scheduled run, SCHEDULE 9 Vulkan 1; ELF not available) — D68 (Opus: dependency/license check, design,
+    `gpu-vk` core: instance/device, upload, letterbox blit, swapchain, offscreen readback; `Session`); Sonnet A: 9
+    offscreen tests + CI lavapipe; Sonnet B: `run --window` (winit) + Session tests. Orchestrator mutation-checked A,
+    found the winit xkbcommon panic with an Xvfb smoke test.
 18. 2026-12-10 (scheduled run, ELF uploaded → north star first, then SCHEDULE 7) — D64 (Opus: found the WaitSema
     sleep, timer model + run-loop wiring); Sonnet A: 41 timer tests. D65 (Opus: Ghidra EE spec fact check, design,
     `mmi.rs` oracle + lifter incl. PLZCW); Sonnet B: fuzz kinds, counts 271 → 304, raw words, i128 property test.
@@ -115,7 +126,3 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 15. 2026-12-08 (scheduled run, SCHEDULE 3 + start of 4) — VU1 part 1 (D59): Opus wrote design, `arch-vu` state/decoder/
     interpreter, later lower ops part 1 (D60); Sonnet A: VU memory over MMIO (runtime-ps2); Sonnet B: disassembler,
     decoder cross-check vs EE, random differential vs EE macro mode, known values. ELF not available → not re-measured.
-14. 2026-12-06 (scheduled run, SCHEDULE 2) — VU0 macro part 2 (D54): Opus wrote design, flag-reporting soft-float
-    (`fp.addou`/`fp.mulou`, Rust + C), `ps2vu` flags/divide/conversions, decode/encode/disasm, oracle; Sonnet A: lifter
-    + 28 fuzz kinds + flag-sequence difftests; Sonnet B: 37 hand-assembled words + 22 known-value tests. DMA-end
-    interrupts, _DisableDmac, SetGsCrt (D55). ELF not available → not re-measured.
