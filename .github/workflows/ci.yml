@@ -52,6 +52,22 @@ jobs:
         shell: bash
         run: clang --version
 
+      # Linux: Mesa lavapipe (software Vulkan) so the gpu-vk tests really run
+      # there; they skip on Windows/macOS, which have no Vulkan driver.
+      - name: Install Vulkan software driver (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          echo PCPORT_REQUIRE_VULKAN=1 >> "$GITHUB_ENV"
+
+      - name: Show Vulkan devices (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        continue-on-error: true
+        run: vulkaninfo --summary
+
       - name: Build
         run: cargo build --workspace --locked --all-targets
 
@@ -66,9 +82,10 @@ jobs:
     container: fedora:latest
     env:
       PCPORT_CC: clang
+      PCPORT_REQUIRE_VULKAN: "1"
     steps:
       - name: Install toolchain (dnf)
-        run: dnf install -y --setopt=install_weak_deps=False rust cargo clang git
+        run: dnf install -y --setopt=install_weak_deps=False rust cargo clang git mesa-vulkan-drivers vulkan-loader
 
       - uses: actions/checkout@v4
 

@@ -227,3 +227,17 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   example words with the formula, don't hand-concatenate field values.
 - **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
   VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.
+
+- **Vulkan in the session (2026-12-11):** `apt-get update && apt-get install -y mesa-vulkan-drivers vulkan-tools
+  vulkan-validationlayers` gives lavapipe + the Khronos validation layer. Check new Vulkan code with
+  `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test -p pc-port-gpu-vk -- --nocapture | grep VUID` (prints to
+  stdout without a debug messenger; `VK_LOADER_DEBUG=layer` confirms the layer loaded).
+- **1:1 image tests hide filter and clear bugs** (Sonnet report, D68): NEAREST → LINEAR and a wrong clear alpha pass
+  every identity test (texel centres, nothing uncovered); only scaled and letterboxed targets catch them. Use
+  neighbour-distinct pixel patterns. Keep `entry` (the loaded Vulkan library) alive until `destroy_instance`.
+- **winit panics instead of erroring when `libxkbcommon-x11` is missing** (X11, found with Xvfb 2026-12-11):
+  `window.rs::new_event_loop` catches it. Smoke-test the window path with `apt-get install -y xvfb
+  libxkbcommon-x11-0`, `Xvfb :99 &`, `DISPLAY=:99 timeout 15 pc-port run t.elf --window` (exit 124 = window still
+  open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).
+- **Windows CI runners have a Vulkan loader but no driver**: `vkCreateInstance` → `ERROR_INCOMPATIBLE_DRIVER`, which
+  must count as "no device" (skip), not a failure. Reproduce locally with `VK_ICD_FILENAMES=/nonexistent.json`.

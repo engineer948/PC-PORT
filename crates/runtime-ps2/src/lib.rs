@@ -166,45 +166,113 @@ impl Machine {
         trace_pc: Option<u32>,
     ) -> (RunReport, Vec<[u64; 4]>) {
         let mut trace = Vec::new();
+        let mut s = Session::new(self);
+        s.run_with(self, max_steps, &mut |st| {
+            if Some(st.reg(PC) as u32) == trace_pc && trace.len() < MAX_TRACE {
+                trace.push([4, 5, 6, 7].map(|r| st.reg(gpr(r))));
+            }
+            false
+        });
+        (s.report(), trace)
+    }
+}
+
+/// A resumable interpreter run (D68): all runtime state of a run (HLE,
+/// devices, clock, output) next to its [`Machine`], so a run can be split
+/// into chunks — e.g. one per presented window frame — with the same result
+/// as one long run. Always pass the same machine to [`Session::run`].
+pub struct Session {
+    pub hs: hle::HleState,
+    stdout: Vec<u8>,
+    steps: u64,
+    end: Option<Outcome>,
+}
+
+impl Session {
+    /// Fresh runtime state for a run of `machine` from its current state
+    /// (HLE FILEIO reads from `machine.host_root`).
+    pub fn new(machine: &Machine) -> Self {
         let mut hs = hle::HleState::default();
-        hs.iop.files.root = self.host_root.clone();
-        let mut stdout = Vec::new();
+        hs.iop.files.root = machine.host_root.clone();
+        Session {
+            hs,
+            stdout: Vec::new(),
+            steps: 0,
+            end: None,
+        }
+    }
+
+    /// Runs at most about `max_steps` more instructions (interrupt handlers and
+    /// thread switches started inside the chunk may overshoot it slightly).
+    /// Returns how the run ended, or `None` if it can continue. Once ended,
+    /// further calls do nothing and return the same outcome.
+    pub fn run(&mut self, machine: &mut Machine, max_steps: u64) -> Option<Outcome> {
+        self.run_with(machine, max_steps, &mut |_| false)
+    }
+
+    fn run_with(
+        &mut self,
+        m: &mut Machine,
+        max_steps: u64,
+        stop: &mut dyn FnMut(&GuestState) -> bool,
+    ) -> Option<Outcome> {
+        if self.end.is_some() {
+            return self.end;
+        }
+        let stdout = &mut self.stdout;
         let (end, steps) = interp_loop(
-            &self.image,
-            &self.mm,
-            &self.rf,
-            &mut self.state,
-            &mut hs,
+            &m.image,
+            &m.mm,
+            &m.rf,
+            &mut m.state,
+            &mut self.hs,
             &mut |b| stdout.extend_from_slice(b),
             max_steps,
-            &mut |st| {
-                if Some(st.reg(PC) as u32) == trace_pc && trace.len() < MAX_TRACE {
-                    trace.push([4, 5, 6, 7].map(|r| st.reg(gpr(r))));
-                }
-                false
-            },
+            stop,
         );
-        let report = RunReport {
-            outcome: match end {
-                LoopEnd::Done(o) => o,
-                LoopEnd::Stopped => unreachable!("stop predicate is always false"),
-            },
-            steps,
-            stdout,
-            unimplemented: hs.unimplemented,
-            rpc_calls: hs.iop.rpc_calls,
-            iop_modules: hs.iop.modules,
-            file_opens: hs.iop.files.opens,
+        self.steps += steps;
+        match end {
+            LoopEnd::Done(Outcome::StepLimit) | LoopEnd::Stopped => {}
+            LoopEnd::Done(o) => self.end = Some(o),
+        }
+        self.end
+    }
+
+    /// How the run ended (`None` while it can continue).
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.end
+    }
+
+    /// Instructions executed by all chunks so far.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// The frame the GS displays right now (D39), if any.
+    pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
+        self.hs.devices.frame()
+    }
+
+    /// Report of the run so far; a run that has not ended reports `StepLimit`.
+    pub fn report(&self) -> RunReport {
+        let hs = &self.hs;
+        RunReport {
+            outcome: self.end.unwrap_or(Outcome::StepLimit),
+            steps: self.steps,
+            stdout: self.stdout.clone(),
+            unimplemented: hs.unimplemented.clone(),
+            rpc_calls: hs.iop.rpc_calls.clone(),
+            iop_modules: hs.iop.modules.clone(),
+            file_opens: hs.iop.files.opens.clone(),
             thread_switches: hs.threads.switches,
             vblanks: hs.intc.vblanks,
-            unknown_iop_commands: hs.iop.unknown,
+            unknown_iop_commands: hs.iop.unknown.clone(),
             dma_qwords: hs.devices.dma_qwords,
             dma_transfers: hs.devices.dma_transfers,
             gs_prims: hs.devices.gs.prims_drawn,
             frame: hs.devices.frame(),
-            gs_unsupported: hs.devices.gs.unsupported,
-        };
-        (report, trace)
+            gs_unsupported: hs.devices.gs.unsupported.clone(),
+        }
     }
 }
 
