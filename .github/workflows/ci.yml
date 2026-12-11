@@ -59,8 +59,13 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools glslang-tools
           echo PCPORT_REQUIRE_VULKAN=1 >> "$GITHUB_ENV"
+
+      - name: Compile compute shaders (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: scripts/build-shaders.sh --check
 
       - name: Show Vulkan devices (Linux)
         if: runner.os == 'Linux'
