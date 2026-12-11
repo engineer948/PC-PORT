@@ -63,7 +63,8 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 14 | 597M: trap RI `plzcw` at 0x001cf108 → MMI part 1 + PLZCW | D65 |
 | 15 | 3G insns: assertion "padPortOpen failed!" → padman HLE (old protocol 0x8000010f), then "not a dual shock controller" → mode table + ext-id | D67 |
 | 16 | "Failed to load host:textures/…" → owner's link to the matching ASSETS.7z (v0.86.140, quarantined, extracted next to the ELF) | — |
-| now | 3G insns, 879 VSyncs, 2055 thread switches, 42 host files loaded, 8737 prims (frame still black, 0 textured): "Pad is ready!", then **"Can't access host:saves/ — Creating Save directory…"**: fileXio RPC server 0x80000001 fn 11 ×34931, fn 7, fn 9 unanswered (FILEIO is read-only, D42); audsrv fn 0/8/3/22/23 unanswered | — |
+| 17 | "Creating Save directory…": FILEIO dopen/mkdir/dread unanswered (dread polled 34931×) → dirs + writable save overlay; stat mode bits fixed | D69 |
+| now | 3G insns, 1598 VSyncs, 50061 thread switches, 896866 prims: **first real game screen** (textured language menu, `--frame`), `pcport-saves/saves/` created; waits for a pad button (host input = SCHEDULE 13); audsrv fn 0/8/3/22/23 still unanswered ("AUDSRV returned error") | — |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)

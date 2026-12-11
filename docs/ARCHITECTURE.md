@@ -34,6 +34,7 @@ crates/
   arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
                Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
+               fileio (FILEIO server: asset root read-only + writable save overlay, dirs, D42/D69),
                iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE server + per-VSync pad records, D67),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
@@ -42,11 +43,14 @@ crates/
                vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
-  gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG;
+  gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG,
+               opt-in `Gs::record` of kicked primitives (`DrawCall`, D70);
                fed live by runtime-ps2::devices (MMIO bus D38: DMAC/GIF, scratchpad) and iop (HLE IOP, D32)
   gpu-vk/      Vulkan presentation (D68): `Gpu` (instance/device, offscreen render + readback for tests),
                `WindowPresenter` (surface + FIFO swapchain); staging → frame image → clear → NEAREST blit into
-               `fit_rect` (letterbox); ash with the loader opened at run time (no Vulkan → headless still works)
+               `fit_rect` (letterbox); ash with the loader opened at run time (no Vulkan → headless still works);
+               hwpack (DrawCall → 64-word record, `Skip` reasons) + hwraster (compute pipeline, one dispatch per
+               primitive on a 4 MiB VRAM-mirror storage buffer, `shaders/raster.comp` + committed SPIR-V, D70)
   port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
