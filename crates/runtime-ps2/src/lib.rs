@@ -107,6 +107,8 @@ pub struct Machine {
     pub lib_patches: Vec<libhle::LibPatch>,
     /// Directory the HLE FILEIO server may read from (D42); `None` = none.
     pub host_root: Option<std::path::PathBuf>,
+    /// Writable save directory for FILEIO (D69); `None` = read-only.
+    pub save_root: Option<std::path::PathBuf>,
 }
 
 impl Machine {
@@ -144,6 +146,7 @@ impl Machine {
             state,
             lib_patches,
             host_root: None,
+            save_root: None,
         })
     }
 
@@ -194,6 +197,7 @@ impl Session {
     pub fn new(machine: &Machine) -> Self {
         let mut hs = hle::HleState::default();
         hs.iop.files.root = machine.host_root.clone();
+        hs.iop.files.save_root = machine.save_root.clone();
         Session {
             hs,
             stdout: Vec::new(),

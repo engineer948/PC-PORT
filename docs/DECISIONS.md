@@ -934,3 +934,24 @@ All register/cause/format details below are from memory of public PS2 hardware d
   `Machine`, so a run can be split into chunks with the same result as one run; `run_interp_traced` uses it.
   `pc-port run --window` runs one VSync interval per chunk and presents the displayed frame after each; the
   headless run stays the default. Real-time pacing and an unthrottled mode are SCHEDULE 12.
+
+## D69 — 2026-12-11 — FILEIO directories + writable save overlay (north star: "Creating Save directory")
+- **Stop:** TyraCraft's `opendir("host:saves/")` → FILEIO dopen (fn 9), then mkdir (fn 7); readdir = dread (fn 11)
+  was polled 34931× because an unanswered call leaves `arg.p.result` = the fd (> 0 = "entry read"). Function numbers,
+  argument unions and `io_dirent_t` (io_stat_t + name[256] + privdata = 300 bytes) are ps2sdk EE client facts
+  (`fileio.c`, `fileio-common.h`, AFL-2.0 → facts only, no code).
+- **D42 bug fixed:** FILEIO's io_stat_t uses the old `FIO_SO_*` mode bits (reg 0x10, dir 0x20, rwx 0x7); D42 wrote
+  the iox `FIO_S_*` values (0x1000/0x2000 | 0x1FF), whose low bits made every entry both a file and a directory for
+  newlib's `stat`. Times are now the fixed clock (2000-01-01) instead of zero (mktime of month −1).
+- **Writes:** the asset folder (next to the ELF) stays read-only; a separate **save root** is a writable overlay:
+  lookups try it first, everything that changes files happens there (write opens copy the asset file first = copy
+  on write; parent directories the guest can already see are mirrored). `pc-port run` defaults to `pcport-saves/`
+  next to the ELF (created on the first change), `--save-dir DIR` moves it, `--no-saves` makes it read-only (-EROFS).
+  Alternatives: writing into the asset folder (rejected: user files change, assets could be overwritten), an
+  in-memory FS (rejected: saves must survive the run).
+- **Safety:** same strict path parser as D42 (now shared), canonical-root checks on every access, symlinks never
+  created/listed/replaced, per-run limits (64 MiB per file, 512 MiB written, 4096 entries created, 4096 listed).
+  Write data: the reply promises the size after the limit checks; the bytes are copied from EE RAM right after the
+  command like tty output (`HleIop::file_writes`).
+- dread returns the name length (> 0; UNVERIFIED, newlib only tests the sign and uses it as d_fileno); listings are
+  sorted by name, save entries hide asset entries of the same name; no "." / "..".
