@@ -1332,6 +1332,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "ash-window",
+ "pc-port-gpu-ps2",
  "raw-window-handle",
  "thiserror 2.0.21",
 ]

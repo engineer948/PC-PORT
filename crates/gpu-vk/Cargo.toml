@@ -13,3 +13,6 @@ ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+pc-port-gpu-ps2 = { path = "../gpu-ps2" }
