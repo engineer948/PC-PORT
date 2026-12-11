@@ -241,3 +241,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).
 - **Windows CI runners have a Vulkan loader but no driver**: `vkCreateInstance` → `ERROR_INCOMPATIBLE_DRIVER`, which
   must count as "no device" (skip), not a failure. Reproduce locally with `VK_ICD_FILENAMES=/nonexistent.json`.
+- **An unanswered RPC call can look like success** (D69): the EE client receives the reply into the same union it
+  sent (`arg.p.fd` / `arg.p.result`), so a missing reply leaves the fd (> 0) as the "result" → dread loops forever
+  (34931 calls). When a poll count explodes, check which reply field the client reads.
+- **FILEIO (old) and iomanX use different stat mode bits** (`FIO_SO_*` 0x10/0x20 vs `FIO_S_*` 0x2000/0x1000); D42
+  mixed them up. Read the client's conversion code (newlib glue), not only the header with the constants.
