@@ -977,3 +977,11 @@ All register/cause/format details below are from memory of public PS2 hardware d
   nothing shipped from it). A test checks the source's SHA-256 recorded by the script, so a stale `.spv` fails CI;
   Linux CI compiles the source with glslang. Alternatives: naga/shaderc crates at build time (more dependencies,
   C++ build for shaderc), runtime compilation (ships a compiler).
+- **Result (2026-12-11):** `HwRaster` (pipeline, 4 MiB host-visible VRAM buffer, one dispatch + barrier per record,
+  `HwReport { drawn, skipped, skipped_count }`); `sha2` 0.11.3 dev-dependency only (already locked through rmcp).
+  Random scenes (all four frame formats, FBMSK, scissor, points/sprites/triangle lists/strips/fans, flat/Gouraud, FST
+  textures in CT32/24/16/16S with every TFX/TCC/wrap mode, nearest + bilinear) match the software renderer word for
+  word over the whole 4 MiB; STQ: 2 of 143960 drawn words differ. The tests found a reference crash: region clamp
+  with MIN > MAX (guest-controlled) panicked in `i32::clamp` → both renderers use `min(max(c, MIN), MAX)`
+  (hardware UNVERIFIED). Not wired into `run --window` yet (needs the SCHEDULE 11 features, else most real
+  frames fall back).

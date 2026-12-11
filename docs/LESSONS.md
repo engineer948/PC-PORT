@@ -246,3 +246,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   (34931 calls). When a poll count explodes, check which reply field the client reads.
 - **FILEIO (old) and iomanX use different stat mode bits** (`FIO_SO_*` 0x10/0x20 vs `FIO_S_*` 0x2000/0x1000); D42
   mixed them up. Read the client's conversion code (newlib glue), not only the header with the constants.
+- **Random differential tests find reference crashes too** (D70): `i32::clamp(lo, hi)` panics when lo > hi, and
+  CLAMP fields are guest data. Never use `clamp` with guest-controlled bounds; use `max(lo).min(hi)`.
+- **Compute rasterizer checks** (D70): samples are at pixel corners (16·px), so exact edge ties need integer vertex
+  coordinates; changing `<` to `<=` for horizontal bottom edges in the top-left rule is an *equivalent* mutant
+  (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.
+- **Agent worktrees live in `.claude/worktrees/` inside the repo** (gitignored): cherry-pick the agent's commit by
+  sha; the agent's own fmt/clippy may report errors from the shared base commit.
