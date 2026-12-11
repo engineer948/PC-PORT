@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GS primitive rasterizer on a mirror of GS local memory (DECISIONS D70).
+// Reproduces crates/gpu-ps2/src/raster.rs + mem.rs: same fixed-point rules,
+// bit-exact for flat, Gouraud and FST-textured pixels (64-bit integer edge
+// functions); STQ coordinates are f32 here (f64 in the reference).
+// Rebuild the SPIR-V with scripts/build-shaders.sh after every change.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Vram { uint vram[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Prims { uint prims[]; };
+
+// Index of the primitive record (PRIM_WORDS uints each) to draw.
+layout(push_constant) uniform Push { uint prim; } pc;
+
+// Record layout: keep in sync with crates/gpu-vk/src/hwraster.rs.
+const uint PRIM_WORDS = 64;
+const uint W_FLAGS = 0;   // kind (bits 0-1: 0 point, 1 sprite, 2 triangle), flags below
+const uint W_FPSM = 1;
+const uint W_FBASE = 2;   // words
+const uint W_FBW = 3;
+const uint W_FMASK = 4;
+const uint W_SC = 5;      // x0, x1, y0, y1 (inclusive)
+const uint W_ORIGIN = 9;  // first pixel x, y of the dispatch
+const uint W_EXTENT = 11; // pixels covered by the dispatch (w, h)
+const uint W_TPSM = 13;
+const uint W_TBASE = 14;  // words
+const uint W_TBW = 15;
+const uint W_TW = 16;
+const uint W_TH = 17;
+const uint W_TFX = 18;
+const uint W_WRAP = 19;   // wms, wmt, minu, maxu, minv, maxv
+const uint W_TA0 = 25;
+const uint W_TA1 = 26;
+const uint W_AEM = 27;
+const uint W_MMIN = 28;
+const uint W_L = 29;
+const uint W_K = 30;      // signed, 1/16
+const uint W_VERT = 32;   // 3 x 8 words: x, y, rgba, u, v, s, t, q (f32 bits)
+
+const uint F_GOURAUD = 1u << 4;
+const uint F_TEX = 1u << 5;
+const uint F_FST = 1u << 6;
+const uint F_TCC = 1u << 7;
+const uint F_LCM = 1u << 8;
+const uint F_MMAG = 1u << 9;
+
+const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
+
+uint P(uint w) { return prims[pc.prim * PRIM_WORDS + w]; }
+int Pi(uint w) { return int(P(w)); }
+
+// --- GS memory layout (mem.rs, colour formats only) ---
+const uint BLOCK32[32] = uint[](0, 1, 4, 5, 16, 17, 20, 21, 2, 3, 6, 7, 18, 19, 22, 23,
+                                8, 9, 12, 13, 24, 25, 28, 29, 10, 11, 14, 15, 26, 27, 30, 31);
+const uint BLOCK16[32] = uint[](0, 2, 8, 10, 1, 3, 9, 11, 4, 6, 12, 14, 5, 7, 13, 15,
+                                16, 18, 24, 26, 17, 19, 25, 27, 20, 22, 28, 30, 21, 23, 29, 31);
+const uint BLOCK16S[32] = uint[](0, 2, 16, 18, 1, 3, 17, 19, 8, 10, 24, 26, 9, 11, 25, 27,
+                                 4, 6, 20, 22, 5, 7, 21, 23, 12, 14, 28, 30, 13, 15, 29, 31);
+const uint COLUMN32[16] = uint[](0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+
+// Word, shift and bit count of pixel (x, y); bits == 0 for unknown formats.
+uvec3 locate(uint psm, uint base, uint bw, uint x, uint y) {
+    bw = max(bw, 1u);
+    uint word = ((y % 8u) / 2u) * 16u + COLUMN32[(y % 2u) * 8u + (x % 8u)];
+    uint page, block, shift, bits;
+    if (psm == PSMCT32 || psm == PSMCT24) {
+        page = (y / 32u) * bw + x / 64u;
+        block = BLOCK32[((y / 8u) % 4u) * 8u + (x / 8u) % 8u];
+        shift = 0u;
+        bits = psm == PSMCT24 ? 24u : 32u;
+    } else if (psm == PSMCT16 || psm == PSMCT16S) {
+        page = (y / 64u) * bw + x / 64u;
+        uint i = ((y / 8u) % 8u) * 4u + (x / 16u) % 4u;
+        block = psm == PSMCT16 ? BLOCK16[i] : BLOCK16S[i];
+        shift = 16u * ((x % 16u) / 8u);
+        bits = 16u;
+    } else {
+        return uvec3(0u);
+    }
+    uint a = base + page * 2048u + block * 64u + word;
+    return uvec3(a & 0xFFFFFu, shift, bits);
+}
+
+uint field_mask(uint bits) { return bits >= 32u ? 0xFFFFFFFFu : (1u << bits) - 1u; }
+
+uint read_px(uvec3 l) { return (vram[l.x] >> l.y) & field_mask(l.z); }
+
+uvec4 expand16(uint v, uint ta0, uint ta1, bool aem) {
+    uvec4 c = uvec4((v & 0x1Fu) << 3, ((v >> 5) & 0x1Fu) << 3, ((v >> 10) & 0x1Fu) << 3, 0u);
+    if ((v & 0x8000u) != 0u) c.a = ta1;
+    else if (aem && (v & 0x7FFFu) == 0u) c.a = 0u;
+    else c.a = ta0;
+    return c;
+}
+
+uint pack16(uvec4 c) {
+    return (c.r >> 3) | ((c.g >> 3) << 5) | ((c.b >> 3) << 10) | ((c.a >> 7) << 15);
+}
+
+uint mask16(uint m) {
+    return ((m >> 3) & 0x1Fu) | (((m >> 11) & 0x1Fu) << 5) | (((m >> 19) & 0x1Fu) << 10) | ((m >> 31) << 15);
+}
+
+// --- texturing (raster.rs: wrap, texel, tfx, linear, bilinear) ---
+int wrap(uint mode, int c, int size, int lo, int hi) {
+    if (mode == 0u) return c & (size - 1);       // size is a power of two
+    if (mode == 1u) return clamp(c, 0, size - 1);
+    if (mode == 2u) return clamp(c, lo, hi);
+    return (c & lo) | hi;
+}
+
+uvec4 texel(int u, int v) {
+    u = wrap(P(W_WRAP), u, Pi(W_TW), Pi(W_WRAP + 2), Pi(W_WRAP + 3));
+    v = wrap(P(W_WRAP + 1), v, Pi(W_TH), Pi(W_WRAP + 4), Pi(W_WRAP + 5));
+    uint psm = P(W_TPSM);
+    uvec3 l = locate(psm, P(W_TBASE), P(W_TBW), uint(u) & 0x7FFu, uint(v) & 0x7FFu);
+    uint raw = l.z == 0u ? 0u : read_px(l);
+    bool aem = P(W_AEM) != 0u;
+    if (l.z == 16u) return expand16(raw, P(W_TA0), P(W_TA1), aem);
+    uvec4 c = uvec4(raw & 0xFFu, (raw >> 8) & 0xFFu, (raw >> 16) & 0xFFu, raw >> 24);
+    if (psm == PSMCT24) c.a = (aem && c.rgb == uvec3(0u)) ? 0u : P(W_TA0);
+    return c;
+}
+
+// Bilinear around the 1/16-texel point (uu, vv) already shifted by -8.
+uvec4 bilinear(int uu, int vv) {
+    int u0 = uu >> 4, v0 = vv >> 4;
+    uint fu = uint(uu & 15), fv = uint(vv & 15);
+    uvec4 t0 = texel(u0, v0), t1 = texel(u0 + 1, v0), t2 = texel(u0, v0 + 1), t3 = texel(u0 + 1, v0 + 1);
+    return (t0 * ((16u - fu) * (16u - fv)) + t1 * (fu * (16u - fv)) + t2 * ((16u - fu) * fv) + t3 * (fu * fv)) >> 8;
+}
+
+uint m7(uint a, uint b) { return min((a * b) >> 7, 255u); }
+
+uvec4 tfx(uvec4 t, uvec4 f) {
+    uint mode = P(W_TFX);
+    uvec4 o;
+    for (int i = 0; i < 3; i++) {
+        if (mode == 1u) o[i] = t[i];
+        else if (mode >= 2u) o[i] = min(m7(t[i], f[i]) + f.a, 255u);
+        else o[i] = m7(t[i], f[i]);
+    }
+    bool tcc = (P(W_FLAGS) & F_TCC) != 0u;
+    if (!tcc) o.a = f.a;
+    else if (mode == 0u) o.a = m7(t.a, f.a);
+    else if (mode == 2u) o.a = min(t.a + f.a, 255u);
+    else o.a = t.a;
+    return o;
+}
+
+// LOD > 0 picks MMIN, else MMAG (raster.rs `linear`); `lod_pos` = LOD > 0.
+bool use_linear(bool lod_pos) {
+    if (!lod_pos) return (P(W_FLAGS) & F_MMAG) != 0u;
+    uint mmin = P(W_MMIN);
+    return mmin == 1u || mmin == 4u || mmin == 5u;
+}
+
+// FST sample at an exact rational coordinate: u = un / ud, v = vn / vd in
+// 1/16 texels (ud, vd > 0). LOD = K/16.
+int64_t floor_div(int64_t n, int64_t d) {
+    int64_t q = n / d;
+    return (n % d != 0 && ((n < 0) != (d < 0))) ? q - 1 : q;
+}
+
+uvec4 sample_fst(int64_t un, int64_t ud, int64_t vn, int64_t vd) {
+    if (use_linear(Pi(W_K) > 0)) {
+        return bilinear(int(floor_div(un, ud)) - 8, int(floor_div(vn, vd)) - 8);
+    }
+    return texel(int(floor_div(un, ud * 16)), int(floor_div(vn, vd * 16)));
+}
+
+// STQ sample (raster.rs `shade` with FST = 0), f32.
+uvec4 sample_stq(float s, float t, float q) {
+    float u = 0.0, v = 0.0;
+    if (q != 0.0) {
+        u = s / q * float(Pi(W_TW));
+        v = t / q * float(Pi(W_TH));
+    }
+    float aq = abs(q);
+    float k = float(Pi(W_K)) / 16.0;
+    float lod = ((P(W_FLAGS) & F_LCM) != 0u || aq == 0.0) ? k : log2(1.0 / aq) * float(1u << P(W_L)) + k;
+    if (use_linear(lod > 0.0)) {
+        return bilinear(int(floor(u * 16.0)) - 8, int(floor(v * 16.0)) - 8);
+    }
+    return texel(int(floor(u)), int(floor(v)));
+}
+
+// --- frame writes (raster.rs `plot` without tests/blending) ---
+void plot(int x, int y, uvec4 c) {
+    if (x < Pi(W_SC) || x > Pi(W_SC + 1) || y < Pi(W_SC + 2) || y > Pi(W_SC + 3) || x < 0 || y < 0) return;
+    uvec3 l = locate(P(W_FPSM), P(W_FBASE), P(W_FBW), uint(x), uint(y));
+    if (l.z == 0u) return;
+    uint keep, v;
+    if (l.z == 16u) {
+        keep = mask16(P(W_FMASK));
+        v = pack16(c);
+    } else {
+        keep = P(W_FMASK);
+        v = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+    }
+    uint fm = field_mask(l.z);
+    uint wbits = (~keep & fm) << l.y;
+    atomicAnd(vram[l.x], ~wbits);
+    atomicOr(vram[l.x], (v << l.y) & wbits);
+}
+
+// --- vertices ---
+ivec2 vxy(uint k) { return ivec2(Pi(W_VERT + 8u * k), Pi(W_VERT + 8u * k + 1u)); }
+uvec4 vrgba(uint k) {
+    uint c = P(W_VERT + 8u * k + 2u);
+    return uvec4(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24);
+}
+ivec2 vuv(uint k) { return ivec2(Pi(W_VERT + 8u * k + 3u), Pi(W_VERT + 8u * k + 4u)); }
+vec3 vstq(uint k) {
+    uint b = W_VERT + 8u * k + 5u;
+    return vec3(uintBitsToFloat(P(b)), uintBitsToFloat(P(b + 1u)), uintBitsToFloat(P(b + 2u)));
+}
+
+int64_t edge(ivec2 a, ivec2 b, int64_t px, int64_t py) {
+    return int64_t(b.x - a.x) * (py - int64_t(a.y)) - int64_t(b.y - a.y) * (px - int64_t(a.x));
+}
+
+bool incl(ivec2 a, ivec2 b) { return (a.y == b.y && b.x > a.x) || b.y < a.y; }
+
+void sprite(int px, int py) {
+    ivec2 a = vxy(0u), b = vxy(1u);
+    uvec4 col = vrgba(1u);
+    if ((P(W_FLAGS) & F_TEX) == 0u) {
+        plot(px, py, col);
+        return;
+    }
+    int x0 = min(a.x, b.x), x1 = max(a.x, b.x), y0 = min(a.y, b.y), y1 = max(a.y, b.y);
+    bool swx = a.x > b.x, swy = a.y > b.y;
+    // Coordinate i (0 = x/u, 1 = y/v) of the pixel: c0 + (c1 - c0) * (16 p - p0) / (p1 - p0).
+    uvec4 t;
+    if ((P(W_FLAGS) & F_FST) != 0u) {
+        ivec2 ca = vuv(0u), cb = vuv(1u);
+        int cu0 = swx ? cb.x : ca.x, cu1 = swx ? ca.x : cb.x;
+        int cv0 = swy ? cb.y : ca.y, cv1 = swy ? ca.y : cb.y;
+        int64_t du = int64_t(max(x1 - x0, 1)), dv = int64_t(max(y1 - y0, 1));
+        int64_t un = int64_t(cu0) * du + int64_t(cu1 - cu0) * int64_t(16 * px - x0);
+        int64_t vn = int64_t(cv0) * dv + int64_t(cv1 - cv0) * int64_t(16 * py - y0);
+        if (x1 == x0) un = int64_t(cu0) * du;
+        if (y1 == y0) vn = int64_t(cv0) * dv;
+        t = sample_fst(un, du, vn, dv);
+    } else {
+        vec3 ca = vstq(0u), cb = vstq(1u);
+        float cu0 = swx ? cb.x : ca.x, cu1 = swx ? ca.x : cb.x;
+        float cv0 = swy ? cb.y : ca.y, cv1 = swy ? ca.y : cb.y;
+        float cu = x1 == x0 ? cu0 : cu0 + (cu1 - cu0) * float(16 * px - x0) / float(x1 - x0);
+        float cv = y1 == y0 ? cv0 : cv0 + (cv1 - cv0) * float(16 * py - y0) / float(y1 - y0);
+        float q = swx ? cb.z : ca.z;
+        t = sample_stq(cu, cv, q);
+    }
+    plot(px, py, tfx(t, col));
+}
+
+void triangle(int px, int py) {
+    ivec2 v0 = vxy(0u), v1 = vxy(1u), v2 = vxy(2u);
+    int64_t area = edge(v0, v1, int64_t(v2.x), int64_t(v2.y));
+    if (area == 0) return;
+    uvec4 flat_c = vrgba(2u);
+    // Counter-clockwise order (k = original vertex index per slot).
+    uint k1 = 1u, k2 = 2u;
+    if (area < 0) {
+        k1 = 2u;
+        k2 = 1u;
+        area = -area;
+    }
+    ivec2 p0 = v0, p1 = vxy(k1), p2 = vxy(k2);
+    int64_t sx = 16 * int64_t(px), sy = 16 * int64_t(py);
+    int64_t w0 = edge(p1, p2, sx, sy), w1 = edge(p2, p0, sx, sy), w2 = edge(p0, p1, sx, sy);
+    bool in0 = w0 > 0 || (w0 == 0 && incl(p1, p2));
+    bool in1 = w1 > 0 || (w1 == 0 && incl(p2, p0));
+    bool in2 = w2 > 0 || (w2 == 0 && incl(p0, p1));
+    if (!(in0 && in1 && in2)) return;
+    uvec4 c = flat_c;
+    if ((P(W_FLAGS) & F_GOURAUD) != 0u) {
+        uvec4 c0 = vrgba(0u), c1 = vrgba(k1), c2 = vrgba(k2);
+        for (int i = 0; i < 4; i++) {
+            int64_t s = w0 * int64_t(c0[i]) + w1 * int64_t(c1[i]) + w2 * int64_t(c2[i]);
+            c[i] = uint(clamp(s / area, int64_t(0), int64_t(255)));
+        }
+    }
+    if ((P(W_FLAGS) & F_TEX) != 0u) {
+        uvec4 t;
+        if ((P(W_FLAGS) & F_FST) != 0u) {
+            ivec2 t0 = vuv(0u), t1 = vuv(k1), t2 = vuv(k2);
+            int64_t un = w0 * int64_t(t0.x) + w1 * int64_t(t1.x) + w2 * int64_t(t2.x);
+            int64_t vn = w0 * int64_t(t0.y) + w1 * int64_t(t1.y) + w2 * int64_t(t2.y);
+            t = sample_fst(un, area, vn, area);
+        } else {
+            float fa = float(area);
+            vec3 b = vec3(float(w0) / fa, float(w1) / fa, float(w2) / fa);
+            vec3 s0 = vstq(0u), s1 = vstq(k1), s2 = vstq(k2);
+            vec3 st = b.x * s0 + b.y * s1 + b.z * s2;
+            t = sample_stq(st.x, st.y, st.z);
+        }
+        c = tfx(t, c);
+    }
+    plot(px, py, c);
+}
+
+void main() {
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
+    int px = Pi(W_ORIGIN) + int(g.x), py = Pi(W_ORIGIN + 1u) + int(g.y);
+    uint kind = P(W_FLAGS) & 3u;
+    if (kind == 0u) {
+        plot(px, py, vrgba(0u));
+    } else if (kind == 1u) {
+        sprite(px, py);
+    } else {
+        triangle(px, py);
+    }
+}

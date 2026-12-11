@@ -89,6 +89,30 @@ pub struct Vertex {
     pub z: u32,
 }
 
+/// One primitive as kicked, with the registers in effect (D70): input of
+/// the Vulkan rasterizer, recorded only when [`Gs::record`] is `Some`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawCall {
+    /// PRIM type: 0 point, 1/2 line, 3/4/5 triangle, 6 sprite.
+    pub prim: u8,
+    /// Attributes in effect (PRIM or PRMODE): IIP, TME, FGE, ABE, AA1,
+    /// FST, CTXT, FIX bits.
+    pub attrs: u64,
+    /// Vertices in kick order (triangle fans: the fan centre first); only
+    /// the first 1 (point) or 2 (line, sprite) are used.
+    pub verts: [Vertex; 3],
+    /// Context registers of `attrs.CTXT`.
+    pub frame: u64,
+    pub scissor: u64,
+    pub tex0: u64,
+    pub tex1: u64,
+    pub clamp: u64,
+    pub alpha: u64,
+    pub test: u64,
+    pub zbuf: u64,
+    pub texa: u64,
+}
+
 /// Counters of features the renderer met but does not implement yet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Unsupported {
@@ -147,7 +171,13 @@ pub struct Gs {
     /// SIGNAL/FINISH events not yet taken by the CSR ([`EVENT_SIGNAL`],
     /// [`EVENT_FINISH`]); see [`Gs::take_events`].
     pub events: u64,
+    /// Kicked primitives, recorded when `Some` (D70; capped at
+    /// [`MAX_RECORD`] entries, the rest is dropped).
+    pub record: Option<Vec<DrawCall>>,
 }
+
+/// Most draw calls kept by [`Gs::record`].
+pub const MAX_RECORD: usize = 1 << 20;
 
 impl Default for Gs {
     fn default() -> Self {
@@ -167,6 +197,7 @@ impl Default for Gs {
             cbp: [0; 2],
             siglblid: 0,
             events: 0,
+            record: None,
         }
     }
 }
@@ -281,6 +312,30 @@ impl Gs {
             let n = self.queue.len();
             let vs: Vec<Vertex> = self.queue[n - need..].to_vec();
             let gouraud = bits(attrs, 3, 1) == 1;
+            if let Some(rec) = self.record.as_mut().filter(|r| r.len() < MAX_RECORD) {
+                let mut verts = [Vertex::default(); 3];
+                let src = if prim == 5 {
+                    [self.queue[0], vs[1], vs[2]].to_vec()
+                } else {
+                    vs.clone()
+                };
+                verts[..src.len()].copy_from_slice(&src);
+                let r = |a: u8| self.regs[a as usize + ctxt];
+                rec.push(DrawCall {
+                    prim: prim as u8,
+                    attrs,
+                    verts,
+                    frame: r(reg::FRAME_1),
+                    scissor: r(reg::SCISSOR_1),
+                    tex0: r(reg::TEX0_1),
+                    tex1: r(reg::TEX1_1),
+                    clamp: r(reg::CLAMP_1),
+                    alpha: r(reg::ALPHA_1),
+                    test: r(reg::TEST_1),
+                    zbuf: r(reg::ZBUF_1),
+                    texa: self.regs[reg::TEXA as usize],
+                });
+            }
             match prim {
                 0 => raster::point(self, ctxt, vs[0]),
                 1 | 2 => raster::line(self, ctxt, vs[0], vs[1], gouraud),

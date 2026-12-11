@@ -955,3 +955,25 @@ All register/cause/format details below are from memory of public PS2 hardware d
   command like tty output (`HleIop::file_writes`).
 - dread returns the name length (> 0; UNVERIFIED, newlib only tests the sign and uses it as d_fileno); listings are
   sorted by name, save entries hide asset entries of the same name; no "." / "..".
+
+## D70 — 2026-12-11 — Vulkan 2: compute rasterizer on a VRAM mirror (SCHEDULE 10)
+- **Target = a mirror of GS local memory**, not a colour image: one 4 MiB storage buffer (`uint[1 << 20]`), written
+  through the same swizzled addressing as `gpu-ps2::mem::locate` (PSMCT32/24/16/16S frames). Textures, frame and
+  (later) Z then share one memory exactly like on the GS, so render-to-texture, odd formats and VRAM transfers need
+  no translation layer, and results compare word for word with the software renderer.
+- **Compute shader, not the fixed-function rasterizer:** GS rules (12.4 fixed point, top-left fill rule, sampling at
+  pixel corners, Gouraud by integer barycentrics, sprite UV stepping, TFX, wrap modes) are reproduced with **64-bit
+  integer** edge functions (`shaderInt64`, required; lavapipe, desktop drivers and MoltenVK have it), so flat,
+  Gouraud and FST-textured pixels are **bit-exact**. STQ (perspective) coordinates use f32 on the GPU vs f64 in
+  the reference: differences only at texel boundaries, compared with a tolerance. One dispatch (8×8 groups over the
+  clipped bounding box) per primitive with a buffer barrier in between = primitive order kept; 16-bit pixels share
+  words, so every pixel write is `atomicAnd` + `atomicOr` on its own bits. Performance (binning, batching) later.
+- **Input = recorded draw calls:** `gpu-ps2::Gs::record` (opt-in) stores each kicked primitive with the registers in
+  effect (`DrawCall`), so the hardware path consumes exactly what the reference drew. `gpu-vk::hwraster::pack`
+  turns a call into a 64-word record or reports why it cannot (alpha blending, depth/alpha test, indexed or
+  unknown formats, lines → SCHEDULE 11 or later; the caller keeps the software result for those).
+- **Shader toolchain:** GLSL source `crates/gpu-vk/shaders/*.comp` + the compiled SPIR-V committed next to it
+  (`include_bytes!`), rebuilt with `scripts/build-shaders.sh` (glslangValidator, BSD/Apache tool, build time only,
+  nothing shipped from it). A test checks the source's SHA-256 recorded by the script, so a stale `.spv` fails CI;
+  Linux CI compiles the source with glslang. Alternatives: naga/shaderc crates at build time (more dependencies,
+  C++ build for shaderc), runtime compilation (ships a compiler).

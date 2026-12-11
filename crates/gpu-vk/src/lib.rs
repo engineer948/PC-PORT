@@ -4,12 +4,17 @@
 //! window, or renders it offscreen and reads it back (tests, CI). Both paths
 //! record the same commands ([`record_frame`]): copy the frame from a staging
 //! buffer into a frame image, clear the target black, blit the frame into the
-//! aspect-preserving rectangle [`fit_rect`] with nearest filtering. Hardware
-//! rasterisation of GS primitives comes later (SCHEDULE 10/11).
+//! aspect-preserving rectangle [`fit_rect`] with nearest filtering.
+//!
+//! Hardware rasterisation of GS primitives (D70, SCHEDULE 10): a compute
+//! shader draws recorded draw calls ([`hwpack`]) into a mirror of GS local
+//! memory ([`hwraster`]).
 //!
 //! The Vulkan loader is opened at run time (`ash` feature `loaded`): the tool
 //! builds and runs headless on machines without Vulkan; [`Gpu::headless`] then
 //! returns [`VkError::NoLoader`]. One frame in flight, Vulkan 1.0 only.
+
+pub mod hwpack;
 
 use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
