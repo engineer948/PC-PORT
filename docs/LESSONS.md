@@ -239,3 +239,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `window.rs::new_event_loop` catches it. Smoke-test the window path with `apt-get install -y xvfb
   libxkbcommon-x11-0`, `Xvfb :99 &`, `DISPLAY=:99 timeout 15 pc-port run t.elf --window` (exit 124 = window still
   open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).
+- **Windows CI runners have a Vulkan loader but no driver**: `vkCreateInstance` → `ERROR_INCOMPATIBLE_DRIVER`, which
+  must count as "no device" (skip), not a failure. Reproduce locally with `VK_ICD_FILENAMES=/nonexistent.json`.

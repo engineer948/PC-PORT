@@ -170,7 +170,20 @@ impl Gpu {
                 .application_info(&app)
                 .enabled_extension_names(&exts)
                 .flags(flags);
-            let instance = vkr("vkCreateInstance", entry.create_instance(&ici, None))?;
+            let instance = match entry.create_instance(&ici, None) {
+                Ok(i) => i,
+                // A loader without any installed driver (e.g. CI runners
+                // without a GPU) = no device, not a failure.
+                Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) => {
+                    return Err(VkError::NoDevice(" (no Vulkan driver installed)"))
+                }
+                Err(result) => {
+                    return Err(VkError::Vk {
+                        what: "vkCreateInstance",
+                        result,
+                    })
+                }
+            };
             // `entry` (the loader) must outlive `destroy_instance` below.
             match Gpu::with_instance(entry.clone(), instance.clone(), surface_exts, can_present) {
                 Ok(g) => Ok(g),
