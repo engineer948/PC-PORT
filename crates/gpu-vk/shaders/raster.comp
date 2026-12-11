@@ -108,7 +108,7 @@ uint mask16(uint m) {
 int wrap(uint mode, int c, int size, int lo, int hi) {
     if (mode == 0u) return c & (size - 1);       // size is a power of two
     if (mode == 1u) return clamp(c, 0, size - 1);
-    if (mode == 2u) return clamp(c, lo, hi);
+    if (mode == 2u) return min(max(c, lo), hi); // MIN > MAX gives MAX (like gpu-ps2)
     return (c & lo) | hi;
 }
 

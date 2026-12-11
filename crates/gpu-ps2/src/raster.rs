@@ -253,12 +253,14 @@ fn blend(al: u64, cs: [u8; 4], cd: [u8; 4]) -> [u8; 4] {
 }
 
 /// One wrapped texel coordinate (CLAMP: 0 repeat, 1 clamp, 2 region clamp,
-/// 3 region repeat with MSK/FIX).
+/// 3 region repeat with MSK/FIX). Region clamp is `min(max(c, MIN), MAX)`,
+/// so MIN > MAX (guest-controlled) gives MAX instead of a panic (D70;
+/// hardware behaviour UNVERIFIED).
 fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
     match mode {
         0 => c.rem_euclid(size),
         1 => c.clamp(0, size - 1),
-        2 => c.clamp(lo, hi),
+        2 => c.max(lo).min(hi),
         _ => (c & lo) | hi,
     }
 }
@@ -527,5 +529,18 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
                 .clamp(0, u32::MAX as i128) as u32;
             plot(gs, &t, px, py, c, z);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn region_clamp_with_min_above_max_gives_max_instead_of_panicking() {
+        // Guest-controlled CLAMP fields (D70): MINU > MAXU must not panic.
+        assert_eq!(super::wrap(2, 5, 64, 30, 10), 10);
+        assert_eq!(super::wrap(2, 40, 64, 30, 10), 10);
+        assert_eq!(super::wrap(2, 5, 64, 10, 30), 10);
+        assert_eq!(super::wrap(2, 20, 64, 10, 30), 20);
+        assert_eq!(super::wrap(2, 40, 64, 10, 30), 30);
     }
 }
