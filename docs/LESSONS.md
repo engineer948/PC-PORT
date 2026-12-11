@@ -227,3 +227,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   example words with the formula, don't hand-concatenate field values.
 - **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
   VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.
+
+- **Vulkan in the session (2026-12-11):** `apt-get update && apt-get install -y mesa-vulkan-drivers vulkan-tools
+  vulkan-validationlayers` gives lavapipe + the Khronos validation layer. Check new Vulkan code with
+  `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test -p pc-port-gpu-vk -- --nocapture | grep VUID` (prints to
+  stdout without a debug messenger; `VK_LOADER_DEBUG=layer` confirms the layer loaded).
+- **1:1 image tests hide filter and clear bugs** (Sonnet report, D68): NEAREST → LINEAR and a wrong clear alpha pass
+  every identity test (texel centres, nothing uncovered); only scaled and letterboxed targets catch them. Use
+  neighbour-distinct pixel patterns. Keep `entry` (the loaded Vulkan library) alive until `destroy_instance`.
