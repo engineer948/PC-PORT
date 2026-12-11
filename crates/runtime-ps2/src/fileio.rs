@@ -927,7 +927,7 @@ mod tests {
         assert!(assets.join("top.txt").is_file() && assets.join("EMPTYD").is_dir());
         // With a save root, the cdrom device is still read-only.
         let (mut h, _a, saves) = pair("erofs-cd");
-        assert_eq!(h.open(b"cdrom0:\\TOP.TXT;1", WR), -ENOENT); // no such file
+        assert_eq!(h.open(b"cdrom0:\\NOPE.TXT;1", WR), -ENOENT); // no such file (in any case: macOS)
         assert_eq!(h.open(b"cdrom0:top.txt", WR), -EROFS);
         assert_eq!(h.open(b"cdrom0:new.bin", WR | FIO_O_CREAT), -EROFS);
         assert_eq!(h.mkdir(b"cdrom0:newdir"), -EROFS);

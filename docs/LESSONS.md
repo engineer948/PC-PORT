@@ -253,3 +253,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.
 - **Agent worktrees live in `.claude/worktrees/` inside the repo** (gitignored): cherry-pick the agent's commit by
   sha; the agent's own fmt/clippy may report errors from the shared base commit.
+- **macOS file systems are case-insensitive** (D69 CI): a "missing file" fixture `TOP.TXT` next to `top.txt` exists
+  there. Missing-file test names must differ in more than case.
