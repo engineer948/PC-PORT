@@ -1039,10 +1039,12 @@ mod tests {
         std::fs::create_dir_all(saves.join("Cdir")).unwrap();
         std::fs::write(saves.join("top.txt"), b"SAVED!").unwrap();
         std::fs::write(saves.join("a.bin"), b"").unwrap();
-        // Odd names are skipped.
-        std::fs::write(saves.join("bad*name"), b"").unwrap();
-        std::fs::write(saves.join("q?"), b"").unwrap();
-        std::fs::write(saves.join("tab\there"), b"").unwrap();
+        // Odd names are skipped (Windows cannot even create them).
+        if cfg!(unix) {
+            std::fs::write(saves.join("bad*name"), b"").unwrap();
+            std::fs::write(saves.join("q?"), b"").unwrap();
+            std::fs::write(saves.join("tab\there"), b"").unwrap();
+        }
         std::fs::write(saves.join("sp ace"), b"").unwrap();
         let names = list(&mut h, b"host:/");
         assert_eq!(

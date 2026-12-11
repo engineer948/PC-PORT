@@ -257,3 +257,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   there. Missing-file test names must differ in more than case.
 - **Hashing a checked-out text file breaks on Windows** (D70 CI): autocrlf turns LF into CRLF. `.gitattributes`
   pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
+- **Windows cannot create `*`, `?`, tab in file names** (D69 CI): fixtures for "odd names are skipped" are
+  `cfg!(unix)` only. A failing test binary stops `cargo test`, so later crates' Windows failures stay hidden.
