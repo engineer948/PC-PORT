@@ -241,3 +241,43 @@ fn disasm_any_address_and_stop_pc() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["pc"], "0x00100024"); // the Exit syscall
 }
+
+/// `--window` without a display server must be a clean error, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn window_without_display_is_a_clean_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.elf");
+    std::fs::write(&path, elf(0)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("run")
+        .arg(&path)
+        .arg("--window")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(err.contains("--window"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn window_rejects_trace_pc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.elf");
+    std::fs::write(&path, elf(0)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .args(["run"])
+        .arg(&path)
+        .args(["--window", "--trace-pc", "0x100000"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        err.contains("--trace-pc") && err.contains("--window"),
+        "{err}"
+    );
+}

@@ -235,3 +235,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **1:1 image tests hide filter and clear bugs** (Sonnet report, D68): NEAREST → LINEAR and a wrong clear alpha pass
   every identity test (texel centres, nothing uncovered); only scaled and letterboxed targets catch them. Use
   neighbour-distinct pixel patterns. Keep `entry` (the loaded Vulkan library) alive until `destroy_instance`.
+- **winit panics instead of erroring when `libxkbcommon-x11` is missing** (X11, found with Xvfb 2026-12-11):
+  `window.rs::new_event_loop` catches it. Smoke-test the window path with `apt-get install -y xvfb
+  libxkbcommon-x11-0`, `Xvfb :99 &`, `DISPLAY=:99 timeout 15 pc-port run t.elf --window` (exit 124 = window still
+  open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).

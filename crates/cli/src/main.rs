@@ -11,6 +11,8 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod window;
+
 #[derive(Parser)]
 #[command(
     name = "pc-port",
@@ -79,6 +81,10 @@ enum Cmd {
         /// software renderer).
         #[arg(long)]
         frame: Option<PathBuf>,
+        /// Show the frame on screen in a window (Vulkan) while the program
+        /// runs; the report is printed when the window is closed.
+        #[arg(long)]
+        window: bool,
     },
     /// Build a native executable from a PS2 ELF: lift every function to C and
     /// compile it with clang (writes `<output>.c` next to the executable).
@@ -308,9 +314,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             max_steps,
             trace_pc,
             frame,
+            window,
         } => {
+            anyhow::ensure!(
+                !(window && trace_pc.is_some()),
+                "--trace-pc cannot be combined with --window"
+            );
             let t = trace_pc.map(|a| tools::parse_addr(&a)).transpose()?;
-            return run_ps2(&ws, &file, max_steps, t.map(|a| a as u32), frame, cli.json);
+            let opts = RunOpts {
+                max_steps,
+                trace_pc: t.map(|a| a as u32),
+                frame_out: frame,
+                window,
+                json: cli.json,
+            };
+            return run_ps2(&ws, &file, opts);
         }
         Cmd::Build {
             file,
@@ -447,15 +465,35 @@ fn escape_guest_output(bytes: &[u8]) -> String {
     out
 }
 
-fn run_ps2(
-    ws: &Workspace,
-    file: &str,
+struct RunOpts {
     max_steps: u64,
     trace_pc: Option<u32>,
     frame_out: Option<PathBuf>,
+    window: bool,
     json: bool,
-) -> Result<ExitCode> {
-    use pc_port_runtime_ps2::{Machine, Outcome};
+}
+
+fn outcome_text(o: pc_port_runtime_ps2::Outcome, max_steps: u64) -> String {
+    use pc_port_runtime_ps2::Outcome;
+    match o {
+        Outcome::Exited(s) => format!("exited with status {s}"),
+        Outcome::Trap { code, pc } => match pc_port_arch_mips::trap_name(code) {
+            Some(n) => format!("stopped: trap {code:#x} ({n}) at pc {pc:#010x}"),
+            None => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
+        },
+        Outcome::StepLimit => format!("stopped: step limit ({max_steps}) reached"),
+    }
+}
+
+fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
+    use pc_port_runtime_ps2::{Machine, Outcome, Session};
+    let RunOpts {
+        max_steps,
+        trace_pc,
+        frame_out,
+        window,
+        json,
+    } = opts;
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
@@ -464,7 +502,19 @@ fn run_ps2(
         .resolve_file(file)
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let (r, trace) = m.run_interp_traced(max_steps, trace_pc);
+    let (r, trace) = if window {
+        let mut session = Session::new(&m);
+        window::run_windowed(&mut m, &mut session, max_steps, &|o| {
+            outcome_text(o, max_steps)
+        })?;
+        (session.report(), Vec::new())
+    } else if trace_pc.is_some() {
+        m.run_interp_traced(max_steps, trace_pc)
+    } else {
+        let mut session = Session::new(&m);
+        session.run(&mut m, max_steps);
+        (session.report(), Vec::new())
+    };
     let trace: Vec<_> = trace.iter().map(|a| a.map(|v| format!("{v:#x}"))).collect();
     let frame_info = match (&r.frame, &frame_out) {
         (Some(f), Some(path)) => {
@@ -483,14 +533,7 @@ fn run_ps2(
         (Some(f), None) => Some(format!("{}x{}", f.width, f.height)),
         (None, _) => None,
     };
-    let outcome = match r.outcome {
-        Outcome::Exited(s) => format!("exited with status {s}"),
-        Outcome::Trap { code, pc } => match pc_port_arch_mips::trap_name(code) {
-            Some(n) => format!("stopped: trap {code:#x} ({n}) at pc {pc:#010x}"),
-            None => format!("stopped: trap {code:#x} at pc {pc:#010x}"),
-        },
-        Outcome::StepLimit => format!("stopped: step limit ({max_steps}) reached"),
-    };
+    let outcome = outcome_text(r.outcome, max_steps);
     let unimplemented: Vec<_> = r
         .unimplemented
         .iter()
