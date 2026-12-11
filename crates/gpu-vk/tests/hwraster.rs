@@ -23,7 +23,9 @@ fn gpu() -> Option<Gpu> {
 #[test]
 fn spirv_is_current() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/");
-    let src = std::fs::read(format!("{dir}raster.comp")).unwrap();
+    let mut src = std::fs::read(format!("{dir}raster.comp")).unwrap();
+    // A CRLF checkout (Windows without .gitattributes) is the same source.
+    src.retain(|&b| b != b'\r');
     let want = std::fs::read_to_string(format!("{dir}raster.comp.sha256")).unwrap();
     let got: String = Sha256::digest(&src)
         .iter()

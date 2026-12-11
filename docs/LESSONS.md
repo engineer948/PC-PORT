@@ -255,3 +255,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   sha; the agent's own fmt/clippy may report errors from the shared base commit.
 - **macOS file systems are case-insensitive** (D69 CI): a "missing file" fixture `TOP.TXT` next to `top.txt` exists
   there. Missing-file test names must differ in more than case.
+- **Hashing a checked-out text file breaks on Windows** (D70 CI): autocrlf turns LF into CRLF. `.gitattributes`
+  pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
