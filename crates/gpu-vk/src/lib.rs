@@ -4,12 +4,18 @@
 //! window, or renders it offscreen and reads it back (tests, CI). Both paths
 //! record the same commands ([`record_frame`]): copy the frame from a staging
 //! buffer into a frame image, clear the target black, blit the frame into the
-//! aspect-preserving rectangle [`fit_rect`] with nearest filtering. Hardware
-//! rasterisation of GS primitives comes later (SCHEDULE 10/11).
+//! aspect-preserving rectangle [`fit_rect`] with nearest filtering.
+//!
+//! Hardware rasterisation of GS primitives (D70, SCHEDULE 10): a compute
+//! shader draws recorded draw calls ([`hwpack`]) into a mirror of GS local
+//! memory ([`hwraster`]).
 //!
 //! The Vulkan loader is opened at run time (`ash` feature `loaded`): the tool
 //! builds and runs headless on machines without Vulkan; [`Gpu::headless`] then
 //! returns [`VkError::NoLoader`]. One frame in flight, Vulkan 1.0 only.
+
+pub mod hwpack;
+pub mod hwraster;
 
 use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -97,14 +103,15 @@ pub struct Gpu {
     entry: ash::Entry,
     instance: ash::Instance,
     phys: vk::PhysicalDevice,
-    device: ash::Device,
-    queue: vk::Queue,
+    pub(crate) device: ash::Device,
+    pub(crate) queue: vk::Queue,
     pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    pub(crate) cmd: vk::CommandBuffer,
+    pub(crate) fence: vk::Fence,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     upload: Option<Upload>,
     device_name: String,
+    has_int64: bool,
 }
 
 /// Staging buffer (host-visible, persistently mapped) + device frame image.
@@ -136,6 +143,11 @@ impl Gpu {
     pub fn headless() -> Result<Gpu> {
         let entry = load_entry()?;
         Gpu::create(entry, &[], |_, _, _| true)
+    }
+
+    /// Whether the device has `shaderInt64` (enabled when present; D70).
+    pub fn has_int64(&self) -> bool {
+        self.has_int64
     }
 
     /// Name of the chosen physical device (for logs).
@@ -264,8 +276,12 @@ impl Gpu {
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&prio)];
+        // shaderInt64 is needed by the compute rasterizer (D70) only.
+        let has_int64 = instance.get_physical_device_features(phys).shader_int64 == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default().shader_int64(has_int64);
         let dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
+            .enabled_features(&features)
             .enabled_extension_names(&dev_exts);
         let device = vkr("vkCreateDevice", instance.create_device(phys, &dci, None))?;
         let queue = device.get_device_queue(queue_family, 0);
@@ -282,6 +298,7 @@ impl Gpu {
             mem_props,
             upload: None,
             device_name,
+            has_int64,
         };
         // From here on `Drop` cleans up; keep the instance alive for it by
         // returning errors through a guard that only destroys the device.
@@ -325,7 +342,7 @@ impl Gpu {
         }
     }
 
-    fn find_memory(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
+    pub(crate) fn find_memory(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| {
                 bits & (1 << i) != 0
@@ -337,7 +354,7 @@ impl Gpu {
     }
 
     /// A buffer with bound memory of the wanted kind.
-    fn create_buffer(
+    pub(crate) fn create_buffer(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
@@ -464,7 +481,7 @@ impl Gpu {
     }
 
     /// Waits until the previous submission finished (its resources are free).
-    fn wait_idle_frame(&self) -> Result<()> {
+    pub(crate) fn wait_idle_frame(&self) -> Result<()> {
         // SAFETY: the fence is live.
         unsafe {
             vkr(

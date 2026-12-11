@@ -241,3 +241,21 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).
 - **Windows CI runners have a Vulkan loader but no driver**: `vkCreateInstance` → `ERROR_INCOMPATIBLE_DRIVER`, which
   must count as "no device" (skip), not a failure. Reproduce locally with `VK_ICD_FILENAMES=/nonexistent.json`.
+- **An unanswered RPC call can look like success** (D69): the EE client receives the reply into the same union it
+  sent (`arg.p.fd` / `arg.p.result`), so a missing reply leaves the fd (> 0) as the "result" → dread loops forever
+  (34931 calls). When a poll count explodes, check which reply field the client reads.
+- **FILEIO (old) and iomanX use different stat mode bits** (`FIO_SO_*` 0x10/0x20 vs `FIO_S_*` 0x2000/0x1000); D42
+  mixed them up. Read the client's conversion code (newlib glue), not only the header with the constants.
+- **Random differential tests find reference crashes too** (D70): `i32::clamp(lo, hi)` panics when lo > hi, and
+  CLAMP fields are guest data. Never use `clamp` with guest-controlled bounds; use `max(lo).min(hi)`.
+- **Compute rasterizer checks** (D70): samples are at pixel corners (16·px), so exact edge ties need integer vertex
+  coordinates; changing `<` to `<=` for horizontal bottom edges in the top-left rule is an *equivalent* mutant
+  (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.
+- **Agent worktrees live in `.claude/worktrees/` inside the repo** (gitignored): cherry-pick the agent's commit by
+  sha; the agent's own fmt/clippy may report errors from the shared base commit.
+- **macOS file systems are case-insensitive** (D69 CI): a "missing file" fixture `TOP.TXT` next to `top.txt` exists
+  there. Missing-file test names must differ in more than case.
+- **Hashing a checked-out text file breaks on Windows** (D70 CI): autocrlf turns LF into CRLF. `.gitattributes`
+  pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
+- **Windows cannot create `*`, `?`, tab in file names** (D69 CI): fixtures for "odd names are skipped" are
+  `cfg!(unix)` only. A failing test binary stops `cargo test`, so later crates' Windows failures stay hidden.

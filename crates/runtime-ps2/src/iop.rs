@@ -15,7 +15,8 @@
 use std::collections::VecDeque;
 
 use crate::fileio::{
-    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_GETSTAT, FIO_F_LSEEK, FIO_F_OPEN, FIO_F_READ,
+    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_DCLOSE, FIO_F_DOPEN, FIO_F_DREAD,
+    FIO_F_GETSTAT, FIO_F_LSEEK, FIO_F_MKDIR, FIO_F_OPEN, FIO_F_READ, FIO_F_REMOVE, FIO_F_RMDIR,
     FIO_F_WRITE, FIO_PATH_MAX, FIXED_CLOCK, SID_CD_SCMD, SID_FILEIO,
 };
 
@@ -127,14 +128,20 @@ pub struct HleIop {
     /// EE RAM before the next pending packet is delivered. The SIF DMA
     /// syscall applies them right after [`HleIop::command`].
     pub ee_writes: Vec<(u32, Vec<u8>)>,
-    /// Read-only host files for the FILEIO server (D42).
+    /// Host files for the FILEIO server (D42, writable save root D69).
     pub files: HostFiles,
     /// FILEIO writes to fd 1/2 waiting to be shown: (head bytes sent in the
     /// packet, EE address of the rest, its length). Drained with `ee_writes`.
     pub tty: Vec<(Vec<u8>, u32, u32)>,
+    /// FILEIO writes to host files, same shape plus the fd (D69): the SIF
+    /// DMA syscall copies the EE bytes with [`HostFiles::write_data`].
+    pub file_writes: Vec<FileWriteJob>,
     /// Pad driver HLE (D67).
     pub pads: crate::pad::Pads,
 }
+
+/// A FILEIO host-file write job: fd, then (head bytes, EE address, length).
+pub type FileWriteJob = (i32, (Vec<u8>, u32, u32));
 
 fn word(p: &[u8], i: usize) -> u32 {
     p.get(i * 4..i * 4 + 4)
@@ -297,12 +304,45 @@ impl HleIop {
                 let (fd, ptr) = (self.read32(args) as i32, self.read32(args + 4));
                 let (size, mis) = (self.read32(args + 8), self.read32(args + 12));
                 let r = self.files.write(fd, size);
-                if r > 0 && self.tty.len() < MAX_TTY_WRITES {
-                    let mis = mis.min(16).min(size);
-                    let head = (0..mis).map(|i| self.read8(args + 16 + i)).collect();
-                    self.tty.push((head, ptr.wrapping_add(mis), size - mis));
+                let mis = mis.min(16).min(size);
+                let head = (0..mis).map(|i| self.read8(args + 16 + i)).collect();
+                let job = (head, ptr.wrapping_add(mis), size - mis);
+                if r > 0 && self.files.is_host_file(fd) {
+                    // The caller copies the EE bytes into the file (D69).
+                    self.file_writes.push((fd, job));
+                } else if r > 0 && self.tty.len() < MAX_TTY_WRITES {
+                    self.tty.push(job);
                 }
                 Some(vec![r as u32])
+            }
+            // remove / mkdir / rmdir / dopen: union { name[256]; result }.
+            (SID_FILEIO, FIO_F_REMOVE | FIO_F_RMDIR) => {
+                let name = self.cstr(args, FIO_PATH_MAX);
+                Some(vec![self.files.remove(&name, func == FIO_F_RMDIR) as u32])
+            }
+            (SID_FILEIO, FIO_F_MKDIR) => {
+                let name = self.cstr(args, FIO_PATH_MAX);
+                Some(vec![self.files.mkdir(&name) as u32])
+            }
+            (SID_FILEIO, FIO_F_DOPEN) => {
+                let name = self.cstr(args, FIO_PATH_MAX);
+                Some(vec![self.files.dopen(&name) as u32])
+            }
+            (SID_FILEIO, FIO_F_DCLOSE) => {
+                Some(vec![self.files.dclose(self.read32(args) as i32) as u32])
+            }
+            // _fio_dread_arg: fd, buf (EE io_dirent_t). Reply: p.result =
+            // > 0 entry written, 0 end of directory, < 0 errno.
+            (SID_FILEIO, FIO_F_DREAD) => {
+                let (fd, buf) = (self.read32(args) as i32, self.read32(args + 4));
+                Some(vec![match self.files.dread(fd) {
+                    Ok(Some((r, ent))) => {
+                        self.ee_writes.push((buf, ent.to_vec()));
+                        r as u32
+                    }
+                    Ok(None) => 0,
+                    Err(e) => -e as u32,
+                }])
             }
             // _fio_getstat_arg: EE stat pointer, name[256]. Reply: 0 / -errno.
             (SID_FILEIO, FIO_F_GETSTAT) => {
@@ -633,11 +673,11 @@ mod tests {
     fn unknown_server_function_is_counted_and_rdata_copies_iop_memory() {
         let mut iop = HleIop::default();
         let fio = bind(&mut iop, 0x8000_0001);
-        call(&mut iop, fio, 9, &[], 0x3000, 4); // FIO_F_DOPEN: not implemented
+        call(&mut iop, fio, 14, &[], 0x3000, 4); // FIO_F_FORMAT: not implemented
         assert!(iop.ee_writes.is_empty());
         assert_eq!(
             (iop.rpc_calls[0].sid, iop.rpc_calls[0].func),
-            (0x8000_0001, 9)
+            (0x8000_0001, 14)
         );
         iop.dma_to_iop(0x5000, &[1, 2, 3, 4, 5]);
         // rec_id, pkt_addr, rpc_id, recvbuf, src, dest, size
@@ -767,11 +807,11 @@ mod tests {
         assert_eq!(r, 0);
         let st = st.unwrap();
         assert_eq!(st.len(), crate::fileio::IO_STAT_SIZE);
-        assert_eq!(st[0..4], 0x11FFu32.to_le_bytes()); // FIO_S_IFDIR | rwx
+        assert_eq!(st[0..4], 0x27u32.to_le_bytes()); // FIO_SO_IFDIR | rwx (D69)
         let (r, st) = stat(&mut iop, b"mass:/B.BIN");
         assert_eq!(r, 0);
         let st = st.unwrap();
-        assert_eq!(st[0..4], 0x21FFu32.to_le_bytes()); // FIO_S_IFREG | rwx
+        assert_eq!(st[0..4], 0x17u32.to_le_bytes()); // FIO_SO_IFREG | rwx (D69)
         assert_eq!(st[8..12], 10u32.to_le_bytes());
         let (r, st) = stat(&mut iop, b"mass:/NONE.BIN");
         assert_eq!(r, (-crate::fileio::ENOENT) as u32);
@@ -804,5 +844,138 @@ mod tests {
         assert_eq!(data[12..16], 1u32.to_le_bytes());
         // Per-VSync records keep coming for the open pad.
         assert_eq!(iop.pads.vsync()[0].0, 0x0010_0000);
+    }
+
+    /// Packs `bytes` (NUL padded to whole words) into RPC argument words.
+    fn name_words(bytes: &[u8]) -> Vec<u32> {
+        let mut n = bytes.to_vec();
+        n.resize(n.len().div_ceil(4) * 4 + 4, 0);
+        n.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    }
+
+    /// Fixture for the D69 RPC tests: assets `A.BIN` (8 bytes), save root
+    /// not yet created.
+    fn fio_iop(tag: &str) -> (HleIop, u32, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("pcport-iop-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("assets")).unwrap();
+        std::fs::write(base.join("assets/A.BIN"), b"abcdefgh").unwrap();
+        let mut iop = HleIop::default();
+        iop.files.root = Some(base.join("assets"));
+        iop.files.save_root = Some(base.join("save"));
+        let fio = bind(&mut iop, SID_FILEIO);
+        (iop, fio, base.join("save"))
+    }
+
+    /// One FILEIO call taking a path; returns the reply result as i32.
+    fn path_call(iop: &mut HleIop, fio: u32, func: u32, path: &[u8]) -> i32 {
+        call(iop, fio, func, &name_words(path), 0x3000, 4);
+        reply(iop).1[0] as i32
+    }
+
+    #[test]
+    fn fileio_mkdir_dopen_dread_dclose_over_rpc() {
+        use crate::fileio::{EBADF, EEXIST, ENOTDIR, EROFS, IO_DIRENT_SIZE};
+        let (mut iop, fio, saves) = fio_iop("dir");
+        assert_eq!(path_call(&mut iop, fio, FIO_F_MKDIR, b"host:SAVES"), 0);
+        assert!(saves.join("SAVES").is_dir());
+        assert_eq!(
+            path_call(&mut iop, fio, FIO_F_MKDIR, b"host:SAVES"),
+            -EEXIST
+        );
+        assert_eq!(
+            path_call(&mut iop, fio, FIO_F_DOPEN, b"host:A.BIN"),
+            -ENOTDIR
+        );
+        let dfd = path_call(&mut iop, fio, FIO_F_DOPEN, b"host:") as u32;
+        assert_eq!(dfd, 0x100);
+        // dread: reply = name length, the io_dirent_t goes to EE `buf`.
+        for (name, mode, size) in [("A.BIN", 0x17u32, 8u32), ("SAVES", 0x27, 0)] {
+            call(&mut iop, fio, FIO_F_DREAD, &[dfd, 0x5000], 0x3000, 4);
+            assert_eq!(iop.ee_writes.len(), 2, "{:?}", iop.ee_writes);
+            let (addr, ent) = iop.ee_writes.remove(0);
+            assert_eq!((addr, ent.len()), (0x5000, IO_DIRENT_SIZE));
+            assert_eq!(ent[0..4], mode.to_le_bytes());
+            assert_eq!(ent[8..12], size.to_le_bytes());
+            assert_eq!(ent[12..20], [0, 0, 0, 0, 1, 1, 0xD0, 0x07]);
+            assert_eq!(&ent[40..40 + name.len()], name.as_bytes());
+            assert_eq!(ent[40 + name.len()], 0);
+            assert_eq!(reply(&mut iop), (0x3000, vec![name.len() as u32]));
+        }
+        // End of directory: result 0, no dirent written.
+        call(&mut iop, fio, FIO_F_DREAD, &[dfd, 0x5000], 0x3000, 4);
+        assert_eq!(reply(&mut iop), (0x3000, vec![0]));
+        call(&mut iop, fio, FIO_F_DCLOSE, &[dfd], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [0]);
+        // Closed / never opened / a file fd: -EBADF, nothing written to EE.
+        for fd in [dfd, 0x105, 3, u32::MAX] {
+            call(&mut iop, fio, FIO_F_DREAD, &[fd, 0x5000], 0x3000, 4);
+            assert_eq!(reply(&mut iop).1, [(-EBADF) as u32], "fd {fd:#x}");
+        }
+        call(&mut iop, fio, FIO_F_DCLOSE, &[dfd], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [(-EBADF) as u32]);
+        // remove / rmdir: save entries only.
+        assert_eq!(
+            path_call(&mut iop, fio, FIO_F_REMOVE, b"host:A.BIN"),
+            -EROFS
+        );
+        assert_eq!(path_call(&mut iop, fio, FIO_F_RMDIR, b"host:SAVES"), 0);
+        assert!(!saves.join("SAVES").exists());
+        assert!(iop.rpc_calls.is_empty(), "{:?}", iop.rpc_calls);
+    }
+
+    #[test]
+    fn fileio_write_open_queues_a_file_write_not_tty() {
+        use crate::fileio::{EBADF, EROFS};
+        let (mut iop, fio, saves) = fio_iop("fwrite");
+        // _fio_open_arg: mode O_WRONLY|O_CREAT, name.
+        let mut open = vec![0x0202u32];
+        open.extend(name_words(b"host:out.bin"));
+        call(&mut iop, fio, FIO_F_OPEN, &open, 0x3000, 4);
+        let fd = reply(&mut iop).1[0];
+        assert_eq!(fd, 3);
+        assert!(saves.join("out.bin").is_file());
+        // _fio_write_arg: fd, ptr 0x1003, size 20, mis 13, head "Hello, world!".
+        let write = |fd: u32| {
+            let mut w = vec![fd, 0x1003, 20, 13];
+            w.extend(name_words(b"Hello, world!").iter().take(4));
+            w
+        };
+        call(&mut iop, fio, FIO_F_WRITE, &write(fd), 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [20]);
+        assert!(iop.tty.is_empty());
+        assert_eq!(
+            iop.file_writes,
+            [(3, (b"Hello, world!".to_vec(), 0x1010, 7))]
+        );
+        // What the SIF DMA syscall does with the job.
+        let (fd, (mut bytes, _ee, _len)) = iop.file_writes.pop().unwrap();
+        bytes.extend_from_slice(b"1234567");
+        assert_eq!(iop.files.write_data(fd, &bytes), Ok(20));
+        assert_eq!(
+            std::fs::read(saves.join("out.bin")).unwrap(),
+            b"Hello, world!1234567"
+        );
+        // fd 1 still goes to the tty queue.
+        call(&mut iop, fio, FIO_F_WRITE, &write(1), 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [20]);
+        assert_eq!(iop.tty.len(), 1);
+        assert!(iop.file_writes.is_empty());
+        // A read-only host fd: -EBADF and nothing queued.
+        let mut ro = vec![1u32];
+        ro.extend(name_words(b"host:A.BIN"));
+        call(&mut iop, fio, FIO_F_OPEN, &ro, 0x3000, 4);
+        let rfd = reply(&mut iop).1[0];
+        call(&mut iop, fio, FIO_F_WRITE, &write(rfd), 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [(-EBADF) as u32]);
+        assert!(iop.file_writes.is_empty() && iop.tty.len() == 1);
+        // Without a save root a write open fails with -EROFS.
+        iop.files.save_root = None;
+        call(&mut iop, fio, FIO_F_OPEN, &open, 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [(-EROFS) as u32]);
     }
 }

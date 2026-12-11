@@ -6,6 +6,8 @@ slips, the order never changes). Every session: Opus orchestrates, writes the de
 core; everything else goes to Sonnet subagents in worktrees (AUTOMATION §3). Mark the item `done` (with PR number) or
 `partial: <what is left>` here before finishing. The owner may reorder or edit items at any time.
 North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first when the ELF is in `.quarantine/`.
+**Owner 2026-12-11: before item 11, do `docs/NEXT.md` item 1 (TyraCraft opens and is playable in the window:
+host input, button script, live real-time loop, audsrv) — with or without the ELF; it pulls items 12, 13, 14 forward.**
 
 | # | planned | item | status |
 |---|---|---|---|
@@ -18,7 +20,7 @@ North-star items in `docs/NEXT.md` that need the TyraCraft ELF are done first wh
 | 7 | 12-10 | MMI 1: Ghidra EE spec (license check, quarantine, facts only, CREDITS) → verify encodings + LESSONS assumptions; parallel add/sub/sat, compares, logic | done (PR #40, D65; + PLZCW from item 8; north star first: EE timers D64) |
 | 8 | 12-11 | MMI 2: PMULT/PDIV/PMADD/PHMADH…, MULT1/DIV1/MADD1, shifts, PEXT/PPAC/PINT/PCPY/PEXCH/PROT3W/PREVH, (PLZCW done in D65), SA register + QFSRV/MTSA* | done (PR #41, D66; north star first: pad HLE D67) |
 | 9 | 12-12 | Vulkan 1: design + dependencies (ash, windowing; licenses, pinned), CI system packages, window presenting the software frame, headless path kept | done (PR #43, D68) |
-| 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | open |
+| 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | done (PR #44, D70: compute shader on a VRAM mirror; flat/Gouraud/FST bit-exact, STQ ~0.001 % off; north star first: FILEIO save dir D69) |
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | open |
 | 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | open |
 | 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | partial: padman HLE (old protocol, connected DualShock, `Pads::input`) done in D67; left: keyboard + gamepad host input, new-padman protocol (0x80000100), key bindings |

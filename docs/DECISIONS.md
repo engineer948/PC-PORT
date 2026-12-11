@@ -934,3 +934,54 @@ All register/cause/format details below are from memory of public PS2 hardware d
   `Machine`, so a run can be split into chunks with the same result as one run; `run_interp_traced` uses it.
   `pc-port run --window` runs one VSync interval per chunk and presents the displayed frame after each; the
   headless run stays the default. Real-time pacing and an unthrottled mode are SCHEDULE 12.
+
+## D69 — 2026-12-11 — FILEIO directories + writable save overlay (north star: "Creating Save directory")
+- **Stop:** TyraCraft's `opendir("host:saves/")` → FILEIO dopen (fn 9), then mkdir (fn 7); readdir = dread (fn 11)
+  was polled 34931× because an unanswered call leaves `arg.p.result` = the fd (> 0 = "entry read"). Function numbers,
+  argument unions and `io_dirent_t` (io_stat_t + name[256] + privdata = 300 bytes) are ps2sdk EE client facts
+  (`fileio.c`, `fileio-common.h`, AFL-2.0 → facts only, no code).
+- **D42 bug fixed:** FILEIO's io_stat_t uses the old `FIO_SO_*` mode bits (reg 0x10, dir 0x20, rwx 0x7); D42 wrote
+  the iox `FIO_S_*` values (0x1000/0x2000 | 0x1FF), whose low bits made every entry both a file and a directory for
+  newlib's `stat`. Times are now the fixed clock (2000-01-01) instead of zero (mktime of month −1).
+- **Writes:** the asset folder (next to the ELF) stays read-only; a separate **save root** is a writable overlay:
+  lookups try it first, everything that changes files happens there (write opens copy the asset file first = copy
+  on write; parent directories the guest can already see are mirrored). `pc-port run` defaults to `pcport-saves/`
+  next to the ELF (created on the first change), `--save-dir DIR` moves it, `--no-saves` makes it read-only (-EROFS).
+  Alternatives: writing into the asset folder (rejected: user files change, assets could be overwritten), an
+  in-memory FS (rejected: saves must survive the run).
+- **Safety:** same strict path parser as D42 (now shared), canonical-root checks on every access, symlinks never
+  created/listed/replaced, per-run limits (64 MiB per file, 512 MiB written, 4096 entries created, 4096 listed).
+  Write data: the reply promises the size after the limit checks; the bytes are copied from EE RAM right after the
+  command like tty output (`HleIop::file_writes`).
+- dread returns the name length (> 0; UNVERIFIED, newlib only tests the sign and uses it as d_fileno); listings are
+  sorted by name, save entries hide asset entries of the same name; no "." / "..".
+
+## D70 — 2026-12-11 — Vulkan 2: compute rasterizer on a VRAM mirror (SCHEDULE 10)
+- **Target = a mirror of GS local memory**, not a colour image: one 4 MiB storage buffer (`uint[1 << 20]`), written
+  through the same swizzled addressing as `gpu-ps2::mem::locate` (PSMCT32/24/16/16S frames). Textures, frame and
+  (later) Z then share one memory exactly like on the GS, so render-to-texture, odd formats and VRAM transfers need
+  no translation layer, and results compare word for word with the software renderer.
+- **Compute shader, not the fixed-function rasterizer:** GS rules (12.4 fixed point, top-left fill rule, sampling at
+  pixel corners, Gouraud by integer barycentrics, sprite UV stepping, TFX, wrap modes) are reproduced with **64-bit
+  integer** edge functions (`shaderInt64`, required; lavapipe, desktop drivers and MoltenVK have it), so flat,
+  Gouraud and FST-textured pixels are **bit-exact**. STQ (perspective) coordinates use f32 on the GPU vs f64 in
+  the reference: differences only at texel boundaries, compared with a tolerance. One dispatch (8×8 groups over the
+  clipped bounding box) per primitive with a buffer barrier in between = primitive order kept; 16-bit pixels share
+  words, so every pixel write is `atomicAnd` + `atomicOr` on its own bits. Performance (binning, batching) later.
+- **Input = recorded draw calls:** `gpu-ps2::Gs::record` (opt-in) stores each kicked primitive with the registers in
+  effect (`DrawCall`), so the hardware path consumes exactly what the reference drew. `gpu-vk::hwraster::pack`
+  turns a call into a 64-word record or reports why it cannot (alpha blending, depth/alpha test, indexed or
+  unknown formats, lines → SCHEDULE 11 or later; the caller keeps the software result for those).
+- **Shader toolchain:** GLSL source `crates/gpu-vk/shaders/*.comp` + the compiled SPIR-V committed next to it
+  (`include_bytes!`), rebuilt with `scripts/build-shaders.sh` (glslangValidator, BSD/Apache tool, build time only,
+  nothing shipped from it). A test checks the source's SHA-256 recorded by the script, so a stale `.spv` fails CI;
+  Linux CI compiles the source with glslang. Alternatives: naga/shaderc crates at build time (more dependencies,
+  C++ build for shaderc), runtime compilation (ships a compiler).
+- **Result (2026-12-11):** `HwRaster` (pipeline, 4 MiB host-visible VRAM buffer, one dispatch + barrier per record,
+  `HwReport { drawn, skipped, skipped_count }`); `sha2` 0.11.3 dev-dependency only (already locked through rmcp).
+  Random scenes (all four frame formats, FBMSK, scissor, points/sprites/triangle lists/strips/fans, flat/Gouraud, FST
+  textures in CT32/24/16/16S with every TFX/TCC/wrap mode, nearest + bilinear) match the software renderer word for
+  word over the whole 4 MiB; STQ: 2 of 143960 drawn words differ. The tests found a reference crash: region clamp
+  with MIN > MAX (guest-controlled) panicked in `i32::clamp` → both renderers use `min(max(c, MIN), MAX)`
+  (hardware UNVERIFIED). Not wired into `run --window` yet (needs the SCHEDULE 11 features, else most real
+  frames fall back).

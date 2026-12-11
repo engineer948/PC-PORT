@@ -302,6 +302,15 @@ pub fn syscall(
                             out(&bytes);
                         }
                     }
+                    // FILEIO writes to host files (D69): the reply already
+                    // promised the full size; a failing host write is lost.
+                    for (fd, (mut bytes, ee, len)) in std::mem::take(&mut hs.iop.file_writes) {
+                        bytes.extend(
+                            (0..len.min(crate::fileio::MAX_SAVE_FILE as u32))
+                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+                        );
+                        let _ = hs.iop.files.write_data(fd, &bytes);
+                    }
                     // RPC return data / RPC_RDATA: instant IOP → EE DMA.
                     for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
                         for (k, b) in data.iter().enumerate() {

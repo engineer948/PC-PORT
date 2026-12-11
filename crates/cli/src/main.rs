@@ -85,6 +85,14 @@ enum Cmd {
         /// runs; the report is printed when the window is closed.
         #[arg(long)]
         window: bool,
+        /// Writable directory for the program's files (saves, settings;
+        /// D69). Default: `pcport-saves` next to the ELF, created on the
+        /// first write. Files next to the ELF are never modified.
+        #[arg(long, conflicts_with = "no_saves")]
+        save_dir: Option<PathBuf>,
+        /// Make the program's file system read-only (writes fail).
+        #[arg(long)]
+        no_saves: bool,
     },
     /// Build a native executable from a PS2 ELF: lift every function to C and
     /// compile it with clang (writes `<output>.c` next to the executable).
@@ -315,6 +323,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             trace_pc,
             frame,
             window,
+            save_dir,
+            no_saves,
         } => {
             anyhow::ensure!(
                 !(window && trace_pc.is_some()),
@@ -327,6 +337,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 frame_out: frame,
                 window,
                 json: cli.json,
+                save_dir: if no_saves {
+                    SaveDir::None
+                } else {
+                    save_dir.map_or(SaveDir::Default, SaveDir::At)
+                },
             };
             return run_ps2(&ws, &file, opts);
         }
@@ -471,6 +486,14 @@ struct RunOpts {
     frame_out: Option<PathBuf>,
     window: bool,
     json: bool,
+    save_dir: SaveDir,
+}
+
+/// Where FILEIO may write (D69).
+enum SaveDir {
+    None,
+    Default,
+    At(PathBuf),
 }
 
 fn outcome_text(o: pc_port_runtime_ps2::Outcome, max_steps: u64) -> String {
@@ -493,6 +516,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         frame_out,
         window,
         json,
+        save_dir,
     } = opts;
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
@@ -502,6 +526,12 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         .resolve_file(file)
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    // Writes go to a separate save directory (D69).
+    m.save_root = match save_dir {
+        SaveDir::None => None,
+        SaveDir::Default => m.host_root.as_ref().map(|r| r.join("pcport-saves")),
+        SaveDir::At(d) => Some(d),
+    };
     let (r, trace) = if window {
         let mut session = Session::new(&m);
         window::run_windowed(&mut m, &mut session, max_steps, &|o| {
