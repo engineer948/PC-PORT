@@ -909,3 +909,28 @@ All register/cause/format details below are from memory of public PS2 hardware d
   modelled: add it when a program binds it. All behaviour beyond the libpad facts (e.g. CUREXID value) UNVERIFIED.
 - Alternative "fake padGetState in the EE library (D40 signature stub)" rejected: the RPC level serves every libpad
   version and keeps the game's own library code running (D17).
+
+## D68 — 2026-12-11 — Vulkan 1: `gpu-vk` presents the software frame; winit window; resumable runs (SCHEDULE 9)
+- **Dependencies** (pinned with `=`, LICENSE files read from the crate sources): `ash` 0.38.0 (MIT/Apache-2.0;
+  feature `loaded` opens the Vulkan loader at run time, nothing is linked → the tool builds and runs headless without
+  Vulkan), `ash-window` 0.13.0 (MIT/Apache-2.0; per-OS surface creation), `raw-window-handle` 0.6.2
+  (MIT/Apache-2.0/Zlib), `winit` 0.30.13 (Apache-2.0; pure Rust, X11 + Wayland opened by dlopen → no build-time
+  system packages; 0.31 is still beta). 137 new transitive crates for Linux/Windows/macOS, all MIT, Apache-2.0,
+  Zlib, ISC, BSD-2, Unlicense-or-MIT or Unicode-3.0 (`cargo tree -f '{p} {l}'` per target); no existing pin changed.
+- **Alternatives:** SDL3 (zlib; needs the C library built or installed; still the candidate for pads/audio in
+  SCHEDULE 13/14, the window may move then), GLFW (C library), wgpu (rejected in D3).
+- **Rule 8 (no closed source):** the GPU driver behind the Vulkan loader is the user's system driver, like for any
+  graphics program; PC-PORT ships nothing closed and uses only core Vulkan 1.0 + KHR surface/swapchain/portability.
+- **Design:** crate `gpu-vk`, transfer commands only (no shaders yet → no shader toolchain): staging buffer → RGBA8
+  frame image → clear target black → `vkCmdBlitImage` NEAREST into `fit_rect` (largest centred rectangle, square
+  pixels; a 4:3 display-aspect option is SCHEDULE 17) → PRESENT_SRC. UNORM swapchain (frame is display-referred),
+  FIFO present mode (VSync, always available), one frame in flight (fence), one "rendered" semaphore per swapchain
+  image. Out-of-date/suboptimal/minimised → recreate or skip. MoltenVK: portability enumeration + subset if offered.
+- **Headless path kept:** `Gpu::render_offscreen` records exactly the same commands into an offscreen target and
+  reads it back → tests run in CI on Mesa lavapipe (software Vulkan, MIT) with `PCPORT_REQUIRE_VULKAN=1` on
+  Linux; elsewhere they skip when no loader/device exists. Checked locally with the Khronos validation layer
+  (incl. synchronization validation): no messages.
+- **Resumable runs:** `runtime-ps2::Session` holds all runtime state (HLE, devices, clock, output) next to the
+  `Machine`, so a run can be split into chunks with the same result as one run; `run_interp_traced` uses it.
+  `pc-port run --window` runs one VSync interval per chunk and presents the displayed frame after each; the
+  headless run stays the default. Real-time pacing and an unthrottled mode are SCHEDULE 12.

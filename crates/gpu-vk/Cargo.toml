@@ -1,0 +1,15 @@
+[package]
+name = "pc-port-gpu-vk"
+description = "Vulkan presentation layer: shows the GS software frame in a window, or renders it offscreen for tests (D68)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ash.workspace = true
+ash-window.workspace = true
+raw-window-handle.workspace = true
+thiserror.workspace = true
