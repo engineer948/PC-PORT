@@ -386,7 +386,12 @@ impl HostFiles {
     }
 
     fn open_for_change(&mut self, dev: Dev, comps: &[String], mode: u32) -> Result<OpenFile, i32> {
-        let existing = self.lookup(comps, true).ok();
+        // A path that escapes its root (symlink) is refused, not "missing".
+        let existing = match self.lookup(comps, true) {
+            Ok(p) => Some(p),
+            Err(ENOENT) => None,
+            Err(e) => return Err(e),
+        };
         if existing.as_deref().is_some_and(Path::is_dir) {
             return Err(EISDIR);
         }
@@ -477,8 +482,9 @@ impl HostFiles {
 
     /// Writes `data` at the file position (or the end, for O_APPEND).
     pub fn write_data(&mut self, fd: i32, data: &[u8]) -> Result<usize, i32> {
-        if self.write(fd, data.len() as u32) < 0 {
-            return Err(EBADF);
+        let r = self.write(fd, data.len() as u32);
+        if r < 0 {
+            return Err(-r);
         }
         let f = self.file(fd)?;
         let canon = std::fs::canonicalize(&f.path).map_err(|_| ENOENT)?;
@@ -1145,7 +1151,7 @@ mod tests {
         // Total byte budget (also guards write_data).
         h.written = MAX_SAVE_TOTAL - 1;
         assert_eq!(h.write(fd, 2), -ENOSPC);
-        assert_eq!(h.write_data(fd, b"ab"), Err(EBADF));
+        assert_eq!(h.write_data(fd, b"ab"), Err(ENOSPC));
         assert_eq!(h.write(fd, 1), 1);
         assert_eq!(h.write_data(fd, b"a"), Ok(1));
         assert_eq!(h.written, MAX_SAVE_TOTAL);
@@ -1217,6 +1223,7 @@ mod tests {
                 assert!(r < 0, "{} {mode:#x} -> {r}", String::from_utf8_lossy(name));
             }
         }
+        assert_eq!(h.open(b"flink", WR), -EACCES); // escapes: refused, not "missing"
         assert_eq!(h.open(b"flink", WR | FIO_O_CREAT), -EACCES);
         assert_eq!(h.open(b"dlink/new", WR | FIO_O_CREAT), -EACCES);
         // Reading through the link is refused too.
