@@ -3,8 +3,8 @@
 //!
 //! The mapping ([`PadState`] -> [`PadInput`]) is backend independent and
 //! always compiled; only [`Gamepads`] talks to `gilrs` (feature `gamepad`).
-// Not wired into the window loop yet.
-#![allow(dead_code)]
+// Without the feature only the tests use the mapping.
+#![cfg_attr(not(feature = "gamepad"), allow(dead_code))]
 
 use pc_port_runtime_ps2::pad::{
     PadInput, BTN_CIRCLE, BTN_CROSS, BTN_DOWN, BTN_L1, BTN_L2, BTN_L3, BTN_LEFT, BTN_R1, BTN_R2,
