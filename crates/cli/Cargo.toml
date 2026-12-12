@@ -68,3 +68,5 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 clang = "*"
+# libudev (gamepads, D73) comes from systemd-libs.
+systemd-libs = "*"
