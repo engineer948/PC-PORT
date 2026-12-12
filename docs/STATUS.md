@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-11 (FILEIO save overlay D69 → TyraCraft shows its first real menu; Vulkan 2, D70: compute rasterizer on a GS VRAM mirror, bit-exact vs the software renderer)._
+_Last updated: 2026-12-12 (D71 playable window part 1: keyboard → pad, `--pad-script`, real-time pacing, silent audsrv HLE; ELF not available → north star not re-measured)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -21,6 +21,15 @@ Smoke-tested under Xvfb with the validation layer (clean). No real-time pacing y
 `hwraster::HwRaster` draws them with `shaders/raster.comp` (int64 edge functions, one dispatch per primitive) into a
 4 MiB VRAM mirror. Random scenes match the software renderer word for word (flat, Gouraud, FST textures, all
 colour formats, FBMSK, wrap modes, bilinear); STQ within 0.001 %. Not yet used by `run --window` (SCHEDULE 11).
+
+**Playable window part 1 DONE (D71, NEXT 1):** keyboard → pad port 0 in `run --window` (arrows, X/Z/S/A, Enter,
+Backspace, Q/E, 1/3; focus loss releases all), deterministic `run --pad-script "600:cross,606:none"` (guest VSyncs;
+headless too), 59.94 Hz frame deadlines (exact integer ns, re-anchor > 4 frames late) and `--unthrottled`; audsrv
+HLE (server 0x0870884e: init/format/play/wait/threshold/volume/available/queued + ADPCM load/play/free; silent, ring
+buffer drained per VSync like the IOP play thread). Window loop is build-only here (no Vulkan driver in the session
+container). **Speed estimate:** the interpreter runs ~20M guest instructions/s (TyraCraft: 3G in ~2.5 min) vs
+4.92M × 59.94 ≈ 295M/s for full speed when the EE is busy → about 1/6–1/15 speed in the window; native ports
+(SCHEDULE 18/19) are needed for real time.
 
 **FILEIO save overlay DONE (D69):** dopen/dread/dclose, mkdir, remove/rmdir, write opens + writes; the ELF folder
 stays read-only, changes go to `pcport-saves/` next to the ELF (`--save-dir`, `--no-saves`); stat modes are the old
@@ -78,7 +87,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (619 passed with lavapipe, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (651 passed without lavapipe, 2026-12-12; 619 passed with lavapipe on 12-11, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -115,10 +124,13 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
 | gpu-vk | 33 (hwpack ×3, hwraster smoke ×7 incl. SPIR-V freshness, random differential ×3 (flat/Gouraud, FST bit-exact, STQ tolerance); fit_rect known values + property, format pick, frame checks; offscreen: identity, k×k scale, letterbox/pillarbox, size changes, bad input, GS frame) |
-| runtime-ps2 | 172 (FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
-| ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 8 (stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, …) |
+| runtime-ps2 | 193 (audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 19 (stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last 5 sessions
+21. 2026-12-12 (scheduled run; owner goal NEXT 1 before SCHEDULE 11; ELF not available) — D71 (Opus: design, pad
+    script + button model, audsrv facts from ps2sdk; Sonnet A: audsrv HLE + 16 tests; Sonnet B: keyboard, pacing,
+    `--pad-script`/`--unthrottled` + 11 tests). Orchestrator re-ran all tests, mutation-checked pad script + audsrv.
 20. 2026-12-11 (scheduled run, ELF uploaded → north star first, then SCHEDULE 10) — D69 (Opus: FILEIO dirs + save
     overlay, stat-mode bug; Sonnet A: 18 tests, 2 findings fixed); TyraCraft reaches its textured language menu. D70
     (Opus: design, shader, packer, recording, random differential test; Sonnet B: HwRaster plumbing + smoke tests +
@@ -134,7 +146,3 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 17. 2026-12-08 (scheduled run, SCHEDULE 5 rest + 6) — D63 (Opus: design, `vif.rs` UNPACK/i-bit/reset, devices FIFO/
     register writes/DMA suspend/PATH3 mask, INTC device causes, VU1 triangle test); Sonnet A: XGKICK in `arch-vu`
     (11 tests); Sonnet B: UNPACK ×25 + D63 ×11 tests. Orchestrator mutation-checked both. ELF not available.
-16. 2026-12-08 (scheduled run, SCHEDULE 4 rest + start of 5) — D61 (Opus: design, decoder + interpreter for branches/
-    delay slots, FDIV, EFU, R/flag ops, XTOP; branch tests), Sonnet A: disasm + raw-word decode + EE cross-check,
-    Sonnet B: 17 semantics/microprogram tests; D62 VIF1 part 1 (Opus: design + `vif.rs`), Sonnet C: VIF1 integration
-    tests. RNEXT taps checked against PCSX2 (CREDITS). ELF not available → not re-measured.

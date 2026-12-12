@@ -259,3 +259,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
 - **Windows cannot create `*`, `?`, tab in file names** (D69 CI): fixtures for "odd names are skipped" are
   `cfg!(unix)` only. A failing test binary stops `cargo test`, so later crates' Windows failures stay hidden.
+- **Check unit arithmetic in subagent briefs** (D71): the brief's "n · 1_001_000_000 / 60_000 ns" was 1000× off
+  (1001/60 ms = 1_001_000_000 / 60 ns); the agent caught it only because the brief also asked for hand-checked
+  values. Always give one worked known value next to a formula.
+- **`cargo fmt --all` in an agent worktree reformats files outside its scope** when the base commit was not
+  formatted; run `cargo fmt --all` + clippy on the base before pushing it for agents (D71: an unformatted pad.rs and a
+  clippy `field_reassign_with_default` in the orchestrator's base commit were reported by both agents).
