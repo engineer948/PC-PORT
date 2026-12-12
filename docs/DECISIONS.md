@@ -1085,3 +1085,18 @@ All register/cause/format details below are from memory of public PS2 hardware d
   feed port 0 (buttons OR-ed; sticks from the gamepad). The backend-independent mapping is a pure function with
   tests; the gilrs glue is thin. Alternatives: SDL2 (C library, harder to build on three OSes), raw evdev/XInput per
   OS (three backends to maintain).
+
+## D74 — 2026-12-12 — CD clock runs with guest time; thread/semaphore dump in the run report (north star)
+- **Why:** the owner uploaded the ELF, so NEXT 1a went first. The new `run --json` fields `threads` (id, `THS_*`
+  status, priority, entry, wait kind + semaphore, wakeups, saved pc/ra) and `semas` (count, max, waiters) showed the
+  "Loading..." stop is not a deadlock: the main thread (prio 1) runs, workers wait on semaphores, and the hot loop at
+  0x002a9174 is newlib `mktime`'s leap-year walk, reached through `gettimeofday` → `time()` → `sceCdReadClock`.
+  Our CD clock HLE answered a **fixed** 2000-01-01 00:00:00, so guest wall time never advanced and any "wait until
+  time moved" loop spun forever.
+- **Model:** `fileio::clock_at(secs)` = 2000-01-01 00:00:00 + `secs` (Gregorian leap years, BCD, year = 2000 + n
+  mod 100); `sceCdReadClock` answers `clock_at(vsyncs · 1001 / 60000)` with the guest VSync count
+  (`Pads::vsyncs`, which survives IOP reboots, D71) — NTSC 59.94 Hz. Deterministic (no host time), so runs stay
+  reproducible. Alternatives: host wall clock (breaks reproducibility, `--pad-script` runs), instruction count
+  (changes with every HLE change, like D71's reasoning). No time zone is applied (the PS2 RTC is JST; libraries
+  that convert it see 2000-01-01 09:00 or 1999-12-31 15:00 — both fine for elapsed-time loops). File stat times
+  (`STAT_TIME`) stay fixed.
