@@ -19,6 +19,7 @@
 //! [`CodeImage`], not from guest RAM, so self-modifying / runtime-loaded code
 //! is not executed correctly yet (stores to code only change data reads).
 
+pub mod audsrv;
 pub mod devices;
 pub mod fileio;
 pub mod hle;
@@ -432,6 +433,7 @@ pub fn service_interrupts(
     for cause in hs.intc.poll() {
         if cause == intc::INTC_VBLANK_S {
             hs.devices.vsync();
+            hs.iop.audsrv.vsync();
             // The pad driver's per-frame DMA into the game's pad areas (D67).
             let mask = mm.mask();
             for (addr, data) in hs.iop.pads.vsync() {

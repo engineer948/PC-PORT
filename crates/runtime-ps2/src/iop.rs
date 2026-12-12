@@ -138,6 +138,8 @@ pub struct HleIop {
     pub file_writes: Vec<FileWriteJob>,
     /// Pad driver HLE (D67).
     pub pads: crate::pad::Pads,
+    /// Audio server HLE (D71).
+    pub audsrv: crate::audsrv::Audsrv,
 }
 
 /// A FILEIO host-file write job: fd, then (head bytes, EE address, length).
@@ -369,6 +371,16 @@ impl HleIop {
                 Some(reply)
             }
             (crate::pad::SID_PAD2, _) => Some(vec![]),
+            (crate::audsrv::SID_AUDSRV, _) => {
+                let mut audsrv = std::mem::take(&mut self.audsrv);
+                let r = audsrv.call(
+                    func,
+                    |i| self.read32(args.wrapping_add(4 * i)),
+                    |a| self.read32(a),
+                );
+                self.audsrv = audsrv;
+                r
+            }
             (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
                 let c = FIXED_CLOCK;
                 let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
@@ -844,6 +856,27 @@ mod tests {
         assert_eq!(data[12..16], 1u32.to_le_bytes());
         // Per-VSync records keep coming for the open pad.
         assert_eq!(iop.pads.vsync()[0].0, 0x0010_0000);
+    }
+
+    #[test]
+    fn audsrv_init_and_load_adpcm_through_the_rpc_path() {
+        use crate::audsrv::*;
+        let mut iop = HleIop::default();
+        let sd = bind(&mut iop, SID_AUDSRV);
+        call(&mut iop, sd, F_INIT, &[], 0x2000, 4);
+        assert!(iop.rpc_calls.is_empty(), "audsrv INIT must be served");
+        assert_eq!(reply(&mut iop).1[0], 0);
+        // Sample at IOP 0x8000: header words 1 and 2 = loop 1/ch 2, pitch 0x1000.
+        let mut hdr = vec![0u8; 16];
+        hdr[4..8].copy_from_slice(&0x0001_0200u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+        iop.dma_to_iop(0x8000, &hdr);
+        call(&mut iop, sd, F_LOAD_ADPCM, &[0x8000, 64, 5], 0x2000, 16);
+        assert!(iop.rpc_calls.is_empty());
+        assert_eq!(reply(&mut iop).1, [0, 0x1000, 1, 2]);
+        // CD functions stay reported as unimplemented.
+        call(&mut iop, sd, 0x09, &[], 0x2000, 4);
+        assert_eq!(iop.rpc_calls.len(), 1);
     }
 
     /// Packs `bytes` (NUL padded to whole words) into RPC argument words.
