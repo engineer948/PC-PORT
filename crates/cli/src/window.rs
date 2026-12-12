@@ -3,7 +3,7 @@
 //! chunk and presents the displayed frame in a winit window through Vulkan.
 
 use crate::gamepad::{combine, Gamepads};
-use crate::keys::{Bindings, HeldKeys};
+use crate::keys::{stick_bytes, Bindings, HeldKeys};
 use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
@@ -159,7 +159,14 @@ impl ApplicationHandler for App<'_> {
         let pads = &mut self.session.hs.iop.pads;
         if pads.script.events.is_empty() {
             let pad = self.gamepads.as_mut().and_then(Gamepads::poll);
-            pads.input = combine(self.held.sample(), pad);
+            let keys = self.held.sample();
+            let mut input = combine(keys as u16, pad);
+            for (byte, forced) in input.sticks.iter_mut().zip(stick_bytes(keys)) {
+                if let Some(v) = forced {
+                    *byte = v;
+                }
+            }
+            pads.input = input;
         }
         let left = self.max_steps.saturating_sub(self.session.steps());
         let end = if left == 0 {

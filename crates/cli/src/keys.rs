@@ -5,6 +5,53 @@
 use pc_port_runtime_ps2::pad::*;
 use winit::keyboard::KeyCode;
 
+/// Analog stick directions as extra "buttons" above the 16 pad bits (D73):
+/// a held key pushes that stick axis to its end (0x00 or 0xFF).
+pub const LSTICK_UP: u32 = 1 << 16;
+pub const LSTICK_DOWN: u32 = 1 << 17;
+pub const LSTICK_LEFT: u32 = 1 << 18;
+pub const LSTICK_RIGHT: u32 = 1 << 19;
+pub const RSTICK_UP: u32 = 1 << 20;
+pub const RSTICK_DOWN: u32 = 1 << 21;
+pub const RSTICK_LEFT: u32 = 1 << 22;
+pub const RSTICK_RIGHT: u32 = 1 << 23;
+
+const STICK_NAMES: [(&str, u32); 8] = [
+    ("lstick_up", LSTICK_UP),
+    ("lstick_down", LSTICK_DOWN),
+    ("lstick_left", LSTICK_LEFT),
+    ("lstick_right", LSTICK_RIGHT),
+    ("rstick_up", RSTICK_UP),
+    ("rstick_down", RSTICK_DOWN),
+    ("rstick_left", RSTICK_LEFT),
+    ("rstick_right", RSTICK_RIGHT),
+];
+
+/// Every name a bindings file accepts: the 16 pad buttons, then the stick
+/// directions.
+fn input_names() -> impl Iterator<Item = (&'static str, u32)> {
+    BUTTON_NAMES
+        .iter()
+        .map(|&(n, b)| (n, b as u32))
+        .chain(STICK_NAMES)
+}
+
+/// Stick bytes forced by keys, in pad data order (right X, right Y, left X,
+/// left Y); `None` = no key or both directions of that axis held.
+pub fn stick_bytes(mask: u32) -> [Option<u8>; 4] {
+    let axis = |neg: u32, pos: u32| match (mask & neg != 0, mask & pos != 0) {
+        (true, false) => Some(0x00),
+        (false, true) => Some(0xFF),
+        _ => None,
+    };
+    [
+        axis(RSTICK_LEFT, RSTICK_RIGHT),
+        axis(RSTICK_UP, RSTICK_DOWN),
+        axis(LSTICK_LEFT, LSTICK_RIGHT),
+        axis(LSTICK_UP, LSTICK_DOWN),
+    ]
+}
+
 /// Largest bindings file accepted.
 const MAX_BYTES: usize = 64 * 1024;
 /// Most lines a bindings file may have.
@@ -117,25 +164,25 @@ fn key_by_name(name: &str) -> Option<KeyCode> {
         .map(|&(_, c)| c)
 }
 
-fn button_name(bit: u16) -> &'static str {
-    BUTTON_NAMES
-        .iter()
-        .find(|&&(_, b)| b == bit)
-        .map_or("?", |&(n, _)| n)
+fn button_name(bit: u32) -> &'static str {
+    input_names()
+        .find(|&(_, b)| b == bit)
+        .map_or("?", |(n, _)| n)
 }
 
 /// Which physical keys press which pad buttons. A key may press several
 /// buttons and a button may have several keys.
 #[derive(Clone, Debug)]
 pub struct Bindings {
-    keys: Vec<(KeyCode, u16)>,
+    keys: Vec<(KeyCode, u32)>,
 }
 
 impl Default for Bindings {
-    /// The D71 defaults.
+    /// The D71 button defaults plus the D73 stick keys (I/J/K/L = left
+    /// stick, T/F/G/H = right stick).
     fn default() -> Self {
         Bindings {
-            keys: vec![
+            keys: [
                 (KeyCode::ArrowUp, BTN_UP),
                 (KeyCode::ArrowDown, BTN_DOWN),
                 (KeyCode::ArrowLeft, BTN_LEFT),
@@ -151,7 +198,20 @@ impl Default for Bindings {
                 (KeyCode::KeyE, BTN_R1),
                 (KeyCode::Digit1, BTN_L2),
                 (KeyCode::Digit3, BTN_R2),
-            ],
+            ]
+            .into_iter()
+            .map(|(c, b): (KeyCode, u16)| (c, b as u32))
+            .chain([
+                (KeyCode::KeyI, LSTICK_UP),
+                (KeyCode::KeyK, LSTICK_DOWN),
+                (KeyCode::KeyJ, LSTICK_LEFT),
+                (KeyCode::KeyL, LSTICK_RIGHT),
+                (KeyCode::KeyT, RSTICK_UP),
+                (KeyCode::KeyG, RSTICK_DOWN),
+                (KeyCode::KeyF, RSTICK_LEFT),
+                (KeyCode::KeyH, RSTICK_RIGHT),
+            ])
+            .collect(),
         }
     }
 }
@@ -164,7 +224,7 @@ impl PartialEq for Bindings {
 
 impl Bindings {
     /// Order-independent form, for comparing.
-    fn canonical(&self) -> Vec<(u16, usize)> {
+    fn canonical(&self) -> Vec<(u32, usize)> {
         let mut v: Vec<_> = self
             .keys
             .iter()
@@ -185,7 +245,7 @@ impl Bindings {
                 MAX_BYTES / 1024
             ));
         }
-        let mut listed: Vec<(u16, Vec<KeyCode>)> = Vec::new();
+        let mut listed: Vec<(u32, Vec<KeyCode>)> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let n = i + 1;
             if n > MAX_LINES {
@@ -199,14 +259,14 @@ impl Bindings {
                 .split_once('=')
                 .ok_or_else(|| format!("line {n}: expected `button = Key, Key`"))?;
             let button = button.trim();
-            let bit = BUTTON_NAMES
-                .iter()
+            let bit = input_names()
                 .find(|(name, _)| name.eq_ignore_ascii_case(button))
-                .map(|&(_, b)| b)
+                .map(|(_, b)| b)
                 .ok_or_else(|| {
+                    let all: Vec<&str> = input_names().map(|(n, _)| n).collect();
                     format!(
                         "line {n}: unknown button {button:?} (use {})",
-                        BUTTON_NAMES.map(|(n, _)| n).join(", ")
+                        all.join(", ")
                     )
                 })?;
             if listed.iter().any(|&(b, _)| b == bit) {
@@ -231,7 +291,7 @@ impl Bindings {
             }
             listed.push((bit, codes));
         }
-        let mut keys: Vec<(KeyCode, u16)> = Bindings::default()
+        let mut keys: Vec<(KeyCode, u32)> = Bindings::default()
             .keys
             .into_iter()
             .filter(|&(_, b)| !listed.iter().any(|&(l, _)| l == b))
@@ -243,7 +303,7 @@ impl Bindings {
     }
 
     /// The pad buttons a key presses (0 if unbound).
-    pub fn mask_for(&self, code: KeyCode) -> u16 {
+    pub fn mask_for(&self, code: KeyCode) -> u32 {
         self.keys
             .iter()
             .filter(|&&(c, _)| c == code)
@@ -256,11 +316,12 @@ impl Bindings {
         let mut s = String::from(
             "# pc-port key bindings (pc-port run --window).\n\
 # One line per button: <button> = <Key>[, <Key>...]\n\
+# lstick_*/rstick_* push an analog stick (games see it in DualShock mode).\n\
 # A listed button replaces its default keys; `button =` with no keys unbinds it.\n\
 # Key names are physical keys (winit KeyCode names), e.g. ArrowUp, KeyX, Digit1, Enter, F1.\n\
 # Save as pc-port-keys.txt next to the ELF, or pass --keys <file>.\n",
         );
-        for &(name, bit) in &BUTTON_NAMES {
+        for (name, bit) in input_names() {
             let names: Vec<&str> = self
                 .keys
                 .iter()
@@ -278,9 +339,8 @@ impl Bindings {
 
     /// One-line help printed when the window opens.
     pub fn help(&self) -> String {
-        let parts: Vec<String> = BUTTON_NAMES
-            .iter()
-            .filter_map(|&(name, bit)| {
+        let parts: Vec<String> = input_names()
+            .filter_map(|(name, bit)| {
                 let names: Vec<&str> = self
                     .keys
                     .iter()
@@ -342,7 +402,7 @@ impl HeldKeys {
     }
 
     /// Buttons of the keys held right now.
-    pub fn mask(&self) -> u16 {
+    pub fn mask(&self) -> u32 {
         self.held
             .iter()
             .fold(0, |m, &(c, _)| m | self.bindings.mask_for(c))
@@ -350,7 +410,7 @@ impl HeldKeys {
 
     /// The mask for the next chunk: held keys plus short taps that have not
     /// been shown for [`MIN_HOLD`] chunks yet. Call once per chunk.
-    pub fn sample(&mut self) -> u16 {
+    pub fn sample(&mut self) -> u32 {
         let m = self
             .tapped
             .iter()
@@ -369,6 +429,22 @@ impl HeldKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Masks are u32 here (stick bits above the pad buttons).
+    const BTN_UP: u32 = pad::BTN_UP as u32;
+    const BTN_DOWN: u32 = pad::BTN_DOWN as u32;
+    const BTN_LEFT: u32 = pad::BTN_LEFT as u32;
+    const BTN_RIGHT: u32 = pad::BTN_RIGHT as u32;
+    const BTN_CROSS: u32 = pad::BTN_CROSS as u32;
+    const BTN_CIRCLE: u32 = pad::BTN_CIRCLE as u32;
+    const BTN_SQUARE: u32 = pad::BTN_SQUARE as u32;
+    const BTN_TRIANGLE: u32 = pad::BTN_TRIANGLE as u32;
+    const BTN_START: u32 = pad::BTN_START as u32;
+    const BTN_SELECT: u32 = pad::BTN_SELECT as u32;
+    const BTN_L1: u32 = pad::BTN_L1 as u32;
+    const BTN_R1: u32 = pad::BTN_R1 as u32;
+    const BTN_L2: u32 = pad::BTN_L2 as u32;
+    const BTN_R2: u32 = pad::BTN_R2 as u32;
+    use pc_port_runtime_ps2::pad;
 
     #[test]
     fn every_binding() {
@@ -507,7 +583,7 @@ mod tests {
         let text = d.to_file_text();
         assert!(text.contains("cross = KeyX\n"));
         assert!(text.contains("l3 =\n"));
-        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 16);
+        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 24); // 16 buttons + 8 stick directions
     }
 
     #[test]
@@ -533,7 +609,7 @@ mod tests {
         h.press(KeyCode::KeyX);
         h.release(KeyCode::KeyX);
         assert_eq!(h.mask(), 0);
-        let seen: Vec<u16> = (0..MIN_HOLD + 2).map(|_| h.sample()).collect();
+        let seen: Vec<u32> = (0..MIN_HOLD + 2).map(|_| h.sample()).collect();
         let mut want = vec![BTN_CROSS; MIN_HOLD as usize];
         want.extend([0, 0]);
         assert_eq!(seen, want);
@@ -541,7 +617,7 @@ mod tests {
         h.press(KeyCode::KeyZ);
         assert_eq!((h.sample(), h.sample()), (BTN_CIRCLE, BTN_CIRCLE));
         h.release(KeyCode::KeyZ);
-        let seen: Vec<u16> = (0..5).map(|_| h.sample()).collect();
+        let seen: Vec<u32> = (0..5).map(|_| h.sample()).collect();
         assert_eq!(seen, [BTN_CIRCLE, BTN_CIRCLE, BTN_CIRCLE, BTN_CIRCLE, 0]);
         // A long press ends exactly at release.
         h.press(KeyCode::KeyS);
@@ -555,5 +631,32 @@ mod tests {
         h.release(KeyCode::KeyA);
         h.clear();
         assert_eq!(h.sample(), 0);
+    }
+
+    #[test]
+    fn stick_keys_default_parse_and_bytes() {
+        let b = Bindings::default();
+        assert_eq!(b.mask_for(KeyCode::KeyI), LSTICK_UP);
+        assert_eq!(b.mask_for(KeyCode::KeyH), RSTICK_RIGHT);
+        // Order: right X, right Y, left X, left Y; up = 0x00 (PS2 Y down = +).
+        assert_eq!(stick_bytes(0), [None; 4]);
+        assert_eq!(stick_bytes(LSTICK_UP), [None, None, None, Some(0x00)]);
+        assert_eq!(
+            stick_bytes(LSTICK_DOWN | LSTICK_LEFT),
+            [None, None, Some(0x00), Some(0xFF)]
+        );
+        assert_eq!(
+            stick_bytes(RSTICK_RIGHT | RSTICK_UP),
+            [Some(0xFF), Some(0x00), None, None]
+        );
+        assert_eq!(stick_bytes(RSTICK_LEFT | RSTICK_RIGHT), [None; 4]);
+        // Buttons are untouched by stick bits.
+        assert_eq!((LSTICK_UP | BTN_CROSS) as u16 as u32, BTN_CROSS);
+        let c = Bindings::parse("rstick_down = KeyB\nlstick_up =").unwrap();
+        assert_eq!(c.mask_for(KeyCode::KeyB), RSTICK_DOWN);
+        assert_eq!(c.mask_for(KeyCode::KeyG), 0);
+        assert_eq!(c.mask_for(KeyCode::KeyI), 0);
+        assert_eq!(Bindings::parse(&c.to_file_text()).unwrap(), c);
+        assert!(b.help().contains("lstick_up = KeyI"));
     }
 }

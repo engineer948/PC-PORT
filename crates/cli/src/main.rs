@@ -823,12 +823,12 @@ mod tests {
         std::fs::write(&beside, "cross = KeyC\n").unwrap();
         let (b, used) = find_bindings(Some(&elf), None).unwrap();
         assert_eq!(used.as_deref(), Some(beside.as_path()));
-        assert_eq!(b.mask_for(KeyCode::KeyC), BTN_CROSS);
+        assert_eq!(b.mask_for(KeyCode::KeyC), BTN_CROSS as u32);
         // Flag wins.
         std::fs::write(&flag, "cross = KeyV\n").unwrap();
         let (b, used) = find_bindings(Some(&elf), Some(&flag)).unwrap();
         assert_eq!(used.as_deref(), Some(flag.as_path()));
-        assert_eq!(b.mask_for(KeyCode::KeyV), BTN_CROSS);
+        assert_eq!(b.mask_for(KeyCode::KeyV), BTN_CROSS as u32);
         assert_eq!(b.mask_for(KeyCode::KeyC), 0);
         // Missing flag file is an error, even with a file next to the ELF.
         assert!(find_bindings(Some(&elf), Some(&dir.path().join("nope.txt"))).is_err());
