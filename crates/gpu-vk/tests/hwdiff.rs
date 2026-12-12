@@ -160,12 +160,17 @@ fn run(seed: u64, scenes: usize, o: Opts) -> Option<(usize, usize)> {
         let mut gs = Gs::default();
         setup(&mut r, &mut gs);
         let before = gs.vram.clone();
+        let mut clut = gs.clut.clone();
         gs.record = Some(Vec::new());
         scene(&mut r, &mut gs, 24, o);
         let calls = gs.record.take().unwrap();
         let mut vram = before.clone();
-        let rep = hw.draw(&mut vram, &calls).unwrap();
-        assert_eq!(rep.drawn + rep.skipped.len(), calls.len());
+        let rep = hw.draw(&mut vram, &mut clut, &calls).unwrap();
+        let draws = calls
+            .iter()
+            .filter(|c| matches!(c, pc_port_gpu_ps2::GsOp::Draw(_)))
+            .count();
+        assert_eq!(rep.drawn + rep.skipped.len(), draws);
         for (_, why) in &rep.skipped {
             assert_eq!(
                 *why,

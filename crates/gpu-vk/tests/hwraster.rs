@@ -68,12 +68,13 @@ fn compare(frame: u64, draw: impl FnOnce(&mut Gs)) {
     let mut gs = gs_with(frame);
     gs.record = Some(vec![]);
     let mut snap = gs.vram.clone();
+    let mut clut = gs.clut.clone();
     let before = snap.clone();
     draw(&mut gs);
     let calls = gs.record.take().unwrap();
     assert!(!calls.is_empty());
     let mut hw = HwRaster::new(&g).unwrap();
-    let rep = hw.draw(&mut snap, &calls).unwrap();
+    let rep = hw.draw(&mut snap, &mut clut, &calls).unwrap();
     assert_eq!(rep.skipped, vec![], "calls skipped");
     assert_eq!(rep.drawn, calls.len());
     assert_ne!(snap, before, "nothing was drawn");
@@ -134,11 +135,12 @@ fn zero_calls_leave_vram_alone() {
     let Some(g) = gpu() else { return };
     let mut hw = HwRaster::new(&g).unwrap();
     let mut v = vec![7u32; 1 << 20];
-    let rep = hw.draw(&mut v, &[]).unwrap();
+    let mut clut = vec![0u32; 512];
+    let rep = hw.draw(&mut v, &mut clut, &[]).unwrap();
     assert_eq!(rep.drawn, 0);
     assert!(v.iter().all(|&w| w == 7));
     assert!(matches!(
-        hw.draw(&mut v[..10], &[]),
+        hw.draw(&mut v[..10], &mut clut, &[]),
         Err(VkError::Unsupported(_))
     ));
 }

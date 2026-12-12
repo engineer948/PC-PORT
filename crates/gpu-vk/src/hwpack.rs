@@ -4,14 +4,15 @@
 //! [`pack`] turns a recorded GS primitive ([`DrawCall`]) into the fixed
 //! [`PRIM_WORDS`]-word record read by `shaders/raster.comp`, with the
 //! register fields decoded exactly like `gpu-ps2/src/raster.rs` (`target`),
-//! and the dispatch rectangle clipped like the reference's loops. Calls the
-//! shader cannot draw yet return [`Skip`]; the caller keeps the software
-//! result for them.
+//! and the dispatch rectangle clipped like the reference's loops. Since D72
+//! the record also carries alpha blending (ALPHA), the alpha/depth test
+//! (TEST, ZBUF, vertex Z) and the CLUT fields of indexed textures. Calls the
+//! shader cannot draw yet (lines, unknown formats) return [`Skip`].
 
 use pc_port_gpu_ps2::{mem, DrawCall};
 
 /// Words per primitive record (keep in sync with `raster.comp`).
-pub const PRIM_WORDS: usize = 64;
+pub const PRIM_WORDS: usize = 80;
 
 const W_FLAGS: usize = 0;
 const W_FPSM: usize = 1;
@@ -20,7 +21,7 @@ const W_FBW: usize = 3;
 const W_FMASK: usize = 4;
 const W_SC: usize = 5;
 const W_ORIGIN: usize = 9;
-const W_EXTENT: usize = 11;
+const W_EXTENT: usize = 11; // and 12
 const W_TPSM: usize = 13;
 const W_TBASE: usize = 14;
 const W_TBW: usize = 15;
@@ -34,7 +35,17 @@ const W_AEM: usize = 27;
 const W_MMIN: usize = 28;
 const W_L: usize = 29;
 const W_K: usize = 30;
+const W_FIX: usize = 31;
 const W_VERT: usize = 32;
+const W_Z: usize = 56;
+const W_ZPSM: usize = 59;
+const W_ZBASE: usize = 60;
+const W_TEST: usize = 61;
+const W_CPSM: usize = 62;
+const W_CSA: usize = 63;
+/// CLUT snapshot index (set by the caller, see [`set_clut`]).
+const W_CLUT: usize = 64;
+const W_ALPHA: usize = 65;
 
 const KIND_POINT: u32 = 0;
 const KIND_SPRITE: u32 = 1;
@@ -45,19 +56,19 @@ const F_FST: u32 = 1 << 6;
 const F_TCC: u32 = 1 << 7;
 const F_LCM: u32 = 1 << 8;
 const F_MMAG: u32 = 1 << 9;
+const F_ABE: u32 = 1 << 10;
+const F_ZTE: u32 = 1 << 11;
+const F_ATE: u32 = 1 << 12;
+const F_ZWRITE: u32 = 1 << 13;
 
 /// Why a draw call is not drawn by the compute rasterizer (yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Skip {
     /// Lines (and the reserved PRIM type 7).
     Line,
-    /// PRIM.ABE (SCHEDULE 11).
-    AlphaBlend,
-    /// TEST.ZTE or TEST.ATE (SCHEDULE 11).
-    DepthOrAlphaTest,
-    /// Frame format other than PSMCT32/24/16/16S.
+    /// Frame format without a memory layout (unknown PSM value).
     FrameFormat(u8),
-    /// Texture format other than PSMCT32/24/16/16S (indexed: SCHEDULE 11).
+    /// Texture format without a memory layout (unknown PSM value).
     TextureFormat(u8),
     /// Nothing to draw (degenerate or fully clipped): the reference draws
     /// nothing either.
@@ -77,11 +88,14 @@ fn bits(v: u64, lo: u32, n: u32) -> u64 {
     (v >> lo) & ((1u64 << n) - 1)
 }
 
-fn color_format(psm: u8) -> bool {
-    matches!(
-        psm,
-        mem::PSMCT32 | mem::PSMCT24 | mem::PSMCT16 | mem::PSMCT16S
-    )
+/// Points a packed record at CLUT snapshot `slot` (512 words each).
+pub fn set_clut(words: &mut [u32; PRIM_WORDS], slot: u32) {
+    words[W_CLUT] = slot;
+}
+
+/// Whether the packed record samples the CLUT (indexed texture).
+pub fn uses_clut(words: &[u32; PRIM_WORDS]) -> bool {
+    words[W_FLAGS] & F_TEX != 0 && mem::indexed(words[W_TPSM] as u8)
 }
 
 /// First pixel index ≥ the 12.4 coordinate `v` (pixels sampled at 16 i).
@@ -98,14 +112,8 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
         6 => KIND_SPRITE,
         _ => return Err(Skip::Line),
     };
-    if bits(a, 6, 1) == 1 {
-        return Err(Skip::AlphaBlend);
-    }
-    if bits(call.test, 16, 1) == 1 || bits(call.test, 0, 1) == 1 {
-        return Err(Skip::DepthOrAlphaTest);
-    }
     let fpsm = bits(call.frame, 24, 6) as u8;
-    if !color_format(fpsm) {
+    if mem::bpp(fpsm).is_none() {
         return Err(Skip::FrameFormat(fpsm));
     }
     let mut w = [0u32; PRIM_WORDS];
@@ -113,14 +121,36 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
     if bits(a, 3, 1) == 1 {
         flags |= F_GOURAUD;
     }
+    if bits(a, 6, 1) == 1 {
+        flags |= F_ABE;
+        w[W_ALPHA] = bits(call.alpha, 0, 8) as u32;
+        w[W_FIX] = bits(call.alpha, 32, 8) as u32;
+    }
+    let test = call.test;
+    w[W_TEST] = bits(test, 0, 19) as u32;
+    if bits(test, 0, 1) == 1 {
+        flags |= F_ATE;
+    }
+    // Depth test with an unknown Z format: the reference draws untested.
+    let zpsm = (bits(call.zbuf, 24, 4) | 0x30) as u8;
+    if bits(test, 16, 1) == 1 && mem::bpp(zpsm).is_some() {
+        flags |= F_ZTE;
+        if bits(call.zbuf, 32, 1) == 0 {
+            flags |= F_ZWRITE;
+        }
+        w[W_ZPSM] = zpsm as u32;
+        w[W_ZBASE] = bits(call.zbuf, 0, 9) as u32 * 2048;
+    }
     // Textures on points are not sampled by the reference (D45).
     let tex = bits(a, 4, 1) == 1 && kind != KIND_POINT;
     if tex {
         let t0 = call.tex0;
         let tpsm = bits(t0, 20, 6) as u8;
-        if !color_format(tpsm) {
+        if mem::bpp(tpsm).is_none() {
             return Err(Skip::TextureFormat(tpsm));
         }
+        w[W_CPSM] = bits(t0, 51, 4) as u32;
+        w[W_CSA] = bits(t0, 56, 5) as u32;
         let t1 = call.tex1;
         flags |= F_TEX;
         if bits(a, 8, 1) == 1 {
@@ -183,6 +213,7 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
         w[b + 3] = v.u as u32;
         w[b + 4] = v.v as u32;
         w[b + 5..b + 8].copy_from_slice(&v.stq);
+        w[W_Z + k] = v.z;
     }
     // Dispatch rectangle: the reference's loop bounds (scissor-clipped).
     let v = &call.verts;
@@ -285,19 +316,13 @@ mod tests {
         assert_eq!(pack(&c), Err(Skip::Line));
         c.prim = 3; // degenerate triangle (all vertices at 0)
         assert_eq!(pack(&c), Err(Skip::Empty));
-        c.attrs = 1 << 6;
-        assert_eq!(pack(&c), Err(Skip::AlphaBlend));
-        c.attrs = 0;
-        c.test = 1 << 16;
-        assert_eq!(pack(&c), Err(Skip::DepthOrAlphaTest));
-        c.test = 0;
-        c.frame |= 0x30 << 24;
-        assert_eq!(pack(&c), Err(Skip::FrameFormat(0x30)));
+        c.frame |= 0x3F << 24;
+        assert_eq!(pack(&c), Err(Skip::FrameFormat(0x3F)));
         c.frame = 10 << 16;
         c.attrs = 1 << 4;
-        c.tex0 = 0x13 << 20; // PSMT8
+        c.tex0 = 0x15 << 20; // no such format
         c.verts = [vx(0, 0), vx(4, 0), vx(0, 4)];
-        assert_eq!(pack(&c), Err(Skip::TextureFormat(0x13)));
+        assert_eq!(pack(&c), Err(Skip::TextureFormat(0x15)));
     }
 
     #[test]

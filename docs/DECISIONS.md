@@ -1019,3 +1019,30 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - **Fix (2026-12-12, with the ELF):** the IOP reboot (D37) replaced the pad HLE, dropping the script, host input and
   VSync count → TyraCraft read "nothing pressed" 15151 times. `Pads::after_iop_reboot` keeps host input, script and
   VSync count and forgets the open pads (the rebooted driver must be opened again).
+
+## D72 — 2026-12-12 — Vulkan 3: blending, depth/alpha test, CLUT, op-stream replay with VRAM transfers (SCHEDULE 11)
+- **Shader features (`raster.comp`, record 64 → 80 words):** `plot` follows `gpu-ps2::raster::plot` step by step:
+  alpha test (ATST, AREF, AFAIL 0–3) → depth test (ZTST never/always/≥/>) against the Z buffer (ZBUF base, frame
+  width, Z clamped to the format's maximum, written when ZMSK = 0 and AFAIL allows) → blend `((A − B)·C >> 7) + D`
+  (arithmetic shift, 16-bit destination alpha 0x80) → masked write. A ZTE with an unknown Z format draws untested,
+  like the reference. `locate` covers **every** layout (Z tables, T8/T4 swizzle, T8H/T4HL/T4HH), so frames, Z and
+  textures may use any format with a layout; indexed texels go through the CLUT (CSA × 16 for 4-bit) and the CLUT
+  entry format (CPSM; 16-bit → TEXA expansion, CT24 → TA0/AEM).
+- **Triangle Z without 128-bit integers:** the reference sums `w_k · z_k` in i128. In the shader `w_k < 2^36`, so z is
+  split into 16-bit halves (`H = Σ w_k·z_hi`, `L = Σ w_k·z_lo`, each < 2^54) and `⌊(H·2^16 + L)/area⌋ =
+  ⌊H/area⌋·2^16 + ⌊(r·2^16 + L)/area⌋` with `r = H mod area` — exact, all terms in int64 (w_k ≥ 0 inside).
+- **Op stream instead of draw calls:** `Gs::record` now holds `GsOp`s — `Draw(DrawCall)`, `Image` (host→local pixels
+  of one transfer, consecutive qwords merged), `Copy` (local→local) and `Clut` (a CSM1 load that happened) — in
+  guest order. Transfer and CLUT code moved into `gpu-ps2::xfer` (free functions over a VRAM slice) used by **both**
+  the software renderer and the replayer, so memory changes between draws are identical by construction.
+  Alternatives: per-pixel write records (huge for uploads), CLUT array inside every `DrawCall` (2 KiB each, breaks
+  `Copy`), re-uploading the whole VRAM per transfer (4 MiB each).
+- **Replay (`HwRaster::draw(vram, clut, ops)`):** runs of draws are one GPU submission (one dispatch + barrier per
+  primitive, as D70); at a transfer/CLUT op the batch is submitted and waited for, and the op is applied by `xfer`
+  straight into the mapped host-coherent VRAM buffer (GPU idle). Indexed draws get a **CLUT snapshot** (third
+  storage buffer, 512 words per snapshot, a new snapshot only after a CLUT load) — the GS reads its CLUT buffer,
+  not VRAM, at draw time. No texture cache is needed: textures are read from the VRAM mirror itself, so
+  render-to-texture and uploads are coherent by construction (SCHEDULE's "texture cache" item is moot here).
+- **Known limits:** pixels of one primitive run in parallel, so a primitive whose texture, Z buffer or CLUT source
+  overlaps its own frame buffer (feedback within one draw) can differ from the sequential reference; lines are
+  still skipped; local→host transfers stay unimplemented (as in the reference).

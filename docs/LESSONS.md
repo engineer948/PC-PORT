@@ -269,3 +269,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   and the reboot reset the whole pad HLE, so a `--pad-script` set at start never reached the game (the window's
   keyboard hid it by rewriting the input every chunk). Found by tracing the button halfword after `padRead`
   (`--trace-pc` one instruction after the load: the trace hook sees registers *before* the traced pc executes).
+- **Shader record layouts: multi-word fields hide overlaps** (D72): a new `W_ALPHA = 12` collided with `W_EXTENT + 1`
+  (the dispatch height); blending read the height as selectors. Comment every multi-word field with its word range.
+- **GLSL hex literals without `u` are signed** (D72): `int64_t(0xFFFFFFFF)` is −1, so `clamp(z, 0, …)` saturated
+  every interpolated Z to 0xFFFFFFFF. Write `0xFFFFFFFFu`. Both found in minutes by switching random-scene features
+  on one at a time (`TEST`, `ABE`, prim type) — do that before reading shader code.
