@@ -142,6 +142,7 @@ scripts/northstar.sh <file.elf>    # north-star progress: instructions executed 
 cargo run -p pc-port -- run <elf> --trace-pc <addr> --json   # record a0..a3 at an address (debugging)
 cargo run -p pc-port -- disasm <file.elf> <addr> [--count N]   # disassemble at any address
 cargo run -p pc-port -- run <elf> --window   # show the GS frame live in a Vulkan window (D68)
+cargo run -p pc-port -- run <elf> --pad-script "600:cross,606:none"   # scripted pad input by guest VSync (D71); --window: keyboard, --unthrottled
 scripts/build-shaders.sh           # rebuild the committed SPIR-V after editing crates/gpu-vk/shaders (D70)
 ```
 

@@ -281,3 +281,26 @@ fn window_rejects_trace_pc() {
         "{err}"
     );
 }
+
+#[test]
+fn pad_script_headless() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.elf");
+    std::fs::write(&path, elf(0)).unwrap();
+    let go = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pc-port"))
+            .arg("run")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = go(&["--pad-script", "1:cross,6:none"]);
+    assert!(ok.status.success(), "{ok:?}");
+    let bad = go(&["--pad-script", "nonsense"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--pad-script"));
+    let both = go(&["--pad-script", "1:cross", "--trace-pc", "0x100000"]);
+    assert!(!both.status.success());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("--pad-script"));
+}

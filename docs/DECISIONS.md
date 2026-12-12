@@ -985,3 +985,34 @@ All register/cause/format details below are from memory of public PS2 hardware d
   with MIN > MAX (guest-controlled) panicked in `i32::clamp` → both renderers use `min(max(c, MIN), MAX)`
   (hardware UNVERIFIED). Not wired into `run --window` yet (needs the SCHEDULE 11 features, else most real
   frames fall back).
+
+## D71 — 2026-12-12 — Playable window, part 1: keyboard → pad, pad script, real-time pacing, audsrv HLE (NEXT 1)
+- **Why now:** owner goal 2026-12-11 (TyraCraft playable in the window) comes before SCHEDULE 11; it pulls SCHEDULE
+  12/13/14 forward. The ELF was not uploaded this session, so everything here is tested without it.
+- **Pad input model (`runtime-ps2/src/pad.rs`):** `BTN_*` = libpad `PAD_*` bits of the little-endian button halfword
+  (active low on the wire; `PadInput::pressed(mask)` inverts). `Pads::input` now feeds **port 0 only**; port 1 stays
+  a connected pad with nothing pressed (two keyboards on one pad would surprise). Gamepads: later (dependency
+  decision, e.g. gilrs MIT/Apache) — not in this part.
+- **Pad script** `run --pad-script "<vsync>:<buttons>,…"` (e.g. `600:cross,606:none`; buttons `cross+start`, `none`):
+  deterministic, counted in **guest** VSyncs (`Pads::vsync` calls, from 1, also before any pad is open); an event at
+  VSync n is applied before that VSync's DMA record is built. Strictly increasing, ≤ 4096 events. Alternatives:
+  instruction counts (not stable across HLE changes), wall time (not deterministic). With `--window` a script
+  disables the keyboard (one input source at a time keeps runs reproducible).
+- **Keyboard (`cli/src/window.rs`):** physical keys (layout-independent `KeyCode`): arrows = D-pad, X/Z/S/A =
+  Cross/Circle/Square/Triangle, Enter = Start, Backspace = Select, Q/E = L1/R1, 1/3 = L2/R2; held keys tracked as a
+  mask, cleared on focus loss (no stuck buttons). Bindings file next to the port: later (SCHEDULE 13/16).
+- **Real-time pacing (`cli/src/pacing.rs`):** one guest VSync interval per window frame (as D68), frame deadlines
+  `anchor + n · 1001/60 ms` (NTSC 59.94 Hz) computed exactly in integer nanoseconds (no drift); a chunk finishing
+  early waits (`ControlFlow::WaitUntil`); more than 4 frames late → re-anchor at "now" (no catch-up burst after a
+  stall). Pure logic over `Duration`s → fake-clock tests. `--unthrottled` runs chunks back to back and presents at
+  most ~60 times per wall second (FIFO present would otherwise block every chunk on the display refresh).
+- **audsrv HLE (`runtime-ps2/src/audsrv.rs`, server 0x0870884e):** facts (function numbers 0x00–0x1d, argument
+  words, reply words, error codes, supported formats, ring-buffer sizes, ADPCM header fields) from ps2sdk
+  `ee/rpc/audsrv` + `iop/sound/audsrv` (LGPL-2 "Library GPL version 2"; quarantined, scan-injection clean, **facts
+  only, no code**; CREDITS). Model: **silent**, but the ring buffer is kept so streaming loops behave: set_format
+  (default 48000/16/2 at init) sets feed = (512·freq/48000) << shift, ring = 10 feeds, read head 5 feeds ahead;
+  play_audio accepts min(len, available); each VSync the read head advances by the blocks the SPU2 would have played
+  (512 samples at 48 kHz per block, ~1.56 per NTSC VSync, exact rational accumulator) × feed while playing — like the
+  IOP play thread, it reads on regardless of the write head. ADPCM: load returns the 16-byte header's
+  pitch/loop/channels, play returns a channel, "is playing" = 0 (silent samples end at once). The IOP → EE fill-buffer
+  callback (threshold) is not sent (no IOP → EE RPC yet); CD audio calls stay unanswered. Real output = SCHEDULE 14.

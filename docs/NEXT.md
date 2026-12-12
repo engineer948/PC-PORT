@@ -5,36 +5,29 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain, LESSONS).
 
-## Where we are (2026-12-11, after D69 + D70)
-- **North star TyraCraft** (D28/D29) shows its first real screen: the textured **language menu** (1598 VSyncs in 3G
-  instructions), after FILEIO got directories + a writable save overlay (D69: `pcport-saves/` next to the ELF). It
-  now waits for a pad button: our pad HLE (D67) always reports "nothing pressed". audsrv (RPC 0x0870884e fn
-  0/8/3/22/23) is still unanswered ("AUDSRV returned error"). The ELF + assets are uploaded per session (sha256
+## Where we are (2026-12-12, after D71)
+- **North star TyraCraft** (D28/D29) shows its textured **language menu** (1598 VSyncs in 3G instructions) and waits
+  for a pad button. **Now possible (D71):** keyboard → pad port 0 in `run --window`, deterministic `--pad-script`,
+  real-time pacing, and audsrv (0x0870884e) is answered (silent) → "AUDSRV returned error" should be gone. Not yet
+  re-measured: the ELF was not uploaded on 12-12. ELF + assets come from the owner per session (sha256
   f4f62a54…7b1eb; assets = github.com/Wellinator/tyracraft release v0.86.140 `ASSETS.7z`, owner's link) into
   `.quarantine/tyracraft-assets/` (never commit; `CHANGELOG.md` there is UTF-16 → benign scan-injection flags).
-- **Vulkan 2 done** (D70): `gpu-ps2::Gs::record` → `gpu-vk::hwpack::pack` → `hwraster::HwRaster::draw` (compute
-  shader `crates/gpu-vk/shaders/raster.comp`, committed SPIR-V; rebuild with `scripts/build-shaders.sh`, a test
-  checks the source hash). Bit-exact vs the software renderer for flat/Gouraud/FST textures; not wired into runs.
+- **Vulkan 2 done** (D70): compute rasterizer `gpu-vk::hwraster` (bit-exact vs software for flat/Gouraud/FST), not
+  wired into runs. Window loop (D71) is build-only tested: the session container had no Vulkan driver/ICD.
 
 ## ORDER
-1. **OWNER GOAL (2026-12-11): TyraCraft must open and be PLAYABLE in the window.** Do this first, before the next
-   SCHEDULE item. It pulls SCHEDULE 12 + 13 forward; the input/window parts need no ELF, so do them even when the ELF
-   is not in `.quarantine/`. Steps, each with tests:
-   a. **Host input → `Pads::input`** (D67): keyboard in `run --window` (winit key events, default bindings: arrows =
-      D-pad, X/Z/S/A = Cross/Circle/Square/Triangle, Enter = Start, Backspace = Select, Q/E = L1/R1; a bindings file
-      next to the port later); gamepad via an open-source crate (license check, DECISIONS entry) if it fits the budget.
-   b. **Headless button script** for tests and north-star runs: `run --pad-script "<vsync>:<buttons>,…"` (deterministic),
-      then press Cross on the language menu and measure the next stop with the ELF:
-      `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf --max-steps 3000000000 --frame f.png`
-      (~2.5 min); fix each stop like before (DECISIONS entry per fix, no per-game hacks, D17).
-   c. **Live window loop** (SCHEDULE 12): continuous run, real-time VSync pacing (59.94 Hz NTSC, fake-clock tests),
-      unthrottled option — the game must feel normal speed in `--window`.
-   d. **audsrv HLE** (SCHEDULE 14 facts: ps2sdk `ee/rpc/audsrv`, AFL-2.0 → facts only): answer init/format/volume/play
-      with success (silence first, real audio output later) so the game stops logging "AUDSRV returned error".
-   e. Speed check: if the interpreter is too slow for real time in the window, measure and note it in STATUS
-      (native ports = SCHEDULE 18/19; a release build is required).
-   The ELF + assets come from the owner per session (sha256 f4f62a54…7b1eb; assets = github.com/Wellinator/tyracraft
-   release v0.86.140 `ASSETS.7z`, owner's link) → `.quarantine/tyracraft-assets/`, never commit.
+1. **OWNER GOAL (2026-12-11): TyraCraft must open and be PLAYABLE in the window** — first, before SCHEDULE 11.
+   Done in D71: keyboard, pad script, pacing + `--unthrottled`, silent audsrv. Left:
+   a. **With the ELF:** `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf
+      --max-steps 3000000000 --pad-script "1700:cross,1706:none" --frame f.png --json` (pick the VSync after the menu
+      appears: 1598 VSyncs at 3G; ~2.5 min) → check audsrv calls left `unimplemented_rpc_calls`, fix each new stop
+      like before (DECISIONS entry per fix, no per-game hacks, D17).
+   b. If the game depends on the audsrv fill-buffer callback (IOP → EE RPC, `AUDSRV_FILLBUF_CALLBACK` = 1 on the EE
+      server the client registers) or blocking `wait_audio`, design IOP → EE RPC calls (D71 left it out).
+   c. Gamepad (gilrs? MIT/Apache — license check, DECISIONS) + key bindings file next to the port (SCHEDULE 13).
+   d. Window smoke test on a machine/container with a Vulkan ICD (`mesa-vulkan-drivers` + Xvfb): keys, pacing.
+   e. Speed: interpreter ≈ 20M insn/s vs ≈ 295M/s needed when the EE is busy (STATUS) → native ports (SCHEDULE
+      18/19) or interpreter speed-ups; measure the real VSync rate in the window with `--unthrottled`.
 2. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`) → **SCHEDULE 11 Vulkan 3**: in `raster.comp` + `hwpack`
    add alpha blending (ALPHA, incl. 16-bit destination alpha 0x80), depth test + Z write (PSMZ32/24/16/16S block
    tables — port `BLOCK32Z`/`BLOCK16Z`/`BLOCK16SZ` from `gpu-ps2/src/mem.rs`), alpha test (AFAIL modes), indexed
@@ -43,7 +36,7 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
    reference → check int64 overflow ranges in the shader first). Then wire it: `run --window --renderer vulkan`
    replaying each frame's draw calls over the VRAM at frame start, transfers/copies included (VRAM writes between
    draws must be recorded too — design it in DECISIONS).
-3. Pad leftovers (SCHEDULE 13): new-padman protocol (0x80000100), key bindings file next to the port.
+3. Pad leftovers (SCHEDULE 13): new-padman protocol (0x80000100). Audio leftovers (SCHEDULE 14): keep PCM, `--audio-out`.
 4. VIF/VU leftovers (when a run needs them): VIF0 + VU0 microprograms, real path arbitration, ESIN/EATAN*/EEXP.
 5. Other syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75,
    GetOsdConfigParam2 111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116.

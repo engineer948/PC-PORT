@@ -2,15 +2,20 @@
 //! `pc-port run --window` (D68): runs a [`Session`] one VSync interval per
 //! chunk and presents the displayed frame in a winit window through Vulkan.
 
+use crate::keys::{self, HeldKeys};
+use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
+use pc_port_runtime_ps2::pad::PadInput;
 use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 const WIDTH: u32 = 640;
@@ -21,6 +26,13 @@ struct App<'a> {
     session: &'a mut Session,
     max_steps: u64,
     outcome_text: &'a dyn Fn(Outcome) -> String,
+    unthrottled: bool,
+    held: HeldKeys,
+    origin: Instant,
+    pacer: Option<Pacer>,
+    /// Time (since `origin`) the next chunk may start.
+    deadline: Option<Duration>,
+    last_present: Option<Instant>,
     // Field order matters: the presenter must drop before the window.
     presenter: Option<WindowPresenter>,
     window: Option<Window>,
@@ -87,6 +99,7 @@ impl ApplicationHandler for App<'_> {
             Ok(p) => {
                 self.presenter = Some(p);
                 self.window = Some(window);
+                eprintln!("{}", keys::HELP);
             }
             Err(e) => self.fail(
                 event_loop,
@@ -106,6 +119,18 @@ impl ApplicationHandler for App<'_> {
                     self.fail(event_loop, e);
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => self.held.press(code),
+                        ElementState::Released => self.held.release(code),
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => self.held.clear(),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.present() {
                     self.fail(event_loop, e);
@@ -120,6 +145,17 @@ impl ApplicationHandler for App<'_> {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
+        let now = self.origin.elapsed();
+        if let Some(d) = self.deadline {
+            if now < d {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.origin + d));
+                return;
+            }
+        }
+        let pads = &mut self.session.hs.iop.pads;
+        if pads.script.events.is_empty() {
+            pads.input = PadInput::pressed(self.held.mask());
+        }
         let left = self.max_steps.saturating_sub(self.session.steps());
         let end = if left == 0 {
             Some(Outcome::StepLimit)
@@ -132,15 +168,32 @@ impl ApplicationHandler for App<'_> {
             Some(f) => (f.rgba, f.width, f.height),
             None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
         });
-        if let Err(e) = self.present() {
-            return self.fail(event_loop, e);
+        // Unthrottled: FIFO present blocks on the display refresh, so only
+        // present about every 1/60 s (and always on the final frame).
+        let due = !self.unthrottled
+            || end.is_some()
+            || self
+                .last_present
+                .is_none_or(|t| t.elapsed() >= Duration::from_nanos(1_000_000_000 / 60));
+        if due {
+            if let Err(e) = self.present() {
+                return self.fail(event_loop, e);
+            }
+            self.last_present = Some(Instant::now());
         }
         match end {
             Some(o) => {
                 self.finish(o);
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
-            None => event_loop.set_control_flow(ControlFlow::Poll),
+            None if self.unthrottled => event_loop.set_control_flow(ControlFlow::Poll),
+            None => {
+                let now = self.origin.elapsed();
+                let pacer = self.pacer.get_or_insert_with(|| Pacer::new(now));
+                let d = pacer.next_deadline(now);
+                self.deadline = Some(d);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.origin + d));
+            }
         }
     }
 }
@@ -152,6 +205,7 @@ pub fn run_windowed(
     session: &mut Session,
     max_steps: u64,
     outcome_text: &dyn Fn(Outcome) -> String,
+    unthrottled: bool,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
     let mut app = App {
@@ -159,6 +213,12 @@ pub fn run_windowed(
         session,
         max_steps,
         outcome_text,
+        unthrottled,
+        held: HeldKeys::default(),
+        origin: Instant::now(),
+        pacer: None,
+        deadline: None,
+        last_present: None,
         presenter: None,
         window: None,
         last: None,

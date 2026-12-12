@@ -83,12 +83,139 @@ impl Default for PadInput {
     }
 }
 
+impl PadInput {
+    /// Input with the buttons of `pressed` (a mask of `BTN_*` bits, active
+    /// high) held down and the sticks centred.
+    pub fn pressed(pressed: u16) -> Self {
+        PadInput {
+            buttons: !pressed,
+            ..PadInput::default()
+        }
+    }
+}
+
+/// Button bits as libpad reports them (`PAD_*` in ps2sdk `libpad.h`): the
+/// little-endian halfword of data bytes 2..4, active low on the wire.
+pub const BTN_SELECT: u16 = 0x0001;
+pub const BTN_L3: u16 = 0x0002;
+pub const BTN_R3: u16 = 0x0004;
+pub const BTN_START: u16 = 0x0008;
+pub const BTN_UP: u16 = 0x0010;
+pub const BTN_RIGHT: u16 = 0x0020;
+pub const BTN_DOWN: u16 = 0x0040;
+pub const BTN_LEFT: u16 = 0x0080;
+pub const BTN_L2: u16 = 0x0100;
+pub const BTN_R2: u16 = 0x0200;
+pub const BTN_L1: u16 = 0x0400;
+pub const BTN_R1: u16 = 0x0800;
+pub const BTN_TRIANGLE: u16 = 0x1000;
+pub const BTN_CIRCLE: u16 = 0x2000;
+pub const BTN_CROSS: u16 = 0x4000;
+pub const BTN_SQUARE: u16 = 0x8000;
+
+/// Button names accepted by [`parse_buttons`] (lower case).
+pub const BUTTON_NAMES: [(&str, u16); 16] = [
+    ("select", BTN_SELECT),
+    ("l3", BTN_L3),
+    ("r3", BTN_R3),
+    ("start", BTN_START),
+    ("up", BTN_UP),
+    ("right", BTN_RIGHT),
+    ("down", BTN_DOWN),
+    ("left", BTN_LEFT),
+    ("l2", BTN_L2),
+    ("r2", BTN_R2),
+    ("l1", BTN_L1),
+    ("r1", BTN_R1),
+    ("triangle", BTN_TRIANGLE),
+    ("circle", BTN_CIRCLE),
+    ("cross", BTN_CROSS),
+    ("square", BTN_SQUARE),
+];
+
+/// Parses `"cross+start"` (names joined by `+`, case-insensitive) or
+/// `"none"` into a pressed-button mask.
+pub fn parse_buttons(s: &str) -> Result<u16, String> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Ok(0);
+    }
+    let mut mask = 0;
+    for name in s.split('+') {
+        let name = name.trim();
+        let bit = BUTTON_NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, b)| b)
+            .ok_or_else(|| {
+                format!(
+                    "unknown pad button {name:?} (use none or {})",
+                    BUTTON_NAMES.map(|(n, _)| n).join(", ")
+                )
+            })?;
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+/// Most events a pad script may hold.
+pub const MAX_SCRIPT_EVENTS: usize = 4096;
+
+/// A deterministic button script for port 0 (D71): at the start of guest
+/// VSync `n` (counting from 1) the held buttons become `pressed` and stay
+/// until the next event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PadScript {
+    /// `(vsync, pressed mask)`, strictly increasing vsync.
+    pub events: Vec<(u64, u16)>,
+}
+
+impl PadScript {
+    /// Parses `"<vsync>:<buttons>,…"`, e.g. `"600:cross,606:none"`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut events: Vec<(u64, u16)> = Vec::new();
+        for item in s.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+            let (v, b) = item
+                .split_once(':')
+                .ok_or_else(|| format!("pad script item {item:?}: expected <vsync>:<buttons>"))?;
+            let v: u64 = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("pad script item {item:?}: bad VSync number"))?;
+            if v == 0 {
+                return Err(format!("pad script item {item:?}: VSyncs count from 1"));
+            }
+            if events.last().is_some_and(|&(last, _)| v <= last) {
+                return Err(format!(
+                    "pad script item {item:?}: VSync numbers must increase"
+                ));
+            }
+            if events.len() == MAX_SCRIPT_EVENTS {
+                return Err(format!("pad script: more than {MAX_SCRIPT_EVENTS} events"));
+            }
+            events.push((v, parse_buttons(b)?));
+        }
+        if events.is_empty() {
+            return Err("pad script is empty".into());
+        }
+        Ok(PadScript { events })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pads {
     pub open: Vec<OpenPad>,
+    /// Input of port 0 (host keyboard/gamepad or the script); port 1 is a
+    /// connected pad with nothing pressed.
     pub input: PadInput,
     /// Commands seen that we answer with a neutral default (for reports).
     pub calls: u64,
+    /// Guest VSyncs seen so far ([`Pads::vsync`] calls).
+    pub vsyncs: u64,
+    /// Scripted input (overrides `input` from its first event on).
+    pub script: PadScript,
+    /// Next script event to apply.
+    script_pos: usize,
 }
 
 impl Pads {
@@ -188,15 +315,29 @@ impl Pads {
     }
 
     /// The per-frame IOP → EE DMA of every open pad (call at each VSync).
+    /// Script events due at this VSync are applied first, so the record of
+    /// VSync `n` already carries the buttons of an event at `n`.
     pub fn vsync(&mut self) -> Vec<(u32, Vec<u8>)> {
+        self.vsyncs += 1;
+        while let Some(&(v, pressed)) = self.script.events.get(self.script_pos) {
+            if v > self.vsyncs {
+                break;
+            }
+            self.input = PadInput::pressed(pressed);
+            self.script_pos += 1;
+        }
         (0..self.open.len()).map(|i| self.next_record(i)).collect()
     }
 
     /// Advances pad `i`'s frame counter and builds its next record, written
     /// to the other half of the double buffer.
     fn next_record(&mut self, i: usize) -> (u32, Vec<u8>) {
-        let input = self.input;
         let p = &mut self.open[i];
+        let input = if p.port == 0 {
+            self.input
+        } else {
+            PadInput::default()
+        };
         p.frame = p.frame.wrapping_add(1);
         let mut rec = vec![0u8; RECORD_SIZE as usize];
         // pad_data_old: frame u32 @0, state @4, reqState @5, ok @6,
@@ -298,5 +439,97 @@ mod tests {
         p.input.buttons = !0x0008; // START pressed (bit 3)
         let (_, w) = p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
         assert_eq!(&w[0].1[10..12], &[0xF7, 0xFF]);
+    }
+
+    #[test]
+    fn button_names_parse_to_libpad_bits() {
+        assert_eq!(parse_buttons("none"), Ok(0));
+        assert_eq!(parse_buttons("cross"), Ok(0x4000));
+        assert_eq!(parse_buttons("Start+UP"), Ok(0x0018));
+        assert_eq!(parse_buttons(" l1 + r2 "), Ok(0x0600));
+        assert_eq!(parse_buttons("select+square"), Ok(0x8001));
+        assert!(parse_buttons("x").is_err());
+        assert!(parse_buttons("cross+").is_err());
+        // Every bit exactly once.
+        let all = BUTTON_NAMES.iter().fold(0u32, |m, &(_, b)| {
+            assert_eq!(m & b as u32, 0);
+            m | b as u32
+        });
+        assert_eq!(all, 0xFFFF);
+    }
+
+    #[test]
+    fn script_parsing_rules() {
+        let s = PadScript::parse("600:cross, 606:none,700:start+cross").unwrap();
+        assert_eq!(s.events, vec![(600, 0x4000), (606, 0), (700, 0x4008)]);
+        assert!(PadScript::parse("").is_err());
+        assert!(PadScript::parse("0:cross").is_err());
+        assert!(PadScript::parse("5:cross,5:none").is_err());
+        assert!(PadScript::parse("6:cross,5:none").is_err());
+        assert!(PadScript::parse("5cross").is_err());
+        assert!(PadScript::parse("-1:cross").is_err());
+        assert!(PadScript::parse("5:jump").is_err());
+        let long: Vec<String> = (1..=MAX_SCRIPT_EVENTS as u64 + 1)
+            .map(|v| format!("{v}:none"))
+            .collect();
+        assert!(PadScript::parse(&long[..MAX_SCRIPT_EVENTS].join(",")).is_ok());
+        assert!(PadScript::parse(&long.join(",")).is_err());
+    }
+
+    /// Buttons (bytes 10..12) of the record each VSync writes for port 0.
+    fn buttons_per_vsync(p: &mut Pads, n: usize) -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                let v = p.vsync();
+                u16::from_le_bytes([v[0].1[10], v[0].1[11]])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn script_applies_at_the_start_of_its_vsync() {
+        let mut p = Pads {
+            script: PadScript::parse("3:cross,5:none,6:start").unwrap(),
+            ..Pads::default()
+        };
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        let b = buttons_per_vsync(&mut p, 7);
+        //            vsync 1  2       3       4       5       6       7
+        assert_eq!(b, [0xFFFF, 0xFFFF, 0xBFFF, 0xBFFF, 0xFFFF, 0xFFF7, 0xFFF7]);
+        assert_eq!(p.vsyncs, 7);
+    }
+
+    #[test]
+    fn script_counts_vsyncs_before_any_pad_is_open() {
+        let mut p = Pads {
+            script: PadScript::parse("2:circle,4:none").unwrap(),
+            ..Pads::default()
+        };
+        assert!(p.vsync().is_empty());
+        assert!(p.vsync().is_empty());
+        assert!(p.vsync().is_empty());
+        // VSync 3 passed with circle held; the open writes it at once.
+        let (_, w) = p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        assert_eq!(&w[0].1[10..12], &[0xFF, 0xDF]);
+        assert_eq!(buttons_per_vsync(&mut p, 1), [0xFFFF]);
+    }
+
+    #[test]
+    fn input_reaches_port_0_only() {
+        let mut p = Pads {
+            input: PadInput::pressed(BTN_CROSS | BTN_LEFT),
+            ..Pads::default()
+        };
+        p.call(&req(&[CMD_OPEN, 1, 0, 0, 0x3000]));
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        let v = p.vsync();
+        assert_eq!(
+            (v[0].0 & !0x7F, &v[0].1[10..12]),
+            (0x3000, &[0xFF, 0xFF][..])
+        );
+        assert_eq!(
+            (v[1].0 & !0x7F, &v[1].1[10..12]),
+            (0x2000, &[0x7F, 0xBF][..])
+        );
     }
 }
