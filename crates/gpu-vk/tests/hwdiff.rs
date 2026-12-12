@@ -324,9 +324,9 @@ fn setup2(r: &mut Rng, gs: &mut Gs, cfg: Cfg) -> Sc {
     ];
     // Z buffer contents that tie with the pool values about half the time.
     if r.chance(60) {
-        for w in 0x80000..0xC6000 {
+        for w in &mut gs.vram[0x80000..0xC6000] {
             if r.chance(70) {
-                gs.vram[w] = pool[r.below(4) as usize];
+                *w = pool[r.below(4) as usize];
             }
         }
     }
