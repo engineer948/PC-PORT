@@ -694,6 +694,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
             "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func})).collect::<Vec<_>>()},
             "thread_switches": r.thread_switches,
+            "threads": r.threads.iter().map(|t| serde_json::json!({"id": t.id, "status": t.status, "prio": t.prio, "entry": format!("{:#010x}", t.entry), "wait": t.wait, "wait_sema": t.wait_sema, "wakeups": t.wakeups, "pc": t.pc.map(|v| format!("{v:#010x}")), "ra": t.ra.map(|v| format!("{v:#010x}"))})).collect::<Vec<_>>(),
+            "semas": r.semas.iter().map(|s| serde_json::json!({"id": s.id, "count": s.count, "max": s.max, "waiters": s.waiters})).collect::<Vec<_>>(),
             "vblanks": r.vblanks,
             "file_opens": {"untrusted": true, "files": r.file_opens.iter().map(|f| serde_json::json!({"path": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&f.name), 256).0, "result": f.result})).collect::<Vec<_>>()},
             "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
