@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-12 (D71 playable window part 1: keyboard → pad, `--pad-script`, real-time pacing, silent audsrv HLE; ELF not available → north star not re-measured)._
+_Last updated: 2026-12-12 (D72 Vulkan 3: blending, depth/alpha test, all layouts + CLUT, lines, `GsOp` replay with VRAM transfers; ELF not available)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -20,7 +20,14 @@ Smoke-tested under Xvfb with the validation layer (clean). No real-time pacing y
 `gpu-vk::hwpack` packs them (or names the `Skip` reason: blending, depth/alpha test, indexed formats, lines),
 `hwraster::HwRaster` draws them with `shaders/raster.comp` (int64 edge functions, one dispatch per primitive) into a
 4 MiB VRAM mirror. Random scenes match the software renderer word for word (flat, Gouraud, FST textures, all
-colour formats, FBMSK, wrap modes, bilinear); STQ within 0.001 %. Not yet used by `run --window` (SCHEDULE 11).
+colour formats, FBMSK, wrap modes, bilinear); STQ within 0.001 %.
+
+**Vulkan 3 DONE (D72, SCHEDULE 11):** the shader now does alpha blending, alpha test (AFAIL), depth test + Z write
+(Z32/24/16/16S; exact triangle Z via split 16-bit halves instead of i128), every memory layout (frames/Z/textures in
+any known format), indexed textures through per-draw CLUT snapshots, and lines. `Gs::record` is a `GsOp` stream
+(draws, uploads, local copies, CLUT loads); transfers/CLUT loads live in `gpu-ps2::xfer`, shared by the software
+renderer and `HwRaster::draw(vram, clut, ops)`, which applies them between GPU batches. Still not used by
+`run --window` (NEXT 2).
 
 **Playable window part 1 DONE (D71, NEXT 1):** keyboard → pad port 0 in `run --window` (arrows, X/Z/S/A, Enter,
 Backspace, Q/E, 1/3; focus loss releases all), deterministic `run --pad-script "600:cross,606:none"` (guest VSyncs;
@@ -115,7 +122,7 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
   → CSR/SIGLBLID + GS interrupt (D48); no CSM2, mipmaps, DATE, dithering, local→host. PATH1/2/3 all feed the GIF
   (D63); packets are atomic only because the model is instant (no real arbitration).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
-  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70) is tested but not wired into runs.
+  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) is tested but not wired into runs.
 - MCP tools missing vs. plan: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`.
 
 ## Test counts
