@@ -21,8 +21,8 @@ pc-port-arch-toy = { path = "crates/arch-toy" }
 pc-port-mcp = { path = "crates/mcp" }
 
 # External crates: exact pins, rationale in docs/DECISIONS.md
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 regex = "=1.13.2"
 clap = { version = "=4.6.10", features = ["derive"] }
 anyhow = "=1.0.105"

@@ -1100,3 +1100,8 @@ All register/cause/format details below are from memory of public PS2 hardware d
   (changes with every HLE change, like D71's reasoning). No time zone is applied (the PS2 RTC is JST; libraries
   that convert it see 2000-01-01 09:00 or 1999-12-31 15:00 — both fine for elapsed-time loops). File stat times
   (`STAT_TIME`) stay fixed.
+- **Dependency bump (same session):** `cargo audit` (RustSec database) flagged the pinned serde_json 1.0.154
+  (RUSTSEC-2026-0649/0650/0659: stack overflow and skipped validation on untrusted input — relevant to the MCP
+  server, which parses client JSON) and a yanked serde 1.0.229 → pins moved to serde_json =1.0.157 and serde
+  =1.0.230 (lockfile: serde_core/serde_derive 1.0.230, pin-project-lite 0.2.19). Left: chrono "unmaintained"
+  warning, pulled in by rmcp/schemars (no fixed version; no action until those crates move).
