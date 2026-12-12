@@ -2,7 +2,9 @@
 // GS primitive rasterizer on a mirror of GS local memory (DECISIONS D70).
 // Reproduces crates/gpu-ps2/src/raster.rs + mem.rs: same fixed-point rules,
 // bit-exact for flat, Gouraud and FST-textured pixels (64-bit integer edge
-// functions); STQ coordinates are f32 here (f64 in the reference).
+// functions); STQ coordinates are f32 here (f64 in the reference). D72 adds
+// alpha blending, depth test + Z write, alpha test, every memory layout and
+// indexed textures through per-draw CLUT snapshots.
 // Rebuild the SPIR-V with scripts/build-shaders.sh after every change.
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
@@ -11,20 +13,23 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer Vram { uint vram[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Prims { uint prims[]; };
+// CLUT snapshots, 512 raw entries each; W_CLUT picks one (D72).
+layout(std430, set = 0, binding = 2) readonly buffer Clut { uint cluts[]; };
 
 // Index of the primitive record (PRIM_WORDS uints each) to draw.
 layout(push_constant) uniform Push { uint prim; } pc;
 
 // Record layout: keep in sync with crates/gpu-vk/src/hwraster.rs.
-const uint PRIM_WORDS = 64;
-const uint W_FLAGS = 0;   // kind (bits 0-1: 0 point, 1 sprite, 2 triangle), flags below
+const uint PRIM_WORDS = 80;
+const uint W_FLAGS = 0;   // kind (bits 0-1: 0 point, 1 sprite, 2 triangle, 3 line), flags below
 const uint W_FPSM = 1;
 const uint W_FBASE = 2;   // words
 const uint W_FBW = 3;
 const uint W_FMASK = 4;
 const uint W_SC = 5;      // x0, x1, y0, y1 (inclusive)
 const uint W_ORIGIN = 9;  // first pixel x, y of the dispatch
-const uint W_EXTENT = 11; // pixels covered by the dispatch (w, h)
+const uint W_EXTENT = 11; // pixels covered by the dispatch (w, h): words 11, 12
+
 const uint W_TPSM = 13;
 const uint W_TBASE = 14;  // words
 const uint W_TBW = 15;
@@ -38,7 +43,16 @@ const uint W_AEM = 27;
 const uint W_MMIN = 28;
 const uint W_L = 29;
 const uint W_K = 30;      // signed, 1/16
+const uint W_FIX = 31;    // ALPHA.FIX
 const uint W_VERT = 32;   // 3 x 8 words: x, y, rgba, u, v, s, t, q (f32 bits)
+const uint W_Z = 56;      // 3 words: vertex z
+const uint W_ZPSM = 59;
+const uint W_ZBASE = 60;  // words
+const uint W_TEST = 61;   // TEST bits 0-18 (ATE, ATST, AREF, AFAIL, ZTE, ZTST)
+const uint W_CPSM = 62;
+const uint W_CSA = 63;
+const uint W_CLUT = 64;   // CLUT snapshot index
+const uint W_ALPHA = 65;  // ALPHA bits 0-7 (A, B, C, D selectors)
 
 const uint F_GOURAUD = 1u << 4;
 const uint F_TEX = 1u << 5;
@@ -46,42 +60,89 @@ const uint F_FST = 1u << 6;
 const uint F_TCC = 1u << 7;
 const uint F_LCM = 1u << 8;
 const uint F_MMAG = 1u << 9;
+const uint F_ABE = 1u << 10;
+const uint F_ZTE = 1u << 11;   // depth test on with a known Z format
+const uint F_ATE = 1u << 12;
+const uint F_ZWRITE = 1u << 13; // ZBUF.ZMSK == 0
 
 const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
+const uint PSMT8 = 0x13u, PSMT4 = 0x14u, PSMT8H = 0x1Bu, PSMT4HL = 0x24u, PSMT4HH = 0x2Cu;
+const uint PSMZ32 = 0x30u, PSMZ24 = 0x31u, PSMZ16 = 0x32u, PSMZ16S = 0x3Au;
 
 uint P(uint w) { return prims[pc.prim * PRIM_WORDS + w]; }
 int Pi(uint w) { return int(P(w)); }
 
-// --- GS memory layout (mem.rs, colour formats only) ---
+// --- GS memory layout (mem.rs, every format) ---
 const uint BLOCK32[32] = uint[](0, 1, 4, 5, 16, 17, 20, 21, 2, 3, 6, 7, 18, 19, 22, 23,
                                 8, 9, 12, 13, 24, 25, 28, 29, 10, 11, 14, 15, 26, 27, 30, 31);
+const uint BLOCK32Z[32] = uint[](24, 25, 28, 29, 8, 9, 12, 13, 26, 27, 30, 31, 10, 11, 14, 15,
+                                 16, 17, 20, 21, 0, 1, 4, 5, 18, 19, 22, 23, 2, 3, 6, 7);
 const uint BLOCK16[32] = uint[](0, 2, 8, 10, 1, 3, 9, 11, 4, 6, 12, 14, 5, 7, 13, 15,
                                 16, 18, 24, 26, 17, 19, 25, 27, 20, 22, 28, 30, 21, 23, 29, 31);
 const uint BLOCK16S[32] = uint[](0, 2, 16, 18, 1, 3, 17, 19, 8, 10, 24, 26, 9, 11, 25, 27,
                                  4, 6, 20, 22, 5, 7, 21, 23, 12, 14, 28, 30, 13, 15, 29, 31);
+const uint BLOCK16Z[32] = uint[](24, 26, 16, 18, 25, 27, 17, 19, 28, 30, 20, 22, 29, 31, 21, 23,
+                                 8, 10, 0, 2, 9, 11, 1, 3, 12, 14, 4, 6, 13, 15, 5, 7);
+const uint BLOCK16SZ[32] = uint[](24, 26, 8, 10, 25, 27, 9, 11, 16, 18, 0, 2, 17, 19, 1, 3,
+                                  28, 30, 12, 14, 29, 31, 13, 15, 20, 22, 4, 6, 21, 23, 5, 7);
 const uint COLUMN32[16] = uint[](0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
 
 // Word, shift and bit count of pixel (x, y); bits == 0 for unknown formats.
 uvec3 locate(uint psm, uint base, uint bw, uint x, uint y) {
     bw = max(bw, 1u);
-    uint word = ((y % 8u) / 2u) * 16u + COLUMN32[(y % 2u) * 8u + (x % 8u)];
-    uint page, block, shift, bits;
-    if (psm == PSMCT32 || psm == PSMCT24) {
-        page = (y / 32u) * bw + x / 64u;
-        block = BLOCK32[((y / 8u) % 4u) * 8u + (x / 8u) % 8u];
+    uint pw = 64u, ph = 32u, ppr = bw;
+    if (psm == PSMT8) { pw = 128u; ph = 64u; ppr = max(bw / 2u, 1u); }
+    else if (psm == PSMT4) { pw = 128u; ph = 128u; ppr = max(bw / 2u, 1u); }
+    else if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) { ph = 64u; }
+    uint block, word, shift, bits;
+    if (psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24 || psm == PSMT8H ||
+        psm == PSMT4HL || psm == PSMT4HH) {
+        uint i = ((y / 8u) % 4u) * 8u + (x / 8u) % 8u;
+        block = (psm == PSMZ32 || psm == PSMZ24) ? BLOCK32Z[i] : BLOCK32[i];
+        word = ((y % 8u) / 2u) * 16u + COLUMN32[(y % 2u) * 8u + (x % 8u)];
         shift = 0u;
-        bits = psm == PSMCT24 ? 24u : 32u;
-    } else if (psm == PSMCT16 || psm == PSMCT16S) {
-        page = (y / 64u) * bw + x / 64u;
+        bits = 32u;
+        if (psm == PSMCT24 || psm == PSMZ24) bits = 24u;
+        else if (psm == PSMT8H) { shift = 24u; bits = 8u; }
+        else if (psm == PSMT4HL) { shift = 24u; bits = 4u; }
+        else if (psm == PSMT4HH) { shift = 28u; bits = 4u; }
+    } else if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) {
         uint i = ((y / 8u) % 8u) * 4u + (x / 16u) % 4u;
-        block = psm == PSMCT16 ? BLOCK16[i] : BLOCK16S[i];
+        if (psm == PSMCT16) block = BLOCK16[i];
+        else if (psm == PSMCT16S) block = BLOCK16S[i];
+        else if (psm == PSMZ16) block = BLOCK16Z[i];
+        else block = BLOCK16SZ[i];
+        word = ((y % 8u) / 2u) * 16u + COLUMN32[(y % 2u) * 8u + (x % 8u)];
         shift = 16u * ((x % 16u) / 8u);
         bits = 16u;
+    } else if (psm == PSMT8 || psm == PSMT4) {
+        uint bx;
+        if (psm == PSMT8) {
+            block = BLOCK32[((y / 16u) % 4u) * 8u + (x / 16u) % 8u];
+            bx = x % 16u;
+            bits = 8u;
+        } else {
+            block = BLOCK16[((y / 16u) % 8u) * 4u + (x / 32u) % 4u];
+            bx = x % 32u;
+            bits = 4u;
+        }
+        // Column c holds rows 4c..4c+3; halves swap in rows 2-3 of even
+        // columns and rows 0-1 of odd columns (mem.rs).
+        uint c = (y % 16u) / 4u, r = y % 4u;
+        uint swp = ((r / 2u) ^ (c % 2u)) & 1u;
+        uint xx = (bx % 8u) ^ (4u * swp);
+        word = c * 16u + COLUMN32[(r % 2u) * 8u + xx];
+        shift = bits * (2u * (bx / 8u) + r / 2u);
     } else {
         return uvec3(0u);
     }
+    uint page = (y / ph) * ppr + x / pw;
     uint a = base + page * 2048u + block * 64u + word;
     return uvec3(a & 0xFFFFFu, shift, bits);
+}
+
+bool indexed(uint psm) {
+    return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
 }
 
 uint field_mask(uint bits) { return bits >= 32u ? 0xFFFFFFFFu : (1u << bits) - 1u; }
@@ -118,10 +179,18 @@ uvec4 texel(int u, int v) {
     uint psm = P(W_TPSM);
     uvec3 l = locate(psm, P(W_TBASE), P(W_TBW), uint(u) & 0x7FFu, uint(v) & 0x7FFu);
     uint raw = l.z == 0u ? 0u : read_px(l);
+    uint fmt = psm;
+    bool b16 = l.z == 16u;
+    if (indexed(psm)) {
+        uint i = l.z == 4u ? P(W_CSA) * 16u + raw : raw;
+        raw = cluts[P(W_CLUT) * 512u + (i & 511u)];
+        fmt = P(W_CPSM);
+        b16 = fmt == PSMCT16 || fmt == PSMCT16S || fmt == PSMZ16 || fmt == PSMZ16S;
+    }
     bool aem = P(W_AEM) != 0u;
-    if (l.z == 16u) return expand16(raw, P(W_TA0), P(W_TA1), aem);
+    if (b16) return expand16(raw, P(W_TA0), P(W_TA1), aem);
     uvec4 c = uvec4(raw & 0xFFu, (raw >> 8) & 0xFFu, (raw >> 16) & 0xFFu, raw >> 24);
-    if (psm == PSMCT24) c.a = (aem && c.rgb == uvec3(0u)) ? 0u : P(W_TA0);
+    if (fmt == PSMCT24 || fmt == PSMZ24) c.a = (aem && c.rgb == uvec3(0u)) ? 0u : P(W_TA0);
     return c;
 }
 
@@ -188,23 +257,77 @@ uvec4 sample_stq(float s, float t, float q) {
     return texel(int(floor(u)), int(floor(v)));
 }
 
-// --- frame writes (raster.rs `plot` without tests/blending) ---
-void plot(int x, int y, uvec4 c) {
-    if (x < Pi(W_SC) || x > Pi(W_SC + 1) || y < Pi(W_SC + 2) || y > Pi(W_SC + 3) || x < 0 || y < 0) return;
-    uvec3 l = locate(P(W_FPSM), P(W_FBASE), P(W_FBW), uint(x), uint(y));
-    if (l.z == 0u) return;
-    uint keep, v;
-    if (l.z == 16u) {
-        keep = mask16(P(W_FMASK));
-        v = pack16(c);
-    } else {
-        keep = P(W_FMASK);
-        v = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
-    }
-    uint fm = field_mask(l.z);
-    uint wbits = (~keep & fm) << l.y;
+// --- frame writes (raster.rs `plot`, `blend`) ---
+// Writes the bits of field l selected by `wmask` (unshifted) to value v.
+void write_px(uvec3 l, uint v, uint wmask) {
+    uint wbits = (wmask & field_mask(l.z)) << l.y;
     atomicAnd(vram[l.x], ~wbits);
     atomicOr(vram[l.x], (v << l.y) & wbits);
+}
+
+// ((A - B) * C >> 7) + D per colour channel, clamped; source alpha kept.
+// Selectors A/B/D: 0 = source, 1 = destination, 2 = 0.
+ivec3 blend_sel(uint sel, uvec4 cs, uvec4 cd) {
+    return sel == 0u ? ivec3(cs.rgb) : sel == 1u ? ivec3(cd.rgb) : ivec3(0);
+}
+
+uvec4 blend(uvec4 cs, uvec4 cd) {
+    uint al = P(W_ALPHA);
+    uint csel = (al >> 4) & 3u;
+    int c = csel == 0u ? int(cs.a) : csel == 1u ? int(cd.a) : int(P(W_FIX));
+    ivec3 v = (((blend_sel(al & 3u, cs, cd) - blend_sel((al >> 2) & 3u, cs, cd)) * c) >> 7) +
+              blend_sel((al >> 6) & 3u, cs, cd);
+    return uvec4(uvec3(clamp(v, ivec3(0), ivec3(255))), cs.a);
+}
+
+void plot(int x, int y, uvec4 c, uint z) {
+    if (x < Pi(W_SC) || x > Pi(W_SC + 1) || y < Pi(W_SC + 2) || y > Pi(W_SC + 3) || x < 0 || y < 0) return;
+    uint flags = P(W_FLAGS);
+    bool write_fb = true, write_z = true;
+    uint fmask = P(W_FMASK);
+    uint test = P(W_TEST);
+    if ((flags & F_ATE) != 0u) {
+        uint atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, a = c.a;
+        bool pass;
+        if (atst == 0u) pass = false;
+        else if (atst == 1u) pass = true;
+        else if (atst == 2u) pass = a < aref;
+        else if (atst == 3u) pass = a <= aref;
+        else if (atst == 4u) pass = a == aref;
+        else if (atst == 5u) pass = a >= aref;
+        else if (atst == 6u) pass = a > aref;
+        else pass = a != aref;
+        if (!pass) {
+            uint afail = (test >> 12) & 3u;
+            if (afail == 0u) return;
+            if (afail == 1u) write_z = false;
+            else if (afail == 2u) write_fb = false;
+            else { write_z = false; fmask |= 0xFF000000u; }
+        }
+    }
+    if ((flags & F_ZTE) != 0u) {
+        uvec3 zl = locate(P(W_ZPSM), P(W_ZBASE), P(W_FBW), uint(x), uint(y));
+        uint zz = min(z, field_mask(zl.z));
+        uint old = read_px(zl);
+        uint ztst = (test >> 17) & 3u;
+        bool pass = ztst == 1u || (ztst == 2u && zz >= old) || (ztst == 3u && zz > old);
+        if (!pass) return;
+        if (write_z && (flags & F_ZWRITE) != 0u) write_px(zl, zz, 0xFFFFFFFFu);
+    }
+    if (!write_fb) return;
+    uvec3 l = locate(P(W_FPSM), P(W_FBASE), P(W_FBW), uint(x), uint(y));
+    if (l.z == 0u) return;
+    uint old = read_px(l);
+    if (l.z == 16u) {
+        // A 16-bit destination's alpha is 0x80 when its A bit is set.
+        if ((flags & F_ABE) != 0u) c = blend(c, expand16(old, 0u, 0x80u, false));
+        write_px(l, pack16(c), ~mask16(fmask));
+    } else {
+        if ((flags & F_ABE) != 0u) {
+            c = blend(c, uvec4(old & 0xFFu, (old >> 8) & 0xFFu, (old >> 16) & 0xFFu, old >> 24));
+        }
+        write_px(l, c.r | (c.g << 8) | (c.b << 16) | (c.a << 24), ~fmask);
+    }
 }
 
 // --- vertices ---
@@ -219,6 +342,8 @@ vec3 vstq(uint k) {
     return vec3(uintBitsToFloat(P(b)), uintBitsToFloat(P(b + 1u)), uintBitsToFloat(P(b + 2u)));
 }
 
+uint vz(uint k) { return P(W_Z + k); }
+
 int64_t edge(ivec2 a, ivec2 b, int64_t px, int64_t py) {
     return int64_t(b.x - a.x) * (py - int64_t(a.y)) - int64_t(b.y - a.y) * (px - int64_t(a.x));
 }
@@ -229,7 +354,7 @@ void sprite(int px, int py) {
     ivec2 a = vxy(0u), b = vxy(1u);
     uvec4 col = vrgba(1u);
     if ((P(W_FLAGS) & F_TEX) == 0u) {
-        plot(px, py, col);
+        plot(px, py, col, vz(1u));
         return;
     }
     int x0 = min(a.x, b.x), x1 = max(a.x, b.x), y0 = min(a.y, b.y), y1 = max(a.y, b.y);
@@ -255,7 +380,7 @@ void sprite(int px, int py) {
         float q = swx ? cb.z : ca.z;
         t = sample_stq(cu, cv, q);
     }
-    plot(px, py, tfx(t, col));
+    plot(px, py, tfx(t, col), vz(1u));
 }
 
 void triangle(int px, int py) {
@@ -301,7 +426,42 @@ void triangle(int px, int py) {
         }
         c = tfx(t, c);
     }
-    plot(px, py, c);
+    // z = floor(sum(w_k z_k) / area) without 128-bit integers: w_k < 2^36,
+    // so split z into 16-bit halves (every partial sum fits in int64) and
+    // divide in two steps. Inside the triangle every w_k >= 0.
+    int64_t zh = 0, zlo = 0;
+    uint zs[3] = uint[](vz(0u), vz(k1), vz(k2));
+    int64_t ws[3] = int64_t[](w0, w1, w2);
+    for (int k = 0; k < 3; k++) {
+        zh += ws[k] * int64_t(zs[k] >> 16);
+        zlo += ws[k] * int64_t(zs[k] & 0xFFFFu);
+    }
+    int64_t q1 = zh / area, r1 = zh - q1 * area;
+    int64_t zq = q1 * 65536 + (r1 * 65536 + zlo) / area;
+    plot(px, py, c, uint(clamp(zq, int64_t(0), int64_t(0xFFFFFFFFu))));
+}
+
+// Pixel i of a line (raster.rs `line`): endpoints rounded to pixels, n =
+// the longer axis length (<= 4096), i in 0..max(n, 1), last pixel not drawn.
+void line(uint i) {
+    ivec2 a = vxy(0u), b = vxy(1u);
+    int x0 = (a.x + 8) >> 4, y0 = (a.y + 8) >> 4, x1 = (b.x + 8) >> 4, y1 = (b.y + 8) >> 4;
+    int n = min(max(abs(x1 - x0), abs(y1 - y0)), 4096);
+    int ii = int(i);
+    int x = x0, y = y0;
+    uvec4 c = vrgba(1u);
+    uint z = vz(1u);
+    if (n != 0) {
+        x = x0 + (x1 - x0) * ii / n;
+        y = y0 + (y1 - y0) * ii / n;
+        if ((P(W_FLAGS) & F_GOURAUD) != 0u) {
+            ivec4 c0 = ivec4(vrgba(0u)), c1 = ivec4(vrgba(1u));
+            c = uvec4((c0 + (c1 - c0) * ii / n) & 0xFF);
+        }
+        int64_t za = int64_t(vz(0u)), zb = int64_t(vz(1u));
+        z = uint(za + (zb - za) * int64_t(ii) / int64_t(n));
+    }
+    plot(x, y, c, z);
 }
 
 void main() {
@@ -310,10 +470,12 @@ void main() {
     int px = Pi(W_ORIGIN) + int(g.x), py = Pi(W_ORIGIN + 1u) + int(g.y);
     uint kind = P(W_FLAGS) & 3u;
     if (kind == 0u) {
-        plot(px, py, vrgba(0u));
+        plot(px, py, vrgba(0u), vz(0u));
     } else if (kind == 1u) {
         sprite(px, py);
-    } else {
+    } else if (kind == 2u) {
         triangle(px, py);
+    } else {
+        line(g.x);
     }
 }

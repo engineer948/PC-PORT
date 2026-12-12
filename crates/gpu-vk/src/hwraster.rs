@@ -1,28 +1,37 @@
 //! Compute rasterizer on a GS VRAM mirror (D70): runs `shaders/raster.comp`
 //! over packed draw calls, one dispatch per primitive, in submission order.
+//! D72: replays a whole recorded [`GsOp`] stream — runs of draws go to the
+//! GPU in one submission, VRAM transfers and CLUT loads between them are
+//! applied in order by the shared `gpu-ps2::xfer` code on the mapped buffer
+//! (GPU idle), and indexed draws read a CLUT snapshot taken at draw time.
 
 use std::ffi::c_void;
 
 use ash::vk;
-use pc_port_gpu_ps2::DrawCall;
+use pc_port_gpu_ps2::{xfer, GsOp};
 
-use crate::hwpack::{self, Skip, PRIM_WORDS};
+use crate::hwpack::{self, Packed, Skip, PRIM_WORDS};
 use crate::{vkr, Gpu, Result, VkError};
 
 const VRAM_WORDS: usize = 1 << 20;
 const VRAM_BYTES: u64 = (VRAM_WORDS * 4) as u64;
 const REC_BYTES: u64 = (PRIM_WORDS * 4) as u64;
+/// Entries per CLUT snapshot.
+pub const CLUT_WORDS: usize = 512;
+const CLUT_BYTES: u64 = (CLUT_WORDS * 4) as u64;
 /// Most skipped calls listed individually in a report; counts stay exact.
 const SKIP_LIST_CAP: usize = 4096;
-/// A record covers at most 2048×2048 pixels = 256×256 work groups.
-const MAX_GROUPS: u32 = 256;
+/// A record covers at most 2048×2048 pixels = 256×256 work groups (lines:
+/// up to 4096 × 1 = 512 groups wide).
+const MAX_GROUPS: u32 = 512;
 
 /// What one [`HwRaster::draw`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HwReport {
-    /// Calls rasterized on the GPU.
+    /// Draw calls rasterized on the GPU.
     pub drawn: usize,
-    /// Calls not handled (index into the input, reason); capped at 4096 entries.
+    /// Draw calls not handled (index into the op stream, reason); capped at
+    /// 4096 entries.
     pub skipped: Vec<(usize, Skip)>,
     /// Exact number of skipped calls (may exceed `skipped.len()`).
     pub skipped_count: usize,
@@ -43,6 +52,10 @@ pub struct HwRaster<'g> {
     prims_mem: vk::DeviceMemory,
     prims_ptr: *mut u32,
     prims_cap: usize, // records
+    clut_buf: vk::Buffer,
+    clut_mem: vk::DeviceMemory,
+    clut_ptr: *mut u32,
+    clut_cap: usize, // snapshots
 }
 
 impl<'g> HwRaster<'g> {
@@ -65,6 +78,10 @@ impl<'g> HwRaster<'g> {
             prims_mem: vk::DeviceMemory::null(),
             prims_ptr: std::ptr::null_mut(),
             prims_cap: 0,
+            clut_buf: vk::Buffer::null(),
+            clut_mem: vk::DeviceMemory::null(),
+            clut_ptr: std::ptr::null_mut(),
+            clut_cap: 0,
         };
         // On error `Drop` destroys whatever was created (null handles are skipped).
         s.init()?;
@@ -83,7 +100,7 @@ impl<'g> HwRaster<'g> {
                 "vkCreateShaderModule",
                 dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None),
             )?;
-            let binds = [0, 1].map(|b| {
+            let binds = [0, 1, 2].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -130,7 +147,7 @@ impl<'g> HwRaster<'g> {
             self.pipeline = pipes[0];
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(2)];
+                .descriptor_count(3)];
             self.pool = vkr(
                 "vkCreateDescriptorPool",
                 dev.create_descriptor_pool(
@@ -151,7 +168,7 @@ impl<'g> HwRaster<'g> {
         }
         let (b, m, p) = self.alloc_mapped(VRAM_BYTES)?;
         (self.vram_buf, self.vram_mem, self.vram_ptr) = (b, m, p as *mut u32);
-        self.grow_prims(64)
+        self.grow(64, 1)
     }
 
     /// A host-visible coherent storage buffer, mapped.
@@ -183,9 +200,9 @@ impl<'g> HwRaster<'g> {
         }
     }
 
-    /// Makes the prims buffer hold at least `n` records (GPU idle) and points
-    /// the descriptor set at both buffers.
-    fn grow_prims(&mut self, n: usize) -> Result<()> {
+    /// Makes the prims buffer hold at least `n` records and the CLUT buffer
+    /// `c` snapshots (GPU idle), and points the descriptor set at all three.
+    fn grow(&mut self, n: usize, c: usize) -> Result<()> {
         if n > self.prims_cap {
             let cap = n.next_power_of_two();
             let (b, m, p) = self.alloc_mapped(cap as u64 * REC_BYTES)?;
@@ -193,23 +210,39 @@ impl<'g> HwRaster<'g> {
             (self.prims_buf, self.prims_mem, self.prims_ptr) = (b, m, p as *mut u32);
             self.prims_cap = cap;
         }
-        let vi = [vk::DescriptorBufferInfo::default()
-            .buffer(self.vram_buf)
-            .range(vk::WHOLE_SIZE)];
-        let pi = [vk::DescriptorBufferInfo::default()
-            .buffer(self.prims_buf)
-            .range(vk::WHOLE_SIZE)];
+        let c = c.max(1);
+        if c > self.clut_cap {
+            let cap = c.next_power_of_two();
+            let (b, m, p) = self.alloc_mapped(cap as u64 * CLUT_BYTES)?;
+            self.free_cluts();
+            (self.clut_buf, self.clut_mem, self.clut_ptr) = (b, m, p as *mut u32);
+            self.clut_cap = cap;
+        }
+        let info = |b: vk::Buffer| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(b)
+                .range(vk::WHOLE_SIZE)]
+        };
+        let (vi, pi, ci) = (
+            info(self.vram_buf),
+            info(self.prims_buf),
+            info(self.clut_buf),
+        );
+        fn write<'a>(
+            set: vk::DescriptorSet,
+            binding: u32,
+            i: &'a [vk::DescriptorBufferInfo; 1],
+        ) -> vk::WriteDescriptorSet<'a> {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(i)
+        }
         let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&vi),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&pi),
+            write(self.set, 0, &vi),
+            write(self.set, 1, &pi),
+            write(self.set, 2, &ci),
         ];
         // SAFETY: the set is idle (callers waited on the fence); buffers are live.
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
@@ -230,20 +263,82 @@ impl<'g> HwRaster<'g> {
         self.prims_cap = 0;
     }
 
-    /// Rasterizes `calls` into `vram` (4 MiB of GS words) on the GPU, in order.
-    /// Calls the packer rejects are reported, not drawn.
-    pub fn draw(&mut self, vram: &mut [u32], calls: &[DrawCall]) -> Result<HwReport> {
-        if vram.len() != VRAM_WORDS {
+    fn free_cluts(&mut self) {
+        // SAFETY: the GPU is idle with respect to these (fence waited / dropping).
+        unsafe {
+            if self.clut_buf != vk::Buffer::null() {
+                self.gpu.device.destroy_buffer(self.clut_buf, None);
+                self.gpu.device.free_memory(self.clut_mem, None); // also unmaps
+            }
+        }
+        self.clut_buf = vk::Buffer::null();
+        self.clut_mem = vk::DeviceMemory::null();
+        self.clut_ptr = std::ptr::null_mut();
+        self.clut_cap = 0;
+    }
+
+    /// Replays `ops` over `vram` (4 MiB of GS words) and `clut` (the 512-entry
+    /// CLUT at the start of the stream), in order: draws on the GPU,
+    /// transfers and CLUT loads through `gpu-ps2::xfer`. Both are updated in
+    /// place. Draws the packer rejects are reported, not drawn.
+    pub fn draw(&mut self, vram: &mut [u32], clut: &mut [u32], ops: &[GsOp]) -> Result<HwReport> {
+        if vram.len() != VRAM_WORDS || clut.len() != CLUT_WORDS {
             return Err(VkError::Unsupported(format!(
-                "VRAM must be {VRAM_WORDS} words, got {}",
-                vram.len()
+                "VRAM/CLUT must be {VRAM_WORDS}/{CLUT_WORDS} words, got {}/{}",
+                vram.len(),
+                clut.len()
             )));
         }
         let mut report = HwReport::default();
-        let mut packed = Vec::with_capacity(calls.len());
-        for (i, c) in calls.iter().enumerate() {
-            match hwpack::pack(c) {
-                Ok(p) => packed.push(p),
+        // The previous submission (if any) must be done before touching buffers.
+        self.gpu.wait_idle_frame()?;
+        // SAFETY: the mapping is live, coherent, VRAM_BYTES long; the GPU is idle.
+        unsafe { std::ptr::copy_nonoverlapping(vram.as_ptr(), self.vram_ptr, VRAM_WORDS) };
+        let mut batch: Vec<Packed> = Vec::new();
+        let mut snaps: Vec<u32> = Vec::new();
+        // Snapshot index of the current CLUT in `snaps`, if taken.
+        let mut slot: Option<u32> = None;
+        for (i, op) in ops.iter().enumerate() {
+            let GsOp::Draw(call) = op else {
+                self.submit(&batch, &snaps)?;
+                batch.clear();
+                snaps.clear();
+                slot = None;
+                // SAFETY: the GPU is idle (submit waited) and the host-read
+                // barrier ran; nothing else aliases the mapping.
+                let mirror = unsafe { std::slice::from_raw_parts_mut(self.vram_ptr, VRAM_WORDS) };
+                match op {
+                    GsOp::Image {
+                        blt,
+                        pos,
+                        rr,
+                        first,
+                        px,
+                    } => {
+                        xfer::image_pixels(mirror, *blt, *pos, *rr, *first, px);
+                    }
+                    GsOp::Copy { blt, pos, rr } => {
+                        xfer::local_copy(mirror, *blt, *pos, *rr);
+                    }
+                    GsOp::Clut { tex0 } => {
+                        xfer::load_clut(mirror, clut, *tex0);
+                    }
+                    GsOp::Draw(_) => unreachable!(),
+                }
+                continue;
+            };
+            match hwpack::pack(call) {
+                Ok(mut p) => {
+                    if hwpack::uses_clut(&p.words) {
+                        let s = *slot.get_or_insert_with(|| {
+                            snaps.extend_from_slice(clut);
+                            (snaps.len() / CLUT_WORDS - 1) as u32
+                        });
+                        hwpack::set_clut(&mut p.words, s);
+                    }
+                    batch.push(p);
+                    report.drawn += 1;
+                }
                 Err(s) => {
                     report.skipped_count += 1;
                     if report.skipped.len() < SKIP_LIST_CAP {
@@ -252,18 +347,24 @@ impl<'g> HwRaster<'g> {
                 }
             }
         }
-        report.drawn = packed.len();
+        self.submit(&batch, &snaps)?;
+        // SAFETY: the GPU is idle (submit waited) and the host-read barrier ran.
+        unsafe { std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS) };
+        Ok(report)
+    }
+
+    /// Runs `packed` on the GPU over the mapped VRAM (one dispatch + barrier
+    /// per record) with CLUT snapshots `snaps`, and waits for it.
+    fn submit(&mut self, packed: &[Packed], snaps: &[u32]) -> Result<()> {
         if packed.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
         let gpu = self.gpu;
-        // The previous submission (if any) must be done before touching buffers.
         gpu.wait_idle_frame()?;
-        self.grow_prims(packed.len())?;
+        self.grow(packed.len(), snaps.len() / CLUT_WORDS)?;
         // SAFETY: both mappings are live, coherent and large enough
-        // (VRAM_BYTES / prims_cap records); the GPU is idle.
+        // (prims_cap records, clut_cap snapshots); the GPU is idle.
         unsafe {
-            std::ptr::copy_nonoverlapping(vram.as_ptr(), self.vram_ptr, VRAM_WORDS);
             for (i, p) in packed.iter().enumerate() {
                 std::ptr::copy_nonoverlapping(
                     p.words.as_ptr(),
@@ -271,6 +372,7 @@ impl<'g> HwRaster<'g> {
                     PRIM_WORDS,
                 );
             }
+            std::ptr::copy_nonoverlapping(snaps.as_ptr(), self.clut_ptr, snaps.len());
         }
         let dev = &gpu.device;
         let cmd = gpu.cmd;
@@ -327,7 +429,7 @@ impl<'g> HwRaster<'g> {
                 );
                 let gx = p.width.div_ceil(8).min(MAX_GROUPS);
                 let gy = p.height.div_ceil(8).min(MAX_GROUPS);
-                debug_assert!(p.width <= 2048 && p.height <= 2048);
+                debug_assert!(p.width <= 4096 && p.height <= 2048);
                 dev.cmd_dispatch(cmd, gx, gy, 1);
                 buf_barrier(
                     vk::AccessFlags::SHADER_WRITE,
@@ -354,10 +456,8 @@ impl<'g> HwRaster<'g> {
                 ),
             )?;
             gpu.wait_idle_frame()?;
-            // SAFETY (copy): the GPU finished and the host-read barrier ran.
-            std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS);
         }
-        Ok(report)
+        Ok(())
     }
 }
 
@@ -368,6 +468,7 @@ impl Drop for HwRaster<'_> {
         unsafe {
             let _ = dev.device_wait_idle();
             self.free_prims();
+            self.free_cluts();
             if self.vram_buf != vk::Buffer::null() {
                 dev.destroy_buffer(self.vram_buf, None);
                 dev.free_memory(self.vram_mem, None);

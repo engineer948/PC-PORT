@@ -269,3 +269,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   and the reboot reset the whole pad HLE, so a `--pad-script` set at start never reached the game (the window's
   keyboard hid it by rewriting the input every chunk). Found by tracing the button halfword after `padRead`
   (`--trace-pc` one instruction after the load: the trace hook sees registers *before* the traced pc executes).
+- **Shader record layouts: multi-word fields hide overlaps** (D72): a new `W_ALPHA = 12` collided with `W_EXTENT + 1`
+  (the dispatch height); blending read the height as selectors. Comment every multi-word field with its word range.
+- **GLSL hex literals without `u` are signed** (D72): `int64_t(0xFFFFFFFF)` is −1, so `clamp(z, 0, …)` saturated
+  every interpolated Z to 0xFFFFFFFF. Write `0xFFFFFFFFu`. Both found in minutes by switching random-scene features
+  on one at a time (`TEST`, `ABE`, prim type) — do that before reading shader code.
+- **Restore mutants from a commit, not the index** (Sonnet report, D72): `git checkout -- f` after editing uncommitted
+  tests in `f` throws the tests away too. Commit (or stage) own edits before mutating a file.
+- **Shared-code replay tests are circular** (D72): `xfer` replay == `Gs` proves recorder/replayer consistency only;
+  bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
+- **`cargo +stable` in a fresh session can be months old** (D72: 1.97 locally vs 1.100 in CI → `needless_range_loop`
+  failed only in CI). Run `rustup update stable` at session start, before the first clippy.

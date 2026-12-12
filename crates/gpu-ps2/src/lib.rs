@@ -25,6 +25,7 @@ pub mod gif;
 pub mod mem;
 pub mod png;
 mod raster;
+pub mod xfer;
 
 pub use mem::{PSMCT16, PSMCT16S, PSMCT24, PSMCT32, PSMT4, PSMT8, VRAM_WORDS};
 
@@ -113,6 +114,29 @@ pub struct DrawCall {
     pub texa: u64,
 }
 
+/// One recorded GS operation that changes local memory or the CLUT (D72):
+/// replaying the ops in order over the VRAM and CLUT at recording start
+/// reproduces the renderer's result (draws on any rasterizer, the others
+/// through [`xfer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GsOp {
+    /// A kicked primitive.
+    Draw(DrawCall),
+    /// Host→local pixels `first..first + px.len()` of the transfer set up by
+    /// BITBLTBUF/TRXPOS/TRXREG ([`xfer::image_pixels`]).
+    Image {
+        blt: u64,
+        pos: u64,
+        rr: u64,
+        first: u64,
+        px: Vec<u32>,
+    },
+    /// Local→local copy ([`xfer::local_copy`]).
+    Copy { blt: u64, pos: u64, rr: u64 },
+    /// A CLUT load that happened (CSM1; [`xfer::load_clut`]).
+    Clut { tex0: u64 },
+}
+
 /// Counters of features the renderer met but does not implement yet.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Unsupported {
@@ -171,12 +195,12 @@ pub struct Gs {
     /// SIGNAL/FINISH events not yet taken by the CSR ([`EVENT_SIGNAL`],
     /// [`EVENT_FINISH`]); see [`Gs::take_events`].
     pub events: u64,
-    /// Kicked primitives, recorded when `Some` (D70; capped at
-    /// [`MAX_RECORD`] entries, the rest is dropped).
-    pub record: Option<Vec<DrawCall>>,
+    /// Everything that changes VRAM or the CLUT, in order, recorded when
+    /// `Some` (D70, D72; capped at [`MAX_RECORD`] ops, the rest is dropped).
+    pub record: Option<Vec<GsOp>>,
 }
 
-/// Most draw calls kept by [`Gs::record`].
+/// Most ops kept by [`Gs::record`].
 pub const MAX_RECORD: usize = 1 << 20;
 
 impl Default for Gs {
@@ -213,6 +237,13 @@ impl Gs {
             self.regs[reg::PRIM as usize]
         } else {
             self.regs[reg::PRMODE as usize]
+        }
+    }
+
+    /// Appends `op` to [`Gs::record`] (when recording and below the cap).
+    fn push_op(&mut self, op: GsOp) {
+        if let Some(rec) = self.record.as_mut().filter(|r| r.len() < MAX_RECORD) {
+            rec.push(op);
         }
     }
 
@@ -312,7 +343,7 @@ impl Gs {
             let n = self.queue.len();
             let vs: Vec<Vertex> = self.queue[n - need..].to_vec();
             let gouraud = bits(attrs, 3, 1) == 1;
-            if let Some(rec) = self.record.as_mut().filter(|r| r.len() < MAX_RECORD) {
+            if self.record.is_some() {
                 let mut verts = [Vertex::default(); 3];
                 let src = if prim == 5 {
                     [self.queue[0], vs[1], vs[2]].to_vec()
@@ -321,7 +352,7 @@ impl Gs {
                 };
                 verts[..src.len()].copy_from_slice(&src);
                 let r = |a: u8| self.regs[a as usize + ctxt];
-                rec.push(DrawCall {
+                let call = DrawCall {
                     prim: prim as u8,
                     attrs,
                     verts,
@@ -334,7 +365,8 @@ impl Gs {
                     test: r(reg::TEST_1),
                     zbuf: r(reg::ZBUF_1),
                     texa: self.regs[reg::TEXA as usize],
-                });
+                };
+                self.push_op(GsOp::Draw(call));
             }
             match prim {
                 0 => raster::point(self, ctxt, vs[0]),
@@ -397,32 +429,10 @@ impl Gs {
             self.unsupported.clut_csm2 += 1;
             return;
         }
-        let cpsm = bits(t0, 51, 4) as u8;
-        let t4 = mem::bpp(psm) == Some(4);
-        let (n, off) = if t4 {
-            (16, bits(t0, 56, 5) as usize * 16)
-        } else {
-            (256, 0)
-        };
-        for i in 0..n {
-            let (x, y) = if t4 {
-                (i % 8, i / 8)
-            } else {
-                let p = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
-                (p % 16, p / 16)
-            };
-            let v = match cpsm {
-                mem::PSMCT32 | mem::PSMCT16 | mem::PSMCT16S => {
-                    let l = mem::locate(cpsm, cbp * 64, 1, x as u32, y as u32).unwrap();
-                    mem::read(&self.vram, l)
-                }
-                other => {
-                    self.note_format(other);
-                    0
-                }
-            };
-            self.clut[(off + i) & 511] = v;
+        if let Some(other) = xfer::load_clut(&self.vram, &mut self.clut, t0) {
+            self.note_format(other);
         }
+        self.push_op(GsOp::Clut { tex0: t0 });
     }
 
     /// Local→local transfer (TRXDIR 2, D48): copies the TRXREG rectangle
@@ -436,43 +446,19 @@ impl Gs {
         let blt = self.regs[reg::BITBLTBUF as usize];
         let pos = self.regs[reg::TRXPOS as usize];
         let rr = self.regs[reg::TRXREG as usize];
-        let (sbp, sbw, spsm) = (
-            bits(blt, 0, 14) as u32 * 64,
-            bits(blt, 16, 6) as u32,
-            bits(blt, 24, 6) as u8,
-        );
-        let (dbp, dbw, dpsm) = (
-            bits(blt, 32, 14) as u32 * 64,
-            bits(blt, 48, 6) as u32,
-            bits(blt, 56, 6) as u8,
-        );
-        let (Some(sb), Some(db)) = (mem::bpp(spsm), mem::bpp(dpsm)) else {
-            for p in [spsm, dpsm] {
-                if mem::bpp(p).is_none() {
+        match xfer::local_copy(&mut self.vram, blt, pos, rr) {
+            xfer::CopyResult::Copied { mixed_size } => {
+                if mixed_size {
+                    self.unsupported.mixed_size_copies += 1;
+                }
+            }
+            xfer::CopyResult::UnknownFormats(fs) => {
+                for p in fs.into_iter().flatten() {
                     self.note_format(p);
                 }
             }
-            return;
-        };
-        if sb != db {
-            self.unsupported.mixed_size_copies += 1;
         }
-        let (sx, sy) = (bits(pos, 0, 11) as u32, bits(pos, 16, 11) as u32);
-        let (dx, dy) = (bits(pos, 32, 11) as u32, bits(pos, 48, 11) as u32);
-        let dir = bits(pos, 59, 2);
-        let (w, h) = (bits(rr, 0, 12) as u32, bits(rr, 32, 12) as u32);
-        for j in 0..h {
-            let y = if dir & 1 != 0 { h - 1 - j } else { j };
-            for i in 0..w {
-                let x = if dir & 2 != 0 { w - 1 - i } else { i };
-                let src = mem::locate(spsm, sbp, sbw, (sx + x) & 0x7FF, (sy + y) & 0x7FF);
-                let dst = mem::locate(dpsm, dbp, dbw, (dx + x) & 0x7FF, (dy + y) & 0x7FF);
-                if let (Some(s), Some(d)) = (src, dst) {
-                    let v = mem::read(&self.vram, s);
-                    mem::write(&mut self.vram, d, v, 0);
-                }
-            }
-        }
+        self.push_op(GsOp::Copy { blt, pos, rr });
     }
 
     /// Host→local image data (GIF IMAGE mode), one qword. Pixels are packed
@@ -485,27 +471,10 @@ impl Gs {
         let blt = self.regs[reg::BITBLTBUF as usize];
         let pos = self.regs[reg::TRXPOS as usize];
         let rr = self.regs[reg::TRXREG as usize];
-        let (dbp, dbw, dpsm) = (
-            bits(blt, 32, 14) as u32,
-            bits(blt, 48, 6) as u32,
-            bits(blt, 56, 6) as u8,
-        );
+        let dpsm = bits(blt, 56, 6) as u8;
         let Some(bpp) = mem::bpp(dpsm) else {
             self.note_format(dpsm);
             return;
-        };
-        let (dx, dy) = (bits(pos, 32, 11) as u32, bits(pos, 48, 11) as u32);
-        let (w, h) = (bits(rr, 0, 12).max(1), bits(rr, 32, 12));
-        let put = |gs: &mut Gs, px: u32| {
-            let i = gs.trx_pixels;
-            if i >= w * h {
-                return;
-            }
-            let (x, y) = (dx + (i % w) as u32, dy + (i / w) as u32);
-            if let Some(l) = mem::locate(dpsm, dbp * 64, dbw, x, y) {
-                mem::write(&mut gs.vram, l, px, 0);
-            }
-            gs.trx_pixels += 1;
         };
         self.trx_bytes.extend_from_slice(q);
         let step = (bpp as usize / 8).max(1);
@@ -518,8 +487,30 @@ impl Gs {
             }
         }
         self.trx_bytes.drain(..full);
-        for p in px {
-            put(self, p);
+        let first = self.trx_pixels;
+        self.trx_pixels = xfer::image_pixels(&mut self.vram, blt, pos, rr, first, &px);
+        if self.record.is_some() && !px.is_empty() {
+            // Extend the previous op when it is the same transfer.
+            if let Some(GsOp::Image {
+                blt: b,
+                pos: p,
+                rr: r,
+                first: f,
+                px: v,
+            }) = self.record.as_mut().and_then(|r| r.last_mut())
+            {
+                if (*b, *p, *r) == (blt, pos, rr) && *f + v.len() as u64 == first {
+                    v.extend_from_slice(&px);
+                    return;
+                }
+            }
+            self.push_op(GsOp::Image {
+                blt,
+                pos,
+                rr,
+                first,
+                px,
+            });
         }
     }
 

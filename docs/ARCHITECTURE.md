@@ -44,13 +44,16 @@ crates/
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser, frame snapshot, PNG,
-               opt-in `Gs::record` of kicked primitives (`DrawCall`, D70);
+               opt-in `Gs::record` of a `GsOp` stream (draws, uploads, copies, CLUT loads; D70, D72); `xfer` =
+               transfers + CLUT loads over any VRAM slice (shared with the GPU replay, D72);
                fed live by runtime-ps2::devices (MMIO bus D38: DMAC/GIF, scratchpad) and iop (HLE IOP, D32)
   gpu-vk/      Vulkan presentation (D68): `Gpu` (instance/device, offscreen render + readback for tests),
                `WindowPresenter` (surface + FIFO swapchain); staging → frame image → clear → NEAREST blit into
                `fit_rect` (letterbox); ash with the loader opened at run time (no Vulkan → headless still works);
-               hwpack (DrawCall → 64-word record, `Skip` reasons) + hwraster (compute pipeline, one dispatch per
-               primitive on a 4 MiB VRAM-mirror storage buffer, `shaders/raster.comp` + committed SPIR-V, D70)
+               hwpack (DrawCall → 80-word record, `Skip` reasons) + hwraster (compute pipeline, one dispatch per
+               primitive on a 4 MiB VRAM-mirror storage buffer, `shaders/raster.comp` + committed SPIR-V, D70;
+               replays a `GsOp` stream: draws batched per submission, transfers/CLUT loads via `xfer` on the
+               mapped buffer between them, CLUT snapshots in a third buffer, D72)
   port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
