@@ -221,6 +221,14 @@ impl HleIop {
                 self.ee_writes.push((dest, data));
                 self.rpc_end(p, SIF_CMD_RPC_RDATA, 0, 0);
             }
+            // The EE answers a packet the HLE IOP sent as an RPC client
+            // (audsrv callback server, D75): cd (word 7), cid, sd.
+            SIF_CMD_RPC_END if word(p, 7) == crate::audsrv::CB_CLIENT => {
+                self.audsrv.rpc_end(word(p, 8), word(p, 9));
+                for p in self.audsrv.take_packets() {
+                    self.send(p);
+                }
+            }
             _ => {
                 if let Some(u) = self.unknown.iter_mut().find(|u| u.cid == cid) {
                     u.count += 1;
@@ -383,6 +391,11 @@ impl HleIop {
                     |i| self.read32(args.wrapping_add(4 * i)),
                     |a| self.read32(a),
                 );
+                // Packets the call produced (the callback BIND during INIT)
+                // go out before the call's own RPC_END (D75).
+                for p in audsrv.take_packets() {
+                    self.send(p);
+                }
                 self.audsrv = audsrv;
                 r
             }
@@ -499,9 +512,20 @@ impl HleIop {
             // belongs to the host, not the IOP: it survives the reboot,
             // while the open pads are forgotten (D71 fix).
             pads: std::mem::take(&mut self.pads).after_iop_reboot(),
+            // Likewise the audio sink and its timeline (D75).
+            audsrv: std::mem::take(&mut self.audsrv).after_iop_reboot(),
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
+    }
+
+    /// One guest VSync of the audio server (D71/D75): SPU2 blocks, callback
+    /// calls and bind retries; their packets are queued for the EE.
+    pub fn audsrv_vsync(&mut self) {
+        self.audsrv.vsync();
+        for p in self.audsrv.take_packets() {
+            self.send(p);
+        }
     }
 
     fn send(&mut self, p: Vec<u8>) {
@@ -934,6 +958,43 @@ mod tests {
         // CD functions stay reported as unimplemented.
         call(&mut iop, sd, 0x09, &[], 0x2000, 4);
         assert_eq!(iop.rpc_calls.len(), 1);
+    }
+
+    #[test]
+    fn audsrv_callback_packets_flow_through_the_iop() {
+        use crate::audsrv::*;
+        let mut iop = HleIop::default();
+        let sd = bind(&mut iop, SID_AUDSRV);
+        iop.pending.clear();
+        call(&mut iop, sd, F_INIT, &[], 0x2000, 4);
+        // The callback BIND goes out before INIT's own RPC_END (D75).
+        let order: Vec<u32> = iop.pending.iter().map(|p| word(p, 2)).collect();
+        assert_eq!(order, [SIF_CMD_RPC_BIND, SIF_CMD_RPC_END]);
+        iop.pending.clear();
+        // The EE's _request_bind answers: rec, pkt, rpc, cd, cid, sd, buf, cbuf.
+        let end = |cid, sd| packet(SIF_CMD_RPC_END, &[0, CB_PKT, 1, CB_CLIENT, cid, sd, 0, 0]);
+        iop.command(&end(SIF_CMD_RPC_BIND, 0x0040_0000));
+        assert_eq!(iop.audsrv.cb, CbClient::Bound(0x0040_0000));
+        assert!(iop.unknown.is_empty(), "RPC_END for our client is handled");
+        // Threshold + playing: the next VSync's first block calls the EE.
+        call(&mut iop, sd, F_SET_THRESHOLD, &[1024], 0x2000, 4);
+        call(&mut iop, sd, F_PLAY_AUDIO, &[0], 0x2000, 4);
+        iop.pending.clear();
+        iop.audsrv_vsync();
+        let calls: Vec<Vec<u32>> = iop.pending.iter().map(|p| words(p)).collect();
+        assert_eq!(calls.len(), 1, "one call in flight at a time");
+        assert_eq!(
+            (calls[0][2], calls[0][8], calls[0][13]),
+            (SIF_CMD_RPC_CALL, CB_FILLBUF, 0x0040_0000)
+        );
+        iop.command(&end(SIF_CMD_RPC_CALL, 0x0040_0000));
+        assert!(!iop.audsrv.cb_in_flight);
+        // Another client's RPC_END stays an unknown command.
+        iop.command(&packet(
+            SIF_CMD_RPC_END,
+            &[0, 0, 0, 0x1234, SIF_CMD_RPC_CALL, 0, 0, 0],
+        ));
+        assert_eq!(iop.unknown.len(), 1);
     }
 
     /// Packs `bytes` (NUL padded to whole words) into RPC argument words.
