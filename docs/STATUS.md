@@ -48,21 +48,11 @@ buffering), UNPACK (all formats, USN, CL/WL skip/fill, MASK/ROW/COL, offset/diff
 XGKICK (PATH1) → GIF, i-bit stall + DMA suspend/resume + INTC cause 5, FBRST/ERR/MARK writes, PATH3 masking
 (MSKPATH3, GIF_MODE). VIF0 not modelled. All register/format details UNVERIFIED (from memory).
 
-**Fallback feedback loop DONE (D26):** ports log fallback pcs to `<port>.fallback.txt`; the next `pc-port build` lifts
-them (verified end to end: second build no longer falls back).
-
-**Hybrid runtime part 3 (interpreter fallback) DONE:** ports link the Rust runtime library `pcport_rt`
-(`crates/port-rt`, staticlib) → still one exe; unknown pc → interpreter until a lifted entry; one shared HLE + loop.
-Shipped in every release package (tar.gz, deb, rpm, Flatpak, zip, msi, macOS universal); each package job runs
-`pc-port self-test` (builds + runs a tiny native port with the packaged library).
-
-**Hybrid runtime part 2 (native build) DONE:** `pc-port build <elf>` lifts every function (+ resume points: call
-targets/returns, after SYSCALL) into one C file with a dispatcher `main` and the same syscall HLE, compiles it with clang;
-native output + exit status == interpreter on 4 hand-built ELFs; unlifted pc → interpreter fallback (part 3).
-
-**Hybrid runtime skeleton, part 1 (interpreter-only) DONE:** `crates/runtime-ps2` loads a PS2 ELF into 32 MiB guest RAM,
-runs it with the reference interpreter under a step budget, SYSCALL → HLE hook (`Exit`, PC-PORT debug print,
-"unimplemented syscall N" log); `pc-port run <elf>` (exit code, escaped guest output, `--json`). Next: lifted code + dispatcher.
+**Hybrid runtime DONE (parts 1–3, D26):** `runtime-ps2` runs ELFs on the interpreter with syscall HLE (`pc-port
+run`); `pc-port build <elf>` lifts every function (+ resume points) into one C file with a dispatcher `main`,
+compiled with clang, linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged to
+`<port>.fallback.txt` and lifted by the next build); native == interpreter on hand-built ELFs; shipped in every
+release package with a `pc-port self-test` job.
 
 **Phase 0 — architecture-independent core: complete.** CI green on ubuntu, windows, macos, fedora (distro rust+clang container) + lint (run for 7d0fc2c).
 
@@ -96,7 +86,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (651 passed without lavapipe, 2026-12-12; 619 passed with lavapipe on 12-11, ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (690 passed with lavapipe, 2026-12-12; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -132,11 +122,14 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
-| gpu-vk | 33 (hwpack ×3, hwraster smoke ×7 incl. SPIR-V freshness, random differential ×3 (flat/Gouraud, FST bit-exact, STQ tolerance); fit_rect known values + property, format pick, frame checks; offscreen: identity, k×k scale, letterbox/pillarbox, size changes, bad input, GS frame) |
-| runtime-ps2 | 193 (audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 33 (filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| gpu-vk | 49 release (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
+| runtime-ps2 | 193 (audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 47 (xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 19 (stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last 5 sessions
+22. 2026-12-12 (scheduled run, SCHEDULE 11 Vulkan 3; ELF not available) — D72 (Opus: design, shader blend/tests/Z/
+    layouts/CLUT/lines, `GsOp` stream + `xfer`, replay; Sonnet A: 4 random differential tests; Sonnet B: known-value
+    GPU tests, xfer + hwpack tests). Orchestrator re-ran everything, mutation-checked both agents' tests.
 21. 2026-12-12 (scheduled run; owner goal NEXT 1 before SCHEDULE 11; ELF not available) — D71 (Opus: design, pad
     script + button model, audsrv facts from ps2sdk; Sonnet A: audsrv HLE + 16 tests; Sonnet B: keyboard, pacing,
     `--pad-script`/`--unthrottled` + 11 tests). Orchestrator re-ran all tests, mutation-checked pad script + audsrv.
@@ -152,6 +145,3 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
     sleep, timer model + run-loop wiring); Sonnet A: 41 timer tests. D65 (Opus: Ghidra EE spec fact check, design,
     `mmi.rs` oracle + lifter incl. PLZCW); Sonnet B: fuzz kinds, counts 271 → 304, raw words, i128 property test.
     Both mutation-checked by the orchestrator. TyraCraft: deadlock gone → pad assertion screen.
-17. 2026-12-08 (scheduled run, SCHEDULE 5 rest + 6) — D63 (Opus: design, `vif.rs` UNPACK/i-bit/reset, devices FIFO/
-    register writes/DMA suspend/PATH3 mask, INTC device causes, VU1 triangle test); Sonnet A: XGKICK in `arch-vu`
-    (11 tests); Sonnet B: UNPACK ×25 + D63 ×11 tests. Orchestrator mutation-checked both. ELF not available.

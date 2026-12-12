@@ -1043,6 +1043,13 @@ All register/cause/format details below are from memory of public PS2 hardware d
   storage buffer, 512 words per snapshot, a new snapshot only after a CLUT load) — the GS reads its CLUT buffer,
   not VRAM, at draw time. No texture cache is needed: textures are read from the VRAM mirror itself, so
   render-to-texture and uploads are coherent by construction (SCHEDULE's "texture cache" item is moot here).
+- **Lines** (same session): kind 3, one invocation per line pixel (n = longer axis ≤ 4096, last pixel skipped,
+  truncating lerp of colour and Z like `raster::line`); `Skip::Line` became `Skip::Reserved` (PRIM 7).
+- **Result (2026-12-12):** random scenes with blending/tests (Z pools for ties), all 13 texture layouts with CLUT
+  loads (CLD 0–5), uploads/copies/render-to-texture between draws, all 13 frame formats, and random lines match the
+  software renderer word for word; known-value GPU tests (arithmetic shift, 16-bit dest alpha, ZTST, Z clamp, ZMSK,
+  AFAIL, hand-built T4 + CLUT, CLUT snapshot vs later upload). Mutations caught: C selector, ≥/>, CSA, AFAIL 3,
+  `>> 7` → `/ 128`, line Z, merge of Image ops, DIR bit 0, ZWRITE.
 - **Known limits:** pixels of one primitive run in parallel, so a primitive whose texture, Z buffer or CLUT source
   overlaps its own frame buffer (feedback within one draw) can differ from the sequential reference; lines are
   still skipped; local→host transfers stay unimplemented (as in the reference).

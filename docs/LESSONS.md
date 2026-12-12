@@ -274,3 +274,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GLSL hex literals without `u` are signed** (D72): `int64_t(0xFFFFFFFF)` is −1, so `clamp(z, 0, …)` saturated
   every interpolated Z to 0xFFFFFFFF. Write `0xFFFFFFFFu`. Both found in minutes by switching random-scene features
   on one at a time (`TEST`, `ABE`, prim type) — do that before reading shader code.
+- **Restore mutants from a commit, not the index** (Sonnet report, D72): `git checkout -- f` after editing uncommitted
+  tests in `f` throws the tests away too. Commit (or stage) own edits before mutating a file.
+- **Shared-code replay tests are circular** (D72): `xfer` replay == `Gs` proves recorder/replayer consistency only;
+  bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
