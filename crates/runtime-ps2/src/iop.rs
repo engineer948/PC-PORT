@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use crate::fileio::{
     HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_DCLOSE, FIO_F_DOPEN, FIO_F_DREAD,
     FIO_F_GETSTAT, FIO_F_LSEEK, FIO_F_MKDIR, FIO_F_OPEN, FIO_F_READ, FIO_F_REMOVE, FIO_F_RMDIR,
-    FIO_F_WRITE, FIO_PATH_MAX, FIXED_CLOCK, SID_CD_SCMD, SID_FILEIO,
+    FIO_F_WRITE, FIO_PATH_MAX, SID_CD_SCMD, SID_FILEIO,
 };
 
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
@@ -386,9 +386,10 @@ impl HleIop {
                 self.audsrv = audsrv;
                 r
             }
-            // Reply: result 1 (ok), then the 8-byte BCD clock.
+            // Reply: result 1 (ok), then the 8-byte BCD clock, running with
+            // guest VSyncs (NTSC 59.94 Hz; the count survives IOP reboots).
             (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
-                let c = FIXED_CLOCK;
+                let c = crate::fileio::clock_at(self.pads.vsyncs * 1001 / 60_000);
                 let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
                 Some(vec![1, w(0), w(4)])
             }
@@ -778,10 +779,16 @@ mod tests {
         iop.ee_writes.clear();
         assert!(iop.rpc_calls.is_empty());
         assert_eq!(iop.files.opens.len(), 1);
-        // The CD clock reads a fixed date (reproducible runs).
+        // The CD clock starts at 2000-01-01 00:00:00 and runs with guest
+        // VSyncs (D74): 60 VSyncs = 1.001 s → 1 s; 3600 → 60.06 s → 1 min.
         let cd = bind(&mut iop, SID_CD_SCMD);
         call(&mut iop, cd, CD_SCMD_READCLOCK, &[], 0x3000, 16);
         assert_eq!(reply(&mut iop).1, [1, 0, 0x0001_0100]);
+        for (n, word0) in [(59, 0), (60, 0x0100), (3600, 0x0001_0000)] {
+            iop.pads.vsyncs = n;
+            call(&mut iop, cd, CD_SCMD_READCLOCK, &[], 0x3000, 16);
+            assert_eq!(reply(&mut iop).1, [1, word0, 0x0001_0100], "{n} VSyncs");
+        }
     }
 
     /// FILEIO write (D50): fd 1 is the tty — the head bytes from the packet
