@@ -18,7 +18,8 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 ## ORDER
 1. **OWNER GOAL (2026-12-11): TyraCraft must open and be PLAYABLE in the window** — first, before SCHEDULE 11.
    Done in D71: keyboard, pad script, pacing + `--unthrottled`, silent audsrv. Left:
-   a. **With the ELF:** `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf
+   a. **Done 12-12:** language menu → main menu with `--pad-script "1600:cross,1800:none"` (after the IOP-reboot fix).
+      Next press: Cross on "Play Game" (main menu shown by VSync ~2341 at 5G insns). **With the ELF:** `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf
       --max-steps 3000000000 --pad-script "1700:cross,1706:none" --frame f.png --json` (pick the VSync after the menu
       appears: 1598 VSyncs at 3G; ~2.5 min) → check audsrv calls left `unimplemented_rpc_calls`, fix each new stop
       like before (DECISIONS entry per fix, no per-game hacks, D17).

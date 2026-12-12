@@ -476,7 +476,7 @@ impl HleIop {
     }
 
     /// The rebooted IOP forgets the EE buffer, its RPC state, bound servers,
-    /// its RAM and heap; pending answers are dropped. The module list is kept
+    /// its RAM, heap and open pads; pending answers are dropped. The module list is kept
     /// for the run report (ids keep counting up).
     pub fn finish_reboot(&mut self) {
         *self = HleIop {
@@ -488,6 +488,10 @@ impl HleIop {
                 f.reset();
                 f
             },
+            // Host input (keyboard state, pad script and its VSync count)
+            // belongs to the host, not the IOP: it survives the reboot,
+            // while the open pads are forgotten (D71 fix).
+            pads: std::mem::take(&mut self.pads).after_iop_reboot(),
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
@@ -1010,5 +1014,22 @@ mod tests {
         iop.files.save_root = None;
         call(&mut iop, fio, FIO_F_OPEN, &open, 0x3000, 4);
         assert_eq!(reply(&mut iop).1, [(-EROFS) as u32]);
+    }
+
+    #[test]
+    fn reboot_keeps_the_pad_script_but_closes_pads() {
+        let mut iop = HleIop::default();
+        iop.pads.script = crate::pad::PadScript::parse("3:start").unwrap();
+        let (_, _) = iop.pads.call(&{
+            let mut r = vec![crate::pad::CMD_OPEN, 0, 0, 0, 0x2000];
+            r.resize(32, 0);
+            r
+        });
+        iop.pads.vsync();
+        iop.finish_reboot();
+        assert_eq!(iop.reboots, 1);
+        assert!(iop.pads.open.is_empty());
+        assert_eq!(iop.pads.vsyncs, 1);
+        assert_eq!(iop.pads.script.events, vec![(3, crate::pad::BTN_START)]);
     }
 }

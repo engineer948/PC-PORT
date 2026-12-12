@@ -1016,3 +1016,6 @@ All register/cause/format details below are from memory of public PS2 hardware d
   IOP play thread, it reads on regardless of the write head. ADPCM: load returns the 16-byte header's
   pitch/loop/channels, play returns a channel, "is playing" = 0 (silent samples end at once). The IOP → EE fill-buffer
   callback (threshold) is not sent (no IOP → EE RPC yet); CD audio calls stay unanswered. Real output = SCHEDULE 14.
+- **Fix (2026-12-12, with the ELF):** the IOP reboot (D37) replaced the pad HLE, dropping the script, host input and
+  VSync count → TyraCraft read "nothing pressed" 15151 times. `Pads::after_iop_reboot` keeps host input, script and
+  VSync count and forgets the open pads (the rebooted driver must be opened again).

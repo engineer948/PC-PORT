@@ -310,6 +310,18 @@ impl Pads {
         (r, writes)
     }
 
+    /// State after an IOP reboot: the driver forgets its open pads; host
+    /// input, the script and the VSync count are kept.
+    pub fn after_iop_reboot(self) -> Self {
+        Pads {
+            input: self.input,
+            vsyncs: self.vsyncs,
+            script: self.script,
+            script_pos: self.script_pos,
+            ..Pads::default()
+        }
+    }
+
     fn find(&self, port: u32, slot: u32) -> Option<&OpenPad> {
         self.open.iter().find(|p| (p.port, p.slot) == (port, slot))
     }
@@ -531,5 +543,21 @@ mod tests {
             (v[1].0 & !0x7F, &v[1].1[10..12]),
             (0x2000, &[0x7F, 0xBF][..])
         );
+    }
+
+    #[test]
+    fn iop_reboot_keeps_host_input_and_script() {
+        let mut p = Pads {
+            script: PadScript::parse("2:cross,4:none").unwrap(),
+            ..Pads::default()
+        };
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        p.vsync();
+        p.vsync(); // VSync 2: cross applied
+        let mut p = p.after_iop_reboot();
+        assert!(p.open.is_empty());
+        assert_eq!((p.vsyncs, p.input.buttons), (2, !BTN_CROSS));
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        assert_eq!(buttons_per_vsync(&mut p, 2), [0xBFFF, 0xFFFF]); // VSync 3, 4
     }
 }
