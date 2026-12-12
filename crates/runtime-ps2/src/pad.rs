@@ -516,12 +516,20 @@ mod tests {
 
     #[test]
     fn input_reaches_port_0_only() {
-        let mut p = Pads::default();
-        p.input = PadInput::pressed(BTN_CROSS | BTN_LEFT);
+        let mut p = Pads {
+            input: PadInput::pressed(BTN_CROSS | BTN_LEFT),
+            ..Pads::default()
+        };
         p.call(&req(&[CMD_OPEN, 1, 0, 0, 0x3000]));
         p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
         let v = p.vsync();
-        assert_eq!((v[0].0 & !0x7F, &v[0].1[10..12]), (0x3000, &[0xFF, 0xFF][..]));
-        assert_eq!((v[1].0 & !0x7F, &v[1].1[10..12]), (0x2000, &[0x7F, 0xBF][..]));
+        assert_eq!(
+            (v[0].0 & !0x7F, &v[0].1[10..12]),
+            (0x3000, &[0xFF, 0xFF][..])
+        );
+        assert_eq!(
+            (v[1].0 & !0x7F, &v[1].1[10..12]),
+            (0x2000, &[0x7F, 0xBF][..])
+        );
     }
 }
