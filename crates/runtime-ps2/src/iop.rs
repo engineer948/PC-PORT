@@ -363,14 +363,19 @@ impl HleIop {
                 let (fd, off) = (self.read32(args) as i32, self.read32(args + 4) as i32);
                 Some(vec![self.files.lseek(fd, off, self.read32(args + 8)) as u32])
             }
-            // Reply: result 1 (ok), then the 8-byte BCD clock.
             (crate::pad::SID_PAD, crate::pad::PAD_RPC_FUNC) => {
                 let req: Vec<u32> = (0..32).map(|i| self.read32(args + 4 * i)).collect();
                 let (reply, writes) = self.pads.call(&req);
                 self.ee_writes.extend(writes);
                 Some(reply)
             }
-            (crate::pad::SID_PAD2, _) => Some(vec![]),
+            (crate::pad::SID_PAD_NEW, crate::pad::PAD_RPC_FUNC) => {
+                let req: Vec<u32> = (0..32).map(|i| self.read32(args + 4 * i)).collect();
+                let (reply, writes) = self.pads.call_new(&req);
+                self.ee_writes.extend(writes);
+                Some(reply)
+            }
+            (crate::pad::SID_PAD2 | crate::pad::SID_PAD2_NEW, _) => Some(vec![]),
             (crate::audsrv::SID_AUDSRV, _) => {
                 let mut audsrv = std::mem::take(&mut self.audsrv);
                 let r = audsrv.call(
@@ -381,6 +386,7 @@ impl HleIop {
                 self.audsrv = audsrv;
                 r
             }
+            // Reply: result 1 (ok), then the 8-byte BCD clock.
             (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
                 let c = FIXED_CLOCK;
                 let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
@@ -860,6 +866,46 @@ mod tests {
         assert_eq!(data[12..16], 1u32.to_le_bytes());
         // Per-VSync records keep coming for the open pad.
         assert_eq!(iop.pads.vsync()[0].0, 0x0010_0000);
+    }
+
+    #[test]
+    fn new_padman_rpc_is_served_on_its_own_server() {
+        use crate::pad::*;
+        let mut iop = HleIop::default();
+        let sd = bind(&mut iop, SID_PAD_NEW);
+        call(
+            &mut iop,
+            sd,
+            PAD_RPC_FUNC,
+            &[NCMD_INIT, 0, 0, 0, 0x0030_0000],
+            0x2000,
+            128,
+        );
+        call(
+            &mut iop,
+            sd,
+            PAD_RPC_FUNC,
+            &[NCMD_OPEN, 0, 0, 0, 0x0010_0000],
+            0x2000,
+            128,
+        );
+        assert!(iop.rpc_calls.is_empty(), "new pad RPC must be served");
+        // open_slot record, INIT reply, pad record (frame 1 → +128), reply.
+        let w: Vec<(u32, usize)> = iop.ee_writes.iter().map(|(a, d)| (*a, d.len())).collect();
+        assert_eq!(
+            w,
+            [
+                (0x0030_0000, 128),
+                (0x2000, 128),
+                (0x0010_0080, 128),
+                (0x2000, 128)
+            ]
+        );
+        assert_eq!(iop.ee_writes[3].1[12..16], 1u32.to_le_bytes());
+        // The second server answers binds/calls with an empty reply.
+        let sd2 = bind(&mut iop, SID_PAD2_NEW);
+        call(&mut iop, sd2, 1, &[], 0x2000, 4);
+        assert!(iop.rpc_calls.is_empty());
     }
 
     #[test]
