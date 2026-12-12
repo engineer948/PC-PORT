@@ -21,7 +21,7 @@ layout(push_constant) uniform Push { uint prim; } pc;
 
 // Record layout: keep in sync with crates/gpu-vk/src/hwraster.rs.
 const uint PRIM_WORDS = 80;
-const uint W_FLAGS = 0;   // kind (bits 0-1: 0 point, 1 sprite, 2 triangle), flags below
+const uint W_FLAGS = 0;   // kind (bits 0-1: 0 point, 1 sprite, 2 triangle, 3 line), flags below
 const uint W_FPSM = 1;
 const uint W_FBASE = 2;   // words
 const uint W_FBW = 3;
@@ -441,6 +441,29 @@ void triangle(int px, int py) {
     plot(px, py, c, uint(clamp(zq, int64_t(0), int64_t(0xFFFFFFFFu))));
 }
 
+// Pixel i of a line (raster.rs `line`): endpoints rounded to pixels, n =
+// the longer axis length (<= 4096), i in 0..max(n, 1), last pixel not drawn.
+void line(uint i) {
+    ivec2 a = vxy(0u), b = vxy(1u);
+    int x0 = (a.x + 8) >> 4, y0 = (a.y + 8) >> 4, x1 = (b.x + 8) >> 4, y1 = (b.y + 8) >> 4;
+    int n = min(max(abs(x1 - x0), abs(y1 - y0)), 4096);
+    int ii = int(i);
+    int x = x0, y = y0;
+    uvec4 c = vrgba(1u);
+    uint z = vz(1u);
+    if (n != 0) {
+        x = x0 + (x1 - x0) * ii / n;
+        y = y0 + (y1 - y0) * ii / n;
+        if ((P(W_FLAGS) & F_GOURAUD) != 0u) {
+            ivec4 c0 = ivec4(vrgba(0u)), c1 = ivec4(vrgba(1u));
+            c = uvec4((c0 + (c1 - c0) * ii / n) & 0xFF);
+        }
+        int64_t za = int64_t(vz(0u)), zb = int64_t(vz(1u));
+        z = uint(za + (zb - za) * int64_t(ii) / int64_t(n));
+    }
+    plot(x, y, c, z);
+}
+
 void main() {
     uvec2 g = gl_GlobalInvocationID.xy;
     if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
@@ -450,7 +473,9 @@ void main() {
         plot(px, py, vrgba(0u), vz(0u));
     } else if (kind == 1u) {
         sprite(px, py);
-    } else {
+    } else if (kind == 2u) {
         triangle(px, py);
+    } else {
+        line(g.x);
     }
 }

@@ -21,8 +21,9 @@ pub const CLUT_WORDS: usize = 512;
 const CLUT_BYTES: u64 = (CLUT_WORDS * 4) as u64;
 /// Most skipped calls listed individually in a report; counts stay exact.
 const SKIP_LIST_CAP: usize = 4096;
-/// A record covers at most 2048×2048 pixels = 256×256 work groups.
-const MAX_GROUPS: u32 = 256;
+/// A record covers at most 2048×2048 pixels = 256×256 work groups (lines:
+/// up to 4096 × 1 = 512 groups wide).
+const MAX_GROUPS: u32 = 512;
 
 /// What one [`HwRaster::draw`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -428,7 +429,7 @@ impl<'g> HwRaster<'g> {
                 );
                 let gx = p.width.div_ceil(8).min(MAX_GROUPS);
                 let gy = p.height.div_ceil(8).min(MAX_GROUPS);
-                debug_assert!(p.width <= 2048 && p.height <= 2048);
+                debug_assert!(p.width <= 4096 && p.height <= 2048);
                 dev.cmd_dispatch(cmd, gx, gy, 1);
                 buf_barrier(
                     vk::AccessFlags::SHADER_WRITE,

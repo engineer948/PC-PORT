@@ -50,6 +50,7 @@ const W_ALPHA: usize = 65;
 const KIND_POINT: u32 = 0;
 const KIND_SPRITE: u32 = 1;
 const KIND_TRIANGLE: u32 = 2;
+const KIND_LINE: u32 = 3;
 const F_GOURAUD: u32 = 1 << 4;
 const F_TEX: u32 = 1 << 5;
 const F_FST: u32 = 1 << 6;
@@ -64,8 +65,8 @@ const F_ZWRITE: u32 = 1 << 13;
 /// Why a draw call is not drawn by the compute rasterizer (yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Skip {
-    /// Lines (and the reserved PRIM type 7).
-    Line,
+    /// The reserved PRIM type 7.
+    Reserved,
     /// Frame format without a memory layout (unknown PSM value).
     FrameFormat(u8),
     /// Texture format without a memory layout (unknown PSM value).
@@ -110,7 +111,8 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
         0 => KIND_POINT,
         3..=5 => KIND_TRIANGLE,
         6 => KIND_SPRITE,
-        _ => return Err(Skip::Line),
+        1 | 2 => KIND_LINE,
+        _ => return Err(Skip::Reserved),
     };
     let fpsm = bits(call.frame, 24, 6) as u8;
     if mem::bpp(fpsm).is_none() {
@@ -141,8 +143,8 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
         w[W_ZPSM] = zpsm as u32;
         w[W_ZBASE] = bits(call.zbuf, 0, 9) as u32 * 2048;
     }
-    // Textures on points are not sampled by the reference (D45).
-    let tex = bits(a, 4, 1) == 1 && kind != KIND_POINT;
+    // Textures on points and lines are not sampled by the reference (D45).
+    let tex = bits(a, 4, 1) == 1 && !matches!(kind, KIND_POINT | KIND_LINE);
     if tex {
         let t0 = call.tex0;
         let tpsm = bits(t0, 20, 6) as u8;
@@ -221,6 +223,20 @@ pub fn pack(call: &DrawCall) -> Result<Packed, Skip> {
         KIND_POINT => {
             let (x, y) = ((v[0].x + 8) >> 4, (v[0].y + 8) >> 4);
             (x, x, y, y)
+        }
+        KIND_LINE => {
+            // One invocation per line pixel (the shader clips each one).
+            let (x0, y0) = ((v[0].x + 8) >> 4, (v[0].y + 8) >> 4);
+            let (x1, y1) = ((v[1].x + 8) >> 4, (v[1].y + 8) >> 4);
+            let n = (x1 - x0).abs().max((y1 - y0).abs()).clamp(1, 4096);
+            w[W_FLAGS] = flags;
+            w[W_EXTENT] = n as u32;
+            w[W_EXTENT + 1] = 1;
+            return Ok(Packed {
+                words: w,
+                width: n as u32,
+                height: 1,
+            });
         }
         KIND_SPRITE => {
             let (lx, hx) = (v[0].x.min(v[1].x), v[0].x.max(v[1].x));
@@ -312,8 +328,8 @@ mod tests {
 
     #[test]
     fn unsupported_calls_are_skipped() {
-        let mut c = call(1);
-        assert_eq!(pack(&c), Err(Skip::Line));
+        let mut c = call(7);
+        assert_eq!(pack(&c), Err(Skip::Reserved));
         c.prim = 3; // degenerate triangle (all vertices at 0)
         assert_eq!(pack(&c), Err(Skip::Empty));
         c.frame |= 0x3F << 24;
