@@ -278,3 +278,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   tests in `f` throws the tests away too. Commit (or stage) own edits before mutating a file.
 - **Shared-code replay tests are circular** (D72): `xfer` replay == `Gs` proves recorder/replayer consistency only;
   bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
+- **`cargo +stable` in a fresh session can be months old** (D72: 1.97 locally vs 1.100 in CI → `needless_range_loop`
+  failed only in CI). Run `rustup update stable` at session start, before the first clippy.
