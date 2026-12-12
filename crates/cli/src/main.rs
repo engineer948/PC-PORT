@@ -11,6 +11,8 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod keys;
+mod pacing;
 mod window;
 
 #[derive(Parser)]
@@ -85,6 +87,17 @@ enum Cmd {
         /// runs; the report is printed when the window is closed.
         #[arg(long)]
         window: bool,
+        /// With `--window`: run flat out instead of at the NTSC rate
+        /// (59.94 VSyncs per second); the screen is updated about 60 times
+        /// per second.
+        #[arg(long, requires = "window")]
+        unthrottled: bool,
+        /// Scripted pad input on port 0, counted in guest VSyncs:
+        /// `<vsync>:<buttons>,...` e.g. `600:cross,606:none` (buttons joined
+        /// with `+`, e.g. `cross+start`). With `--window` the keyboard is
+        /// ignored while a script is set. Not with `--trace-pc`.
+        #[arg(long)]
+        pad_script: Option<String>,
         /// Writable directory for the program's files (saves, settings;
         /// D69). Default: `pcport-saves` next to the ELF, created on the
         /// first write. Files next to the ELF are never modified.
@@ -323,19 +336,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
             trace_pc,
             frame,
             window,
+            unthrottled,
+            pad_script,
             save_dir,
             no_saves,
         } => {
-            anyhow::ensure!(
-                !(window && trace_pc.is_some()),
-                "--trace-pc cannot be combined with --window"
-            );
+            check_run_flags(window, trace_pc.is_some(), pad_script.is_some())?;
+            let pad_script = pad_script
+                .map(|s| {
+                    pc_port_runtime_ps2::pad::PadScript::parse(&s)
+                        .map_err(|e| anyhow::anyhow!("--pad-script: {e}"))
+                })
+                .transpose()?;
             let t = trace_pc.map(|a| tools::parse_addr(&a)).transpose()?;
             let opts = RunOpts {
                 max_steps,
                 trace_pc: t.map(|a| a as u32),
                 frame_out: frame,
                 window,
+                unthrottled,
+                pad_script,
                 json: cli.json,
                 save_dir: if no_saves {
                     SaveDir::None
@@ -485,8 +505,23 @@ struct RunOpts {
     trace_pc: Option<u32>,
     frame_out: Option<PathBuf>,
     window: bool,
+    unthrottled: bool,
+    pad_script: Option<pc_port_runtime_ps2::pad::PadScript>,
     json: bool,
     save_dir: SaveDir,
+}
+
+/// Rejects flag combinations `run` cannot honour.
+fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool) -> Result<()> {
+    anyhow::ensure!(
+        !(window && trace_pc),
+        "--trace-pc cannot be combined with --window"
+    );
+    anyhow::ensure!(
+        !(pad_script && trace_pc),
+        "--pad-script cannot be combined with --trace-pc"
+    );
+    Ok(())
 }
 
 /// Where FILEIO may write (D69).
@@ -515,6 +550,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         trace_pc,
         frame_out,
         window,
+        unthrottled,
+        pad_script,
         json,
         save_dir,
     } = opts;
@@ -534,14 +571,24 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     };
     let (r, trace) = if window {
         let mut session = Session::new(&m);
-        window::run_windowed(&mut m, &mut session, max_steps, &|o| {
-            outcome_text(o, max_steps)
-        })?;
+        if let Some(s) = pad_script {
+            session.hs.iop.pads.script = s;
+        }
+        window::run_windowed(
+            &mut m,
+            &mut session,
+            max_steps,
+            &|o| outcome_text(o, max_steps),
+            unthrottled,
+        )?;
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        if let Some(s) = pad_script {
+            session.hs.iop.pads.script = s;
+        }
         session.run(&mut m, max_steps);
         (session.report(), Vec::new())
     };
@@ -675,4 +722,24 @@ fn read_entries(
         out.extend(set);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unthrottled_requires_window() {
+        assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--unthrottled"]).is_err());
+        assert!(
+            Cli::try_parse_from(["pc-port", "run", "x.elf", "--window", "--unthrottled"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn pad_script_rejects_trace_pc() {
+        assert!(check_run_flags(false, true, true).is_err());
+        assert!(check_run_flags(false, false, true).is_ok());
+        assert!(check_run_flags(true, false, true).is_ok());
+    }
 }
