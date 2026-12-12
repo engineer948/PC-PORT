@@ -1053,3 +1053,55 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - **Known limits:** pixels of one primitive run in parallel, so a primitive whose texture, Z buffer or CLUT source
   overlaps its own frame buffer (feedback within one draw) can differ from the sequential reference; lines are
   still skipped; local→host transfers stay unimplemented (as in the reference).
+
+## D73 — 2026-12-12 — Pad input 2: new-padman protocol, key bindings file, gamepads (SCHEDULE 13)
+- **Why now:** SCHEDULE 12's leftover needs a real display, so 13 (pad leftovers) is the first item this container
+  can do. The ELF was not uploaded (NEXT 1 cannot run).
+- **New-padman protocol (`runtime-ps2/src/pad.rs`):** the IOP HLE accepts every bind, so a current ps2sdk
+  libpad — which binds 0x80000100 first — talks the *new* protocol, which was unanswered until now (only the old
+  0x8000010f one was served). Facts from ps2sdk `ee/rpc/pad/src/libpad.c` (AFL-2.0, quarantined, facts only, no code;
+  CREDITS): servers 0x80000100/0x80000101, RPC function 1, commands OPEN 0x01, SET_MMODE 0x06, SET_ACTDIR 0x07,
+  SET_ACTALIGN 0x08, GET_BTNMASK 0x09, SET_BTNINFO 0x0A, SET_VREF 0x0B, GET_PORTMAX 0x0C, GET_SLOTMAX 0x0D, CLOSE 0x0E,
+  END 0x0F, INIT 0x10 (word 4 = EE status buffer), GET_MODVER 0x12; reply words as in the old protocol (word 3, 4, 5).
+  The record is the 128-byte `pad_data_new` (data[32] @0, modeTable u16[4] @80, frame @88, findPadRetries @92,
+  length @96, modeConfig @100, modeCurId @101, model @102, buttonDataReady @103, nrOfModes @104, modeCurOffs @105,
+  nrOfActuators @106, mode @109, lock @110, state @112, reqState @113, currentTask @114), two of them at the 64-byte
+  aligned pad area, the newer frame wins. `padInfoMode`/`padInfoAct` are answered by libpad **from the record**, so
+  the record carries: currentTask 1 (required by libpad), modeConfig 2, nrOfModes 2, modeTable {4, 7}, modeCurOffs
+  0/1, modeCurId = the D67 id, nrOfActuators 0 (as the old model: no vibration). INIT writes one 128-byte
+  `open_slot` record (frame 1, openSlots {1, 1}: slot 0 of both ports connected) to the status buffer. GET_MODVER
+  answers 0x0100 (no fact; UNVERIFIED). One `Pads` serves both protocols; each open pad remembers its protocol.
+- **Key bindings file (`cli/src/keys.rs`):** plain text, `button = Key, Key` per line, `#` comments, button names as
+  `--pad-script`, key names = winit `KeyCode` names (`ArrowUp`, `KeyX`, `Digit1`, `Enter`, `F1`…). A listed button
+  replaces that button's default keys, `button =` unbinds it, unlisted buttons keep the D71 defaults. Lookup:
+  `run --keys <file>`, else `pc-port-keys.txt` next to the ELF if present, else defaults; `pc-port keys` prints the
+  default file to start from. No new dependency (no TOML crate for 16 lines). Errors name the line.
+- **Gamepads (`cli/src/gamepad.rs`):** gilrs 0.11.2 (MIT/Apache-2.0, pure Rust; Linux needs libudev at build
+  time through libudev-sys) behind the **cargo feature `gamepad`** of the `pc-port` crate — off by default so
+  `cargo build` keeps working without system headers; CI and release builds enable it. Mapping (SDL-style
+  positions, layout-independent): South/East/West/North = Cross/Circle/Square/Triangle, bumpers = L1/R1, triggers =
+  L2/R2 (pressed past half), thumb clicks = L3/R3, Start/Select, D-pad; sticks → data bytes 4..8 (right X, right Y,
+  left X, left Y), −1..1 → 0..255 with 0x80 centre, Y up = 0. The first connected gamepad and the keyboard both
+  feed port 0 (buttons OR-ed; sticks from the gamepad). The backend-independent mapping is a pure function with
+  tests; the gilrs glue is thin. Alternatives: SDL2 (C library, harder to build on three OSes), raw evdev/XInput per
+  OS (three backends to maintain).
+
+## D74 — 2026-12-12 — CD clock runs with guest time; thread/semaphore dump in the run report (north star)
+- **Why:** the owner uploaded the ELF, so NEXT 1a went first. The new `run --json` fields `threads` (id, `THS_*`
+  status, priority, entry, wait kind + semaphore, wakeups, saved pc/ra) and `semas` (count, max, waiters) showed the
+  "Loading..." stop is not a deadlock: the main thread (prio 1) runs, workers wait on semaphores, and the hot loop at
+  0x002a9174 is newlib `mktime`'s leap-year walk, reached through `gettimeofday` → `time()` → `sceCdReadClock`.
+  Our CD clock HLE answered a **fixed** 2000-01-01 00:00:00, so guest wall time never advanced and any "wait until
+  time moved" loop spun forever.
+- **Model:** `fileio::clock_at(secs)` = 2000-01-01 00:00:00 + `secs` (Gregorian leap years, BCD, year = 2000 + n
+  mod 100); `sceCdReadClock` answers `clock_at(vsyncs · 1001 / 60000)` with the guest VSync count
+  (`Pads::vsyncs`, which survives IOP reboots, D71) — NTSC 59.94 Hz. Deterministic (no host time), so runs stay
+  reproducible. Alternatives: host wall clock (breaks reproducibility, `--pad-script` runs), instruction count
+  (changes with every HLE change, like D71's reasoning). No time zone is applied (the PS2 RTC is JST; libraries
+  that convert it see 2000-01-01 09:00 or 1999-12-31 15:00 — both fine for elapsed-time loops). File stat times
+  (`STAT_TIME`) stay fixed.
+- **Dependency bump (same session):** `cargo audit` (RustSec database) flagged the pinned serde_json 1.0.154
+  (RUSTSEC-2026-0649/0650/0659: stack overflow and skipped validation on untrusted input — relevant to the MCP
+  server, which parses client JSON) and a yanked serde 1.0.229 → pins moved to serde_json =1.0.157 and serde
+  =1.0.230 (lockfile: serde_core/serde_derive 1.0.230, pin-project-lite 0.2.19). Left: chrono "unmaintained"
+  warning, pulled in by rmcp/schemars (no fixed version; no action until those crates move).

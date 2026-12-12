@@ -11,6 +11,7 @@ host input, button script, live real-time loop, audsrv) — with or without the 
 2026-12-12 (PR #45, D71): keyboard → pad, `--pad-script`, real-time pacing + `--unthrottled`, silent audsrv HLE done
 without the ELF; NEXT 1 stays first until TyraCraft is checked past its language menu (needs the ELF).
 2026-12-12 (PR #48, D72): item 11 done; item 12's leftover needs a real display (not possible in the session container).
+2026-12-12 (PR #49): item 13 done (D73); ELF uploaded → north star first: CD clock runs with guest time (D74).
 
 | # | planned | item | status |
 |---|---|---|---|
@@ -26,7 +27,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 | 10 | 12-13 | Vulkan 2: hardware raster of sprites/triangles (flat, Gouraud, textured) into a VRAM-mirroring target, compared with the software renderer | done (PR #44, D70: compute shader on a VRAM mirror; flat/Gouraud/FST bit-exact, STQ ~0.001 % off; north star first: FILEIO save dir D69) |
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | done (PR #48, D72: + lines; texture cache moot on the VRAM mirror; wiring into `run --window` = NEXT 2) |
 | 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | partial: done in D71 (PR #45: 59.94 Hz deadlines, re-anchor, `--unthrottled`); left: runtime check on a real display (no Vulkan driver in the session container) |
-| 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | partial: padman HLE (old protocol, connected DualShock, `Pads::input`) done in D67; keyboard → port 0 + `--pad-script` done in D71 (PR #45); left: gamepad (dependency decision), new-padman protocol (0x80000100), key bindings file |
+| 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | done (PR #49, D73: new-padman protocol 0x80000100, `--keys`/`pc-port-keys.txt`, gilrs gamepads behind feature `gamepad`; D67/D71 earlier parts) |
 | 14 | 12-17 | Audio 1: audsrv RPC HLE, host audio output (dependency decision), `--audio-out out.wav` | partial: silent audsrv HLE with ring-buffer model + VSync drain done in D71 (PR #45); left: keep the PCM bytes, `--audio-out out.wav`, host output (dependency), fill-buffer callback (IOP → EE RPC) |
 | 15 | 12-18 | Audio 2: minimal SPU2 (voices, ADPCM decode, volume) for libsd/freesd users | open |
 | 16 | 12-19 | Settings overlay 1: F1 overlay, config file next to the port, internal resolution scaling | open |

@@ -280,3 +280,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
 - **`cargo +stable` in a fresh session can be months old** (D72: 1.97 locally vs 1.100 in CI → `needless_range_loop`
   failed only in CI). Run `rustup update stable` at session start, before the first clippy.
+- **A constant HLE clock looks like a hang** (D74): TyraCraft's "Loading..." spun 11G instructions in newlib
+  `mktime` because `sceCdReadClock` always returned the same date, so `time()`/`gettimeofday` never advanced. Any
+  HLE value a program may poll for change (clocks, counters, status words) must change with guest time. The run
+  report's `threads`/`semas` dump separates "everyone waits" (deadlock) from "main thread busy" (polling) at once.
+- **Finding callers in a stripped ELF:** search PT_LOAD segments for the `jal` word `0x0c000000 | (target >> 2)` (a
+  10-line Python script); combined with `pc-port disasm`, three hops identified mktime ← time ← gettimeofday.
+- **Agents may re-send their final report many times** while a background job of theirs lingers (D73 gamepad
+  agent: 6 identical hand-backs). Once the commit is taken, stop the agent with TaskStop.
+- **gilrs needs libudev headers on Linux** (libudev-sys via pkg-config): CI/release install `libudev-dev`
+  (Fedora: `systemd-devel`); without the `gamepad` feature nothing changes for contributors.

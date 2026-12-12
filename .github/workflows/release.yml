@@ -45,8 +45,12 @@ jobs:
         id: v
         shell: bash
         run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Install libudev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev
       - name: Build
-        run: cargo build --release --locked -p pc-port -p pc-port-port-rt
+        run: cargo build --release --locked -p pc-port -p pc-port-port-rt --features pc-port/gamepad
       - name: Install packaging tools
         run: |
           cargo install cargo-deb --version "=${CARGO_DEB_VERSION}" --locked
@@ -128,7 +132,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
-        run: cargo build --release --locked -p pc-port -p pc-port-port-rt
+        run: cargo build --release --locked -p pc-port -p pc-port-port-rt --features pc-port/gamepad
       - name: Package
         shell: pwsh
         run: |
@@ -169,8 +173,8 @@ jobs:
           targets: x86_64-apple-darwin, aarch64-apple-darwin
       - name: Build both architectures
         run: |
-          cargo build --release --locked -p pc-port -p pc-port-port-rt --target x86_64-apple-darwin
-          cargo build --release --locked -p pc-port -p pc-port-port-rt --target aarch64-apple-darwin
+          cargo build --release --locked -p pc-port -p pc-port-port-rt --features pc-port/gamepad --target x86_64-apple-darwin
+          cargo build --release --locked -p pc-port -p pc-port-port-rt --features pc-port/gamepad --target aarch64-apple-darwin
       - name: Package
         shell: bash
         run: |

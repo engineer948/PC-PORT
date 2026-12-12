@@ -2,12 +2,12 @@
 //! `pc-port run --window` (D68): runs a [`Session`] one VSync interval per
 //! chunk and presents the displayed frame in a winit window through Vulkan.
 
-use crate::keys::{self, HeldKeys};
+use crate::gamepad::{combine, Gamepads};
+use crate::keys::{stick_bytes, Bindings, HeldKeys};
 use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
-use pc_port_runtime_ps2::pad::PadInput;
 use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +28,10 @@ struct App<'a> {
     outcome_text: &'a dyn Fn(Outcome) -> String,
     unthrottled: bool,
     held: HeldKeys,
+    /// Host gamepads (D73); `None` without the `gamepad` feature or when
+    /// the backend cannot start.
+    gamepads: Option<Gamepads>,
+    help: String,
     origin: Instant,
     pacer: Option<Pacer>,
     /// Time (since `origin`) the next chunk may start.
@@ -99,7 +103,7 @@ impl ApplicationHandler for App<'_> {
             Ok(p) => {
                 self.presenter = Some(p);
                 self.window = Some(window);
-                eprintln!("{}", keys::HELP);
+                eprintln!("{}", self.help);
             }
             Err(e) => self.fail(
                 event_loop,
@@ -154,7 +158,15 @@ impl ApplicationHandler for App<'_> {
         }
         let pads = &mut self.session.hs.iop.pads;
         if pads.script.events.is_empty() {
-            pads.input = PadInput::pressed(self.held.mask());
+            let pad = self.gamepads.as_mut().and_then(Gamepads::poll);
+            let keys = self.held.sample();
+            let mut input = combine(keys as u16, pad);
+            for (byte, forced) in input.sticks.iter_mut().zip(stick_bytes(keys)) {
+                if let Some(v) = forced {
+                    *byte = v;
+                }
+            }
+            pads.input = input;
         }
         let left = self.max_steps.saturating_sub(self.session.steps());
         let end = if left == 0 {
@@ -206,15 +218,25 @@ pub fn run_windowed(
     max_steps: u64,
     outcome_text: &dyn Fn(Outcome) -> String,
     unthrottled: bool,
+    bindings: Bindings,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
+    let gamepads = match Gamepads::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("gamepads: off ({e})");
+            None
+        }
+    };
     let mut app = App {
         machine,
         session,
         max_steps,
         outcome_text,
         unthrottled,
-        held: HeldKeys::default(),
+        help: bindings.help(),
+        held: HeldKeys::new(bindings),
+        gamepads,
         origin: Instant::now(),
         pacer: None,
         deadline: None,

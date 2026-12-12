@@ -160,6 +160,34 @@ pub struct Threads {
     pub switches: u64,
 }
 
+/// One thread as the run report shows it (NEXT 1a: why a program stalls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadInfo {
+    pub id: u32,
+    /// `THS_*` value.
+    pub status: u32,
+    pub prio: u32,
+    pub entry: u32,
+    /// "sleep", "sema" or "" (not waiting).
+    pub wait: &'static str,
+    /// Semaphore id when `wait == "sema"`.
+    pub wait_sema: u32,
+    pub wakeups: u32,
+    /// Saved pc and ra (`None` for the thread whose registers are live).
+    pub pc: Option<u32>,
+    pub ra: Option<u32>,
+}
+
+/// One semaphore as the run report shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemaInfo {
+    pub id: u32,
+    pub count: u32,
+    pub max: u32,
+    /// Waiting thread ids, in wake-up order.
+    pub waiters: Vec<u32>,
+}
+
 /// Every thread is waiting or dormant: nothing can run (no interrupts yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadlock;
@@ -227,6 +255,51 @@ pub fn name(num: i32) -> Option<&'static str> {
 }
 
 impl Threads {
+    /// Every existing thread, by id (empty if the program used no threads).
+    pub fn snapshot(&self) -> Vec<ThreadInfo> {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter_map(|(id, t)| {
+                let t = t.as_ref()?;
+                let saved = |r: pc_port_ir::RegId| t.regs.get(r.0 as usize).map(|&v| v as u32);
+                let (wait, wait_sema) = match t.wait {
+                    Wait::None => ("", 0),
+                    Wait::Sleep => ("sleep", 0),
+                    Wait::Sema(s) => ("sema", s),
+                };
+                Some(ThreadInfo {
+                    id: id as u32,
+                    status: t.status,
+                    prio: t.prio,
+                    entry: t.entry,
+                    wait,
+                    wait_sema,
+                    wakeups: t.wakeups,
+                    pc: saved(PC),
+                    ra: saved(gpr(31)),
+                })
+            })
+            .collect()
+    }
+
+    /// Every existing semaphore, by id.
+    pub fn sema_snapshot(&self) -> Vec<SemaInfo> {
+        self.semas
+            .iter()
+            .enumerate()
+            .filter_map(|(id, s)| {
+                let s = s.as_ref()?;
+                Some(SemaInfo {
+                    id: id as u32,
+                    count: s.count,
+                    max: s.max,
+                    waiters: s.waiters.iter().copied().collect(),
+                })
+            })
+            .collect()
+    }
+
     pub fn live(&self) -> u32 {
         self.live
     }
@@ -814,5 +887,42 @@ mod tests {
         assert_eq!(t.call(SYS_SIGNAL_SEMA, s, 0), -1, "deleted");
         assert_eq!(name(SYS_I_SIGNAL_SEMA), Some("iSignalSema"));
         assert_eq!(name(0x43), None);
+    }
+
+    #[test]
+    fn snapshot_shows_states_waits_and_saved_pcs() {
+        let mut t = T::new();
+        assert!(t.th.snapshot().is_empty());
+        t.w32(0x80 + 4, 2); // max 2, init 0
+        let s = t.call(SYS_CREATE_SEMA, 0x80, 0) as u32;
+        let a = t.thread(0);
+        let b = t.thread(7);
+        t.call(SYS_START_THREAD, a, 0);
+        t.call(SYS_CHANGE_THREAD_PRIORITY, 0, 3); // → a runs
+        t.call(SYS_WAIT_SEMA, s, 0); // a blocks → main
+        let snap = t.th.snapshot();
+        let by = |id: u32| snap.iter().find(|i| i.id == id).unwrap().clone();
+        let m = by(MAIN_THREAD);
+        assert_eq!((m.status, m.prio, m.wait, m.pc), (THS_RUN, 3, "", None));
+        let ia = by(a);
+        assert_eq!(
+            (ia.status, ia.prio, ia.wait, ia.wait_sema),
+            (THS_WAIT, 0, "sema", s)
+        );
+        // Saved registers: a never ran an instruction, so pc = entry,
+        // ra = the thread-exit address.
+        assert_eq!(ia.entry % 0x1000, 0);
+        assert_eq!((ia.pc, ia.ra), (Some(ia.entry), Some(THREAD_EXIT)));
+        let ib = by(b);
+        assert_eq!((ib.status, ib.prio, ib.wait), (THS_DORMANT, 7, ""));
+        assert_eq!(
+            t.th.sema_snapshot(),
+            [SemaInfo {
+                id: s,
+                count: 0,
+                max: 2,
+                waiters: vec![a],
+            }]
+        );
     }
 }

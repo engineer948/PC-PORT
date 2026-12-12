@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod gamepad;
 mod keys;
 mod pacing;
 mod window;
@@ -106,7 +107,14 @@ enum Cmd {
         /// Make the program's file system read-only (writes fail).
         #[arg(long)]
         no_saves: bool,
+        /// With `--window`: key bindings file (D73). Default:
+        /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
+        #[arg(long, requires = "window")]
+        keys: Option<PathBuf>,
     },
+    /// Print the default key bindings file for `run --window` (save it as
+    /// `pc-port-keys.txt` next to the ELF and edit it).
+    Keys,
     /// Build a native executable from a PS2 ELF: lift every function to C and
     /// compile it with clang (writes `<output>.c` next to the executable).
     Build {
@@ -330,6 +338,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
+        Cmd::Keys => {
+            print!("{}", keys::Bindings::default().to_file_text());
+            return Ok(ExitCode::SUCCESS);
+        }
         Cmd::Run {
             file,
             max_steps,
@@ -340,6 +352,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             pad_script,
             save_dir,
             no_saves,
+            keys,
         } => {
             check_run_flags(window, trace_pc.is_some(), pad_script.is_some())?;
             let pad_script = pad_script
@@ -357,6 +370,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 unthrottled,
                 pad_script,
                 json: cli.json,
+                keys,
                 save_dir: if no_saves {
                     SaveDir::None
                 } else {
@@ -508,6 +522,7 @@ struct RunOpts {
     unthrottled: bool,
     pad_script: Option<pc_port_runtime_ps2::pad::PadScript>,
     json: bool,
+    keys: Option<PathBuf>,
     save_dir: SaveDir,
 }
 
@@ -522,6 +537,36 @@ fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool) -> Result<()>
         "--pad-script cannot be combined with --trace-pc"
     );
     Ok(())
+}
+
+/// File next to the ELF that is read as key bindings when `--keys` is absent.
+const KEYS_FILE: &str = "pc-port-keys.txt";
+
+/// Key bindings for `run --window` (D73): the `--keys` file, else
+/// `pc-port-keys.txt` next to the ELF, else the defaults. Also returns the
+/// file used.
+fn find_bindings(
+    elf: Option<&std::path::Path>,
+    flag: Option<&std::path::Path>,
+) -> Result<(keys::Bindings, Option<PathBuf>)> {
+    let path = match flag {
+        Some(p) => p.to_path_buf(),
+        None => match elf.and_then(|e| e.parent()).map(|d| d.join(KEYS_FILE)) {
+            Some(p) if p.is_file() => p,
+            _ => return Ok((keys::Bindings::default(), None)),
+        },
+    };
+    let name = path.display();
+    let len = std::fs::metadata(&path)
+        .map_err(|e| anyhow::anyhow!("{name}: {e}"))?
+        .len();
+    anyhow::ensure!(
+        len <= 64 * 1024,
+        "{name}: file too large (more than 64 KiB)"
+    );
+    let text = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+    let b = keys::Bindings::parse(&text).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+    Ok((b, Some(path)))
 }
 
 /// Where FILEIO may write (D69).
@@ -553,6 +598,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         unthrottled,
         pad_script,
         json,
+        keys,
         save_dir,
     } = opts;
     let bytes = ws.read(file)?;
@@ -570,6 +616,11 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         SaveDir::At(d) => Some(d),
     };
     let (r, trace) = if window {
+        let elf = ws.resolve_file(file).ok();
+        let (bindings, used) = find_bindings(elf.as_deref(), keys.as_deref())?;
+        if let Some(path) = used {
+            eprintln!("key bindings: {}", path.display());
+        }
         let mut session = Session::new(&m);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -580,6 +631,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             max_steps,
             &|o| outcome_text(o, max_steps),
             unthrottled,
+            bindings,
         )?;
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
@@ -642,6 +694,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
             "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func})).collect::<Vec<_>>()},
             "thread_switches": r.thread_switches,
+            "threads": r.threads.iter().map(|t| serde_json::json!({"id": t.id, "status": t.status, "prio": t.prio, "entry": format!("{:#010x}", t.entry), "wait": t.wait, "wait_sema": t.wait_sema, "wakeups": t.wakeups, "pc": t.pc.map(|v| format!("{v:#010x}")), "ra": t.ra.map(|v| format!("{v:#010x}"))})).collect::<Vec<_>>(),
+            "semas": r.semas.iter().map(|s| serde_json::json!({"id": s.id, "count": s.count, "max": s.max, "waiters": s.waiters})).collect::<Vec<_>>(),
             "vblanks": r.vblanks,
             "file_opens": {"untrusted": true, "files": r.file_opens.iter().map(|f| serde_json::json!({"path": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&f.name), 256).0, "result": f.result})).collect::<Vec<_>>()},
             "dma": (0..10).filter(|&c| r.dma_transfers[c] > 0).map(|c| serde_json::json!({"channel": c, "transfers": r.dma_transfers[c], "qwords": r.dma_qwords[c]})).collect::<Vec<_>>(),
@@ -741,5 +795,51 @@ mod tests {
         assert!(check_run_flags(false, true, true).is_err());
         assert!(check_run_flags(false, false, true).is_ok());
         assert!(check_run_flags(true, false, true).is_ok());
+    }
+
+    #[test]
+    fn keys_requires_window() {
+        assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--keys", "k.txt"]).is_err());
+        assert!(
+            Cli::try_parse_from(["pc-port", "run", "x.elf", "--window", "--keys", "k.txt"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["pc-port", "keys"]).is_ok());
+    }
+
+    #[test]
+    fn bindings_lookup_order() {
+        use pc_port_runtime_ps2::pad::BTN_CROSS;
+        use winit::keyboard::KeyCode;
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("game.elf");
+        let beside = dir.path().join(KEYS_FILE);
+        let flag = dir.path().join("other.txt");
+
+        // Nothing: defaults.
+        let (b, used) = find_bindings(Some(&elf), None).unwrap();
+        assert!(used.is_none());
+        assert_eq!(b, keys::Bindings::default());
+        // File next to the ELF.
+        std::fs::write(&beside, "cross = KeyC\n").unwrap();
+        let (b, used) = find_bindings(Some(&elf), None).unwrap();
+        assert_eq!(used.as_deref(), Some(beside.as_path()));
+        assert_eq!(b.mask_for(KeyCode::KeyC), BTN_CROSS as u32);
+        // Flag wins.
+        std::fs::write(&flag, "cross = KeyV\n").unwrap();
+        let (b, used) = find_bindings(Some(&elf), Some(&flag)).unwrap();
+        assert_eq!(used.as_deref(), Some(flag.as_path()));
+        assert_eq!(b.mask_for(KeyCode::KeyV), BTN_CROSS as u32);
+        assert_eq!(b.mask_for(KeyCode::KeyC), 0);
+        // Missing flag file is an error, even with a file next to the ELF.
+        assert!(find_bindings(Some(&elf), Some(&dir.path().join("nope.txt"))).is_err());
+        // Invalid file next to the ELF is an error naming the file.
+        std::fs::write(&beside, "cross = Bogus\n").unwrap();
+        let e = find_bindings(Some(&elf), None).unwrap_err().to_string();
+        assert!(e.contains(KEYS_FILE) && e.contains("line 1"), "{e}");
+        // Too large.
+        std::fs::write(&flag, vec![b'#'; 64 * 1024 + 1]).unwrap();
+        assert!(find_bindings(None, Some(&flag)).is_err());
+        // No ELF path and no flag: defaults.
+        assert!(find_bindings(None, None).unwrap().1.is_none());
     }
 }

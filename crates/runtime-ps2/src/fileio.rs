@@ -96,9 +96,56 @@ const MAX_OPEN_LOG: usize = 64;
 const FD_BASE: i32 = 3;
 const DFD_BASE: i32 = 0x100;
 
-/// Fixed clock (BCD) so runs stay reproducible: 2000-01-01 00:00:00.
+/// Clock start (BCD) so runs stay reproducible: 2000-01-01 00:00:00.
 /// Bytes: stat, second, minute, hour, pad, day, month, year.
 pub const FIXED_CLOCK: [u8; 8] = [0, 0x00, 0x00, 0x00, 0, 0x01, 0x01, 0x00];
+
+/// The CD clock `secs` seconds after [`FIXED_CLOCK`] (D74): the clock runs
+/// with guest time, so programs that wait for `time()` to move go on, and
+/// runs stay deterministic. Year = 2000 + n, BCD of n mod 100.
+pub fn clock_at(secs: u64) -> [u8; 8] {
+    let bcd = |v: u64| (((v / 10) % 10) << 4 | (v % 10)) as u8;
+    let is_leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let (mut days, rem) = (secs / 86_400, secs % 86_400);
+    let mut year = 2000u64;
+    loop {
+        let len = if is_leap(year) { 366 } else { 365 };
+        if days < len {
+            break;
+        }
+        days -= len;
+        year += 1;
+    }
+    let months = [
+        31,
+        if is_leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 0;
+    while days >= months[month] {
+        days -= months[month];
+        month += 1;
+    }
+    [
+        0,
+        bcd(rem % 60),
+        bcd(rem / 60 % 60),
+        bcd(rem / 3600),
+        0,
+        bcd(days + 1),
+        bcd(month as u64 + 1),
+        bcd(year - 2000),
+    ]
+}
 /// The same moment as an io_stat_t time (binary): pad, second, minute,
 /// hour, day, month, year (16-bit LE).
 const STAT_TIME: [u8; 8] = [0, 0, 0, 0, 1, 1, 0xD0, 0x07];
@@ -1258,5 +1305,31 @@ mod tests {
         assert_eq!(h.lseek(fd, 0, 0), 0);
         assert_eq!(h.read(fd, 1), Err(EACCES));
         untouched();
+    }
+
+    #[test]
+    fn running_clock_known_dates() {
+        assert_eq!(clock_at(0), FIXED_CLOCK);
+        // stat, sec, min, hour, pad, day, month, year (BCD).
+        assert_eq!(clock_at(59), [0, 0x59, 0, 0, 0, 0x01, 0x01, 0x00]);
+        assert_eq!(clock_at(3_599), [0, 0x59, 0x59, 0, 0, 0x01, 0x01, 0x00]);
+        assert_eq!(clock_at(86_399), [0, 0x59, 0x59, 0x23, 0, 0x01, 0x01, 0x00]);
+        assert_eq!(clock_at(86_400), [0, 0, 0, 0, 0, 0x02, 0x01, 0x00]);
+        // 2000 is a leap year (divisible by 400): day 59 = Feb 29.
+        assert_eq!(clock_at(59 * 86_400), [0, 0, 0, 0, 0, 0x29, 0x02, 0x00]);
+        assert_eq!(clock_at(60 * 86_400), [0, 0, 0, 0, 0, 0x01, 0x03, 0x00]);
+        // 2001-01-01 = 366 days; 2001 is not leap: day 59 = Mar 1.
+        assert_eq!(clock_at(366 * 86_400), [0, 0, 0, 0, 0, 0x01, 0x01, 0x01]);
+        assert_eq!(
+            clock_at((366 + 59) * 86_400),
+            [0, 0, 0, 0, 0, 0x01, 0x03, 0x01]
+        );
+        // 2000-12-31 23:59:59, then 2010-07-04 (3837 days) 12:34:56.
+        assert_eq!(
+            clock_at(366 * 86_400 - 1),
+            [0, 0x59, 0x59, 0x23, 0, 0x31, 0x12, 0x00]
+        );
+        let t = 3837 * 86_400 + 12 * 3600 + 34 * 60 + 56;
+        assert_eq!(clock_at(t), [0, 0x56, 0x34, 0x12, 0, 0x04, 0x07, 0x10]);
     }
 }

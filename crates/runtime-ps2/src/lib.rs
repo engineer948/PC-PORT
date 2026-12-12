@@ -84,6 +84,9 @@ pub struct RunReport {
     pub iop_modules: Vec<iop::LoadedModule>,
     /// EE thread register swaps (D43; 0 = the program used no threads).
     pub thread_switches: u64,
+    /// EE threads and semaphores at the end of the run (stall diagnosis).
+    pub threads: Vec<threads::ThreadInfo>,
+    pub semas: Vec<threads::SemaInfo>,
     /// VSync (VBLANK start) events so far (D44).
     pub vblanks: u64,
     /// FILEIO open requests and their results (D42).
@@ -270,6 +273,8 @@ impl Session {
             iop_modules: hs.iop.modules.clone(),
             file_opens: hs.iop.files.opens.clone(),
             thread_switches: hs.threads.switches,
+            threads: hs.threads.snapshot(),
+            semas: hs.threads.sema_snapshot(),
             vblanks: hs.intc.vblanks,
             unknown_iop_commands: hs.iop.unknown.clone(),
             dma_qwords: hs.devices.dma_qwords,

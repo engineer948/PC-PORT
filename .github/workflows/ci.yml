@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools glslang-tools
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools glslang-tools libudev-dev
           echo PCPORT_REQUIRE_VULKAN=1 >> "$GITHUB_ENV"
 
       - name: Compile compute shaders (Linux)
@@ -74,10 +74,10 @@ jobs:
         run: vulkaninfo --summary
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features pc-port/gamepad
 
   # Fedora: build and test with the distribution's own Rust and clang
   # packages (no rustup), inside the official Fedora container image.
@@ -90,7 +90,7 @@ jobs:
       PCPORT_REQUIRE_VULKAN: "1"
     steps:
       - name: Install toolchain (dnf)
-        run: dnf install -y --setopt=install_weak_deps=False rust cargo clang git mesa-vulkan-drivers vulkan-loader
+        run: dnf install -y --setopt=install_weak_deps=False rust cargo clang git mesa-vulkan-drivers vulkan-loader systemd-devel pkgconf-pkg-config
 
       - uses: actions/checkout@v4
 
@@ -101,10 +101,10 @@ jobs:
           clang --version
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features pc-port/gamepad
 
   lint:
     name: lint
@@ -118,8 +118,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install libudev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad -- -D warnings

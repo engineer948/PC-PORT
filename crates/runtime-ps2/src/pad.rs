@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HLE of the IOP pad driver (`rom0:PADMAN` protocol, DECISIONS D67): one
-//! DualShock 2 per port, connected, no buttons pressed.
+//! HLE of the IOP pad driver: the old `rom0:PADMAN` protocol (DECISIONS
+//! D67) and the new-padman protocol (D73); one DualShock 2 per port.
 //!
 //! Protocol facts (server ids, command numbers, request/reply word offsets,
 //! the 64-byte double-buffered DMA record) were read from ps2sdk's EE client
@@ -11,13 +11,35 @@
 //! record into the EE "pad area" every frame; libpad reads the copy with
 //! the larger frame counter.
 
-/// RPC server of the old padman (the client binds it after the new id
-/// 0x8000_0100 fails; our HLE answers every bind, the game picks its own).
+/// RPC server of the old padman. Our HLE answers every bind, so a libpad
+/// that tries the new id [`SID_PAD_NEW`] first talks the new protocol; an
+/// older libpad binds this one.
 pub const SID_PAD: u32 = 0x8000_010F;
 /// Second old-padman server (bound by `padInit`, never called by libpad).
 pub const SID_PAD2: u32 = 0x8000_011F;
 /// The only RPC function number libpad uses.
 pub const PAD_RPC_FUNC: u32 = 1;
+
+/// New-padman RPC servers (D73); a current libpad binds these first.
+pub const SID_PAD_NEW: u32 = 0x8000_0100;
+pub const SID_PAD2_NEW: u32 = 0x8000_0101;
+
+/// New-padman commands (word 0 of the request, D73).
+pub const NCMD_OPEN: u32 = 0x01;
+pub const NCMD_SET_MMODE: u32 = 0x06;
+pub const NCMD_SET_ACTDIR: u32 = 0x07;
+pub const NCMD_SET_ACTALIGN: u32 = 0x08;
+pub const NCMD_GET_BTNMASK: u32 = 0x09;
+pub const NCMD_SET_BTNINFO: u32 = 0x0A;
+pub const NCMD_SET_VREF: u32 = 0x0B;
+pub const NCMD_GET_PORTMAX: u32 = 0x0C;
+pub const NCMD_GET_SLOTMAX: u32 = 0x0D;
+pub const NCMD_CLOSE: u32 = 0x0E;
+pub const NCMD_END: u32 = 0x0F;
+pub const NCMD_INIT: u32 = 0x10;
+pub const NCMD_GET_MODVER: u32 = 0x12;
+/// Module version answered to GET_MODVER (no fact; UNVERIFIED).
+pub const NEW_MODVER: u32 = 0x0100;
 
 pub const CMD_OPEN: u32 = 0x8000_0100;
 pub const CMD_INFO_ACT: u32 = 0x8000_0102;
@@ -51,8 +73,18 @@ pub const ID_DUALSHOCK: u8 = 0x73;
 
 /// Size of one DMA record (old padman) and of the reply buffer.
 pub const RECORD_SIZE: u32 = 64;
+/// Size of one `pad_data_new` record and of the `open_slot` status record.
+pub const NEW_RECORD_SIZE: u32 = 128;
 const REPLY_WORDS: usize = 32;
 const MAX_OPEN: usize = 8;
+
+/// Which padman protocol a pad was opened with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Protocol {
+    #[default]
+    Old,
+    New,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenPad {
@@ -64,6 +96,9 @@ pub struct OpenPad {
     /// Current controller id ([`ID_DIGITAL`] until the game selects the
     /// DualShock main mode).
     pub id: u8,
+    pub proto: Protocol,
+    /// `padSetMainMode` lock argument (new records carry it).
+    pub lock: u8,
 }
 
 /// Button state fed to the game (active-low bit mask as the pad sends it;
@@ -234,15 +269,7 @@ impl Pads {
                 let area = w(4);
                 self.open.retain(|p| (p.port, p.slot) != (port, slot));
                 if port < 2 && slot == 0 && self.open.len() < MAX_OPEN {
-                    self.open.push(OpenPad {
-                        port,
-                        slot,
-                        area,
-                        frame: 0,
-                        id: ID_DIGITAL,
-                    });
-                    let i = self.open.len() - 1;
-                    writes.push(self.next_record(i));
+                    writes.push(self.open_pad(port, slot, area, Protocol::Old));
                     r[3] = 1;
                 } else {
                     r[3] = 0;
@@ -288,26 +315,97 @@ impl Pads {
                     _ => 0,
                 };
             }
-            CMD_SET_MMODE => {
-                let mode = w(3);
-                match self
-                    .open
-                    .iter_mut()
-                    .find(|p| (p.port, p.slot) == (port, slot))
-                {
-                    Some(p) => {
-                        p.id = if mode == 1 { ID_DUALSHOCK } else { ID_DIGITAL };
-                        r[5] = 1;
-                    }
-                    None => r[5] = 0,
-                }
-            }
+            CMD_SET_MMODE => r[5] = self.set_main_mode(port, slot, w(3), w(4)),
             // No actuators, no combinations.
             CMD_INFO_ACT | CMD_INFO_COMB => r[5] = 0,
             CMD_SET_ACTDIR | CMD_SET_ACTALIGN | CMD_SET_VREF => r[5] = 1,
             _ => r[3] = 0,
         }
         (r, writes)
+    }
+
+    /// One new-padman request (server [`SID_PAD_NEW`], D73). Mode and
+    /// actuator queries are not RPCs in this protocol: libpad reads them
+    /// from the pad record, so only commands that change state come here.
+    pub fn call_new(&mut self, req: &[u32]) -> (Vec<u32>, Vec<(u32, Vec<u8>)>) {
+        self.calls += 1;
+        let w = |i: usize| req.get(i).copied().unwrap_or(0);
+        let mut r: Vec<u32> = (0..REPLY_WORDS).map(w).collect();
+        let mut writes = Vec::new();
+        let (port, slot) = (w(1), w(2));
+        match w(0) {
+            // INIT: word 4 = EE address of the two `open_slot` records;
+            // the newer frame wins, openSlots[port] bit slot = connected.
+            NCMD_INIT => {
+                let mut rec = vec![0u8; NEW_RECORD_SIZE as usize];
+                rec[0..4].copy_from_slice(&1u32.to_le_bytes());
+                rec[4..8].copy_from_slice(&1u32.to_le_bytes());
+                rec[8..12].copy_from_slice(&1u32.to_le_bytes());
+                writes.push((w(4), rec));
+                r[3] = 1;
+            }
+            NCMD_GET_MODVER => r[3] = NEW_MODVER,
+            // padOpenResult: result in word 3, IOP-side buffer in word 5.
+            // The new client checks 64-byte alignment itself.
+            NCMD_OPEN => {
+                self.open.retain(|p| (p.port, p.slot) != (port, slot));
+                if port < 2 && slot == 0 && self.open.len() < MAX_OPEN {
+                    writes.push(self.open_pad(port, slot, w(4), Protocol::New));
+                    r[3] = 1;
+                } else {
+                    r[3] = 0;
+                }
+                r[5] = 0;
+            }
+            NCMD_CLOSE => {
+                self.open.retain(|p| (p.port, p.slot) != (port, slot));
+                r[3] = 1;
+            }
+            NCMD_END => {
+                self.open.clear();
+                r[3] = 1;
+            }
+            NCMD_GET_PORTMAX => r[3] = 2,
+            NCMD_GET_SLOTMAX => r[3] = 1,
+            NCMD_GET_BTNMASK => r[3] = 0,
+            NCMD_SET_BTNINFO => r[4] = 0,
+            NCMD_SET_MMODE => r[5] = self.set_main_mode(port, slot, w(3), w(4)),
+            NCMD_SET_ACTDIR | NCMD_SET_ACTALIGN | NCMD_SET_VREF => r[5] = 1,
+            _ => r[3] = 0,
+        }
+        (r, writes)
+    }
+
+    /// Opens (port, slot) and returns its first record.
+    fn open_pad(&mut self, port: u32, slot: u32, area: u32, proto: Protocol) -> (u32, Vec<u8>) {
+        self.open.push(OpenPad {
+            port,
+            slot,
+            area,
+            frame: 0,
+            id: ID_DIGITAL,
+            proto,
+            lock: 0,
+        });
+        let i = self.open.len() - 1;
+        self.next_record(i)
+    }
+
+    /// `padSetMainMode`: mode 1 = DualShock (analog), else digital.
+    /// Returns the reply's result word (0 = pad not open).
+    fn set_main_mode(&mut self, port: u32, slot: u32, mode: u32, lock: u32) -> u32 {
+        match self
+            .open
+            .iter_mut()
+            .find(|p| (p.port, p.slot) == (port, slot))
+        {
+            Some(p) => {
+                p.id = if mode == 1 { ID_DUALSHOCK } else { ID_DIGITAL };
+                p.lock = lock as u8;
+                1
+            }
+            None => 0,
+        }
     }
 
     /// State after an IOP reboot: the driver forgets its open pads; host
@@ -351,6 +449,18 @@ impl Pads {
             PadInput::default()
         };
         p.frame = p.frame.wrapping_add(1);
+        let mut data = [0xFFu8; 32];
+        data[0] = 0; // transfer ok
+        data[1] = p.id;
+        data[2..4].copy_from_slice(&input.buttons.to_le_bytes());
+        data[4..8].copy_from_slice(&input.sticks);
+        let len: u32 = if p.id == ID_DUALSHOCK { 8 } else { 4 };
+        if p.proto == Protocol::New {
+            return (
+                p.area.wrapping_add(NEW_RECORD_SIZE * (p.frame & 1)),
+                new_record(p, &data, len),
+            );
+        }
         let mut rec = vec![0u8; RECORD_SIZE as usize];
         // pad_data_old: frame u32 @0, state @4, reqState @5, ok @6,
         // data[32] @8, length u32 @40, model @46.
@@ -358,18 +468,39 @@ impl Pads {
         rec[4] = PAD_STATE_STABLE;
         rec[5] = PAD_RSTAT_COMPLETE;
         rec[6] = 1;
-        let mut data = [0xFFu8; 32];
-        data[0] = 0; // transfer ok
-        data[1] = p.id;
-        data[2..4].copy_from_slice(&input.buttons.to_le_bytes());
-        data[4..8].copy_from_slice(&input.sticks);
         rec[8..40].copy_from_slice(&data);
-        let len: u32 = if p.id == ID_DUALSHOCK { 8 } else { 4 };
         rec[40..44].copy_from_slice(&len.to_le_bytes());
         rec[46] = 3; // model: DualShock 2 (libpad: 1, 2 or 3)
         let addr = p.area.wrapping_add(RECORD_SIZE * (p.frame & 1));
         (addr, rec)
     }
+}
+
+/// Builds a 128-byte `pad_data_new` record (D73 layout). libpad answers
+/// `padInfoMode`/`padInfoAct` from these fields: currentTask must be 1,
+/// modeConfig 2 (modes + actuator info), two modes {digital 4, DualShock 7}.
+fn new_record(p: &OpenPad, data: &[u8; 32], len: u32) -> Vec<u8> {
+    let mut rec = vec![0u8; NEW_RECORD_SIZE as usize];
+    rec[0..32].copy_from_slice(data);
+    // actDirData/actAlignData/actData stay 0 (no actuators).
+    rec[80..82].copy_from_slice(&4u16.to_le_bytes());
+    rec[82..84].copy_from_slice(&7u16.to_le_bytes());
+    rec[88..92].copy_from_slice(&p.frame.to_le_bytes());
+    // findPadRetries @92 = 0.
+    rec[96..100].copy_from_slice(&len.to_le_bytes());
+    rec[100] = 2; // modeConfig
+    rec[101] = p.id; // modeCurId
+    rec[102] = 3; // model: DualShock 2
+    rec[103] = 1; // buttonDataReady
+    rec[104] = 2; // nrOfModes
+    rec[105] = (p.id == ID_DUALSHOCK) as u8; // modeCurOffs
+    rec[106] = 0; // nrOfActuators
+    rec[109] = (p.id == ID_DUALSHOCK) as u8; // mode
+    rec[110] = p.lock;
+    rec[112] = PAD_STATE_STABLE;
+    rec[113] = PAD_RSTAT_COMPLETE;
+    rec[114] = 1; // currentTask
+    rec
 }
 
 #[cfg(test)]
@@ -559,5 +690,219 @@ mod tests {
         assert_eq!((p.vsyncs, p.input.buttons), (2, !BTN_CROSS));
         p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
         assert_eq!(buttons_per_vsync(&mut p, 2), [0xBFFF, 0xFFFF]); // VSync 3, 4
+    }
+
+    // ---- New-padman protocol (D73) -------------------------------------
+    // An independent model of what libpad's new path reads, with the
+    // `pad_data_new` field offsets written out from the struct order.
+
+    /// EE memory as a sparse byte map, filled by the HLE's writes.
+    #[derive(Default)]
+    struct Ee(std::collections::HashMap<u32, u8>);
+
+    impl Ee {
+        fn apply(&mut self, writes: &[(u32, Vec<u8>)]) {
+            for (a, d) in writes {
+                for (k, b) in d.iter().enumerate() {
+                    self.0.insert(a + k as u32, *b);
+                }
+            }
+        }
+        fn u8(&self, a: u32) -> u8 {
+            self.0.get(&a).copied().unwrap_or(0)
+        }
+        fn u16(&self, a: u32) -> u16 {
+            u16::from_le_bytes([self.u8(a), self.u8(a + 1)])
+        }
+        fn u32(&self, a: u32) -> u32 {
+            u32::from_le_bytes([self.u8(a), self.u8(a + 1), self.u8(a + 2), self.u8(a + 3)])
+        }
+        /// padGetDmaStrNew: the record with the larger frame (u32 @ 88).
+        fn newest(&self, area: u32) -> u32 {
+            if self.u32(area + 88) < self.u32(area + 128 + 88) {
+                area + 128
+            } else {
+                area
+            }
+        }
+        /// padRead: `length` (@96) bytes of `data` (@0).
+        fn read(&self, area: u32) -> Vec<u8> {
+            let r = self.newest(area);
+            (0..self.u32(r + 96)).map(|k| self.u8(r + k)).collect()
+        }
+        /// padGetState (new path): ERROR with retries → FINDPAD, STABLE
+        /// with reqState BUSY (2) → EXECCMD (5).
+        fn state(&self, area: u32) -> u8 {
+            let r = self.newest(area);
+            let (st, req) = (self.u8(r + 112), self.u8(r + 113));
+            if st == 7 && self.u32(r + 92) != 0 {
+                1
+            } else if st == 6 && req == 2 {
+                5
+            } else {
+                st
+            }
+        }
+        /// padInfoMode (new path), read from the record only.
+        fn info_mode(&self, area: u32, info: u32, index: i32) -> i32 {
+            let r = self.newest(area);
+            let (task, req) = (self.u8(r + 114), self.u8(r + 113));
+            if task != 1 || req == 2 {
+                return 0;
+            }
+            let (cfg, cur_id, nmodes, offs) = (
+                self.u8(r + 100),
+                self.u8(r + 101),
+                self.u8(r + 104),
+                self.u8(r + 105),
+            );
+            let table = |i: u8| self.u16(r + 80 + 2 * i as u32) as i32;
+            match info {
+                1 => {
+                    if cur_id == 0xF3 {
+                        0
+                    } else {
+                        (cur_id >> 4) as i32
+                    }
+                }
+                2 => {
+                    if cfg == task || offs >= 4 {
+                        0
+                    } else {
+                        table(offs)
+                    }
+                }
+                3 => {
+                    if cfg == 0 {
+                        0
+                    } else {
+                        offs as i32
+                    }
+                }
+                4 if cfg != 0 => {
+                    if index == -1 {
+                        nmodes as i32
+                    } else if index < nmodes as i32 && index <= 4 {
+                        table(index as u8)
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            }
+        }
+        /// padInfoAct (new path): modeConfig < 2 → 0; -1 → actuator count.
+        fn info_act(&self, area: u32, act: i32) -> i32 {
+            let r = self.newest(area);
+            if self.u8(r + 114) != 1 || self.u8(r + 100) < 2 {
+                return 0;
+            }
+            let n = self.u8(r + 106) as i32;
+            if act >= n {
+                0
+            } else if act == -1 {
+                n
+            } else {
+                1
+            }
+        }
+    }
+
+    fn ncall(p: &mut Pads, ee: &mut Ee, words: &[u32]) -> Vec<u32> {
+        let (r, w) = p.call_new(&req(words));
+        ee.apply(&w);
+        r
+    }
+
+    #[test]
+    fn new_open_writes_a_record_libpad_reads_as_a_stable_digital_pad() {
+        let (mut p, mut ee) = (Pads::default(), Ee::default());
+        let area = 0x0010_0040;
+        let r = ncall(&mut p, &mut ee, &[NCMD_OPEN, 0, 0, 0, area]);
+        assert_eq!((r[3], r[5]), (1, 0));
+        // frame 1 lands in the second 128-byte record.
+        assert_eq!(ee.newest(area), area + 128);
+        assert_eq!(ee.u32(area + 128 + 88), 1);
+        assert_eq!(ee.state(area), PAD_STATE_STABLE);
+        assert_eq!(ee.read(area), [0, 0x41, 0xFF, 0xFF]);
+        assert_eq!(ee.info_mode(area, MODE_CUR_ID, 0), 4);
+        assert_eq!(ee.info_mode(area, MODE_CUR_EXID, 0), 4);
+        assert_eq!(ee.info_mode(area, MODE_CUR_OFFS, 0), 0);
+        assert_eq!(ee.info_mode(area, MODE_TABLE, -1), 2);
+        assert_eq!(ee.info_mode(area, MODE_TABLE, 0), 4);
+        assert_eq!(ee.info_mode(area, MODE_TABLE, 1), 7);
+        assert_eq!(ee.info_mode(area, MODE_TABLE, 2), 0);
+        assert_eq!(ee.info_act(area, -1), 0);
+        // The next VSync goes to the first record with frame 2.
+        ee.apply(&p.vsync());
+        assert_eq!((ee.newest(area), ee.u32(area + 88)), (area, 2));
+    }
+
+    #[test]
+    fn new_dualshock_mode_and_buttons_reach_padread() {
+        let (mut p, mut ee) = (Pads::default(), Ee::default());
+        let area = 0x0020_0000;
+        ncall(&mut p, &mut ee, &[NCMD_OPEN, 0, 0, 0, area]);
+        let r = ncall(&mut p, &mut ee, &[NCMD_SET_MMODE, 0, 0, 1, 3]);
+        assert_eq!(r[5], 1);
+        p.input = PadInput {
+            buttons: !(BTN_CROSS | BTN_START),
+            sticks: [1, 2, 3, 4],
+        };
+        ee.apply(&p.vsync());
+        assert_eq!(ee.read(area), [0, 0x73, 0xF7, 0xBF, 1, 2, 3, 4]);
+        assert_eq!(ee.info_mode(area, MODE_CUR_ID, 0), 7);
+        assert_eq!(ee.info_mode(area, MODE_CUR_EXID, 0), 7);
+        assert_eq!(ee.info_mode(area, MODE_CUR_OFFS, 0), 1);
+        let rec = ee.newest(area);
+        assert_eq!((ee.u8(rec + 109), ee.u8(rec + 110)), (1, 3)); // mode, lock
+                                                                  // Back to digital.
+        ncall(&mut p, &mut ee, &[NCMD_SET_MMODE, 0, 0, 0, 0]);
+        ee.apply(&p.vsync());
+        assert_eq!(ee.read(area), [0, 0x41, 0xF7, 0xBF]);
+        // Not open: refused.
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_SET_MMODE, 1, 0, 1, 0])[5], 0);
+    }
+
+    #[test]
+    fn new_init_status_record_and_misc_commands() {
+        let (mut p, mut ee) = (Pads::default(), Ee::default());
+        let stat = 0x0030_0000;
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_INIT, 0, 0, 0, stat])[3], 1);
+        // padGetConnection: openSlots[port] >> slot & 1 of the newest record.
+        assert_eq!(ee.u32(stat), 1);
+        assert_eq!((ee.u32(stat + 4), ee.u32(stat + 8)), (1, 1));
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_GET_MODVER])[3], NEW_MODVER);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_GET_PORTMAX])[3], 2);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_GET_SLOTMAX, 0])[3], 1);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_GET_BTNMASK, 0, 0])[3], 0);
+        assert_eq!(
+            ncall(&mut p, &mut ee, &[NCMD_SET_BTNINFO, 0, 0, 0xFFF])[4],
+            0
+        );
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_SET_ACTALIGN, 0, 0])[5], 1);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_OPEN, 2, 0, 0, 0x4000])[3], 0);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_OPEN, 0, 1, 0, 0x4000])[3], 0);
+        ncall(&mut p, &mut ee, &[NCMD_OPEN, 0, 0, 0, 0x4000]);
+        ncall(&mut p, &mut ee, &[NCMD_OPEN, 1, 0, 0, 0x5000]);
+        assert_eq!(p.vsync().len(), 2);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_CLOSE, 0, 0, 0, 1])[3], 1);
+        assert_eq!(p.vsync().len(), 1);
+        assert_eq!(ncall(&mut p, &mut ee, &[NCMD_END])[3], 1);
+        assert!(p.vsync().is_empty());
+        // Old-protocol command numbers are unknown on the new server.
+        assert_eq!(ncall(&mut p, &mut ee, &[CMD_GET_PORTMAX, 0, 0, 7])[3], 0);
+    }
+
+    #[test]
+    fn old_and_new_pads_coexist_with_their_own_record_sizes() {
+        let mut p = Pads::default();
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        p.call_new(&req(&[NCMD_OPEN, 1, 0, 0, 0x3000]));
+        let v = p.vsync();
+        assert_eq!((v[0].0, v[0].1.len()), (0x2000, 64));
+        assert_eq!((v[1].0, v[1].1.len()), (0x3000, 128));
+        let v = p.vsync();
+        assert_eq!((v[0].0, v[1].0), (0x2040, 0x3080));
     }
 }
