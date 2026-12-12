@@ -159,7 +159,7 @@ impl ApplicationHandler for App<'_> {
         let pads = &mut self.session.hs.iop.pads;
         if pads.script.events.is_empty() {
             let pad = self.gamepads.as_mut().and_then(Gamepads::poll);
-            pads.input = combine(self.held.mask(), pad);
+            pads.input = combine(self.held.sample(), pad);
         }
         let left = self.max_steps.saturating_sub(self.session.steps());
         let end = if left == 0 {

@@ -299,35 +299,70 @@ impl Bindings {
 #[derive(Default)]
 pub struct HeldKeys {
     bindings: Bindings,
-    held: Vec<KeyCode>,
+    /// Held keys and how many window chunks (guest VSyncs) have seen them.
+    held: Vec<(KeyCode, u32)>,
+    /// Released keys still shown until they were seen [`MIN_HOLD`] times.
+    tapped: Vec<(KeyCode, u32)>,
 }
+
+/// A key press reaches the guest for at least this many chunks (= guest
+/// VSyncs, 0.1 s of game time): at 1/10 speed a quick tap would otherwise
+/// fall between two samples, or between two of the game's pad reads.
+pub const MIN_HOLD: u32 = 6;
 
 impl HeldKeys {
     pub fn new(bindings: Bindings) -> Self {
         HeldKeys {
             bindings,
             held: Vec::new(),
+            tapped: Vec::new(),
         }
     }
 
     pub fn press(&mut self, code: KeyCode) {
-        if self.bindings.mask_for(code) != 0 && !self.held.contains(&code) {
-            self.held.push(code);
+        if self.bindings.mask_for(code) != 0 && !self.held.iter().any(|&(c, _)| c == code) {
+            self.held.push((code, 0));
         }
     }
 
     pub fn release(&mut self, code: KeyCode) {
-        self.held.retain(|&c| c != code);
+        if let Some(i) = self.held.iter().position(|&(c, _)| c == code) {
+            let (_, seen) = self.held.remove(i);
+            if seen < MIN_HOLD {
+                self.tapped.retain(|&(c, _)| c != code);
+                self.tapped.push((code, MIN_HOLD - seen));
+            }
+        }
     }
 
+    /// Focus lost: everything is released at once (no stuck buttons).
     pub fn clear(&mut self) {
         self.held.clear();
+        self.tapped.clear();
     }
 
+    /// Buttons of the keys held right now.
     pub fn mask(&self) -> u16 {
         self.held
             .iter()
-            .fold(0, |m, &c| m | self.bindings.mask_for(c))
+            .fold(0, |m, &(c, _)| m | self.bindings.mask_for(c))
+    }
+
+    /// The mask for the next chunk: held keys plus short taps that have not
+    /// been shown for [`MIN_HOLD`] chunks yet. Call once per chunk.
+    pub fn sample(&mut self) -> u16 {
+        let m = self
+            .tapped
+            .iter()
+            .fold(self.mask(), |m, &(c, _)| m | self.bindings.mask_for(c));
+        for (_, seen) in &mut self.held {
+            *seen = seen.saturating_add(1);
+        }
+        for (_, left) in &mut self.tapped {
+            *left -= 1;
+        }
+        self.tapped.retain(|&(_, left)| left > 0);
+        m
     }
 }
 
@@ -489,5 +524,36 @@ mod tests {
         let h = Bindings::default().help();
         assert!(h.contains("cross = KeyX") && h.contains("start = Enter/NumpadEnter"));
         assert!(!p("start =").help().contains("start"));
+    }
+
+    #[test]
+    fn short_tap_is_shown_for_min_hold_chunks() {
+        let mut h = HeldKeys::default();
+        // Press and release between two samples: still seen MIN_HOLD times.
+        h.press(KeyCode::KeyX);
+        h.release(KeyCode::KeyX);
+        assert_eq!(h.mask(), 0);
+        let seen: Vec<u16> = (0..MIN_HOLD + 2).map(|_| h.sample()).collect();
+        let mut want = vec![BTN_CROSS; MIN_HOLD as usize];
+        want.extend([0, 0]);
+        assert_eq!(seen, want);
+        // Held for 2 chunks, then released: 4 more chunks.
+        h.press(KeyCode::KeyZ);
+        assert_eq!((h.sample(), h.sample()), (BTN_CIRCLE, BTN_CIRCLE));
+        h.release(KeyCode::KeyZ);
+        let seen: Vec<u16> = (0..5).map(|_| h.sample()).collect();
+        assert_eq!(seen, [BTN_CIRCLE, BTN_CIRCLE, BTN_CIRCLE, BTN_CIRCLE, 0]);
+        // A long press ends exactly at release.
+        h.press(KeyCode::KeyS);
+        for _ in 0..MIN_HOLD {
+            assert_eq!(h.sample(), BTN_SQUARE);
+        }
+        h.release(KeyCode::KeyS);
+        assert_eq!(h.sample(), 0);
+        // Focus loss drops taps too.
+        h.press(KeyCode::KeyA);
+        h.release(KeyCode::KeyA);
+        h.clear();
+        assert_eq!(h.sample(), 0);
     }
 }
