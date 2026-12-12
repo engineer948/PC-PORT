@@ -83,7 +83,8 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 15 | 3G insns: assertion "padPortOpen failed!" → padman HLE (old protocol 0x8000010f), then "not a dual shock controller" → mode table + ext-id | D67 |
 | 16 | "Failed to load host:textures/…" → owner's link to the matching ASSETS.7z (v0.86.140, quarantined, extracted next to the ELF) | — |
 | 17 | "Creating Save directory…": FILEIO dopen/mkdir/dread unanswered (dread polled 34931×) → dirs + writable save overlay; stat mode bits fixed | D69 |
-| now | 3G insns, 1598 VSyncs, 50061 thread switches, 896866 prims: **first real game screen** (textured language menu, `--frame`), `pcport-saves/saves/` created; waits for a pad button (host input = SCHEDULE 13); audsrv fn 0/8/3/22/23 still unanswered ("AUDSRV returned error") | — |
+| 18 | (12-12) language menu ignored Cross: IOP reboot wiped the pad HLE incl. the script → host input kept across reboots; `--pad-script "1600:cross,1800:none"` → **main menu** (Play Game / Options / How to Play / About) at 2341 VSyncs, 5G insns; audsrv answered ("Audio initialized!") | D71 |
+| was | 3G insns, 1598 VSyncs, 50061 thread switches, 896866 prims: **first real game screen** (textured language menu, `--frame`), `pcport-saves/saves/` created; waits for a pad button (host input = SCHEDULE 13); audsrv fn 0/8/3/22/23 still unanswered ("AUDSRV returned error") | — |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
