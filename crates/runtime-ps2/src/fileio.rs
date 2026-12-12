@@ -105,21 +105,20 @@ pub const FIXED_CLOCK: [u8; 8] = [0, 0x00, 0x00, 0x00, 0, 0x01, 0x01, 0x00];
 /// runs stay deterministic. Year = 2000 + n, BCD of n mod 100.
 pub fn clock_at(secs: u64) -> [u8; 8] {
     let bcd = |v: u64| (((v / 10) % 10) << 4 | (v % 10)) as u8;
+    let is_leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
     let (mut days, rem) = (secs / 86_400, secs % 86_400);
     let mut year = 2000u64;
     loop {
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let len = if leap { 366 } else { 365 };
+        let len = if is_leap(year) { 366 } else { 365 };
         if days < len {
             break;
         }
         days -= len;
         year += 1;
     }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let months = [
         31,
-        if leap { 29 } else { 28 },
+        if is_leap(year) { 29 } else { 28 },
         31,
         30,
         31,
