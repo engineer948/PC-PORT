@@ -364,4 +364,130 @@ mod tests {
         assert_eq!([w[W_MMIN], w[W_L]], [4, 2]);
         assert_eq!(w[W_K] as i32, -16);
     }
+
+    fn vz(x: i32, y: i32, z: u32) -> Vertex {
+        Vertex { z, ..vx(x, y) }
+    }
+
+    #[test]
+    fn blend_fields_are_decoded_only_with_abe() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        // A=src(0) B=dst(1) C=FIX(2) D=dst(1), FIX 0x40.
+        c.alpha = 1 << 2 | 2 << 4 | 1 << 6 | 0x40 << 32;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS] & F_ABE, 0, "PRIM.ABE off");
+        c.attrs = 1 << 6;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS], KIND_SPRITE | F_ABE);
+        assert_eq!(w[W_ALPHA], 0x64); // 1<<2 | 2<<4 | 1<<6 = 4 + 32 + 64 = 100
+        assert_eq!(w[W_FIX], 0x40);
+    }
+
+    #[test]
+    fn alpha_test_bits_are_passed_raw() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        // ATE, ATST 5 (>=), AREF 0x80, AFAIL 3, ZTE off.
+        c.test = 1 | 5 << 1 | 0x80 << 4 | 3 << 12;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS], KIND_SPRITE | F_ATE);
+        assert_eq!(w[W_TEST], 1 | 5 << 1 | 0x80 << 4 | 3 << 12);
+        // ATE off but the other bits set: flag clear, bits still raw.
+        c.test = 5 << 1 | 0x80 << 4;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS] & F_ATE, 0);
+        assert_eq!(w[W_TEST], 5 << 1 | 0x80 << 4);
+        // ZTE/ZTST (bits 16..18) are part of the raw word too.
+        c.test = 1 << 16 | 3 << 17;
+        assert_eq!(pack(&c).unwrap().words[W_TEST], 1 << 16 | 3 << 17);
+    }
+
+    #[test]
+    fn depth_test_needs_a_known_z_format() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        c.test = 1 << 16 | 2 << 17;
+        // ZBP 7, PSM field 1 -> PSMZ24 (0x31); ZMSK 0.
+        c.zbuf = 7 | 1 << 24;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS], KIND_SPRITE | F_ZTE | F_ZWRITE);
+        assert_eq!([w[W_ZPSM], w[W_ZBASE]], [0x31, 7 * 2048]);
+        // Z16S: field 0xA -> 0x3A.
+        c.zbuf = 0xA << 24;
+        assert_eq!(pack(&c).unwrap().words[W_ZPSM], 0x3A);
+        // ZMSK = 1: tested but not written.
+        c.zbuf = 1 << 24 | 1 << 32;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS], KIND_SPRITE | F_ZTE);
+        // Unknown Z format (field 4 -> 0x34): no F_ZTE (drawn untested), but
+        // the test bits are still packed and the call is not skipped.
+        c.zbuf = 4 << 24;
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_FLAGS], KIND_SPRITE);
+        assert_eq!(w[W_TEST], 1 << 16 | 2 << 17);
+        // ZTE off: no F_ZTE even with a good format.
+        c.zbuf = 24;
+        c.test = 0;
+        assert_eq!(pack(&c).unwrap().words[W_FLAGS], KIND_SPRITE);
+    }
+
+    #[test]
+    fn vertex_z_goes_to_its_own_words() {
+        let mut c = call(3);
+        c.verts = [vz(0, 0, 0x11), vz(8, 0, 0xFFFF_FFFF), vz(0, 8, 0x0123_4567)];
+        let w = pack(&c).unwrap().words;
+        assert_eq!(w[W_Z..W_Z + 3], [0x11, 0xFFFF_FFFF, 0x0123_4567]);
+    }
+
+    #[test]
+    fn clut_fields_and_uses_clut() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        c.attrs = 1 << 4;
+        // PSMT8, CPSM 2 (CT16), CSA 21, CLD 1.
+        c.tex0 = 0x13 << 20 | 2 << 51 | 21 << 56 | 1 << 61;
+        let mut w = pack(&c).unwrap().words;
+        assert_eq!([w[W_CPSM], w[W_CSA]], [2, 21]);
+        assert!(uses_clut(&w));
+        assert_eq!(w[W_CLUT], 0);
+        set_clut(&mut w, 9);
+        assert_eq!(w[W_CLUT], 9);
+        // PSMT4 too; CT32 does not.
+        c.tex0 = 0x14 << 20;
+        assert!(uses_clut(&pack(&c).unwrap().words));
+        c.tex0 = 0;
+        assert!(!uses_clut(&pack(&c).unwrap().words));
+        // Untextured primitive with an indexed TEX0 does not use the CLUT.
+        c.attrs = 0;
+        c.tex0 = 0x13 << 20;
+        assert!(!uses_clut(&pack(&c).unwrap().words));
+    }
+
+    #[test]
+    fn indexed_and_z_format_textures_are_packed() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        c.attrs = 1 << 4;
+        for psm in [
+            0x13u64, 0x14, 0x1B, 0x24, 0x2C, 0x30, 0x31, 0x32, 0x3A, 0x0A,
+        ] {
+            c.tex0 = psm << 20;
+            let p = pack(&c).unwrap_or_else(|e| panic!("psm {psm:#x}: {e:?}"));
+            assert_eq!(p.words[W_TPSM], psm as u32);
+        }
+        c.tex0 = 0x3F << 20;
+        assert_eq!(pack(&c), Err(Skip::TextureFormat(0x3F)));
+    }
+
+    #[test]
+    fn unknown_frame_format_is_skipped() {
+        let mut c = call(6);
+        c.verts[1] = vx(8, 8);
+        c.frame = 10 << 16 | 0x3F << 24;
+        assert_eq!(pack(&c), Err(Skip::FrameFormat(0x3F)));
+        // A Z format as frame format has a layout: packed.
+        c.frame = 10 << 16 | 0x31 << 24;
+        assert!(pack(&c).is_ok());
+    }
 }
