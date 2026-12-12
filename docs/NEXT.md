@@ -19,7 +19,11 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 1. **OWNER GOAL (2026-12-11): TyraCraft must open and be PLAYABLE in the window** — first, before SCHEDULE 11.
    Done in D71: keyboard, pad script, pacing + `--unthrottled`, silent audsrv. Left:
    a. **Done 12-12:** language menu → main menu with `--pad-script "1600:cross,1800:none"` (after the IOP-reboot fix).
-      Next press: Cross on "Play Game" (main menu shown by VSync ~2341 at 5G insns). **With the ELF:** `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf
+      Then `2450:cross,2650:none` (Play Game → world list), `3400:r1,3500:none,3700:cross,3900:none` (Create) →
+      **new stop: "Loading..." with an empty bar**; 11G insns ran 6.3M VSyncs (the clock mostly idle-skips), no
+      new files opened, end pc 0x002a9174 (compute loop). Find what the loader waits for: thread states / WaitSema /
+      alarms (D64) / iWakeupThread, worker threads, maybe sleeping on audsrv or a timer; add a thread-state dump to
+      the `--json` report first (cheap, reusable). Runs take ~30 min here (~6M insn/s). **With the ELF:** `cargo run --release -p pc-port -- run .quarantine/tyracraft-assets/tyracraft.elf
       --max-steps 3000000000 --pad-script "1700:cross,1706:none" --frame f.png --json` (pick the VSync after the menu
       appears: 1598 VSyncs at 3G; ~2.5 min) → check audsrv calls left `unimplemented_rpc_calls`, fix each new stop
       like before (DECISIONS entry per fix, no per-game hacks, D17).

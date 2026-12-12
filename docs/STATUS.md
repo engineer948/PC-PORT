@@ -84,6 +84,7 @@ runs it with the reference interpreter under a step budget, SYSCALL → HLE hook
 | 16 | "Failed to load host:textures/…" → owner's link to the matching ASSETS.7z (v0.86.140, quarantined, extracted next to the ELF) | — |
 | 17 | "Creating Save directory…": FILEIO dopen/mkdir/dread unanswered (dread polled 34931×) → dirs + writable save overlay; stat mode bits fixed | D69 |
 | 18 | (12-12) language menu ignored Cross: IOP reboot wiped the pad HLE incl. the script → host input kept across reboots; `--pad-script "1600:cross,1800:none"` → **main menu** (Play Game / Options / How to Play / About) at 2341 VSyncs, 5G insns; audsrv answered ("Audio initialized!") | D71 |
+| 19 | (12-12) Cross on "Play Game" → world list (Load/Create/Mini); R1 + Cross → "Stopping menu song", **Loading... screen, bar stays empty**: 11G insns but 6.3M VSyncs (idle skips dominate; ~2236 expected if busy), no new file opens, last pc 0x002a9174 is a compute loop → open (NEXT 1a) | — |
 | was | 3G insns, 1598 VSyncs, 50061 thread switches, 896866 prims: **first real game screen** (textured language menu, `--frame`), `pcport-saves/saves/` created; waits for a pad button (host input = SCHEDULE 13); audsrv fn 0/8/3/22/23 still unanswered ("AUDSRV returned error") | — |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
