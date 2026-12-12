@@ -30,6 +30,11 @@ pc-port-gpu-ps2 = { path = "../gpu-ps2" }
 pc-port-gpu-vk = { path = "../gpu-vk" }
 winit.workspace = true
 raw-window-handle.workspace = true
+gilrs = { workspace = true, optional = true }
+
+[features]
+# Host gamepad input (D73); needs libudev headers on Linux.
+gamepad = ["dep:gilrs"]
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }

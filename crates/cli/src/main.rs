@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod gamepad;
 mod keys;
 mod pacing;
 mod window;

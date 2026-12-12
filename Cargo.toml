@@ -35,6 +35,8 @@ schemars = "=1.2.3"
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
 ash-window = "=0.13.0"
 raw-window-handle = "=0.6.2"
+# Gamepads (D73), only with the pc-port "gamepad" feature
+gilrs = "=0.11.2"
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 [profile.dev.package."*"]
