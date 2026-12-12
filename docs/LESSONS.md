@@ -164,8 +164,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - `Cpu::set_hilo` in the arch-mips test helpers covers HI/LO only; set HI1/LO1 registers directly.
 
 ## Past bugs
-- 2026-12-01: security review PoCs (shared-body discovery blow-up, 65k-function OOM, 2M-insn clang hang) — fixed, regression tests in `crates/mcp/tests/resource_limits.rs`.
-- 2026-12-01: `SplitMix64::interesting` returned `below(16)` unmasked → `i1` registers > 1 → divide-by-zero panic in IR `sdiv` (abs(b)=0 for b≠0). Found by the codegen fuzz test on its first run. Fix: mask every branch.
+- 2026-12-01: security-review PoCs and the unmasked `SplitMix64::interesting` i1 bug — fixed, regression tests in `crates/mcp/tests/resource_limits.rs` and the codegen fuzz test.
 
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
@@ -290,3 +289,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   agent: 6 identical hand-backs). Once the commit is taken, stop the agent with TaskStop.
 - **gilrs needs libudev headers on Linux** (libudev-sys via pkg-config): CI/release install `libudev-dev`
   (Fedora: `systemd-devel`); without the `gamepad` feature nothing changes for contributors.
+- **IOP → EE callbacks are SIF RPC in reverse** (D75): ps2sdk audsrv's fill-buffer callback is the IOP *binding and
+  calling an EE-side RPC server*; the EE's own sifrpc code answers. The EE replies with an RPC_END *command* only if
+  the call packet's `rmode` = 1; with 0 it raw-DMAs the end packet to `pkt_addr` (invisible to the HLE).
+- **audsrv's ring starts "5 feeds ahead"**: data written at write head 0 is heard only after 5 silent blocks; a test
+  that sets `readpos = writepos` gets `available() == 0` (equal heads = full), not an empty ring.
