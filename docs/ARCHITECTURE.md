@@ -35,7 +35,7 @@ crates/
                Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                fileio (FILEIO server: asset root read-only + writable save overlay, dirs, D42/D69),
-               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE server + per-VSync pad records, D67),
+               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE servers, old 0x8000010f + new 0x80000100 protocol, per-VSync pad records, D67/D73; CD clock follows guest VSyncs, D74),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
                ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),
@@ -59,7 +59,9 @@ crates/
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)
   mcp/         tools.rs (tool logic shared with CLI) + server.rs (rmcp stdio server)
   cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`; window.rs = `run --window`
-               (winit event loop, one `Session` chunk of VSYNC_INTERVAL per presented frame, D68)
+               (winit event loop, one `Session` chunk of VSYNC_INTERVAL per presented frame, D68); keys.rs = key
+               bindings (D71 defaults + `pc-port-keys.txt`, D73); gamepad.rs = gilrs gamepads (feature `gamepad`, D73);
+               pacing.rs = 59.94 Hz deadlines (D71)
 examples/toy/  toy assembly examples
 docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG, AUTOMATION) + website index.html
 ```
