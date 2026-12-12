@@ -265,3 +265,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **`cargo fmt --all` in an agent worktree reformats files outside its scope** when the base commit was not
   formatted; run `cargo fmt --all` + clippy on the base before pushing it for agents (D71: an unformatted pad.rs and a
   clippy `field_reassign_with_default` in the orchestrator's base commit were reported by both agents).
+- **Host-side state must survive `HleIop::finish_reboot`** (D71 fix): games reboot the IOP while loading modules,
+  and the reboot reset the whole pad HLE, so a `--pad-script` set at start never reached the game (the window's
+  keyboard hid it by rewriting the input every chunk). Found by tracing the button halfword after `padRead`
+  (`--trace-pc` one instruction after the load: the trace hook sees registers *before* the traced pc executes).
