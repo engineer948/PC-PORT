@@ -2,7 +2,7 @@
 //! `pc-port run --window` (D68): runs a [`Session`] one VSync interval per
 //! chunk and presents the displayed frame in a winit window through Vulkan.
 
-use crate::keys::{self, HeldKeys};
+use crate::keys::{Bindings, HeldKeys};
 use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
@@ -28,6 +28,7 @@ struct App<'a> {
     outcome_text: &'a dyn Fn(Outcome) -> String,
     unthrottled: bool,
     held: HeldKeys,
+    help: String,
     origin: Instant,
     pacer: Option<Pacer>,
     /// Time (since `origin`) the next chunk may start.
@@ -99,7 +100,7 @@ impl ApplicationHandler for App<'_> {
             Ok(p) => {
                 self.presenter = Some(p);
                 self.window = Some(window);
-                eprintln!("{}", keys::HELP);
+                eprintln!("{}", self.help);
             }
             Err(e) => self.fail(
                 event_loop,
@@ -206,6 +207,7 @@ pub fn run_windowed(
     max_steps: u64,
     outcome_text: &dyn Fn(Outcome) -> String,
     unthrottled: bool,
+    bindings: Bindings,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
     let mut app = App {
@@ -214,7 +216,8 @@ pub fn run_windowed(
         max_steps,
         outcome_text,
         unthrottled,
-        held: HeldKeys::default(),
+        help: bindings.help(),
+        held: HeldKeys::new(bindings),
         origin: Instant::now(),
         pacer: None,
         deadline: None,
