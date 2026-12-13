@@ -1171,3 +1171,25 @@ All register/cause/format details below are from memory of public PS2 hardware d
   the voice counts as free while it still sounds.
 - **Not covered:** games driving libsd/freesd directly (sdrdrv `sceSdRemote` RPC, register-level SPU2 over IOP LLE)
   — SCHEDULE 26 (IOP devices) or a later HLE item; this model is the backend they will use.
+
+## D77 — 2026-12-13 — North star tools: stick items in `--pad-script`, frame capture by VSync, `--profile` (NEXT 1)
+- **Why now:** the owner uploaded the TyraCraft ELF + assets (sha256 match) → NEXT 1 (playable) comes before
+  SCHEDULE 16. Checking "past the welcome popup, does the player move?" needs scripted sticks, frames at chosen
+  VSyncs (one 11G-instruction run costs ~35 min, so several frames per run) and a time breakdown for the speed work.
+- **Stick items (`runtime-ps2/src/pad.rs`):** a script state is `+`-joined tokens: button names, `none`, or
+  `lx|ly|rx|ry=<0..255>` (decimal; 0 = left/up, 128 = centre, 255 = right/down, the DualShock byte convention; the
+  record carries rx, ry, lx, ly in data bytes 4..8). **Each event is a complete state**: unnamed buttons released,
+  unnamed sticks centred (same rule as buttons in D71, so an event never depends on earlier ones). A stick named twice
+  is an error. `PadScript::events` became `(vsync, PadInput)`. Alternative (sticks persist until changed): rejected,
+  makes `none` ambiguous.
+- **Frame capture by VSync (`run --frame-at "<vsync>:<png>,…"`, `--stop-at-vsync N`):** headless only; the run is
+  split into chunks and after each chunk the guest VSync counter (`intc.vblanks`, counts idle skips too) is
+  compared with the next target; the frame displayed then is written. Chunks are an exact split of one run (D68),
+  so capture does not change the run; a frame is taken at most one chunk (VSYNC_INTERVAL / 4 instructions) after
+  its VSync — deterministic, not frame-exact (frame-exact would need a hook in `interp_loop`, shared with native
+  ports). `--stop-at-vsync` ends the run at the first chunk boundary at or after VSync N (report: step limit).
+- **`run --profile`:** wall-time totals for coarse subsystems (GS primitive drawing, GS transfers, VIF/VU1, DMA
+  outside GS/VIF, IOP HLE per VSync incl. audio mixing, syscall HLE); "EE interpreter + rest" = total − their sum.
+  Timers sit at subsystem entry points (not per instruction), behind an `Option` so a run without `--profile` pays
+  one branch per entry. Reported in the run report (`profile`, JSON + text). Host-dependent numbers, never in tests'
+  expected values (tests check that the fields exist and add up).

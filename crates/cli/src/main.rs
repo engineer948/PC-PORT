@@ -96,9 +96,11 @@ enum Cmd {
         #[arg(long, requires = "window")]
         unthrottled: bool,
         /// Scripted pad input on port 0, counted in guest VSyncs:
-        /// `<vsync>:<buttons>,...` e.g. `600:cross,606:none` (buttons joined
-        /// with `+`, e.g. `cross+start`). With `--window` the keyboard is
-        /// ignored while a script is set. Not with `--trace-pc`.
+        /// `<vsync>:<state>,...` e.g. `600:cross,606:none` (buttons joined
+        /// with `+`, e.g. `cross+start`; sticks as `lx=0`, `ly=255`, `rx=`,
+        /// `ry=` 0..255, centre 128; unnamed sticks are centred). With
+        /// `--window` the keyboard is ignored while a script is set. Not
+        /// with `--trace-pc`.
         #[arg(long)]
         pad_script: Option<String>,
         /// Write the audio the program plays to a WAV file (48 kHz stereo,
