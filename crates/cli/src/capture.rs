@@ -91,11 +91,32 @@ pub struct CaptureReport {
     pub notes: Vec<String>,
     /// Guest VSync counter when `--stop-at-vsync` ended the run.
     pub stopped_at: Option<u64>,
+    /// Sampled guest pcs and return addresses (`--pc-histogram-from`):
+    /// (address, samples), most frequent first; `samples` = total samples.
+    pub pc_hist: Vec<(u32, u64)>,
+    pub ra_hist: Vec<(u32, u64)>,
+    pub samples: u64,
+}
+
+/// Instructions between two pc samples (prime, so loops do not alias).
+pub const PC_SAMPLE_CHUNK: u64 = 1009;
+
+/// Most entries kept in each histogram of the report.
+const HIST_TOP: usize = 30;
+
+fn top(m: std::collections::HashMap<u32, u64>) -> Vec<(u32, u64)> {
+    let mut v: Vec<(u32, u64)> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(HIST_TOP);
+    v
 }
 
 pub struct CaptureOpts {
     pub frames: Vec<FrameTarget>,
     pub stop_at: Option<u64>,
+    /// Sample pc and ra every [`PC_SAMPLE_CHUNK`] instructions once the guest
+    /// VSync counter reaches this value (north-star debugging, NEXT 1a).
+    pub pc_from: Option<u64>,
 }
 
 /// Receives the audio rendered by each chunk.
@@ -114,21 +135,34 @@ pub fn run_headless(
     if sink.is_some() {
         chunk = chunk.min(AUDIO_CHUNK);
     }
-    if !cap.frames.is_empty() || cap.stop_at.is_some() {
+    if !cap.frames.is_empty() || cap.stop_at.is_some() || cap.pc_from.is_some() {
         chunk = chunk.min(CAPTURE_CHUNK);
     }
+    let (mut pcs, mut ras) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    let mut sampling = false;
     let mut rep = CaptureReport::default();
     let mut next = 0usize;
     let mut left = max_steps;
     let mut outcome = None;
     while left > 0 && outcome.is_none() {
-        let n = left.min(chunk);
+        let n = left.min(if sampling { PC_SAMPLE_CHUNK } else { chunk });
         outcome = session.run(machine, n);
         left -= n;
+        if sampling {
+            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
+            let ra = machine.state.reg(pc_port_arch_mips::RA) as u32;
+            *pcs.entry(pc).or_insert(0u64) += 1;
+            *ras.entry(ra).or_insert(0u64) += 1;
+            rep.samples += 1;
+        }
         if let Some(s) = sink.as_mut() {
             s(&session.take_audio());
         }
         let vblanks = session.hs.intc.vblanks;
+        sampling = cap.pc_from.is_some_and(|k| vblanks >= k);
         while next < cap.frames.len() && cap.frames[next].vsync <= vblanks {
             let t = &cap.frames[next];
             next += 1;
@@ -166,6 +200,8 @@ pub fn run_headless(
             t.path.display()
         ));
     }
+    rep.pc_hist = top(pcs);
+    rep.ra_hist = top(ras);
     Ok((outcome, rep))
 }
 
