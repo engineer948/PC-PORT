@@ -46,7 +46,8 @@ crates/
                native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser (exact spans + `mem::Locator`
                page tables, D78; `raster/reference.rs` = frozen pre-D78 oracle for tests), frame snapshot, PNG,
-               opt-in `Gs::record` of a `GsOp` stream (draws, uploads, copies, CLUT loads; D70, D72); `xfer` =
+               opt-in `Gs::record` of a `GsOp` stream (draws, uploads, copies, CLUT loads; D70, D72); `Gs::set_scale`
+               = internal resolution via N² − 1 sub-pixel shifted shadow `Gs` copies + `snapshot_scaled` (D79); `xfer` =
                transfers + CLUT loads over any VRAM slice (shared with the GPU replay, D72);
                fed live by runtime-ps2::devices (MMIO bus D38: DMAC/GIF, scratchpad) and iop (HLE IOP, D32)
   gpu-vk/      Vulkan presentation (D68): `Gpu` (instance/device, offscreen render + readback for tests),
@@ -63,7 +64,8 @@ crates/
   cli/         `pc-port` binary (clap); every MCP tool is a subcommand, `--json`; window.rs = `run --window`
                (winit event loop, one `Session` chunk of VSYNC_INTERVAL per presented frame, D68); keys.rs = key
                bindings (D71 defaults + `pc-port-keys.txt`, D73); gamepad.rs = gilrs gamepads (feature `gamepad`, D73);
-               pacing.rs = 59.94 Hz deadlines (D71); wav.rs = `--audio-out` WAV writer, host_audio.rs = cpal output; capture.rs = the one headless chunked run loop (`--audio-out`, `--frame-at`, `--stop-at-vsync`, D77)
+               pacing.rs = 59.94 Hz deadlines (D71); settings.rs = `pc-port-settings.txt` (D79); overlay.rs = F1 overlay
+               state machine + own 5×7 font drawn onto the RGBA frame (D79); wav.rs = `--audio-out` WAV writer, host_audio.rs = cpal output; capture.rs = the one headless chunked run loop (`--audio-out`, `--frame-at`, `--stop-at-vsync`, D77)
                (feature `audio`, queue capped at 200 ms, linear resampling; window runs only, D75)
 examples/toy/  toy assembly examples
 docs/          memory docs (this file, STATUS, NEXT, LESSONS, DECISIONS, ROADMAP, SECURITY_LOG, AUTOMATION) + website index.html
