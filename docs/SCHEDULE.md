@@ -16,6 +16,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 2026-12-13 (PR #51): item 15 done (D76); next: item 16 (item 12 still waits for the owner).
 2026-12-13 (PR #52, ELF uploaded → north star first, D77/D78): stick script, frame capture, profile, rasterizer ×1.5–2.3; TyraCraft stops drawing after the welcome popup (NEXT 1a). Item 16 still next.
 2026-12-13 (PR #53): item 16 done (D79); next: item 17 (item 12 still waits for the owner).
+2026-12-13: owner added item 19b (MCP debug tools) after item 19.
 2026-12-13 (PR #54, ELF uploaded → north star first, D80): T3 from boot, TyraCraft draws the world after the popup. Item 17 next.
 
 | # | planned | item | status |
@@ -39,6 +40,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 | 17 | 12-20 | Settings overlay 2: FSR 1 (MIT, license check + CREDITS), texture filtering, aspect ratio, frame limiter | open |
 | 18 | 12-21 | Native ports 1: lifted loads/stores through the MMIO device bus, interrupts + VSync in native code, native == interpreter reports | open |
 | 19 | 12-22 | Native ports 2: `pc-port diverge` + MCP `diverge` (untrusted fields, injection suite, Opus security review) | open |
+| 19b | 12-22 | MCP debug tools (owner 2026-12-13): `run_probe` tool = headless run with `pc_histogram_from`, `peek`, `fpu_watch_from`, `frame_at`, `stop_at_vsync`, `pad_script`, `profile` (D77/D80 flags), plus `disasm`; results as structured JSON, guest-derived text in `UntrustedText`, CPU/time/output limits, workspace confinement, injection-suite cases; MCP prompt "why does my port freeze?" that drives histogram → peek → fpu watch; shared with item 19's security review | open |
 | 20 | 12-23 | CDVD 1: user-supplied ISO image input (no decryption), ISO 9660 reader, cdvdfsv/cdvdman RPC HLE (sceCdRead, search file, disk type) | open |
 | 21 | 12-24 | CDVD 2: streaming (sceCdSt*), NCMD/SCMD leftovers, DVD layers, read timing model | open |
 | 22 | 12-25 | Memory card: mcserv/mcman RPC HLE on host files (open/read/write/dir/format/info), save tests | open |
