@@ -3,6 +3,7 @@
 //! chunk and presents the displayed frame in a winit window through Vulkan.
 
 use crate::gamepad::{combine, Gamepads};
+use crate::host_audio::HostAudio;
 use crate::keys::{stick_bytes, Bindings, HeldKeys};
 use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
@@ -31,6 +32,10 @@ struct App<'a> {
     /// Host gamepads (D73); `None` without the `gamepad` feature or when
     /// the backend cannot start.
     gamepads: Option<Gamepads>,
+    /// Host sound device (D75); `None` without the `audio` feature or device.
+    audio: Option<HostAudio>,
+    /// Extra sink for the captured samples (e.g. a WAV writer).
+    extra_audio: Option<AudioSink<'a>>,
     help: String,
     origin: Instant,
     pacer: Option<Pacer>,
@@ -176,6 +181,15 @@ impl ApplicationHandler for App<'_> {
                 .run(self.machine, left.min(VSYNC_INTERVAL))
                 .or_else(|| (self.session.steps() >= self.max_steps).then_some(Outcome::StepLimit))
         };
+        if self.audio.is_some() || self.extra_audio.is_some() {
+            let samples = self.session.take_audio();
+            if let Some(a) = &self.audio {
+                a.push(&samples);
+            }
+            if let Some(f) = self.extra_audio.as_mut() {
+                f(&samples);
+            }
+        }
         self.last = Some(match self.session.frame() {
             Some(f) => (f.rgba, f.width, f.height),
             None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
@@ -210,15 +224,19 @@ impl ApplicationHandler for App<'_> {
     }
 }
 
+/// Extra consumer of the captured guest samples (interleaved L/R s16, 48 kHz).
+pub type AudioSink<'a> = &'a mut (dyn FnMut(&[i16]) + 'a);
+
 /// Runs `session` in a window until the program ends (or `max_steps` is
 /// reached) and the window is closed, or the window is closed earlier.
-pub fn run_windowed(
-    machine: &mut Machine,
-    session: &mut Session,
+pub fn run_windowed<'a>(
+    machine: &'a mut Machine,
+    session: &'a mut Session,
     max_steps: u64,
-    outcome_text: &dyn Fn(Outcome) -> String,
+    outcome_text: &'a dyn Fn(Outcome) -> String,
     unthrottled: bool,
     bindings: Bindings,
+    extra_audio: Option<AudioSink<'a>>,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
     let gamepads = match Gamepads::new() {
@@ -228,6 +246,16 @@ pub fn run_windowed(
             None
         }
     };
+    let audio = match HostAudio::open() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            eprintln!("audio: off ({e})");
+            None
+        }
+    };
+    if audio.is_some() || extra_audio.is_some() {
+        session.set_audio_capture(true);
+    }
     let mut app = App {
         machine,
         session,
@@ -237,6 +265,8 @@ pub fn run_windowed(
         help: bindings.help(),
         held: HeldKeys::new(bindings),
         gamepads,
+        audio,
+        extra_audio,
         origin: Instant::now(),
         pacer: None,
         deadline: None,
