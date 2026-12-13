@@ -6,7 +6,7 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
 
-## Where we are (2026-12-13, after D77/D78)
+## Where we are (2026-12-13, after D79)
 - **North star TyraCraft** (D28/D29): ELF + assets come from the owner per session (ELF sha256 f4f62a54…7b1eb;
   github.com/Wellinator/tyracraft release v0.86.140, `ASSETS.7z` sha256 2505a87b…a661; extract with py7zr, LESSONS)
   into `.quarantine/tyracraft-assets/`. Uploaded on 2026-12-13.
@@ -14,6 +14,8 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   Cross at VSync 4520 closes the welcome popup, then **no GS primitive is drawn any more** (13G insns) while the main
   thread is 100 % busy in float code (pcs 0x00154408, 0x00275eac = floor-like helper). Stick input has no visible
   effect because no frame is drawn. Not known yet: very heavy work, or an endless loop from wrong FPU semantics.
+- **Settings (D79, SCHEDULE 16 done):** `pc-port-settings.txt` (`crates/cli/src/settings.rs`), F1 overlay
+  (`overlay.rs`, `ITEMS` table — add rows there), `run --scale 1|2|4` = N² shadow GS renders (`gpu-ps2` `set_scale`).
 - **Speed (D77/D78):** `--profile` showed GS software drawing = 81 % of wall time; D78 made it ×1.5–2.3 faster,
   bit-exact (now ~71 %). The EE interpreter is ~28M insns/s.
 
@@ -36,7 +38,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
    (a `Gs` flag) but still applies transfers/CLUT loads. DECISIONS first (VRAM ownership, present from the mirror,
    batching). Test: headless `Session` run with both renderers gives the same frames.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **16 Settings overlay 1** (F1 overlay, config file next to the port, internal resolution scaling).
+   **17 Settings overlay 2**: FSR 1 (MIT — read the LICENSE in `.quarantine/`, CREDITS, header comments; EASU+RCAS
+   as a Vulkan compute pass in `gpu-vk` on the presented frame, CPU reference for tests), texture filtering option
+   (force bilinear in `gpu-ps2` = settings key, OFF by default), aspect ratio (4:3 / 16:9 stretch / fit in
+   `fit_rect`), frame limiter (on / off = `--unthrottled`) — each a new `Settings` field + parse/round-trip tests +
+   an `ITEMS` row (then add a multi-item Up/Down wrap test). D79 open ends: overlay text has no inner padding; the
+   overlay saves `--scale` overrides too if the user changes a value; upscaling in the Vulkan renderer (NEXT 2).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. VIF/VU leftovers (VIF0, VU0 microprograms, ESIN/EATAN*/EEXP), timer leftovers (D64), GS leftovers (mipmaps, CSM2,
