@@ -223,8 +223,8 @@ impl Spu2 {
             }
             let vo = &mut self.voices[i];
             let s = vo.buf[vo.idx] as i32;
-            l += s * vol_gain(vo.voll) >> 15;
-            r += s * vol_gain(vo.volr) >> 15;
+            l += (s * vol_gain(vo.voll)) >> 15;
+            r += (s * vol_gain(vo.volr)) >> 15;
             vo.counter += vo.pitch.min(MAX_PITCH) as u32;
             while self.voices[i].active && self.voices[i].counter >= 0x1000 {
                 let vo = &mut self.voices[i];
@@ -352,7 +352,7 @@ mod tests {
         s.set_vol(1, 3, 0x3fff, 0x3fff);
         s.set_pitch(1, 3, 0x1000);
         s.key_on(1, 8);
-        let g = |x: i32| x * 0x7ffe >> 15;
+        let g = |x: i32| (x * 0x7ffe) >> 15;
         let want: Vec<i32> = [1, 2, 3, 2, 3]
             .iter()
             .flat_map(|&n| std::iter::repeat_n(g(n << 12), 28))
