@@ -361,7 +361,7 @@ fn linear(tx: &Tex, q: f64) -> bool {
 /// Bilinear sample at (u, v) texels: the four texels around the point
 /// (u − 0.5, v − 0.5), each wrapped by CLAMP, weighted in 1/16 steps.
 fn bilinear(gs: &Gs, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
-    let fix = |c: f64| (c * 16.0).floor() as i32 - 8;
+    let fix = |c: f64| ((c * 16.0).floor() as i32).wrapping_sub(8);
     let (uu, vv) = (fix(u), fix(v));
     let (u0, v0) = (uu >> 4, vv >> 4);
     let (fu, fv) = ((uu & 15) as u32, (vv & 15) as u32);
