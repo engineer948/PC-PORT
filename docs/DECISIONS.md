@@ -1142,3 +1142,30 @@ All register/cause/format details below are from memory of public PS2 hardware d
   capped (~200 ms) so a fast `--unthrottled` run drops audio instead of lagging. Device rate ≠ 48 kHz → linear
   resampling in the sink. No device / no feature → silent, the run goes on. Alternatives: rodio (more on top of
   cpal than we need), SDL2 audio (C library), per-OS backends (three to maintain).
+
+## D76 — 2026-12-13 — Audio 2: minimal SPU2 voices, PS-ADPCM, audsrv ADPCM playback (SCHEDULE 15)
+- **Why now:** SCHEDULE 12's leftover still needs a real display; 15 is the first item the container can do. No ELF.
+- **Model (`runtime-ps2/src/spu2.rs`):** 2 MiB sound RAM (allocated on first write), 2 cores × 24 voices, rendered
+  at 48 kHz inside audsrv's 512-frame blocks (D75 clock), summed with the PCM stream and clamped to s16.
+  PS-ADPCM decode: 16-byte blocks (byte 0 = shift | filter << 4, byte 1 = loop flags, 28 nibbles low first),
+  filters (0,0) (60,0) (115,−52) (98,−55) (122,−60) / 64 with `+32 >> 6` rounding, shift > 12 acts as 9, filter > 4
+  clamped to 4, s16 saturation, history carried across blocks. Pitch counter: 12-bit fraction, step = min(pitch,
+  0x3fff), 0x1000 = one source sample per output sample. Loop flags: START sets LSA to the block; END sets the
+  voice's ENDX bit and jumps to LSA; without REPEAT the voice is muted (stops). KON: NAX = LSA = SSA, history 0,
+  ENDX bit cleared. Fixed volume: bits 0..14 = signed volume/2, gain = s15·2 / 32768 (0x3fff ≈ 1.0). Facts from
+  public PS1 SPU hardware documentation (psx-spx), no code.
+- **Simplifications (documented, UNVERIFIED vs hardware):** sample-and-hold instead of the 4-tap Gaussian
+  interpolation (the 512-entry table is not something to write from memory); no ADSR (KON = full envelope; KOFF and
+  a non-repeating END mute at once); sweep volumes (bit 15) = full; no reverb, core master volumes, noise, pitch
+  modulation, IRQ address; KON resets LSA (real hardware keeps a manually set LSA). ENDX starts all set at reset so
+  audsrv sees every voice free (UNVERIFIED: real libsd init state).
+- **audsrv ADPCM (facts: ps2sdk `iop/sound/audsrv/src/adpcm.c`, `rpc_server.c`, LGPL-2, commit f59ffda, facts only):**
+  LOAD copies `size − 16` data bytes from IOP RAM (after the 16-byte header) into sound RAM at the end of the last
+  loaded sample (0x5010 for the first; freeing the last sample makes its space reusable, earlier ones not), reply
+  (0, pitch, loop, channels). PLAY(ch, id): unknown id → +5; valid ch busy (ENDX clear) → −7; other ch → first voice
+  1..23 with ENDX set (voice 0 is never picked automatically), none → −7; then pitch, SSA, KON on core 1.
+  IS_PLAYING(ch, id): ENDX set → 0, unknown id → +5, else SSA == sample address (ch ≥ 24 → 0 here; the server only
+  rejects ch > 24). SET_ADPCM_VOL(ch, l, r): l/r outside 0..0x3fff → +5, ch unchecked. INIT_ADPCM: KOFF all 24,
+  both volumes 0x3fff, samples forgotten. Voices run whether or not output is captured (ENDX timing is guest-visible).
+- **Not covered:** games driving libsd/freesd directly (sdrdrv `sceSdRemote` RPC, register-level SPU2 over IOP LLE)
+  — SCHEDULE 26 (IOP devices) or a later HLE item; this model is the backend they will use.

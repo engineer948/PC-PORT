@@ -29,6 +29,7 @@ pub mod libhle;
 pub mod native;
 pub mod pad;
 pub mod port;
+pub mod spu2;
 pub mod threads;
 pub mod timers;
 pub mod vif;
