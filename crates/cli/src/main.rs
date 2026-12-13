@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod gamepad;
+mod host_audio;
 mod keys;
 mod pacing;
 mod wav;
@@ -676,6 +677,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             &|o| outcome_text(o, max_steps),
             unthrottled,
             bindings,
+            None,
         )?;
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {

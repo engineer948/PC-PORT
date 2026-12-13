@@ -31,10 +31,13 @@ pc-port-gpu-vk = { path = "../gpu-vk" }
 winit.workspace = true
 raw-window-handle.workspace = true
 gilrs = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
 
 [features]
 # Host gamepad input (D73); needs libudev headers on Linux.
 gamepad = ["dep:gilrs"]
+# Host audio output (D75); needs ALSA headers (libasound2-dev / alsa-lib-devel) on Linux.
+audio = ["dep:cpal"]
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
@@ -68,5 +71,6 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 clang = "*"
-# libudev (gamepads, D73) comes from systemd-libs.
+# libudev (gamepads, D73) comes from systemd-libs, libasound (audio, D75) from alsa-lib.
 systemd-libs = "*"
+alsa-lib = "*"
