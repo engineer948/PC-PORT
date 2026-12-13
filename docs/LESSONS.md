@@ -96,12 +96,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
   treating a step-limit stop as a hang; measure the north star with 1.5G steps.
 
-- **Parallel Sonnet agents (D49 session):** two agents on disjoint crates in worktrees, started from an explicit pushed
-  commit, finished in ~5 and ~9 min with clean reports. Watch for: lints in the shared base commit (fix once on the
-  branch and tell the agents), `cargo fmt --all` touching files outside an agent's scope (format only own files or let
-  the orchestrator run fmt), code outside the agent's crate that needs the same change (native.rs resume points for
-  BC1x). Mutation-check yourself: swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
-- Sonnet agents report: multi-line heredocs in Bash can be refused in their sandbox — they write a script file first.
+- **Parallel Sonnet agents** (D49, D79): disjoint files, worktrees from an explicit pushed commit (stub modules +
+  `mod` lines in the base so both compile), ~5–9 min each. Watch: lints in the base, `cargo fmt --all` outside scope,
+  heredocs refused in their shells. Swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
 - **OOM with full parallelism (2026-12-05):** two worktree agents + the orchestrator each running `cargo test
   --workspace` got processes OOM-killed. Use `cargo test -j2 --workspace -- --test-threads=2` while agents build.
 - **Float rounding tests need a case where IEEE nearest-even and truncation differ**, e.g. 1.5 × (1 + 2^-23) →
@@ -264,8 +261,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GLSL hex literals without `u` are signed** (D72): `int64_t(0xFFFFFFFF)` is −1, so `clamp(z, 0, …)` saturated
   every interpolated Z to 0xFFFFFFFF. Write `0xFFFFFFFFu`. Both found in minutes by switching random-scene features
   on one at a time (`TEST`, `ABE`, prim type) — do that before reading shader code.
-- **Restore mutants from a commit, not the index** (Sonnet report, D72): `git checkout -- f` after editing uncommitted
-  tests in `f` throws the tests away too. Commit (or stage) own edits before mutating a file.
+- **Restore mutants from a commit, not the index** (D72, again D79): `git checkout -- f` after editing uncommitted
+  code in `f` throws those edits away too. Commit (or stage) own edits before mutating a file.
 - **Shared-code replay tests are circular** (D72): `xfer` replay == `Gs` proves recorder/replayer consistency only;
   bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
 - **`cargo +stable` in a fresh session can be months old** (D72: 1.97 locally vs 1.100 in CI → `needless_range_loop`
@@ -288,6 +285,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   cpal 0.18 made `SampleRate`/`ChannelCount` plain integers and uses `cpal::Error` everywhere (older examples break).
 - **Check that a sed mutant applied** (D76): a pattern with the wrong indentation matched nothing, and the
   "surviving mutant" was the unchanged file. `grep -c` the mutated text before running the tests.
+- **Window smoke test with keys works in the container** (D79): `apt-get install -y xvfb libxkbcommon-x11-0
+  mesa-vulkan-drivers xdotool imagemagick`, `Xvfb :99 &`, start `run --window`, then `xdotool windowactivate`/
+  `windowfocus` the window **before** `xdotool key --window $W F1` (without focus the keys are lost), `import -window
+  root shot.png`. Clippy: `wrong_self_convention` wants `to_*(self)` on `Copy` types (Sonnet report).
 - **TyraCraft assets come as `.7z`** and the container has no 7z: `pip install py7zr` + `python3 -I -m py7zr x
   ASSETS.7z <dir>` inside `.quarantine/`; layout: `tyracraft-assets/{tyracraft.elf,textures,sounds,models,lang}` (D77).
 - **`pgrep -f pc-port-run` matches the waiting shell loop itself** (its command line contains the name): use

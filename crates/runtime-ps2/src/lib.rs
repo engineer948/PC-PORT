@@ -281,6 +281,12 @@ impl Session {
         self.hs.devices.gs.timing = on.then(Default::default);
     }
 
+    /// Sets the GS internal resolution factor (1, 2 or 4; D79): frames get
+    /// N× larger, the guest sees no difference.
+    pub fn set_scale(&mut self, n: u32) -> Result<(), String> {
+        self.hs.devices.gs.set_scale(n)
+    }
+
     /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
     pub fn set_audio_capture(&mut self, on: bool) {
         self.hs.iop.audsrv.capture = on;

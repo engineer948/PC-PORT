@@ -521,9 +521,10 @@ impl Devices {
         self.set_reg(I_STAT, 4, s | 1 << cause);
     }
 
-    /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any.
+    /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any, at
+    /// the GS internal resolution (D79).
     pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
-        self.gs.snapshot(
+        self.gs.snapshot_scaled(
             self.reg(GS_PMODE, 8),
             [self.reg(GS_DISPFB1, 8), self.reg(GS_DISPFB2, 8)],
             [self.reg(GS_DISPLAY1, 8), self.reg(GS_DISPLAY2, 8)],

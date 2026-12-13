@@ -15,7 +15,9 @@ mod capture;
 mod gamepad;
 mod host_audio;
 mod keys;
+mod overlay;
 mod pacing;
+mod settings;
 mod wav;
 mod window;
 
@@ -138,7 +140,19 @@ enum Cmd {
         /// VIF/VU1, DMA, IOP per VSync, syscalls; D77). Not with `--trace-pc`.
         #[arg(long)]
         profile: bool,
+        /// Port settings file (D79). Default: `pc-port-settings.txt` next to
+        /// the ELF if present. See `pc-port settings`.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// GS internal resolution factor: 1, 2 or 4 (D79). Overrides the
+        /// settings file for this run (the file is not changed). Not with
+        /// `--trace-pc`.
+        #[arg(long)]
+        scale: Option<u32>,
     },
+    /// Print the default settings file for `run` (save it as
+    /// `pc-port-settings.txt` next to the ELF and edit it).
+    Settings,
     /// Print the default key bindings file for `run --window` (save it as
     /// `pc-port-keys.txt` next to the ELF and edit it).
     Keys,
@@ -365,6 +379,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
+        Cmd::Settings => {
+            print!("{}", settings::Settings::default().to_file_text());
+            return Ok(ExitCode::SUCCESS);
+        }
         Cmd::Keys => {
             print!("{}", keys::Bindings::default().to_file_text());
             return Ok(ExitCode::SUCCESS);
@@ -384,6 +402,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_saves,
             keys,
             profile,
+            settings,
+            scale,
         } => {
             anyhow::ensure!(
                 !(profile && trace_pc.is_some()),
@@ -395,7 +415,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 pad_script.is_some(),
                 audio_out.is_some(),
                 frame_at.is_some() || stop_at_vsync.is_some(),
+                scale.is_some(),
             )?;
+            if let Some(n) = scale {
+                anyhow::ensure!(
+                    pc_port_gpu_ps2::SCALES.contains(&n),
+                    "--scale: {n} is not one of {:?}",
+                    pc_port_gpu_ps2::SCALES
+                );
+            }
             anyhow::ensure!(
                 stop_at_vsync != Some(0),
                 "--stop-at-vsync: VSync numbers count from 1"
@@ -426,6 +454,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 json: cli.json,
                 profile,
                 keys,
+                settings_flag: settings,
+                scale,
                 save_dir: if no_saves {
                     SaveDir::None
                 } else {
@@ -582,6 +612,8 @@ struct RunOpts {
     json: bool,
     profile: bool,
     keys: Option<PathBuf>,
+    settings_flag: Option<PathBuf>,
+    scale: Option<u32>,
     save_dir: SaveDir,
 }
 
@@ -592,6 +624,7 @@ fn check_run_flags(
     pad_script: bool,
     audio: bool,
     capture: bool,
+    scale: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         !(capture && (window || trace_pc)),
@@ -608,6 +641,10 @@ fn check_run_flags(
     anyhow::ensure!(
         !(audio && trace_pc),
         "--audio-out cannot be combined with --trace-pc"
+    );
+    anyhow::ensure!(
+        !(scale && trace_pc),
+        "--scale cannot be combined with --trace-pc"
     );
     Ok(())
 }
@@ -676,6 +713,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         json,
         profile,
         keys,
+        settings_flag,
+        scale,
         save_dir,
     } = opts;
     let mut audio_info: Option<String> = None;
@@ -694,13 +733,28 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         SaveDir::Default => m.host_root.as_ref().map(|r| r.join("pcport-saves")),
         SaveDir::At(d) => Some(d),
     };
+    // Port settings (D79): read for every run; `--scale` wins for this run.
+    let elf = ws.resolve_file(file).ok();
+    let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
+    let mut settings = match &settings_path {
+        Some(p) => settings::load(p)?,
+        None => settings::Settings::default(),
+    };
+    if let Some(p) = settings_path.as_deref().filter(|p| p.is_file()) {
+        eprintln!("settings: {}", p.display());
+    }
+    if let Some(n) = scale {
+        settings.scale = n;
+    }
     let (r, trace) = if window {
-        let elf = ws.resolve_file(file).ok();
         let (bindings, used) = find_bindings(elf.as_deref(), keys.as_deref())?;
         if let Some(path) = used {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        session
+            .set_scale(settings.scale)
+            .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -730,6 +784,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             unthrottled,
             bindings,
             audio_out.as_ref().map(|_| &mut sink as window::AudioSink),
+            settings,
+            settings_path.clone(),
         )?;
         if let (Some((w, err)), Some(path)) = (wav_out, &audio_out) {
             let frames = w.data_bytes() / 4;
@@ -747,6 +803,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        session
+            .set_scale(settings.scale)
+            .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -966,18 +1025,18 @@ mod tests {
 
     #[test]
     fn pad_script_rejects_trace_pc() {
-        assert!(check_run_flags(false, true, true, false, false).is_err());
-        assert!(check_run_flags(false, false, true, false, false).is_ok());
-        assert!(check_run_flags(true, false, true, false, false).is_ok());
+        assert!(check_run_flags(false, true, true, false, false, false).is_err());
+        assert!(check_run_flags(false, false, true, false, false, false).is_ok());
+        assert!(check_run_flags(true, false, true, false, false, false).is_ok());
     }
 
     #[test]
     fn capture_flags_are_headless_only() {
-        assert!(check_run_flags(true, false, false, false, true).is_err());
-        assert!(check_run_flags(false, true, false, false, true).is_err());
-        assert!(check_run_flags(false, false, false, false, true).is_ok());
+        assert!(check_run_flags(true, false, false, false, true, false).is_err());
+        assert!(check_run_flags(false, true, false, false, true, false).is_err());
+        assert!(check_run_flags(false, false, false, false, true, false).is_ok());
         // Together with audio and a pad script.
-        assert!(check_run_flags(false, false, true, true, true).is_ok());
+        assert!(check_run_flags(false, false, true, true, true, false).is_ok());
         let c = Cli::try_parse_from([
             "pc-port",
             "run",
@@ -1010,9 +1069,19 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--audio-out"]).is_err());
-        assert!(check_run_flags(false, true, false, true, false).is_err());
-        assert!(check_run_flags(false, false, false, true, false).is_ok());
-        assert!(check_run_flags(true, false, false, true, false).is_ok());
+        assert!(check_run_flags(false, true, false, true, false, false).is_err());
+        assert!(check_run_flags(false, false, false, true, false, false).is_ok());
+        assert!(check_run_flags(true, false, false, true, false, false).is_ok());
+    }
+
+    #[test]
+    fn scale_rejects_trace_pc() {
+        assert!(check_run_flags(false, true, false, false, false, true).is_err());
+        assert!(check_run_flags(false, false, false, false, false, true).is_ok());
+        assert!(check_run_flags(true, false, false, false, false, true).is_ok());
+        let c = Cli::try_parse_from(["pc-port", "run", "x.elf", "--scale", "2"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Run { scale: Some(2), .. }));
+        assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--scale", "x"]).is_err());
     }
 
     #[test]

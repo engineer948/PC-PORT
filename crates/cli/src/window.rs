@@ -5,12 +5,15 @@
 use crate::gamepad::{combine, Gamepads};
 use crate::host_audio::HostAudio;
 use crate::keys::{stick_bytes, Bindings, HeldKeys};
+use crate::overlay::{map_key, Action, Overlay};
 use crate::pacing::Pacer;
+use crate::settings::{self, Settings};
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
 use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -37,6 +40,10 @@ struct App<'a> {
     /// Extra sink for the captured samples (e.g. a WAV writer).
     extra_audio: Option<AudioSink<'a>>,
     help: String,
+    /// F1 settings overlay (D79); the guest is paused while it is open.
+    overlay: Overlay,
+    /// Where the overlay saves changed settings (`None`: not saved).
+    settings_path: Option<PathBuf>,
     origin: Instant,
     pacer: Option<Pacer>,
     /// Time (since `origin`) the next chunk may start.
@@ -59,10 +66,70 @@ impl App<'_> {
 
     fn present(&mut self) -> Result<()> {
         if let (Some(p), Some((rgba, w, h))) = (self.presenter.as_mut(), self.last.as_ref()) {
-            p.present(rgba, *w, *h)
+            let shown;
+            let (rgba, w, h) = if self.overlay.is_open() {
+                let (mut c, w, h) = enlarge_for_overlay(rgba, *w, *h);
+                self.overlay.draw(&mut c, w, h);
+                shown = c;
+                (&shown, w, h)
+            } else {
+                (rgba, *w, *h)
+            };
+            p.present(rgba, w, h)
                 .map_err(|e| anyhow!("--window: presenting the frame failed: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Takes the frame on screen from the session (black when none).
+    fn grab_frame(&mut self) {
+        self.last = Some(match self.session.frame() {
+            Some(f) => (f.rgba, f.width, f.height),
+            None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
+        });
+    }
+
+    /// Handles an overlay key press; returns whether the overlay used it
+    /// (otherwise it goes to the game).
+    fn overlay_key(&mut self, code: winit::keyboard::KeyCode) -> bool {
+        let was_open = self.overlay.is_open();
+        let Some(k) = map_key(code) else {
+            return was_open;
+        };
+        match self.overlay.key(k) {
+            Action::None => return was_open,
+            Action::Opened => self.held.clear(),
+            Action::Applied(s) => {
+                let msg = self.apply(s).err();
+                self.overlay.set_message(msg);
+                self.grab_frame();
+            }
+            Action::Closed { changed, settings } => {
+                if changed {
+                    self.save(settings);
+                }
+                // Paused time is not caught up afterwards.
+                self.pacer = None;
+                self.deadline = None;
+                self.overlay.set_message(None);
+            }
+        }
+        true
+    }
+
+    /// Applies settings to the running session (D79).
+    fn apply(&mut self, s: Settings) -> std::result::Result<(), String> {
+        self.session.set_scale(s.scale)
+    }
+
+    fn save(&mut self, s: Settings) {
+        match &self.settings_path {
+            Some(path) => match settings::save(path, &s) {
+                Ok(()) => eprintln!("settings saved to {}", path.display()),
+                Err(e) => eprintln!("settings not saved: {e:#}"),
+            },
+            None => eprintln!("settings not saved (no settings file path)"),
+        }
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -134,7 +201,15 @@ impl ApplicationHandler for App<'_> {
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
-                        ElementState::Pressed => self.held.press(code),
+                        ElementState::Pressed => {
+                            if self.overlay_key(code) {
+                                if let Err(e) = self.present() {
+                                    self.fail(event_loop, e);
+                                }
+                            } else {
+                                self.held.press(code);
+                            }
+                        }
                         ElementState::Released => self.held.release(code),
                     }
                 }
@@ -150,7 +225,7 @@ impl ApplicationHandler for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.presenter.is_none() || self.finished {
+        if self.presenter.is_none() || self.finished || self.overlay.is_open() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -190,10 +265,7 @@ impl ApplicationHandler for App<'_> {
                 f(&samples);
             }
         }
-        self.last = Some(match self.session.frame() {
-            Some(f) => (f.rgba, f.width, f.height),
-            None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
-        });
+        self.grab_frame();
         // Unthrottled: FIFO present blocks on the display refresh, so only
         // present about every 1/60 s (and always on the final frame).
         let due = !self.unthrottled
@@ -224,11 +296,35 @@ impl ApplicationHandler for App<'_> {
     }
 }
 
+/// A copy of the frame, enlarged by an integer factor (nearest) when it is
+/// narrower than the window's default width, so the overlay text fits even
+/// on tiny guest frames.
+fn enlarge_for_overlay(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let k = WIDTH.div_ceil(w.max(1)).clamp(1, 16);
+    if k == 1 || rgba.len() < (w * h * 4) as usize {
+        return (rgba.to_vec(), w, h);
+    }
+    let mut out = Vec::with_capacity((w * k * h * k * 4) as usize);
+    for row in rgba.chunks((w * 4) as usize).take(h as usize) {
+        let mut line = Vec::with_capacity((w * k * 4) as usize);
+        for px in row.as_chunks::<4>().0 {
+            for _ in 0..k {
+                line.extend_from_slice(px);
+            }
+        }
+        for _ in 0..k {
+            out.extend_from_slice(&line);
+        }
+    }
+    (out, w * k, h * k)
+}
+
 /// Extra consumer of the captured guest samples (interleaved L/R s16, 48 kHz).
 pub type AudioSink<'a> = &'a mut (dyn FnMut(&[i16]) + 'a);
 
 /// Runs `session` in a window until the program ends (or `max_steps` is
 /// reached) and the window is closed, or the window is closed earlier.
+#[allow(clippy::too_many_arguments)]
 pub fn run_windowed<'a>(
     machine: &'a mut Machine,
     session: &'a mut Session,
@@ -237,6 +333,8 @@ pub fn run_windowed<'a>(
     unthrottled: bool,
     bindings: Bindings,
     extra_audio: Option<AudioSink<'a>>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
     let gamepads = match Gamepads::new() {
@@ -262,8 +360,13 @@ pub fn run_windowed<'a>(
         max_steps,
         outcome_text,
         unthrottled,
-        help: bindings.help(),
+        help: format!(
+            "{}\nF1: settings overlay (pauses the game)",
+            bindings.help()
+        ),
         held: HeldKeys::new(bindings),
+        overlay: Overlay::new(settings),
+        settings_path,
         gamepads,
         audio,
         extra_audio,
@@ -309,5 +412,27 @@ fn new_event_loop() -> Result<EventLoop<()>> {
                 "--window: the window system failed to start ({msg}); on Linux install libxkbcommon-x11 / libxkbcommon"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_frames_are_enlarged_for_the_overlay() {
+        // 2×1 frame: red, green → k = 320.clamp(..16) = 16.
+        let f = [255, 0, 0, 255, 0, 255, 0, 255];
+        let (c, w, h) = enlarge_for_overlay(&f, 2, 1);
+        assert_eq!((w, h), (32, 16));
+        assert_eq!(&c[0..4], &f[0..4]);
+        assert_eq!(&c[15 * 4..16 * 4], &f[0..4]);
+        assert_eq!(&c[16 * 4..17 * 4], &f[4..8]);
+        assert_eq!(&c[(15 * 32 + 31) * 4..], &f[4..8]);
+        // Wide frames stay as they are.
+        let big = vec![7u8; 640 * 2 * 4];
+        assert_eq!(enlarge_for_overlay(&big, 640, 2), (big.clone(), 640, 2));
+        // 128 wide → ×5.
+        assert_eq!(enlarge_for_overlay(&vec![0; 128 * 4], 128, 1).1, 640);
     }
 }

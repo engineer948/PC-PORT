@@ -211,6 +211,22 @@ pub struct Gs {
     pub record: Option<Vec<GsOp>>,
     /// Draw / transfer timing, `None` = off (one branch per kick or transfer).
     pub timing: Option<GsTiming>,
+    /// Internal resolution scaling (D79): shadow renderers, `None` at 1×.
+    upscale: Option<Box<Upscale>>,
+    /// Sub-pixel shift of a shadow renderer (12.4 units subtracted from
+    /// every kicked vertex); (0, 0) for the real GS.
+    sub: (i32, i32),
+}
+
+/// Internal resolution factors [`Gs::set_scale`] accepts (D79).
+pub const SCALES: [u32; 3] = [1, 2, 4];
+
+/// The N² − 1 shadow renderers of an N× internal resolution (D79).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Upscale {
+    n: u32,
+    /// Shadow k + 1 in row-major sub-sample order (sx = (k+1) % n, sy = (k+1) / n).
+    shadows: Vec<Gs>,
 }
 
 /// Most ops kept by [`Gs::record`].
@@ -236,6 +252,8 @@ impl Default for Gs {
             events: 0,
             record: None,
             timing: None,
+            upscale: None,
+            sub: (0, 0),
         }
     }
 }
@@ -269,8 +287,51 @@ impl Gs {
         }
     }
 
+    /// Internal resolution factor (1 = native).
+    pub fn scale(&self) -> u32 {
+        self.upscale.as_ref().map_or(1, |u| u.n)
+    }
+
+    /// Sets the internal resolution factor (one of [`SCALES`], D79). The
+    /// guest-visible GS is unchanged; for `n` > 1 the shadow renderers start
+    /// as copies of the current state (vertices already queued are shifted
+    /// too), so content drawn before stays native-looking until redrawn.
+    pub fn set_scale(&mut self, n: u32) -> Result<(), String> {
+        if !SCALES.contains(&n) {
+            return Err(format!("scale {n} not supported (use 1, 2 or 4)"));
+        }
+        if n == self.scale() {
+            return Ok(());
+        }
+        self.upscale = None;
+        if n == 1 {
+            return Ok(());
+        }
+        let step = 16 / n as i32;
+        let shadows = (1..n * n)
+            .map(|k| {
+                let mut s = self.clone();
+                s.record = None;
+                s.timing = None;
+                s.sub = ((k % n) as i32 * step, (k / n) as i32 * step);
+                for v in &mut s.queue {
+                    v.x -= s.sub.0;
+                    v.y -= s.sub.1;
+                }
+                s
+            })
+            .collect();
+        self.upscale = Some(Box::new(Upscale { n, shadows }));
+        Ok(())
+    }
+
     /// Writes a general register (as through A+D).
     pub fn write_reg(&mut self, addr: u8, v: u64) {
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.write_reg(addr, v);
+            }
+        }
         let a = (addr & 0x7F) as usize;
         self.regs[a] = v;
         match addr {
@@ -354,8 +415,8 @@ impl Gs {
     fn vertex(&mut self, v: u64, kick: bool, fog: bool) {
         let ctxt = bits(self.attrs(), 9, 1) as usize;
         let off = self.regs[reg::XYOFFSET_1 as usize + ctxt];
-        let x = bits(v, 0, 16) as i32 - bits(off, 0, 16) as i32;
-        let y = bits(v, 16, 16) as i32 - bits(off, 32, 16) as i32;
+        let x = bits(v, 0, 16) as i32 - bits(off, 0, 16) as i32 - self.sub.0;
+        let y = bits(v, 16, 16) as i32 - bits(off, 32, 16) as i32 - self.sub.1;
         let c = self.regs[reg::RGBAQ as usize];
         let rgba = [0, 8, 16, 24].map(|s| (c >> s) as u8);
         let uv = self.regs[reg::UV as usize];
@@ -515,6 +576,11 @@ impl Gs {
     /// little-endian at the format's size (24-bit formats: 3 bytes; 4-bit:
     /// low nibble first).
     pub fn image_qword(&mut self, q: &[u8; 16]) {
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.image_qword(q);
+            }
+        }
         if bits(self.regs[reg::TRXDIR as usize], 0, 2) != 0 {
             return;
         }
@@ -562,6 +628,40 @@ impl Gs {
                 px,
             });
         }
+    }
+
+    /// [`Gs::snapshot`] at the internal resolution (D79): N× wider and
+    /// taller, interleaving the real GS (sub-sample 0) and its shadows.
+    pub fn snapshot_scaled(
+        &self,
+        pmode: u64,
+        dispfb: [u64; 2],
+        display: [u64; 2],
+    ) -> Option<Frame> {
+        let base = self.snapshot(pmode, dispfb, display)?;
+        let Some(u) = self.upscale.as_ref() else {
+            return Some(base);
+        };
+        let n = u.n as usize;
+        let (w, h) = (base.width as usize, base.height as usize);
+        let mut rgba = vec![0u8; w * h * n * n * 4];
+        let subs = std::iter::once(base.rgba).chain(u.shadows.iter().map(|s| {
+            s.snapshot(pmode, dispfb, display)
+                .map_or(Vec::new(), |f| f.rgba)
+        }));
+        for (k, src) in subs.enumerate() {
+            let (sx, sy) = (k % n, k / n);
+            for (i, px) in src.as_chunks::<4>().0.iter().enumerate().take(w * h) {
+                let (x, y) = (i % w, i / w);
+                let o = ((y * n + sy) * w * n + x * n + sx) * 4;
+                rgba[o..o + 4].copy_from_slice(px);
+            }
+        }
+        Some(Frame {
+            width: base.width * u.n,
+            height: base.height * u.n,
+            rgba,
+        })
     }
 
     /// Reads the frame shown by display circuit 1 (or 2 if only it is on),
