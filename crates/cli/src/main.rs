@@ -15,7 +15,11 @@ mod capture;
 mod gamepad;
 mod host_audio;
 mod keys;
+#[allow(dead_code)] // wired into run --window by D79 step 3
+mod overlay;
 mod pacing;
+#[allow(dead_code)]
+mod settings;
 mod wav;
 mod window;
 

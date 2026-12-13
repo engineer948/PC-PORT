@@ -1212,3 +1212,30 @@ All register/cause/format details below are from memory of public PS2 hardware d
   controlled); now `wrapping_sub` (release behaviour unchanged).
 - **Next levers:** textured sampling (~50 ns/pixel: f64 divides, 4 texel reads, TFX/blend); per-scene primitive
   statistics in `--profile` to know which shapes dominate; then the GPU path.
+
+## D79 — 2026-12-13 — Settings overlay 1: settings file, F1 overlay, internal resolution scaling (SCHEDULE 16)
+- **Internal resolution = jittered shadow renderers (generic, no per-game code).** Scale N ∈ {1, 2, 4}. The real
+  `Gs` stays the only guest-visible state (VRAM, CSR events, prim counts, recording) and is bit-identical whatever
+  N is. For N > 1 it owns N² − 1 **shadow** `Gs` copies; every `write_reg`/`image_qword` is forwarded to them, and
+  shadow k = (sx, sy) (row-major, k ≥ 1; the real GS is k = 0) moves every kicked vertex by (−16·sx/N, −16·sy/N)
+  in 12.4 fixed point (exact for N | 16). So shadow k's pixel (x, y) is the scene sampled at (x + sx/N, y + sy/N):
+  the displayed frame at N× is the interleave `out(x·N + sx, y·N + sy) = shadow_k(x, y)`. Each shadow is a whole
+  self-consistent PS2 VRAM, so render-to-texture, depth, CLUTs, transfers and blending just work; uploads reach all
+  copies. Proof obligation (test): flat primitives at scale N give exactly the image of the same scene with all
+  coordinates ×N drawn natively (edge functions scale by N², ties stay ties).
+- **Known artefacts (accepted, OFF by default):** post-processing passes that sample the frame buffer as a texture
+  see a sub-pixel double shift (the pass is shifted too); 1:1 texel sprites may pick the neighbour texel at the
+  shifted sample point (the classic "half-pixel" upscaling issue). Cost: N² × GS drawing and 4 MiB × (N² − 1) RAM
+  (60 MiB at 4×). Turning scaling on mid-run clones the real GS (queued vertices shifted too); old content stays
+  native-looking until redrawn. Shadow work is not in the `--profile` GS buckets (it shows in "rest").
+- **Why not a scaled single target:** a hi-res VRAM needs format-aware scaled swizzling, scaled transfers and texture
+  reads from scaled render targets (the hard part of every PS2 upscaler); N² native renders reuse the bit-exact
+  rasterizer unchanged. The Vulkan path (NEXT 2) can use the same trick later (N² dispatches with offsets).
+- **Settings file** `pc-port-settings.txt` (text, `key = value`, `#` comments, ≤ 64 KiB / 1000 lines, unknown keys and
+  bad values are errors with a line number): `--settings <file>`, else next to the ELF. Read for every run;
+  `run --scale N` overrides it. Written only when the user changes a value in the overlay (a host tool file, not a
+  guest file — D69's read-only ELF folder is about FILEIO). All values default to the original look (scale = 1).
+- **F1 overlay** (`run --window`): F1 opens/closes; while open the guest is **paused** (no chunks run, pads released),
+  ↑/↓ select, ←/→ change, F1/Escape close (changes are applied at once and saved on close). Drawn in software onto
+  the RGBA frame before upload (own 5×7 bitmap font, glyph size follows the frame height), so it is testable
+  headless and needs no Vulkan text pipeline.
