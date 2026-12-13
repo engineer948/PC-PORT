@@ -366,3 +366,184 @@ fn audio_out_chunks_sum_to_max_steps() {
     assert_eq!(v["steps"], 25_000_000, "{v}");
     assert_eq!(wav_data_size(&wav) % 4, 0);
 }
+
+/// Guest that turns on GS display circuit 1 (a 64x16 PSMCT32 frame) and then
+/// loops forever, so it reaches VSyncs and has a frame to capture.
+fn display_loop_elf() -> Vec<u8> {
+    let ops = [
+        Op::Lui { rt: 8, imm: 0x1200 }, // t0 = GS privileged registers
+        li(9, 1),
+        Op::AluImm {
+            op: AluImm::Ori,
+            rt: 10,
+            rs: 0,
+            imm: 0xF03F,
+        },
+    ];
+    let mut words: Vec<u32> = ops.iter().map(encode).collect();
+    words.push(0xAD09_0000); // sw t1, 0(t0)     PMODE: EN1
+    words.push(0xAD0A_0084); // sw t2, 0x84(t0)  DISPLAY1 high: DW=63, DH=15
+    words.push(0x1000_ffff); // b .
+    words.push(0);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    build_elf32(0x0010_0000, &[(0x0010_0000, &code, PF_R | PF_X)], &[])
+}
+
+fn loop_elf() -> Vec<u8> {
+    let code: Vec<u8> = [0x1000_ffffu32, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    build_elf32(0x0010_0000, &[(0x0010_0000, &code, PF_R | PF_X)], &[])
+}
+
+fn run_json(elf: &[u8], dir: &std::path::Path, args: &[&str]) -> (bool, serde_json::Value, String) {
+    let path = dir.join("g.elf");
+    std::fs::write(&path, elf).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("--json")
+        .arg("run")
+        .arg(&path)
+        .args(args)
+        .output()
+        .unwrap();
+    let v = serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null);
+    (
+        o.status.success(),
+        v,
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn frame_at_writes_pngs_and_stop_at_vsync_stops_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+    let spec = format!("1:{},3:{}", a.display(), b.display());
+    let (_, v, err) = run_json(
+        &display_loop_elf(),
+        dir.path(),
+        &[
+            "--max-steps",
+            "60000000",
+            "--frame-at",
+            &spec,
+            "--stop-at-vsync",
+            "3",
+        ],
+    );
+    assert!(!v.is_null(), "{err}");
+    let frames = v["frames_at"].as_array().unwrap();
+    assert_eq!(frames.len(), 2, "{v}");
+    assert_eq!(frames[0]["vsync"], 1);
+    assert_eq!(frames[1]["vsync"], 3);
+    assert_eq!(
+        (frames[0]["width"].as_u64(), frames[0]["height"].as_u64()),
+        (Some(64), Some(16))
+    );
+    for p in [&a, &b] {
+        assert_eq!(&std::fs::read(p).unwrap()[1..4], b"PNG");
+    }
+    let stopped = v["stopped_at_vsync"].as_u64().unwrap();
+    // A busy loop sees every VSync, so the run stops exactly at 3.
+    assert_eq!(stopped, 3, "{v}");
+    assert_eq!(v["vblanks"], 3, "{v}");
+    assert_eq!(frames[1]["taken_at_vsync"], 3, "{v}");
+    assert!(v["vblanks"].as_u64().unwrap() >= 3);
+    assert!(v["steps"].as_u64().unwrap() < 60_000_000, "{v}");
+    assert!(v["outcome"].as_str().unwrap().contains("step limit"));
+}
+
+#[test]
+fn frame_at_without_a_frame_records_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.png");
+    let spec = format!("1:{}", a.display());
+    let (_, v, err) = run_json(
+        &loop_elf(),
+        dir.path(),
+        &["--max-steps", "12000000", "--frame-at", &spec],
+    );
+    assert!(!v.is_null(), "{err}");
+    assert!(v["frames_at"].as_array().unwrap().is_empty());
+    assert!(v["capture_notes"][0]
+        .as_str()
+        .unwrap()
+        .contains("no frame yet"));
+    assert!(!a.exists());
+}
+
+#[test]
+fn frame_at_run_equals_plain_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fa, fb) = (dir.path().join("plain.png"), dir.path().join("cap.png"));
+    let cap = dir.path().join("c.png");
+    let spec = format!("2:{}", cap.display());
+    let elf = display_loop_elf();
+    let (_, p, e1) = run_json(
+        &elf,
+        dir.path(),
+        &["--max-steps", "17000003", "--frame", fa.to_str().unwrap()],
+    );
+    let (_, c, e2) = run_json(
+        &elf,
+        dir.path(),
+        &[
+            "--max-steps",
+            "17000003",
+            "--frame",
+            fb.to_str().unwrap(),
+            "--frame-at",
+            &spec,
+        ],
+    );
+    assert!(!p.is_null() && !c.is_null(), "{e1} {e2}");
+    assert_eq!(p["steps"], c["steps"]);
+    assert_eq!(p["vblanks"], c["vblanks"]);
+    assert_eq!(p["pc"], c["pc"]);
+    assert_eq!(std::fs::read(&fa).unwrap(), std::fs::read(&fb).unwrap());
+    assert_eq!(c["frames_at"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn frame_at_works_with_audio_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, wav) = (dir.path().join("a.png"), dir.path().join("o.wav"));
+    let spec = format!("1:{}", a.display());
+    let (ok, v, err) = run_json(
+        &display_loop_elf(),
+        dir.path(),
+        &[
+            "--max-steps",
+            "12000000",
+            "--frame-at",
+            &spec,
+            "--audio-out",
+            wav.to_str().unwrap(),
+        ],
+    );
+    let _ = ok; // a step-limit run exits with 1
+    assert!(!v.is_null(), "{err}");
+    assert_eq!(v["steps"], 12_000_000);
+    assert_eq!(v["frames_at"].as_array().unwrap().len(), 1);
+    assert_eq!(wav_data_size(&wav) % 4, 0);
+}
+
+#[test]
+fn capture_flag_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--frame-at", "x"][..],
+        &["--frame-at", "2:a.png,1:b.png"],
+        &["--stop-at-vsync", "0"],
+        &["--frame-at", "1:a.png", "--trace-pc", "0x100000"],
+        &["--stop-at-vsync", "1", "--trace-pc", "0x100000"],
+    ] {
+        let (ok, _, err) = run_json(&loop_elf(), dir.path(), args);
+        assert!(!ok, "{args:?}");
+        assert!(
+            err.contains("--frame-at") || err.contains("--stop-at-vsync"),
+            "{err}"
+        );
+    }
+}

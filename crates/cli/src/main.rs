@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod capture;
 mod gamepad;
 mod host_audio;
 mod keys;
@@ -107,6 +108,20 @@ enum Cmd {
         /// 16-bit; D75). Not with `--trace-pc`.
         #[arg(long)]
         audio_out: Option<PathBuf>,
+        /// Write the frame on screen at chosen guest VSyncs (D77):
+        /// `<vsync>:<png>,...` e.g. `600:a.png,1200:b.png` (VSyncs count
+        /// from 1 and increase; at most 256). The frame is taken at the
+        /// first quarter-VSync chunk boundary at or after the VSync; the run
+        /// itself is not changed. Headless only: not with `--window` or
+        /// `--trace-pc`.
+        #[arg(long)]
+        frame_at: Option<String>,
+        /// End the run at the first chunk boundary where the guest VSync
+        /// counter is at least N (N >= 1; outcome stays step limit; the
+        /// report says where it stopped). Headless only: not with
+        /// `--window` or `--trace-pc`.
+        #[arg(long)]
+        stop_at_vsync: Option<u64>,
         /// Writable directory for the program's files (saves, settings;
         /// D69). Default: `pcport-saves` next to the ELF, created on the
         /// first write. Files next to the ELF are never modified.
@@ -359,6 +374,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             unthrottled,
             pad_script,
             audio_out,
+            frame_at,
+            stop_at_vsync,
             save_dir,
             no_saves,
             keys,
@@ -368,7 +385,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 trace_pc.is_some(),
                 pad_script.is_some(),
                 audio_out.is_some(),
+                frame_at.is_some() || stop_at_vsync.is_some(),
             )?;
+            anyhow::ensure!(
+                stop_at_vsync != Some(0),
+                "--stop-at-vsync: VSync numbers count from 1"
+            );
+            let frame_at = frame_at
+                .map(|s| {
+                    capture::parse_frame_at(&s).map_err(|e| anyhow::anyhow!("--frame-at: {e}"))
+                })
+                .transpose()?
+                .unwrap_or_default();
             let pad_script = pad_script
                 .map(|s| {
                     pc_port_runtime_ps2::pad::PadScript::parse(&s)
@@ -384,6 +412,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 unthrottled,
                 pad_script,
                 audio_out,
+                frame_at,
+                stop_at_vsync,
                 json: cli.json,
                 keys,
                 save_dir: if no_saves {
@@ -537,13 +567,25 @@ struct RunOpts {
     unthrottled: bool,
     pad_script: Option<pc_port_runtime_ps2::pad::PadScript>,
     audio_out: Option<PathBuf>,
+    frame_at: Vec<capture::FrameTarget>,
+    stop_at_vsync: Option<u64>,
     json: bool,
     keys: Option<PathBuf>,
     save_dir: SaveDir,
 }
 
 /// Rejects flag combinations `run` cannot honour.
-fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool, audio: bool) -> Result<()> {
+fn check_run_flags(
+    window: bool,
+    trace_pc: bool,
+    pad_script: bool,
+    audio: bool,
+    capture: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        !(capture && (window || trace_pc)),
+        "--frame-at / --stop-at-vsync need a headless run (not --window or --trace-pc)"
+    );
     anyhow::ensure!(
         !(window && trace_pc),
         "--trace-pc cannot be combined with --window"
@@ -608,30 +650,6 @@ fn outcome_text(o: pc_port_runtime_ps2::Outcome, max_steps: u64) -> String {
     }
 }
 
-/// Instructions per chunk when audio is captured (the audio is drained after
-/// each chunk; the session buffers at most 10 s).
-const AUDIO_CHUNK: u64 = 10_000_000;
-
-/// Runs `session` for `max_steps` in chunks of at most `chunk` (the sum equals
-/// `max_steps`), handing the audio rendered during each chunk to `sink`.
-fn run_chunked(
-    session: &mut pc_port_runtime_ps2::Session,
-    machine: &mut pc_port_runtime_ps2::Machine,
-    max_steps: u64,
-    chunk: u64,
-    sink: &mut dyn FnMut(&[i16]),
-) -> Option<pc_port_runtime_ps2::Outcome> {
-    let mut left = max_steps;
-    let mut outcome = None;
-    while left > 0 && outcome.is_none() {
-        let n = left.min(chunk);
-        outcome = session.run(machine, n);
-        left -= n;
-        sink(&session.take_audio());
-    }
-    outcome
-}
-
 fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     use pc_port_runtime_ps2::{Machine, Outcome, Session};
     let RunOpts {
@@ -642,11 +660,14 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         unthrottled,
         pad_script,
         audio_out,
+        frame_at,
+        stop_at_vsync,
         json,
         keys,
         save_dir,
     } = opts;
     let mut audio_info: Option<String> = None;
+    let mut cap_report = capture::CaptureReport::default();
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
@@ -716,16 +737,22 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
+        let cap = capture::CaptureOpts {
+            frames: frame_at,
+            stop_at: stop_at_vsync,
+        };
         if let Some(path) = &audio_out {
             session.set_audio_capture(true);
             let mut w = wav::WavWriter::create(path, pc_port_runtime_ps2::audsrv::OUT_RATE, 2)
                 .with_context(|| format!("creating {}", path.display()))?;
             let mut werr = None;
-            run_chunked(&mut session, &mut m, max_steps, AUDIO_CHUNK, &mut |s| {
+            let mut sink = |s: &[i16]| {
                 if werr.is_none() {
                     werr = w.write_samples(s).err();
                 }
-            });
+            };
+            cap_report =
+                capture::run_headless(&mut session, &mut m, max_steps, &cap, Some(&mut sink))?.1;
             if werr.is_none() {
                 werr = w.write_samples(&session.take_audio()).err();
             }
@@ -739,7 +766,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 path.display()
             ));
         } else {
-            session.run(&mut m, max_steps);
+            cap_report = capture::run_headless(&mut session, &mut m, max_steps, &cap, None)?.1;
         }
         (session.report(), Vec::new())
     };
@@ -776,6 +803,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "unimplemented_syscalls": unimplemented,
             "trace": trace,
             "audio": audio_info,
+            "frames_at": cap_report.frames.iter().map(|f| serde_json::json!({"vsync": f.vsync, "taken_at_vsync": f.taken_at, "path": f.path.display().to_string(), "width": f.width, "height": f.height, "bytes": std::fs::metadata(&f.path).map(|m| m.len()).ok()})).collect::<Vec<_>>(),
+            "capture_notes": cap_report.notes,
+            "stopped_at_vsync": cap_report.stopped_at,
             "library_hle": m.lib_patches.iter().map(|p| serde_json::json!({"function": p.name, "entry": format!("{:#010x}", p.entry)})).collect::<Vec<_>>(),
             "gs": {
                 "prims_drawn": r.gs_prims,
@@ -806,6 +836,23 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         eprintln!("[pc-port] {outcome} after {} instructions", r.steps);
         if let Some(a) = &audio_info {
             eprintln!("[pc-port] audio: {a}");
+        }
+        if let Some(k) = cap_report.stopped_at {
+            eprintln!("[pc-port] stopped at VSync {k}");
+        }
+        for f in &cap_report.frames {
+            let bytes = std::fs::metadata(&f.path).map_or(0, |m| m.len());
+            eprintln!(
+                "[pc-port] frame at VSync {} (taken at {}): {}x{}, {bytes} bytes, {}",
+                f.vsync,
+                f.taken_at,
+                f.width,
+                f.height,
+                f.path.display()
+            );
+        }
+        for n in &cap_report.notes {
+            eprintln!("[pc-port] note: {n}");
         }
         for u in &r.unimplemented {
             eprintln!(
@@ -895,9 +942,37 @@ mod tests {
 
     #[test]
     fn pad_script_rejects_trace_pc() {
-        assert!(check_run_flags(false, true, true, false).is_err());
-        assert!(check_run_flags(false, false, true, false).is_ok());
-        assert!(check_run_flags(true, false, true, false).is_ok());
+        assert!(check_run_flags(false, true, true, false, false).is_err());
+        assert!(check_run_flags(false, false, true, false, false).is_ok());
+        assert!(check_run_flags(true, false, true, false, false).is_ok());
+    }
+
+    #[test]
+    fn capture_flags_are_headless_only() {
+        assert!(check_run_flags(true, false, false, false, true).is_err());
+        assert!(check_run_flags(false, true, false, false, true).is_err());
+        assert!(check_run_flags(false, false, false, false, true).is_ok());
+        // Together with audio and a pad script.
+        assert!(check_run_flags(false, false, true, true, true).is_ok());
+        let c = Cli::try_parse_from([
+            "pc-port",
+            "run",
+            "x.elf",
+            "--frame-at",
+            "1:a.png",
+            "--stop-at-vsync",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Run {
+                frame_at: Some(_),
+                stop_at_vsync: Some(2),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--stop-at-vsync", "x"]).is_err());
     }
 
     #[test]
@@ -911,9 +986,9 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--audio-out"]).is_err());
-        assert!(check_run_flags(false, true, false, true).is_err());
-        assert!(check_run_flags(false, false, false, true).is_ok());
-        assert!(check_run_flags(true, false, false, true).is_ok());
+        assert!(check_run_flags(false, true, false, true, false).is_err());
+        assert!(check_run_flags(false, false, false, true, false).is_ok());
+        assert!(check_run_flags(true, false, false, true, false).is_ok());
     }
 
     #[test]
