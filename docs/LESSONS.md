@@ -4,8 +4,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 ## Gotchas
 - **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
-- **Windows binary I/O:** stdin/stdout are text mode on Windows; the C harness exchanges state via files opened `rb`/`wb`.
-- **Harness executable name:** needs `.exe` on Windows (`cfg!(windows)` in `difftest/src/cc.rs`).
 - **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
 - **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
@@ -297,3 +295,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   on the 4-core container — start long north-star runs before or after agents, not alongside (D77).
 - **A run that ends at the step limit exits with code 1**: end-to-end tests check the JSON report, not the status.
   `--frame-at` paths cannot contain `,` (item separator; `C:\x.png` works, the first `:` splits) (D77 agent).
+- **Identical frames do not mean "input ignored"** (D77): TyraCraft's frames stayed byte-identical with/without stick
+  input because the game drew *nothing* after the popup. Compare `gs.prims_drawn` between runs/VSyncs first.

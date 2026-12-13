@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-13 (D76 Audio 2: minimal SPU2 — PS-ADPCM voices, pitch, volume, loops/ENDX; audsrv ADPCM sound effects play and mix into the 48 kHz output; ELF not in this session)._
+_Last updated: 2026-12-13 (D77 north-star tools: stick items in `--pad-script`, `--frame-at`/`--stop-at-vsync`, `--profile`; D78 GS software rasterizer ×1.5–2.3, bit-exact; ELF + assets uploaded this session)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -50,6 +50,13 @@ KON/KOFF; audsrv LOAD copies sample data into sound RAM, PLAY/IS_PLAYING/SET_ADP
 ps2sdk's rules, voices mix with the PCM stream (clamped). No ADSR, interpolation, reverb; libsd/freesd direct users
 need IOP LLE. Not checked on a real device or game.
 
+**North-star tools + speed (D77, D78, 2026-12-13, with the ELF):** `--pad-script` takes sticks (`lx=0+cross`, each
+event a complete state); `run --frame-at "<vsync>:<png>,…"` and `--stop-at-vsync N` (headless, chunked, capture does
+not change the run); `run --profile` = wall time per subsystem. **TyraCraft profile (3G insns): GS software drawing
+81 %, EE interpreter + rest 18 %, DMA/VIF/IOP/syscalls < 1 %.** The rasterizer now walks exact spans, hoists
+per-primitive work and uses a page table (D78); random scenes match a frozen copy of the old rasterizer VRAM-exact,
+and TyraCraft's frames at VSync 800/1500/3G are byte-identical: gs_draw 490 s → 289 s, total ×1.5 (loaded machine).
+
 **Pad input 2 DONE (D73, SCHEDULE 13):** new-padman protocol (servers 0x80000100/0x80000101, 128-byte `pad_data_new`
 records + INIT status record) next to the old one; key bindings file (`--keys`, `pc-port-keys.txt` next to the ELF,
 `pc-port keys`), keyboard analog sticks (I/J/K/L, T/F/G/H), short taps held ≥ 6 VSyncs; gamepads via gilrs (feature
@@ -76,13 +83,7 @@ release package with a `pc-port self-test` job.
 ## North star: TyraCraft (owner's prebuilt ELF, D28/D29) — each stop became the next task
 | step | stop before → fix | decision |
 |---|---|---|
-| 1 | 8 insns: `SQ` → LQ/SQ + 128-bit GPRs | D30 |
-| 2 | 1.4M: `MFC0 $12` → COP0 registers; crt0 syscalls 60/61/62/100 | D31 |
-| 3 | 200M-step poll of SifGetReg → SIF registers ("IOP booted") | D32 |
-| 4 | RPCINIT wait → HLE IOP: SIF commands, RPC bind/call, nested DMAC handler; semaphore placeholders | D32, D33 |
-| 5 | `LWC1` → FPU regs + moves; `LQC2` → VU0 regs + moves | D34, D35 |
-| 6 | `PMFHL.LW` → HI1/LO1, PMFHL/PMTHL; IOP reset → HLE reboot, SMFLAG flags | D36, D37 |
-| 7 | GIF DMA poll at 0x1000A000 → MMIO bus, DMAC (instant DMA), scratchpad | D38 |
+| 1–7 | 8 insns → 0x1000A000 poll: LQ/SQ + 128-bit GPRs, COP0 + crt0 syscalls, SIF registers, HLE IOP (SIF commands, RPC, DMAC handler), FPU/VU0 moves, HI1/LO1, IOP reboot, MMIO bus + DMAC + scratchpad | D30–D38 |
 | 8 | assertion text in GIF data → **GS software renderer: first image** (`run --frame`) | D39 |
 | 9 | "Failed to load … SBV Patches" ×3 → library HLE stubs (by signature) | D40 |
 | 10 | loads IOP modules over RPC → IOP RAM, LOADFILE + IOP heap servers, reply data, RPC_RDATA | D41 |
@@ -98,17 +99,15 @@ release package with a `pc-port self-test` job.
 | 18 | (12-12) language menu ignored Cross: IOP reboot wiped the pad HLE incl. the script → host input kept across reboots; `--pad-script "1600:cross,1800:none"` → **main menu** (Play Game / Options / How to Play / About) at 2341 VSyncs, 5G insns; audsrv answered ("Audio initialized!") | D71 |
 | 19 | (12-12) Cross on "Play Game" → world list (Load/Create/Mini); R1 + Cross → "Stopping menu song", **Loading... screen, bar stays empty**: 11G insns but 6.3M VSyncs (idle skips dominate; ~2236 expected if busy), no new file opens, last pc 0x002a9174 is a compute loop → open (NEXT 1a) | — |
 | 20 | (12-12) "Loading..." = main thread polling `gettimeofday` (newlib mktime loop) against a **fixed** CD clock → clock runs with guest VSyncs → world loads: **"Welcome to TyraCraft!" screen** (hotbar, sky, textured blocks) at 11G insns, 4458 VSyncs, 9.9M prims; the owner saw the world in the window on Fedora | D74 |
+| 21 | (12-13) Cross at VSync 4520 closes the popup → sky + hotbar (owner sees the same) but **no primitive is drawn after ~VSync 4540** (prims stay 7 369 423 up to 13G insns); main thread 100 % busy (~5M insns/VSync, no idle) in float code (0x00154408, floor-like 0x00275eac); stick input changes nothing (frames byte-identical with/without `ly=0`). Open: heavy work or an endless float loop (FPU semantics?) → NEXT 1a | D77 |
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (773 passed with `--features pc-port/gamepad,pc-port/audio`, 2026-12-13; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (796 passed without features, 2026-12-13 D78; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
-  - codegen fuzz: 3600 random IR cases (all ops × widths × both endians) eval == C.
-- **Toy CPU** (`crates/arch-toy`): 15 instructions, interpreter, discovery, lifter, `.toy` format, assembler, fuzz generator.
-  - 300 random programs (IR layer) + 160 random functions × 40 states (C layer) + loop program + exits/traps: all verified.
-  - Mutation test: a lifter turning `add` into `sub` is caught on both layers.
+- **Toy CPU** (`crates/arch-toy`): 15-instruction reference arch; 300 random programs + 160 functions × 40 states verified, mutation-tested.
 - **scan-injection** (`crates/scan`, mirrored in injectguard D57): ~45 rules (AI directives, action/secret requests, hidden Unicode incl. controls, HTML comments, hidden CSS, base64 with recursive decode, whitespace, spaced-out letters D56; decoded rescans, i18n, exfiltration rules D58: 38/40 held-out attacks); `UntrustedText` sanitizer.
 - **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`; workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
 - **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). L3 fixed (combining-mark runs > 2 escaped); L2 mostly fixed (type/size re-checked on the open handle, bounded read; symlink swap between canonicalize and open remains). Spaced-letter bypass fixed (D56).
@@ -143,8 +142,9 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last 5 sessions
+26. 2026-12-13 (north star with the ELF: D77 tools, D78 raster speed-up) — Opus: D77 sticks + design, runs/diagnosis;
+    Sonnet ×3: `--frame-at`/`--stop-at-vsync`, `--profile`, bit-exact rasterizer. Tests re-run, 2 mutations checked.
 25. 2026-12-13 (SCHEDULE 15 Audio 2, no ELF) — D76 (Opus: design, ps2sdk facts, SPU2 core + audsrv ADPCM; Sonnet A:
     independent ADPCM encoder tests; Sonnet B: IOP RPC end-to-end tests). All tests re-run, mutation-checked.
 24. 2026-12-13 (SCHEDULE 14 Audio 1) — D75 (Opus: audsrv PCM + callback RPC; Sonnet ×2: WAV `--audio-out`, cpal output).
 23. 2026-12-12 (SCHEDULE 13 + north star with the ELF) — D73 pad input 2, D74 running CD clock (TyraCraft loads its world).
-22. 2026-12-12 (SCHEDULE 11 Vulkan 3) — D72 (Opus: shader blend/tests/Z/layouts/CLUT/lines, `GsOp` + `xfer`; Sonnet ×2: tests).

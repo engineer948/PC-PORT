@@ -14,6 +14,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 2026-12-12 (PR #49): item 13 done (D73); ELF uploaded → north star first: CD clock runs with guest time (D74).
 2026-12-13 (PR #50): item 14 done (D75); item 12 still waits for the owner's real-display check.
 2026-12-13 (PR #51): item 15 done (D76); next: item 16 (item 12 still waits for the owner).
+2026-12-13 (ELF uploaded → north star first, D77/D78): stick script, frame capture, profile, rasterizer ×1.5–2.3; TyraCraft stops drawing after the welcome popup (NEXT 1a). Item 16 still next.
 
 | # | planned | item | status |
 |---|---|---|---|

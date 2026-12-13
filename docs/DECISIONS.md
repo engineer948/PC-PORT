@@ -1193,3 +1193,22 @@ All register/cause/format details below are from memory of public PS2 hardware d
   Timers sit at subsystem entry points (not per instruction), behind an `Option` so a run without `--profile` pays
   one branch per entry. Reported in the run report (`profile`, JSON + text). Host-dependent numbers, never in tests'
   expected values (tests check that the fields exist and add up).
+
+## D78 — 2026-12-13 — GS software rasterizer speed-up, bit-exact against a frozen reference (NEXT 1c)
+- **Why:** the first `--profile` of TyraCraft (3G instructions, main menu) spent **81 % of wall time in GS primitive
+  drawing** (0.55 ms per primitive), 18 % in the EE interpreter + rest, < 1 % in everything else. So the software
+  renderer, not the interpreter, is the first speed lever; the Vulkan path (NEXT 2) and native ports come after.
+- **Rule: output stays bit-identical.** The pre-D78 `raster.rs` is frozen as `raster/reference.rs` (test-only
+  oracle); random scenes (all frame/Z/texture formats, blend, alpha/depth tests, CLAMP, bilinear/LCM, scissors,
+  slivers, degenerate and huge coordinates) must leave the whole VRAM identical after every primitive.
+- **What changed:** triangles walk exact per-row spans from the integer edge functions (top-left rule as a threshold
+  0/1) with exact i64 stepping; Z/Gouraud sums in i64 when `area < 2^31` (else i128) and skipped when all three
+  vertices agree; per-primitive hoisting (CLAMP/ALPHA fields, `linear()` for LCM/FST, locators); a per-format page
+  table (`mem::Locator`, checked against `locate()` for all formats) replaces per-pixel swizzle math; power-of-two
+  REPEAT wrap by mask; a `floor_i32` without the libm call (falls back on huge/NaN). **Floating-point texture
+  coordinate expressions are unchanged** (incremental float stepping would change rounding). Measured ×1.5–2.3 per
+  scene (×1.9 on the bench mix, `bench_raster_old_vs_new`, ignored test).
+- **Bug fixed on the way:** bilinear's `floor(16·c) − 8` panicked in debug builds for huge/NaN coordinates (guest-
+  controlled); now `wrapping_sub` (release behaviour unchanged).
+- **Next levers:** textured sampling (~50 ns/pixel: f64 divides, 4 texel reads, TFX/blend); per-scene primitive
+  statistics in `--profile` to know which shapes dominate; then the GPU path.
