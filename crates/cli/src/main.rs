@@ -669,7 +669,23 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
-        // D75 glue: window mode passes the WAV sink to run_windowed
+        // `--audio-out` in a window run: the WAV gets the same frames as
+        // the host device (D75).
+        let mut wav_out = match &audio_out {
+            Some(path) => Some((
+                wav::WavWriter::create(path, pc_port_runtime_ps2::audsrv::OUT_RATE, 2)
+                    .with_context(|| format!("creating {}", path.display()))?,
+                None::<std::io::Error>,
+            )),
+            None => None,
+        };
+        let mut sink = |s: &[i16]| {
+            if let Some((w, err)) = wav_out.as_mut() {
+                if err.is_none() {
+                    *err = w.write_samples(s).err();
+                }
+            }
+        };
         window::run_windowed(
             &mut m,
             &mut session,
@@ -677,8 +693,19 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             &|o| outcome_text(o, max_steps),
             unthrottled,
             bindings,
-            None,
+            audio_out.as_ref().map(|_| &mut sink as window::AudioSink),
         )?;
+        if let (Some((w, err)), Some(path)) = (wav_out, &audio_out) {
+            let frames = w.data_bytes() / 4;
+            w.finish()
+                .and(err.map_or(Ok(()), Err))
+                .with_context(|| format!("writing {}", path.display()))?;
+            audio_info = Some(format!(
+                "{frames} frames ({:.2} s) written to {}",
+                frames as f64 / f64::from(pc_port_runtime_ps2::audsrv::OUT_RATE),
+                path.display()
+            ));
+        }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)

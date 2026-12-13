@@ -854,8 +854,10 @@ mod tests {
 
     #[test]
     fn silence_keeps_the_timeline_and_output_is_capped() {
-        let mut a = Audsrv::default();
-        a.capture = true;
+        let mut a = Audsrv {
+            capture: true,
+            ..Default::default()
+        };
         for _ in 0..30 {
             a.vsync();
         }
