@@ -44,6 +44,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
 5. VIF/VU leftovers (VIF0, VU0 microprograms, ESIN/EATAN*/EEXP), timer leftovers (D64), GS leftovers (mipmaps, CSM2,
    DATE/DATM, dithering, fog, local→host), FPU flags; hardware checks of D49/D54/D63/D66/D70; D72 limit.
 
+- **Owner 2026-12-13:** SCHEDULE 19b = expose the D77/D80 debug flags as MCP tools (`run_probe`, `disasm`) +
+  a "why does my port freeze?" MCP prompt; ship together with item 19's Opus security review.
+
 ## Accelerators (owner 2026-12-01) — weave in where they fit
 A Ghidra EE spec · B `diverge` · C syscall name table · D incremental rebuild cache · E ps2sdk samples in CI ("N of
 M samples work") · G `missing_report` · H MCP fix workflow (D20).
