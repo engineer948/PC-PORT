@@ -39,6 +39,7 @@ const ERR_NOT_INITIALIZED: i32 = 1;
 const ERR_FORMAT_NOT_SUPPORTED: i32 = 3;
 const ERR_OUT_OF_MEMORY: i32 = 4;
 const ERR_ARGS: i32 = 5;
+const ERR_NO_MORE_CHANNELS: i32 = 7;
 
 /// (freq, bits, channels) accepted by SET_FORMAT.
 const FORMATS: [(u32, u32, u32); 17] = [
@@ -63,11 +64,13 @@ const FORMATS: [(u32, u32, u32); 17] = [
 
 /// SPU2 sound RAM: first free address for ADPCM samples, and the total size.
 const SPU_FIRST_FREE: i64 = 0x5010;
-const SPU_SIZE: i64 = 2_097_152;
+const SPU_SIZE: i64 = crate::spu2::RAM_BYTES as i64;
+/// audsrv plays its ADPCM voices on SPU2 core 1.
+const ADPCM_CORE: usize = 1;
 /// Most ADPCM samples tracked at once.
 const MAX_SAMPLES: usize = 1024;
 /// ADPCM voices.
-const ADPCM_CHANNELS: u32 = 24;
+const ADPCM_CHANNELS: u32 = crate::spu2::VOICES as u32;
 /// The SPU2 consumes blocks of 512 samples at 48000 Hz.
 const BLOCK_SAMPLES: u64 = 512;
 /// Per NTSC VSync (1001/60000 s): 48000 * 1001 / 60000 = 800.8 samples,
@@ -111,6 +114,10 @@ pub struct Sample {
     pub pitch: u32,
     pub loop_: u32,
     pub channels: u32,
+    /// Data bytes (size without the 16-byte header).
+    pub size: i64,
+    /// Sound RAM address of the data.
+    pub spu2_addr: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,9 +132,10 @@ pub struct Audsrv {
     pub volume: i32,
     /// Total bytes accepted by PLAY_AUDIO.
     pub bytes_accepted: u64,
+    /// Loaded samples in load order (the last one ends the used sound RAM).
     pub samples: Vec<Sample>,
-    next_spu_addr: i64,
-    next_channel: u32,
+    /// The SPU2 the ADPCM voices play on (D76).
+    pub spu: crate::spu2::Spu2,
     /// VSync accumulator in 1/60 sample units.
     acc: u64,
     /// Current format (freq, bits, channels).
@@ -162,8 +170,7 @@ impl Default for Audsrv {
             volume: 0,
             bytes_accepted: 0,
             samples: Vec::new(),
-            next_spu_addr: SPU_FIRST_FREE,
-            next_channel: 0,
+            spu: crate::spu2::Spu2::default(),
             acc: 0,
             format: (0, 0, 0),
             buf: Vec::new(),
@@ -300,6 +307,15 @@ impl Audsrv {
     /// and advances the read head while playing.
     fn block(&mut self) {
         let active = self.initialized && self.playing && self.ring > 0;
+        // The voices run whether or not anyone listens: ENDX timing is
+        // guest-visible (IS_ADPCM_PLAYING, channel allocation).
+        let voices: Vec<(i32, i32)> = if self.spu.any_active() {
+            (0..BLOCK_SAMPLES)
+                .map(|_| self.spu.render_frame())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.capture {
             let (freq, bits, ch) = self.format;
             let bpf = (bits / 8 * ch) as i64;
@@ -313,6 +329,7 @@ impl Audsrv {
             };
             let vol = self.volume;
             for j in 0..BLOCK_SAMPLES as i64 {
+                let (vl, vr) = voices.get(j as usize).copied().unwrap_or((0, 0));
                 let (l, r) = if active {
                     let off = j * freq as i64 / OUT_RATE as i64 * bpf;
                     let l = sample(off);
@@ -325,8 +342,8 @@ impl Audsrv {
                 } else {
                     (0, 0)
                 };
-                self.out.push_back(l as i16);
-                self.out.push_back(r as i16);
+                self.out.push_back((l + vl).clamp(-32768, 32767) as i16);
+                self.out.push_back((r + vr).clamp(-32768, 32767) as i16);
             }
             let excess = self.out.len().saturating_sub(2 * MAX_OUT_FRAMES);
             self.out.drain(..excess);
@@ -345,13 +362,26 @@ impl Audsrv {
     }
 
     /// Registers a sample from its header words (`h1` = header word 1,
-    /// `h2` = word 2 = pitch). Returns the reply words.
-    pub fn load_adpcm(&mut self, id: u32, size: u32, h1: u32, h2: u32) -> Vec<u32> {
+    /// `h2` = word 2 = pitch) and copies its data (`data(k)` = byte `k` of
+    /// the whole buffer, header included) into sound RAM right after the
+    /// last loaded sample. Returns the reply words.
+    pub fn load_adpcm(
+        &mut self,
+        id: u32,
+        size: u32,
+        h1: u32,
+        h2: u32,
+        data: impl Fn(u32) -> u8,
+    ) -> Vec<u32> {
         if let Some(s) = self.samples.iter().find(|s| s.id == id) {
             return vec![0, s.pitch, s.loop_, s.channels];
         }
-        let data = size as i64 - 16;
-        if size < 16 || self.next_spu_addr + data > SPU_SIZE || self.samples.len() >= MAX_SAMPLES {
+        let addr = self
+            .samples
+            .last()
+            .map_or(SPU_FIRST_FREE, |t| t.spu2_addr + t.size);
+        let len = size as i64 - 16;
+        if size < 16 || addr + len > SPU_SIZE || self.samples.len() >= MAX_SAMPLES {
             return vec![neg(ERR_OUT_OF_MEMORY)];
         }
         let s = Sample {
@@ -359,24 +389,79 @@ impl Audsrv {
             pitch: h2,
             loop_: (h1 >> 16) & 0xFF,
             channels: (h1 >> 8) & 0xFF,
+            size: len,
+            spu2_addr: addr,
         };
         self.samples.push(s);
-        self.next_spu_addr += data;
+        let bytes: Vec<u8> = (0..len as u32).map(|k| data(16 + k)).collect();
+        self.spu.write_ram(addr as u32, &bytes);
         vec![0, s.pitch, s.loop_, s.channels]
     }
 
+    /// INIT_ADPCM: all 24 voices off at full volume, samples forgotten.
+    fn init_adpcm(&mut self) {
+        for v in 0..ADPCM_CHANNELS as usize {
+            self.spu.key_off(ADPCM_CORE, 1 << v);
+            self.spu
+                .set_vol(ADPCM_CORE, v, MAX_VOLUME as u16, MAX_VOLUME as u16);
+        }
+        self.samples.clear();
+    }
+
+    /// PLAY_ADPCM: a free channel has its ENDX bit set; an invalid `ch`
+    /// picks the first free voice from 1 up (voice 0 is never picked).
     fn play_adpcm(&mut self, ch: u32, id: u32) -> i32 {
-        if !self.samples.iter().any(|s| s.id == id) {
+        let Some(s) = self.samples.iter().find(|s| s.id == id).copied() else {
+            return ERR_ARGS;
+        };
+        let endx = self.spu.endx[ADPCM_CORE];
+        let c = ch as i32;
+        let channel = if (0..ADPCM_CHANNELS as i32).contains(&c) {
+            if endx & (1 << c) == 0 {
+                return -ERR_NO_MORE_CHANNELS;
+            }
+            c as usize
+        } else {
+            match (1..ADPCM_CHANNELS as usize).find(|&v| endx & (1 << v) != 0) {
+                Some(v) => v,
+                None => return -ERR_NO_MORE_CHANNELS,
+            }
+        };
+        self.spu.set_pitch(ADPCM_CORE, channel, s.pitch as u16);
+        self.spu.set_ssa(ADPCM_CORE, channel, s.spu2_addr as u32);
+        self.spu.key_on(ADPCM_CORE, 1 << channel);
+        channel as i32
+    }
+
+    /// IS_ADPCM_PLAYING: 1 while voice `ch` has not ended and starts at the
+    /// sample's address.
+    fn is_adpcm_playing(&self, ch: u32, id: u32) -> i32 {
+        // The server only rejects ch > 24; 24 and negative values read
+        // other hardware there, here they are "not playing".
+        if ch >= ADPCM_CHANNELS {
+            return 0;
+        }
+        if self.spu.endx[ADPCM_CORE] & (1 << ch) != 0 {
+            return 0;
+        }
+        match self.samples.iter().find(|s| s.id == id) {
+            None => ERR_ARGS,
+            Some(s) => (self.spu.voice(ADPCM_CORE, ch as usize).ssa as i64 == s.spu2_addr) as i32,
+        }
+    }
+
+    /// SET_ADPCM_VOL: left/right in SPU2 units 0..0x3fff.
+    fn set_adpcm_vol(&mut self, ch: u32, l: u32, r: u32) -> i32 {
+        let ok = |v: u32| (0..=MAX_VOLUME).contains(&(v as i32));
+        if !ok(l) || !ok(r) {
             return ERR_ARGS;
         }
-        let c = ch as i32;
-        if (0..ADPCM_CHANNELS as i32).contains(&c) {
-            return c;
+        // The server does not check `ch`; out of range writes go nowhere.
+        if ch < ADPCM_CHANNELS {
+            self.spu
+                .set_vol(ADPCM_CORE, ch as usize, l as u16, r as u16);
         }
-        // "Any channel": silent samples end at once, so just rotate.
-        let r = self.next_channel;
-        self.next_channel = (r + 1) % ADPCM_CHANNELS;
-        r as i32
+        0
     }
 
     /// Handles one RPC call; `arg(i)` reads send-data word `i`,
@@ -446,7 +531,10 @@ impl Audsrv {
                     0
                 }
             }
-            F_INIT_ADPCM => 0,
+            F_INIT_ADPCM => {
+                self.init_adpcm();
+                0
+            }
             F_LOAD_ADPCM => {
                 let (addr, size, id) = (arg(0), arg(1), arg(2));
                 // Only touch RAM for a sample that is not loaded yet.
@@ -455,16 +543,14 @@ impl Audsrv {
                 } else {
                     (read32(addr.wrapping_add(4)), read32(addr.wrapping_add(8)))
                 };
-                return Some(self.load_adpcm(id, size, h1, h2));
+                let byte = |k: u32| {
+                    let a = addr.wrapping_add(k);
+                    (read32(a & !3) >> (8 * (a & 3))) as u8
+                };
+                return Some(self.load_adpcm(id, size, h1, h2, byte));
             }
             F_PLAY_ADPCM => self.play_adpcm(arg(0), arg(1)),
-            F_SET_ADPCM_VOL => {
-                if arg(0) > ADPCM_CHANNELS {
-                    ERR_ARGS
-                } else {
-                    0
-                }
-            }
+            F_SET_ADPCM_VOL => self.set_adpcm_vol(arg(0), arg(1), arg(2)),
             F_AVAILABLE => self.available() as i32,
             F_QUEUED => self.queued() as i32,
             F_FREE_ADPCM => {
@@ -472,7 +558,7 @@ impl Audsrv {
                 self.samples.retain(|s| s.id != id);
                 0
             }
-            F_IS_ADPCM_PLAYING => 0,
+            F_IS_ADPCM_PLAYING => self.is_adpcm_playing(arg(0), arg(1)),
             0x09..=0x0e | 0x11..=0x15 => return None,
             _ => -1,
         };
@@ -676,62 +762,146 @@ mod tests {
     }
 
     #[test]
-    fn adpcm_load_reads_header_and_reloads() {
+    fn adpcm_load_reads_header_copies_data_and_reloads() {
         let mut a = inited();
         // h1: loop 1 (bits 16..24), channels 2 (bits 8..16); h2 = pitch 0x1000.
+        let data = |k: u32| k as u8;
         assert_eq!(
-            a.load_adpcm(7, 16 + 4096, 0x0001_0200, 0x1000),
+            a.load_adpcm(7, 16 + 4096, 0x0001_0200, 0x1000, data),
             [0, 0x1000, 1, 2]
         );
-        assert_eq!(a.next_spu_addr, 0x5010 + 4096);
+        assert_eq!((a.samples[0].spu2_addr, a.samples[0].size), (0x5010, 4096));
+        // Data (after the 16-byte header) lands at 0x5010.
+        assert_eq!(a.spu.ram_byte(0x5010), 16);
+        assert_eq!(a.spu.ram_byte(0x5010 + 4095), (4095 + 16) as u8);
         // Same id again: stored values, header words ignored, no space used.
-        assert_eq!(a.load_adpcm(7, 99999, 0, 0), [0, 0x1000, 1, 2]);
-        assert_eq!(a.next_spu_addr, 0x5010 + 4096);
+        assert_eq!(a.load_adpcm(7, 99999, 0, 0, |_| 0), [0, 0x1000, 1, 2]);
         assert_eq!(a.samples.len(), 1);
+        assert_eq!(a.spu.ram_byte(0x5010), 16);
+        // The next sample follows the last one; freeing the last one makes
+        // its space reusable, freeing an earlier one does not.
+        a.load_adpcm(8, 16 + 32, 0, 0, |_| 0);
+        assert_eq!(a.samples[1].spu2_addr, 0x5010 + 4096);
+        ret(&mut a, F_FREE_ADPCM, &[8]);
+        a.load_adpcm(9, 16 + 32, 0, 0, |_| 0);
+        assert_eq!(a.samples[1].spu2_addr, 0x5010 + 4096);
+        ret(&mut a, F_FREE_ADPCM, &[7]);
+        a.load_adpcm(10, 16 + 32, 0, 0, |_| 0);
+        assert_eq!(a.samples[1].spu2_addr, 0x5010 + 4096 + 32);
     }
 
     #[test]
     fn adpcm_out_of_memory() {
         let mut a = inited();
         // Free = 2097152 - 0x5010 (20496) = 2076656; sample data = size-16.
-        assert_eq!(a.load_adpcm(1, 16 + 2_076_656, 0, 0)[0], 0);
-        assert_eq!(a.load_adpcm(2, 17, 0, 0), [(-4i32) as u32]);
-        assert_eq!(a.load_adpcm(3, 15, 0, 0), [(-4i32) as u32]);
-        assert_eq!(a.load_adpcm(3, 16, 0, 0)[0], 0); // empty data fits
+        assert_eq!(a.load_adpcm(1, 16 + 2_076_656, 0, 0, |_| 0)[0], 0);
+        assert_eq!(a.load_adpcm(2, 17, 0, 0, |_| 0), [(-4i32) as u32]);
+        assert_eq!(a.load_adpcm(3, 15, 0, 0, |_| 0), [(-4i32) as u32]);
+        assert_eq!(a.load_adpcm(3, 16, 0, 0, |_| 0)[0], 0); // empty data fits
     }
 
     #[test]
     fn adpcm_list_is_capped() {
         let mut a = inited();
         for id in 0..MAX_SAMPLES as u32 {
-            assert_eq!(a.load_adpcm(id, 16, 0, 0)[0], 0);
+            assert_eq!(a.load_adpcm(id, 16, 0, 0, |_| 0)[0], 0);
         }
-        assert_eq!(a.load_adpcm(5000, 16, 0, 0), [(-4i32) as u32]);
+        assert_eq!(a.load_adpcm(5000, 16, 0, 0, |_| 0), [(-4i32) as u32]);
+    }
+
+    /// One 16-byte block: filter 0, shift 0, every nibble 1 (= 4096),
+    /// with loop flags `flags`.
+    fn ones_block(flags: u8) -> [u8; 16] {
+        let mut b = [0x11u8; 16];
+        b[0] = 0;
+        b[1] = flags;
+        b
+    }
+
+    /// Loads sample `id` = header + `blocks`, pitch 0x1000.
+    fn load_blocks(a: &mut Audsrv, id: u32, blocks: &[[u8; 16]]) {
+        let mut buf = vec![0u8; 16];
+        buf.extend(blocks.iter().flatten());
+        let n = buf.len() as u32;
+        assert_eq!(a.load_adpcm(id, n, 0, 0x1000, |k| buf[k as usize])[0], 0);
     }
 
     #[test]
     fn adpcm_play_playing_free() {
+        use crate::spu2::{FLAG_END, FLAG_REPEAT};
         let mut a = inited();
         assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), 5, "not loaded");
-        a.load_adpcm(9, 32, 0, 0);
+        // 9: one block that ends; 10: one block that repeats forever.
+        load_blocks(&mut a, 9, &[ones_block(FLAG_END)]);
+        load_blocks(&mut a, 10, &[ones_block(FLAG_END | FLAG_REPEAT)]);
         assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), 3);
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[23, 9]), 23);
-        // Any channel: round robin 0, 1, ...
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[3, 9]), 1);
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[3, 10]), 0, "other sample");
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[3, 77]), 5, "unknown id");
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), -7, "channel busy");
+        // Any channel: the first free voice from 1 up (0 is never picked).
         let any = -1i32 as u32;
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 9]), 0);
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 9]), 1);
-        // Out-of-range channel behaves as "any" too, never panics.
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[24, 9]), 2);
-        a.next_channel = 23;
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 9]), 23);
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 9]), 0);
-        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[0, 9]), 0);
-        assert_eq!(ret(&mut a, F_FREE_ADPCM, &[9]), 0);
-        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), 5);
-        assert_eq!(ret(&mut a, F_FREE_ADPCM, &[9]), 0);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 10]), 1);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 10]), 2);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[24, 10]), 4, "24 = any");
+        // 28 samples at 48 kHz end within the first block (512 frames).
+        a.vsync();
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[3, 9]), 0, "ended");
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), 3, "free again");
+        // A repeating sample sets ENDX at every loop end: free for audsrv.
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[1, 10]), 0);
+        assert!(a.spu.voice(1, 1).active, "still sounding");
+        // Fill every voice: 0 is free but never picked automatically.
+        for v in 1..24 {
+            ret(&mut a, F_PLAY_ADPCM, &[v, 10]);
+        }
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[any, 10]), -7);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[0, 10]), 0);
+        assert_eq!(ret(&mut a, F_IS_ADPCM_PLAYING, &[25, 10]), 0);
+        // Volume range, then INIT_ADPCM: voices off, full volume, no samples.
+        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[5, 0x1000, 0x3fff]), 0);
+        assert_eq!(a.spu.voice(1, 5).voll, 0x1000);
+        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[5, 0x4000, 0]), 5);
+        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[5, 0, -1i32 as u32]), 5);
+        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[99, 1, 1]), 0, "ch unchecked");
         assert_eq!(ret(&mut a, F_INIT_ADPCM, &[]), 0);
-        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[24, 1, 1]), 0);
-        assert_eq!(ret(&mut a, F_SET_ADPCM_VOL, &[25, 1, 1]), 5);
+        assert!(!a.spu.any_active());
+        assert_eq!(a.spu.voice(1, 5).voll, 0x3fff);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[3, 9]), 5, "samples forgotten");
+        assert_eq!(ret(&mut a, F_FREE_ADPCM, &[9]), 0);
+    }
+
+    #[test]
+    fn adpcm_voices_mix_into_the_output() {
+        use crate::spu2::FLAG_END;
+        let mut a = inited();
+        a.capture = true;
+        // Two blocks of 4096 (56 frames), left at half volume.
+        load_blocks(&mut a, 1, &[ones_block(0), ones_block(FLAG_END)]);
+        ret(&mut a, F_SET_ADPCM_VOL, &[2, 0x2000, 0x3fff]);
+        assert_eq!(ret(&mut a, F_PLAY_ADPCM, &[2, 1]), 2);
+        a.vsync(); // one 512-frame block (acc 800.8 ≥ 512)
+        let out = a.take_output();
+        assert_eq!(out.len(), 2 * 512);
+        // PCM stream not playing → only the voice: 4096·0x4000>>15 = 2048,
+        // 4096·0x7ffe>>15 = 4095, for 56 frames, then silence.
+        assert!(out[..112].chunks(2).all(|f| f == [2048, 4095]));
+        assert!(out[112..].iter().all(|&x| x == 0));
+        // PCM + voice add and clamp: a full-scale stream plus the voice.
+        load_blocks(&mut a, 2, &[ones_block(FLAG_END)]);
+        ret(&mut a, F_PLAY_ADPCM, &[2, 2]);
+        let pcm: Vec<u32> = std::iter::once(8192)
+            .chain(std::iter::repeat_n(0x7fff_7fff, 2048))
+            .collect();
+        ret(&mut a, F_PLAY_AUDIO, &pcm);
+        // The read head starts mid-ring (zeros), so move it to our data.
+        a.readpos = 0;
+        a.vsync();
+        a.vsync();
+        let out = a.take_output();
+        let n = out.len();
+        assert!(n >= 1024);
+        assert_eq!(&out[..2], &[32767, 32767], "clamped");
     }
 
     #[test]

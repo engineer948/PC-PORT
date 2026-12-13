@@ -35,7 +35,7 @@ crates/
                Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
                fileio (FILEIO server: asset root read-only + writable save overlay, dirs, D42/D69),
-               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE servers, old 0x8000010f + new 0x80000100 protocol, per-VSync pad records, D67/D73; CD clock follows guest VSyncs, D74; audsrv = PCM ring → 48 kHz stereo frames per SPU2 block + IOP → EE fill-buffer callback RPC, `Session::take_audio`, D71/D75),
+               iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE servers, old 0x8000010f + new 0x80000100 protocol, per-VSync pad records, D67/D73; CD clock follows guest VSyncs, D74; audsrv = PCM ring → 48 kHz stereo frames per SPU2 block + IOP → EE fill-buffer callback RPC, `Session::take_audio`, D71/D75; ADPCM voices play on `spu2` = minimal SPU2: 2 MiB sound RAM, 2×24 voices, PS-ADPCM decode, pitch, L/R volume, loop/ENDX, mixed into the same blocks, D76),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
                ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),

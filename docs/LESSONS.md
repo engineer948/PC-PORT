@@ -283,8 +283,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `mktime` because `sceCdReadClock` always returned the same date, so `time()`/`gettimeofday` never advanced. Any
   HLE value a program may poll for change (clocks, counters, status words) must change with guest time. The run
   report's `threads`/`semas` dump separates "everyone waits" (deadlock) from "main thread busy" (polling) at once.
-- **Finding callers in a stripped ELF:** search PT_LOAD segments for the `jal` word `0x0c000000 | (target >> 2)` (a
-  10-line Python script); combined with `pc-port disasm`, three hops identified mktime ← time ← gettimeofday.
+- **Callers in a stripped ELF:** search PT_LOAD for the `jal` word `0x0c000000 | (target >> 2)` + `pc-port disasm`.
 - **Agents may re-send their final report many times** while a background job of theirs lingers (D73 gamepad
   agent: 6 identical hand-backs). Once the commit is taken, stop the agent with TaskStop.
 - **gilrs needs libudev headers on Linux** (libudev-sys via pkg-config): CI/release install `libudev-dev`
@@ -296,3 +295,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   that sets `readpos = writepos` gets `available() == 0` (equal heads = full), not an empty ring.
 - **Current stable clippy wants `as_chunks::<N>().0` over `chunks_exact(N)`** (`chunks_exact_to_as_chunks`, D75);
   cpal 0.18 made `SampleRate`/`ChannelCount` plain integers and uses `cpal::Error` everywhere (older examples break).
+- **Check that a sed mutant applied** (D76): a pattern with the wrong indentation matched nothing, and the
+  "surviving mutant" was the unchanged file. `grep -c` the mutated text before running the tests.

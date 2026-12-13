@@ -997,6 +997,196 @@ mod tests {
         assert_eq!(iop.unknown.len(), 1);
     }
 
+    /// One 16-byte ADPCM block: filter 0, shift 0, all 28 nibbles = `nib`
+    /// (nibble 1 decodes to 4096), loop `flags` in byte 1.
+    fn adpcm_block(flags: u8, nib: u8) -> [u8; 16] {
+        let mut b = [nib * 0x11; 16];
+        b[0] = 0;
+        b[1] = flags;
+        b
+    }
+
+    /// A sample as audsrv's client hands it over: 16-byte header (word 1 =
+    /// loop << 16 | channels << 8, word 2 = pitch) followed by the blocks.
+    fn adpcm_image(pitch: u32, loop_: u32, ch: u32, blocks: &[[u8; 16]]) -> Vec<u8> {
+        let mut v = vec![0u8; 16];
+        v[4..8].copy_from_slice(&((loop_ << 16) | (ch << 8)).to_le_bytes());
+        v[8..12].copy_from_slice(&pitch.to_le_bytes());
+        v.extend(blocks.iter().flatten());
+        v
+    }
+
+    /// audsrv RPC returning one word, as a signed value.
+    fn audsrv_ret(iop: &mut HleIop, sd: u32, func: u32, args: &[u32]) -> i32 {
+        call(iop, sd, func, args, 0x2000, 4);
+        let w = reply(iop).1;
+        assert_eq!(w.len(), 1);
+        w[0] as i32
+    }
+
+    /// INIT, then LOAD `image` (at IOP 0x8000) as sample `id`; returns `sd`.
+    fn audsrv_with_sample(iop: &mut HleIop, id: u32, image: &[u8]) -> u32 {
+        use crate::audsrv::*;
+        iop.audsrv.capture = true;
+        let sd = bind(iop, SID_AUDSRV);
+        assert_eq!(audsrv_ret(iop, sd, F_INIT, &[]), 0);
+        iop.dma_to_iop(0x8000, image);
+        call(
+            iop,
+            sd,
+            F_LOAD_ADPCM,
+            &[0x8000, image.len() as u32, id],
+            0x2000,
+            16,
+        );
+        assert!(iop.rpc_calls.is_empty());
+        assert_eq!(reply(iop).1[0], 0);
+        sd
+    }
+
+    /// Output rendered so far as (L, R) frames.
+    fn out_frames(iop: &mut HleIop) -> Vec<(i16, i16)> {
+        iop.audsrv
+            .take_output()
+            .chunks(2)
+            .map(|c| (c[0], c[1]))
+            .collect()
+    }
+
+    #[test]
+    fn audsrv_adpcm_sample_plays_end_to_end() {
+        use crate::audsrv::*;
+        use crate::spu2::FLAG_END;
+        let mut iop = HleIop::default();
+        // Two blocks of nibble 1 (= 4096 per sample), the second with END:
+        // 56 samples at pitch 0x1000. Header: no loop, 2 channels.
+        let img = adpcm_image(0x1000, 0, 2, &[adpcm_block(0, 1), adpcm_block(FLAG_END, 1)]);
+        assert_eq!(img.len(), 48);
+        let sd = audsrv_with_sample(&mut iop, 5, &img);
+        // LOAD copied the data (not the header) to SPU2 RAM at 0x5010.
+        assert_eq!(iop.audsrv.spu.ram_byte(0x5010), 0, "block 0 byte 0");
+        assert_eq!(iop.audsrv.spu.ram_byte(0x5011), 0, "block 0 flags");
+        assert_eq!(iop.audsrv.spu.ram_byte(0x5012), 0x11, "first nibbles");
+        assert_eq!(iop.audsrv.spu.ram_byte(0x5021), FLAG_END, "block 1 flags");
+        // Volume: left 0x2000 -> 4096 * 0x4000 >> 15 = 2048;
+        // right 0x3fff -> 4096 * 0x7ffe >> 15 = 4095.
+        assert_eq!(
+            audsrv_ret(&mut iop, sd, F_SET_ADPCM_VOL, &[1, 0x2000, 0x3fff]),
+            0
+        );
+        // "Any voice" (-1) picks the first free one from 1: voice 1.
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_ADPCM, &[u32::MAX, 5]), 1);
+        assert_eq!(audsrv_ret(&mut iop, sd, F_IS_ADPCM_PLAYING, &[1, 5]), 1);
+        // The first VSync renders one 512-frame block (800.8 >= 512).
+        iop.audsrv_vsync();
+        let f = out_frames(&mut iop);
+        assert_eq!(f.len(), 512);
+        assert!(f[..56].iter().all(|&x| x == (2048, 4095)), "{:?}", &f[..60]);
+        assert!(f[56..].iter().all(|&x| x == (0, 0)), "silence after END");
+        // The END block set ENDX: the voice is free again.
+        assert_eq!(audsrv_ret(&mut iop, sd, F_IS_ADPCM_PLAYING, &[1, 5]), 0);
+    }
+
+    #[test]
+    fn audsrv_adpcm_pitch_comes_from_the_header() {
+        use crate::audsrv::*;
+        use crate::spu2::FLAG_END;
+        let mut iop = HleIop::default();
+        // Pitch 0x800: each sample is held for two output frames, so the
+        // 56 samples last 112 frames.
+        let img = adpcm_image(0x800, 0, 1, &[adpcm_block(0, 1), adpcm_block(FLAG_END, 1)]);
+        let sd = audsrv_with_sample(&mut iop, 1, &img);
+        let slow = audsrv_ret(&mut iop, sd, F_SET_ADPCM_VOL, &[2, 0x3fff, 0x3fff]);
+        assert_eq!(slow, 0);
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_ADPCM, &[2, 1]), 2);
+        iop.audsrv_vsync();
+        let f = out_frames(&mut iop);
+        assert!(
+            f[..112].iter().all(|&x| x == (4095, 4095)),
+            "{:?}",
+            &f[100..116]
+        );
+        assert!(f[112..].iter().all(|&x| x == (0, 0)));
+    }
+
+    #[test]
+    fn audsrv_looping_adpcm_keeps_sounding_until_init_adpcm() {
+        use crate::audsrv::*;
+        use crate::spu2::{FLAG_END, FLAG_REPEAT, FLAG_START};
+        let mut iop = HleIop::default();
+        // One block, START | REPEAT | END: ENDX is set at every pass, the
+        // voice jumps back to the loop start and never stops.
+        let looped = adpcm_block(FLAG_START | FLAG_REPEAT | FLAG_END, 1);
+        let img = adpcm_image(0x1000, 1, 1, &[looped]);
+        let sd = audsrv_with_sample(&mut iop, 3, &img);
+        assert_eq!(
+            audsrv_ret(&mut iop, sd, F_SET_ADPCM_VOL, &[4, 0x3fff, 0x3fff]),
+            0
+        );
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_ADPCM, &[4, 3]), 4);
+        assert_eq!(audsrv_ret(&mut iop, sd, F_IS_ADPCM_PLAYING, &[4, 3]), 1);
+        let mut frames = 0;
+        for _ in 0..4 {
+            iop.audsrv_vsync();
+            let f = out_frames(&mut iop);
+            frames += f.len();
+            // VSyncs render 1 or 2 blocks of 512 frames; every one of them
+            // is full of 4095 (4096 * 0x7ffe >> 15) on both sides.
+            assert!(!f.is_empty() && f.len().is_multiple_of(512));
+            assert!(f.iter().all(|&x| x == (4095, 4095)));
+        }
+        // 4 VSyncs = 3203.2 frames -> 6 blocks (acc 800.8 / 1089.6 / ...).
+        assert_eq!(frames, 6 * 512);
+        // The loop end (after 28 frames) set ENDX: reported as not playing
+        // although the voice keeps sounding.
+        assert_eq!(audsrv_ret(&mut iop, sd, F_IS_ADPCM_PLAYING, &[4, 3]), 0);
+        assert!(iop.audsrv.spu.any_active());
+        // INIT_ADPCM keys every voice off.
+        assert_eq!(audsrv_ret(&mut iop, sd, F_INIT_ADPCM, &[]), 0);
+        iop.audsrv_vsync();
+        let f = out_frames(&mut iop);
+        assert!(!f.is_empty() && f.iter().all(|&x| x == (0, 0)));
+    }
+
+    #[test]
+    fn audsrv_pcm_stream_and_adpcm_voice_add_then_clamp() {
+        use crate::audsrv::*;
+        use crate::spu2::FLAG_END;
+        let mut iop = HleIop::default();
+        let img = adpcm_image(0x1000, 0, 1, &[adpcm_block(FLAG_END, 1)]);
+        let sd = audsrv_with_sample(&mut iop, 1, &img);
+        // Voice 1 (28 samples of 4096): left 0x2000 -> 2048, right -> 4095.
+        assert_eq!(
+            audsrv_ret(&mut iop, sd, F_SET_ADPCM_VOL, &[1, 0x2000, 0x3fff]),
+            0
+        );
+        // PCM stream, 48000/16/2: frame = (1000, 3000) = word 0x0bb8_03e8.
+        let mut pcm = vec![2048 * 4]; // 2048 frames = 8192 bytes
+        pcm.extend(std::iter::repeat_n(0x0bb8_03e8u32, 2048));
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_AUDIO, &pcm), 8192);
+        // The read head starts mid-ring on zeros: point it at our data.
+        iop.audsrv.readpos = 0;
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_ADPCM, &[1, 1]), 1);
+        iop.audsrv_vsync();
+        let f = out_frames(&mut iop);
+        assert_eq!(f.len(), 512);
+        // Sum without clamping: L 1000 + 2048, R 3000 + 4095; then PCM only.
+        assert!(f[..28].iter().all(|&x| x == (3048, 7095)), "{:?}", &f[..30]);
+        assert!(f[28..].iter().all(|&x| x == (1000, 3000)));
+        // Overflow: PCM full scale (32767, 32767) + voice clamps to 32767.
+        let at = iop.audsrv.writepos; // the second write lands here
+        let mut pcm = vec![2048 * 4];
+        pcm.extend(std::iter::repeat_n(0x7fff_7fffu32, 2048));
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_AUDIO, &pcm), 8192);
+        iop.audsrv.readpos = at;
+        assert_eq!(audsrv_ret(&mut iop, sd, F_PLAY_ADPCM, &[1, 1]), 1);
+        iop.audsrv_vsync(); // 2 blocks this time (1089.6 accumulated)
+        let f = out_frames(&mut iop);
+        assert_eq!(f.len(), 1024);
+        assert!(f[..28].iter().all(|&x| x == (32767, 32767)), "clamped");
+        assert!(f[28..512].iter().all(|&x| x == (32767, 32767)), "PCM alone");
+    }
+
     /// Packs `bytes` (NUL padded to whole words) into RPC argument words.
     fn name_words(bytes: &[u8]) -> Vec<u32> {
         let mut n = bytes.to_vec();

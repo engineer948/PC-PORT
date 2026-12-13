@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-13 (D75 Audio 1: audsrv PCM → 48 kHz frames, `--audio-out out.wav`, cpal host output (feature `audio`), IOP → EE fill-buffer callback RPC; ELF not in this session)._
+_Last updated: 2026-12-13 (D76 Audio 2: minimal SPU2 — PS-ADPCM voices, pitch, volume, loops/ENDX; audsrv ADPCM sound effects play and mix into the 48 kHz output; ELF not in this session)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -43,6 +43,12 @@ ALSA/CoreAudio/WASAPI; 200 ms queue, linear resampling; "audio: off (…)" witho
 is an IOP → EE RPC: BIND during INIT (retried per VSync), CALL fn 1 with rmode 1, one in flight; packet-level tests
 only — **UNVERIFIED against a real ps2sdk EE sifrpc** (needs a homebrew using `audsrv_on_fillbuf`, or TyraCraft).
 Playback on a real sound device not checked (no device in the container).
+
+**Audio 2 DONE (D76, SCHEDULE 15):** `runtime-ps2/src/spu2.rs`: 2 MiB sound RAM, 2×24 voices, PS-ADPCM decode
+(5 filters, shift rule, saturation), pitch counter (clamp 0x3fff), fixed L/R volume, loop START/END/REPEAT + ENDX,
+KON/KOFF; audsrv LOAD copies sample data into sound RAM, PLAY/IS_PLAYING/SET_ADPCM_VOL/INIT_ADPCM/FREE follow
+ps2sdk's rules, voices mix with the PCM stream (clamped). No ADSR, interpolation, reverb; libsd/freesd direct users
+need IOP LLE. Not checked on a real device or game.
 
 **Pad input 2 DONE (D73, SCHEDULE 13):** new-padman protocol (servers 0x80000100/0x80000101, 128-byte `pad_data_new`
 records + INIT status record) next to the old one; key bindings file (`--keys`, `pc-port-keys.txt` next to the ELF,
@@ -95,7 +101,7 @@ release package with a `pc-port self-test` job.
 Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (715 passed with lavapipe + `--features pc-port/gamepad`, 2026-12-12; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (773 passed with `--features pc-port/gamepad,pc-port/audio`, 2026-12-13; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -123,7 +129,7 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
   file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) is tested but not wired into runs.
 - MCP tools missing: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`. Audio:
-  ADPCM/SPU2 voices silent, CD audio not served, fill-buffer callback unverified on a real EE library (D75).
+  SPU2 minimal (D76: no ADSR/interpolation/reverb, no libsd users), CD audio not served, fill-buffer callback unverified on a real EE library (D75).
 
 ## Test counts
 | crate | tests |
@@ -133,18 +139,12 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
 | gpu-vk | 49 release (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
-| runtime-ps2 | 208 (audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 47 (xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
+| runtime-ps2 | 240 (SPU2 D76 ×32: decode known values, encoder round trips exact, voices/pitch/loops/ENDX, audsrv ADPCM RPC path end to end ×4, mixing + clamp; audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 47 (xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last 5 sessions
-24. 2026-12-13 (scheduled run, SCHEDULE 14 Audio 1; ELF not available) — D75 (Opus: design, ps2sdk facts, audsrv PCM
-    ring/upsampling/volume + IOP → EE callback RPC + 8 tests; Sonnet A: WAV writer + `--audio-out`; Sonnet B: cpal
-    host output + CI/release packages). Orchestrator re-ran all tests, mutation-checked own + both agents' tests.
-23. 2026-12-12 (scheduled run, SCHEDULE 13; owner uploaded the ELF mid-run → north star) — D73 (Opus: design, new-padman
-    core + libpad-model tests; Sonnet A: bindings file; Sonnet B: gilrs gamepads + CI/release); D74 (Opus: thread dump,
-    found the fixed-clock poll, running clock); serde_json/serde bump after `cargo audit`; keyboard sticks + tap hold
-    while the owner played live on Fedora. Orchestrator re-ran all tests, mutation-checked agents' tests.
+25. 2026-12-13 (SCHEDULE 15 Audio 2, no ELF) — D76 (Opus: design, ps2sdk facts, SPU2 core + audsrv ADPCM; Sonnet A:
+    independent ADPCM encoder tests; Sonnet B: IOP RPC end-to-end tests). All tests re-run, mutation-checked.
+24. 2026-12-13 (SCHEDULE 14 Audio 1) — D75 (Opus: audsrv PCM + callback RPC; Sonnet ×2: WAV `--audio-out`, cpal output).
+23. 2026-12-12 (SCHEDULE 13 + north star with the ELF) — D73 pad input 2, D74 running CD clock (TyraCraft loads its world).
 22. 2026-12-12 (SCHEDULE 11 Vulkan 3) — D72 (Opus: shader blend/tests/Z/layouts/CLUT/lines, `GsOp` + `xfer`; Sonnet ×2: tests).
-21. 2026-12-12 (scheduled run; owner goal NEXT 1 before SCHEDULE 11; ELF not available) — D71 (Opus: design, pad
-    script + button model, audsrv facts from ps2sdk; Sonnet A: audsrv HLE + 16 tests; Sonnet B: keyboard, pacing,
-    `--pad-script`/`--unthrottled` + 11 tests). Orchestrator re-ran all tests, mutation-checked pad script + audsrv.
