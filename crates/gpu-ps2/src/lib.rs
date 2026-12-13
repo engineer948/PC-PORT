@@ -169,6 +169,17 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// Wall-clock time spent in the renderer, kept only while
+/// [`Gs::timing`] is `Some` (`run --profile`, D77). Primitive rasterization
+/// and image transfers / CLUT loads / local copies are timed disjointly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GsTiming {
+    pub draw: std::time::Duration,
+    pub draws: u64,
+    pub xfer: std::time::Duration,
+    pub xfers: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gs {
     /// GS local memory, 4 MiB as 32-bit words.
@@ -198,6 +209,8 @@ pub struct Gs {
     /// Everything that changes VRAM or the CLUT, in order, recorded when
     /// `Some` (D70, D72; capped at [`MAX_RECORD`] ops, the rest is dropped).
     pub record: Option<Vec<GsOp>>,
+    /// Draw / transfer timing, `None` = off (one branch per kick or transfer).
+    pub timing: Option<GsTiming>,
 }
 
 /// Most ops kept by [`Gs::record`].
@@ -222,6 +235,7 @@ impl Default for Gs {
             siglblid: 0,
             events: 0,
             record: None,
+            timing: None,
         }
     }
 }
@@ -265,13 +279,19 @@ impl Gs {
             reg::XYZF2 => self.vertex(v, true, true),
             reg::XYZ3 => self.vertex(v, false, false),
             reg::XYZF3 => self.vertex(v, false, true),
-            reg::TEX0_1 | reg::TEX0_2 => self.clut_load(v),
+            reg::TEX0_1 | reg::TEX0_2 => {
+                let t = self.tick();
+                self.clut_load(v);
+                self.tock(t, false);
+            }
             reg::TEX2_1 | reg::TEX2_2 => {
                 // TEX2 replaces PSM and the CLUT fields of TEX0 (D47).
                 let t0 = (reg::TEX0_1 + (addr - reg::TEX2_1)) as usize;
                 let m = 0x3F << 20 | 0x7FF_FFFF << 37;
                 self.regs[t0] = (self.regs[t0] & !m) | (v & m);
+                let t = self.tick();
                 self.clut_load(self.regs[t0]);
+                self.tock(t, false);
             }
             // SIGNAL / LABEL: ID bits selected by the mask (upper word)
             // replace SIGID / LBLID. FINISH: drawing is immediate here, so
@@ -290,7 +310,11 @@ impl Gs {
                 self.trx_bytes.clear();
                 match bits(v, 0, 2) {
                     1 => self.unsupported.local_to_host += 1,
-                    2 => self.local_copy(),
+                    2 => {
+                        let t = self.tick();
+                        self.local_copy();
+                        self.tock(t, false);
+                    }
                     _ => {}
                 }
             }
@@ -301,6 +325,30 @@ impl Gs {
     /// Takes the pending SIGNAL/FINISH event bits.
     pub fn take_events(&mut self) -> u64 {
         std::mem::take(&mut self.events)
+    }
+
+    /// Start of a timed section (`None` while timing is off).
+    pub(crate) fn tick(&self) -> Option<std::time::Instant> {
+        self.timing.map(|_| std::time::Instant::now())
+    }
+
+    /// End of a timed section started by [`Gs::tick`]: `draw` picks the bucket.
+    pub(crate) fn tock(&mut self, t: Option<std::time::Instant>, draw: bool) {
+        if let (Some(t), Some(g)) = (t, self.timing.as_mut()) {
+            let d = t.elapsed();
+            if draw {
+                g.draw += d;
+                g.draws += 1;
+            } else {
+                g.xfer += d;
+                g.xfers += 1;
+            }
+        }
+    }
+
+    /// Takes the timing accumulated since the last call (zeroes it).
+    pub fn take_timing(&mut self) -> Option<GsTiming> {
+        self.timing.as_mut().map(std::mem::take)
     }
 
     fn vertex(&mut self, v: u64, kick: bool, fog: bool) {
@@ -368,6 +416,7 @@ impl Gs {
                 };
                 self.push_op(GsOp::Draw(call));
             }
+            let t = self.tick();
             match prim {
                 0 => raster::point(self, ctxt, vs[0]),
                 1 | 2 => raster::line(self, ctxt, vs[0], vs[1], gouraud),
@@ -376,6 +425,7 @@ impl Gs {
                 3 | 4 => raster::triangle(self, ctxt, [vs[0], vs[1], vs[2]], gouraud),
                 _ => {} // 7: reserved
             }
+            self.tock(t, true);
             self.prims_drawn += 1;
         }
         // Keep what the next kick needs.
