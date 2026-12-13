@@ -1167,5 +1167,7 @@ All register/cause/format details below are from memory of public PS2 hardware d
   IS_PLAYING(ch, id): ENDX set → 0, unknown id → +5, else SSA == sample address (ch ≥ 24 → 0 here; the server only
   rejects ch > 24). SET_ADPCM_VOL(ch, l, r): l/r outside 0..0x3fff → +5, ch unchecked. INIT_ADPCM: KOFF all 24,
   both volumes 0x3fff, samples forgotten. Voices run whether or not output is captured (ENDX timing is guest-visible).
+  Consequence (same as the ps2sdk code): a looping sample sets ENDX at every loop end, so IS_PLAYING reports 0 and
+  the voice counts as free while it still sounds.
 - **Not covered:** games driving libsd/freesd directly (sdrdrv `sceSdRemote` RPC, register-level SPU2 over IOP LLE)
   — SCHEDULE 26 (IOP devices) or a later HLE item; this model is the backend they will use.
