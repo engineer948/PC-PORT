@@ -113,6 +113,8 @@ pub struct Devices {
     /// Instruction clock of the access being executed (set by the run loop;
     /// the timers count from it, D64).
     pub clock: u64,
+    /// Wall-clock profile (`run --profile`, D77); `None` = off.
+    pub profile: Option<crate::profile::Profile>,
 }
 
 impl Default for Devices {
@@ -134,6 +136,7 @@ impl Default for Devices {
             path3_held: false,
             timers: crate::timers::Timers::default(),
             clock: 0,
+            profile: None,
         }
     }
 }
@@ -162,6 +165,28 @@ fn vu_window(a: u32) -> Option<(bool, bool, u32)> {
 }
 
 impl Devices {
+    /// Starts a profile section (`None` and one branch when profiling is off).
+    pub fn prof_in(&mut self, c: crate::profile::Cat) -> Option<crate::profile::Cat> {
+        self.profile.as_mut().map(|p| p.enter(c))
+    }
+
+    /// Ends the section started by [`Devices::prof_in`].
+    pub fn prof_out(&mut self, prev: Option<crate::profile::Cat>) {
+        if let (Some(p), Some(prev)) = (self.profile.as_mut(), prev) {
+            p.leave(prev);
+        }
+    }
+
+    /// Moves the GS renderer's draw / transfer times into the profile and
+    /// out of the section being timed.
+    fn prof_gs(&mut self) {
+        use crate::profile::Cat;
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), self.gs.take_timing()) {
+            p.credit(Cat::GsDraw, t.draw, t.draws);
+            p.credit(Cat::GsTransfer, t.xfer, t.xfers);
+        }
+    }
+
     fn vu_read(&self, (data, vu1, off): (bool, bool, u32), n: u32) -> u64 {
         let vu = if vu1 { &self.vu1 } else { &self.vu0 };
         if data {
@@ -258,6 +283,9 @@ impl Devices {
     /// One qword into the GIF (PATH3 from channel 2, PATH2 from VIF1).
     fn gif(&mut self, q: [u8; 16]) {
         self.gs.gif_qword(&q);
+        if self.profile.is_some() {
+            self.prof_gs();
+        }
         if self.gif_log.len() < MAX_GIF_LOG {
             self.gif_log.push(q);
         }
@@ -265,12 +293,14 @@ impl Devices {
 
     /// Feeds little-endian words to VIF1 (D62).
     fn vif1_words(&mut self, bytes: &[u8]) {
+        let prof = self.prof_in(crate::profile::Cat::VifVu1);
         let mut out = Vec::new();
         for w in bytes.as_chunks::<4>().0 {
             let w = u32::from_le_bytes(*w);
             self.vif1.word(w, &mut self.vu1, &mut out);
         }
         self.vif1_out(out);
+        self.prof_out(prof);
     }
 
     /// Sends VIF1 output to the GIF and its i-bit to the INTC (D63).
@@ -306,9 +336,11 @@ impl Devices {
                     self.vif1_dma_suspended = None;
                 }
                 if v & crate::vif::FBRST_STC != 0 {
+                    let prof = self.prof_in(crate::profile::Cat::VifVu1);
                     let mut out = Vec::new();
                     self.vif1.resume(&mut self.vu1, &mut out);
                     self.vif1_out(out);
+                    self.prof_out(prof);
                     self.gs_events();
                     if !self.vif1.stalled() && self.vif1_dma_suspended.is_some() {
                         self.run_dma(DMA_VIF1, mem);
@@ -347,6 +379,12 @@ impl Devices {
 
     /// Runs a started source-chain/normal DMA transfer to completion.
     fn run_dma(&mut self, ch: usize, mem: &[u8]) {
+        let prof = self.prof_in(crate::profile::Cat::DmaOther);
+        self.run_dma_inner(ch, mem);
+        self.prof_out(prof);
+    }
+
+    fn run_dma_inner(&mut self, ch: usize, mem: &[u8]) {
         let base = DMA_CHANNELS[ch];
         let chcr = self.reg(base, 4) as u32;
         let (mut madr, mut qwc) = (

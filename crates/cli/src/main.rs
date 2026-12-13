@@ -134,6 +134,10 @@ enum Cmd {
         /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
         #[arg(long, requires = "window")]
         keys: Option<PathBuf>,
+        /// Print a wall-clock profile of the run (GS draw, GS transfers,
+        /// VIF/VU1, DMA, IOP per VSync, syscalls; D77). Not with `--trace-pc`.
+        #[arg(long)]
+        profile: bool,
     },
     /// Print the default key bindings file for `run --window` (save it as
     /// `pc-port-keys.txt` next to the ELF and edit it).
@@ -379,7 +383,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             save_dir,
             no_saves,
             keys,
+            profile,
         } => {
+            anyhow::ensure!(
+                !(profile && trace_pc.is_some()),
+                "--profile cannot be combined with --trace-pc"
+            );
             check_run_flags(
                 window,
                 trace_pc.is_some(),
@@ -415,6 +424,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 frame_at,
                 stop_at_vsync,
                 json: cli.json,
+                profile,
                 keys,
                 save_dir: if no_saves {
                     SaveDir::None
@@ -570,6 +580,7 @@ struct RunOpts {
     frame_at: Vec<capture::FrameTarget>,
     stop_at_vsync: Option<u64>,
     json: bool,
+    profile: bool,
     keys: Option<PathBuf>,
     save_dir: SaveDir,
 }
@@ -663,6 +674,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         frame_at,
         stop_at_vsync,
         json,
+        profile,
         keys,
         save_dir,
     } = opts;
@@ -689,6 +701,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
@@ -734,6 +747,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
@@ -801,6 +815,10 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "pc": format!("{:#010x}", m.state.reg(pc_port_arch_mips::PC) as u32),
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
+            "profile": r.profile.as_ref().map(|p| serde_json::json!({
+                "total_ms": p.total.as_secs_f64() * 1000.0,
+                "rows": p.lines().iter().map(|(n, ms, calls, pct)| serde_json::json!({"name": n, "ms": ms, "calls": calls, "percent": pct})).collect::<Vec<_>>(),
+            })),
             "trace": trace,
             "audio": audio_info,
             "frames_at": cap_report.frames.iter().map(|f| serde_json::json!({"vsync": f.vsync, "taken_at_vsync": f.taken_at, "path": f.path.display().to_string(), "width": f.width, "height": f.height, "bytes": std::fs::metadata(&f.path).map(|m| m.len()).ok()})).collect::<Vec<_>>(),
@@ -853,6 +871,12 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         }
         for n in &cap_report.notes {
             eprintln!("[pc-port] note: {n}");
+        }
+        if let Some(p) = &r.profile {
+            eprintln!("[pc-port] profile (wall time):");
+            for (n, ms, calls, pct) in p.lines() {
+                eprintln!("[pc-port]   {n:<12} {ms:>10.1} ms {pct:>5.1} %  {calls} calls");
+            }
         }
         for u in &r.unimplemented {
             eprintln!(
