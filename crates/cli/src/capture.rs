@@ -98,6 +98,7 @@ pub struct CaptureReport {
     pub samples: u64,
     /// (VSync, word per `--peek` address) at each frame target and the end.
     pub peeks: Vec<(u64, Vec<u32>)>,
+    pub fpu_events: Vec<FpuEvent>,
 }
 
 /// Instructions between two pc samples (prime, so loops do not alias).
@@ -121,6 +122,31 @@ pub struct CaptureOpts {
     pub pc_from: Option<u64>,
     /// RAM words to log at every frame target and at the end (`--peek`).
     pub peek: Vec<u32>,
+    /// From this guest VSync on, single-step and log FPU arithmetic whose
+    /// result has exponent 255 (PS2 ±max) or that divides by zero.
+    pub fpu_from: Option<u64>,
+}
+
+/// One logged FPU event (`--fpu-watch-from`).
+#[derive(Debug, Clone)]
+pub struct FpuEvent {
+    pub vsync: u64,
+    pub pc: u32,
+    pub insn: u32,
+    pub fs: u32,
+    pub ft: u32,
+    pub fd: u32,
+    pub ra: u32,
+}
+
+/// Most FPU events kept.
+pub const MAX_FPU_EVENTS: usize = 32;
+
+/// COP1 S-format arithmetic: add/sub/mul/div/sqrt/abs/mov/neg/rsqrt/madd...
+fn fpu_arith(insn: u32) -> bool {
+    insn >> 26 == 0x11
+        && (insn >> 21) & 0x1F == 0x10
+        && matches!(insn & 0x3F, 0..=0x16 | 0x18..=0x1F)
 }
 
 /// The 32-bit little-endian RAM word at `addr` (masked to 32 MiB RAM).
@@ -161,8 +187,39 @@ pub fn run_headless(
     let mut left = max_steps;
     let mut outcome = None;
     while left > 0 && outcome.is_none() {
-        let n = left.min(if sampling { PC_SAMPLE_CHUNK } else { chunk });
+        let fpu = cap.fpu_from.is_some_and(|k| session.hs.intc.vblanks >= k)
+            && rep.fpu_events.len() < MAX_FPU_EVENTS;
+        let n = left.min(if fpu {
+            1
+        } else if sampling {
+            PC_SAMPLE_CHUNK
+        } else {
+            chunk
+        });
+        let pre = fpu.then(|| {
+            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
+            let insn = peek_word(machine, pc);
+            let f = |i: u32| machine.state.reg(pc_port_arch_mips::fpr(i as u8)) as u32;
+            (pc, insn, f(insn >> 11 & 31), f(insn >> 16 & 31))
+        });
         outcome = session.run(machine, n);
+        if let Some((pc, insn, fs, ft)) = pre.filter(|p| fpu_arith(p.1)) {
+            let fd = machine
+                .state
+                .reg(pc_port_arch_mips::fpr((insn >> 6 & 31) as u8)) as u32;
+            let div0 = insn & 0x3F == 3 && ft & 0x7FFF_FFFF < 0x0080_0000;
+            if div0 || fd >> 23 & 0xFF == 0xFF {
+                rep.fpu_events.push(FpuEvent {
+                    vsync: session.hs.intc.vblanks,
+                    pc,
+                    insn,
+                    fs,
+                    ft,
+                    fd,
+                    ra: machine.state.reg(pc_port_arch_mips::RA) as u32,
+                });
+            }
+        }
         left -= n;
         if sampling {
             let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;

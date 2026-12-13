@@ -134,6 +134,11 @@ enum Cmd {
         /// end. Headless only.
         #[arg(long)]
         peek: Option<String>,
+        /// Debugging: from guest VSync N on, single-step and log FPU
+        /// arithmetic that divides by zero or gives ±max (first 32 events).
+        /// Slow; use with `--stop-at-vsync`. Headless only.
+        #[arg(long)]
+        fpu_watch_from: Option<u64>,
         /// Writable directory for the program's files (saves, settings;
         /// D69). Default: `pcport-saves` next to the ELF, created on the
         /// first write. Files next to the ELF are never modified.
@@ -410,6 +415,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             stop_at_vsync,
             pc_histogram_from,
             peek,
+            fpu_watch_from,
             save_dir,
             no_saves,
             keys,
@@ -429,7 +435,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 frame_at.is_some()
                     || stop_at_vsync.is_some()
                     || pc_histogram_from.is_some()
-                    || peek.is_some(),
+                    || peek.is_some()
+                    || fpu_watch_from.is_some(),
                 scale.is_some(),
             )?;
             if let Some(n) = scale {
@@ -467,6 +474,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 frame_at,
                 stop_at_vsync,
                 pc_histogram_from,
+                fpu_watch_from,
                 peek: peek
                     .map(|s| {
                         s.split(',')
@@ -639,6 +647,7 @@ struct RunOpts {
     stop_at_vsync: Option<u64>,
     pc_histogram_from: Option<u64>,
     peek: Vec<u32>,
+    fpu_watch_from: Option<u64>,
     json: bool,
     profile: bool,
     keys: Option<PathBuf>,
@@ -742,6 +751,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         stop_at_vsync,
         pc_histogram_from,
         peek,
+        fpu_watch_from,
         json,
         profile,
         keys,
@@ -847,6 +857,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             stop_at: stop_at_vsync,
             pc_from: pc_histogram_from,
             peek: peek.clone(),
+            fpu_from: fpu_watch_from,
         };
         if let Some(path) = &audio_out {
             session.set_audio_capture(true);
@@ -968,6 +979,20 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         }
         for n in &cap_report.notes {
             eprintln!("[pc-port] note: {n}");
+        }
+        for e in &cap_report.fpu_events {
+            eprintln!(
+                "[pc-port] fpu VSync {} pc {:#010x} insn {:#010x} fs {:#010x} ({}) ft {:#010x} ({}) -> fd {:#010x} ra {:#010x}",
+                e.vsync,
+                e.pc,
+                e.insn,
+                e.fs,
+                f32::from_bits(e.fs),
+                e.ft,
+                f32::from_bits(e.ft),
+                e.fd,
+                e.ra
+            );
         }
         for (v, ws) in &cap_report.peeks {
             let items: Vec<String> = peek
@@ -1110,7 +1135,8 @@ mod tests {
                 frame_at: Some(_),
                 stop_at_vsync: Some(2),
                 pc_histogram_from: None,
-                peek: Vec::new(),
+                peek: None,
+                fpu_watch_from: None,
                 ..
             }
         ));
