@@ -1,6 +1,6 @@
 # STATUS
 
-_Last updated: 2026-12-13 (D79 settings overlay 1: settings file, F1 overlay, internal resolution 2×/4×; no ELF this session)._
+_Last updated: 2026-12-13 (D79 settings overlay 1; D80 Timer 3 from boot → **TyraCraft plays past the welcome popup**, world drawn, player moves)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -102,10 +102,11 @@ release package with a `pc-port self-test` job.
 | 19 | (12-12) Cross on "Play Game" → world list (Load/Create/Mini); R1 + Cross → "Stopping menu song", **Loading... screen, bar stays empty**: 11G insns but 6.3M VSyncs (idle skips dominate; ~2236 expected if busy), no new file opens, last pc 0x002a9174 is a compute loop → open (NEXT 1a) | — |
 | 20 | (12-12) "Loading..." = main thread polling `gettimeofday` (newlib mktime loop) against a **fixed** CD clock → clock runs with guest VSyncs → world loads: **"Welcome to TyraCraft!" screen** (hotbar, sky, textured blocks) at 11G insns, 4458 VSyncs, 9.9M prims; the owner saw the world in the window on Fedora | D74 |
 | 21 | (12-13) Cross at VSync 4520 closes the popup → sky + hotbar (owner sees the same) but **no primitive is drawn after ~VSync 4540** (prims stay 7 369 423 up to 13G insns); main thread 100 % busy (~5M insns/VSync, no idle) in float code (0x00154408, floor-like 0x00275eac); stick input changes nothing (frames byte-identical with/without `ly=0`). Open: heavy work or an endless float loop (FPU semantics?) → NEXT 1a | D77 |
-Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, `run --trace-pc`, `run --frame` for debugging.
+| 22 | (12-13) cause: FPS counter reads **T3 COUNT** (expects H-BLANKs, kernel timer) → 0 → `dt = 1/0` = max → fixed-step loop never ends; T3 now counts from boot → **world drawn after the popup** (clouds, water, blocks, hand), lag ≈ 0.02 s, 20 updates/s of guest time, stick input changes the view; found with `--pc-histogram-from`/`--peek`/`--fpu-watch-from` | D80 |
+Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (829 passed without features, 2026-12-13 D79; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (830 passed without features, 2026-12-13 D80; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -131,7 +132,6 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
   file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) is tested but not wired into runs.
 - MCP tools missing: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`. Audio:
   SPU2 minimal (D76: no ADSR/interpolation/reverb, no libsd users), CD audio not served, fill-buffer callback unverified on a real EE library (D75).
-
 ## Test counts
 | crate | tests |
 |---|---|
@@ -144,7 +144,7 @@ Measure with `scripts/northstar.sh <elf> 3000000000` (~25 s); `pc-port disasm`, 
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+28. 2026-12-13 (same session, owner uploaded the ELF) — D80: diagnosed the post-popup freeze with 3 new debug flags,
+    Timer 3 from boot; TyraCraft renders and reacts to input. Tests re-run, T3 mutation checked.
 27. 2026-12-13 (SCHEDULE 16 settings overlay 1, no ELF) — D79: Opus: design, GS shadow upscaling core + tests,
     window wiring; Sonnet ×2: settings file + `--scale`, overlay state machine + own font. Tests re-run, mutations checked.
-26. 2026-12-13 (north star with the ELF: D77 tools, D78 raster speed-up) — Opus: D77 sticks + design, runs/diagnosis;
-    Sonnet ×3: `--frame-at`/`--stop-at-vsync`, `--profile`, bit-exact rasterizer. Tests re-run, 2 mutations checked.

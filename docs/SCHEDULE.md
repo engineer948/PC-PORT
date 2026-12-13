@@ -16,6 +16,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 2026-12-13 (PR #51): item 15 done (D76); next: item 16 (item 12 still waits for the owner).
 2026-12-13 (PR #52, ELF uploaded → north star first, D77/D78): stick script, frame capture, profile, rasterizer ×1.5–2.3; TyraCraft stops drawing after the welcome popup (NEXT 1a). Item 16 still next.
 2026-12-13 (PR #53): item 16 done (D79); next: item 17 (item 12 still waits for the owner).
+2026-12-13 (PR #54, ELF uploaded → north star first, D80): T3 from boot, TyraCraft draws the world after the popup. Item 17 next.
 
 | # | planned | item | status |
 |---|---|---|---|

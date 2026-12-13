@@ -6,33 +6,28 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
 
-## Where we are (2026-12-13, after D79)
+## Where we are (2026-12-13, after D79/D80)
 - **North star TyraCraft** (D28/D29): ELF + assets come from the owner per session (ELF sha256 f4f62a54…7b1eb;
   github.com/Wellinator/tyracraft release v0.86.140, `ASSETS.7z` sha256 2505a87b…a661; extract with py7zr, LESSONS)
   into `.quarantine/tyracraft-assets/`. Uploaded on 2026-12-13.
-- **Owner report 2026-12-13: "it stays on the same screen" (sky + hotbar).** Reproduced headless (STATUS row 21):
-  Cross at VSync 4520 closes the welcome popup, then **no GS primitive is drawn any more** (13G insns) while the main
-  thread is 100 % busy in float code (pcs 0x00154408, 0x00275eac = floor-like helper). Stick input has no visible
-  effect because no frame is drawn. Not known yet: very heavy work, or an endless loop from wrong FPU semantics.
+- **D80 fixed the post-popup freeze** (T3 not counting → FPS 0 → dt = 1/0 → endless update loop): after Cross at
+  VSync 4520 the world is drawn (clouds, water, blocks, hand), ~20 updates/s of guest time, `4600:ly=0` changes the
+  view. Debug flags: `--pc-histogram-from N`, `--peek a,b`, `--fpu-watch-from N` (D80).
 - **Settings (D79, SCHEDULE 16 done):** `pc-port-settings.txt` (`crates/cli/src/settings.rs`), F1 overlay
   (`overlay.rs`, `ITEMS` table — add rows there), `run --scale 1|2|4` = N² shadow GS renders (`gpu-ps2` `set_scale`).
 - **Speed (D77/D78):** `--profile` showed GS software drawing = 81 % of wall time; D78 made it ×1.5–2.3 faster,
   bit-exact (now ~71 %). The EE interpreter is ~28M insns/s.
 
 ## ORDER
-1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for 1a/1b; without it do 1c/2).
-   a. **Find the post-popup loop.** Add a pc histogram (e.g. `run --profile` also counts sampled pcs every 64K
-      instructions, top 20 with function entry guesses) or `--trace-pc` over 0x00154408 / 0x00275eac with a
-      `--stop-at-vsync 4700` run (trace + pad script are exclusive today → allow both, or use a run without script
-      that dismisses nothing — check). Then `pc-port disasm` the callers (jal-word search, LESSONS) and look for a loop
-      whose exit depends on a float compare: check our FPU (D49) against PS2 rules (no inf/NaN, x/0 → ±max, denormals
-      → 0, C.cond flags). If it is genuinely heavy work, measure how many instructions one game frame needs.
-      Commands: `scripts/` none yet; base script `1600:cross,1800:none,2450:cross,2650:none,3400:r1,3500:none,
-      3700:cross,3900:none,4520:cross,4540:none` (popup at ~4300, closed at 4540; ~25 min to VSync 4950 in release).
-   b. When frames are drawn again: check movement with `4600:ly=0` and camera with `4600:ry=255` via `--frame-at`.
-   c. **Speed:** next rasterizer levers (D78: textured sampling ~50 ns/pixel), per-shape primitive statistics in
-      `--profile`; then item 2. A save-state (snapshot of Machine + Session to a file) would cut the 25-minute
-      approach to the popup to seconds — worth a DECISIONS entry (format, versioning, never shared between ELFs).
+1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
+   a. **Check playing:** walk (`ly=0`), turn (`rx=255`), jump (cross), break/place blocks (R2/L2?) with `--frame-at`
+      pictures 30 VSyncs apart; confirm the 4700 view change is movement and not a falling/looking-up camera.
+      Ask the owner to try `run --window` on Fedora (F1 overlay, `--scale 2`).
+   b. **Speed is now the blocker for real play:** ~5M insns/VSync of game work at ~28M insns/s ≈ 1/6 real time
+      (+ GS drawing). Levers: `--profile` on the world scene, `run --window --renderer vulkan` (item 2), native ports
+      (SCHEDULE 18/19), a save-state (Machine + Session snapshot; DECISIONS first) to skip the 20-min approach.
+   c. Other clocks the real kernel runs that our HLE does not (D80 lesson): check `Count` (COP0 9) advance vs. T3
+      and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Wire the GPU renderer into runs:** `run --window --renderer vulkan` — keep `Gs::record` on, replay ops per
    VSync chunk with `HwRaster::draw` over a persistent VRAM/CLUT mirror; the software renderer skips rasterization
    (a `Gs` flag) but still applies transfers/CLUT loads. DECISIONS first (VRAM ownership, present from the mirror,

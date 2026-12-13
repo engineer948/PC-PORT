@@ -1239,3 +1239,20 @@ All register/cause/format details below are from memory of public PS2 hardware d
   ↑/↓ select, ←/→ change, F1/Escape close (changes are applied at once and saved on close). Drawn in software onto
   the RGBA frame before upload (own 5×7 bitmap font, glyph size follows the frame height), so it is testable
   headless and needs no Vulkan text pipeline.
+
+## D80 — 2026-12-13 — Timer 3 runs from boot (HLE kernel), debugging flags (north star: TyraCraft froze after the popup)
+- **Diagnosis (with the ELF):** `run --pc-histogram-from 4560` showed no tight loop but a broad update workload;
+  `--peek` showed the engine's fixed-step accumulator (`while (lag > 0.05) { lag -= 0.05; update(); }`) jump from 0 to
+  PS2 max (0x7FFF_FFFF) right after Cross closed the popup; `--fpu-watch-from 4519` found `div.s 1.0 / 0.0` in the
+  engine loop: `dt = 1 / fps`, with `fps` from a frame-rate counter that reads **T3 COUNT (0x1000_1800)** once per
+  frame and computes `15625 / ticks` — it expects T3 to count H-BLANKs (15.6 kHz). Our HLE kernel never starts T3, so
+  ticks = 0 → fps = 0 → dt = max → the update loop never ends and nothing is drawn.
+- **Fix (generic):** the PS2 kernel owns T3 as its alarm timer and keeps it counting H-BLANKs; the game's own (ps2sdk)
+  kernel-patch code, which our HLE never runs (`Copy`/`SetSyscall` are no-ops), programs T3 with MODE 0x83/0x583
+  (CUE | H-BLANK [| CMPE]). `Timers::at_boot()` = T3 MODE `0x83` (CUE | CLKS 3), no interrupts; T0..T2 stay off.
+  UNVERIFIED against hardware register dumps (value taken from the guest's own patch code + the FPS formula).
+- **Debugging flags (headless, documented in `run --help`):** `--pc-histogram-from N` (pc/ra samples every 1009
+  instructions), `--peek a,b,…` (RAM words at every `--frame-at` VSync + end), `--fpu-watch-from N` (single-steps; logs
+  the first 32 COP1 ops that divide by zero or produce exponent 255). Together they found this bug in 3 runs.
+- **Open (FPU, D49):** `max − 0.05` gives `max − 1 ulp` in our model (exact result, then truncation); real hardware
+  probably returns `max` (shifted-out bits are lost before the subtraction). Unverified; does not matter here.

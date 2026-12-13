@@ -91,11 +91,71 @@ pub struct CaptureReport {
     pub notes: Vec<String>,
     /// Guest VSync counter when `--stop-at-vsync` ended the run.
     pub stopped_at: Option<u64>,
+    /// Sampled guest pcs and return addresses (`--pc-histogram-from`):
+    /// (address, samples), most frequent first; `samples` = total samples.
+    pub pc_hist: Vec<(u32, u64)>,
+    pub ra_hist: Vec<(u32, u64)>,
+    pub samples: u64,
+    /// (VSync, word per `--peek` address) at each frame target and the end.
+    pub peeks: Vec<(u64, Vec<u32>)>,
+    pub fpu_events: Vec<FpuEvent>,
+}
+
+/// Instructions between two pc samples (prime, so loops do not alias).
+pub const PC_SAMPLE_CHUNK: u64 = 1009;
+
+/// Most entries kept in each histogram of the report.
+const HIST_TOP: usize = 30;
+
+fn top(m: std::collections::HashMap<u32, u64>) -> Vec<(u32, u64)> {
+    let mut v: Vec<(u32, u64)> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(HIST_TOP);
+    v
 }
 
 pub struct CaptureOpts {
     pub frames: Vec<FrameTarget>,
     pub stop_at: Option<u64>,
+    /// Sample pc and ra every [`PC_SAMPLE_CHUNK`] instructions once the guest
+    /// VSync counter reaches this value (north-star debugging, NEXT 1a).
+    pub pc_from: Option<u64>,
+    /// RAM words to log at every frame target and at the end (`--peek`).
+    pub peek: Vec<u32>,
+    /// From this guest VSync on, single-step and log FPU arithmetic whose
+    /// result has exponent 255 (PS2 ±max) or that divides by zero.
+    pub fpu_from: Option<u64>,
+}
+
+/// One logged FPU event (`--fpu-watch-from`).
+#[derive(Debug, Clone)]
+pub struct FpuEvent {
+    pub vsync: u64,
+    pub pc: u32,
+    pub insn: u32,
+    pub fs: u32,
+    pub ft: u32,
+    pub fd: u32,
+    pub ra: u32,
+}
+
+/// Most FPU events kept.
+pub const MAX_FPU_EVENTS: usize = 32;
+
+/// COP1 S-format arithmetic: add/sub/mul/div/sqrt/abs/mov/neg/rsqrt/madd...
+fn fpu_arith(insn: u32) -> bool {
+    insn >> 26 == 0x11
+        && (insn >> 21) & 0x1F == 0x10
+        && matches!(insn & 0x3F, 0..=0x16 | 0x18..=0x1F)
+}
+
+/// The 32-bit little-endian RAM word at `addr` (masked to 32 MiB RAM).
+pub fn peek_word(machine: &Machine, addr: u32) -> u32 {
+    let mem = &machine.state.mem;
+    let m = mem.len() - 1;
+    (0..4).fold(0, |v, i| {
+        v | (mem[(addr as usize + i) & m] as u32) << (8 * i)
+    })
 }
 
 /// Receives the audio rendered by each chunk.
@@ -114,24 +174,72 @@ pub fn run_headless(
     if sink.is_some() {
         chunk = chunk.min(AUDIO_CHUNK);
     }
-    if !cap.frames.is_empty() || cap.stop_at.is_some() {
+    if !cap.frames.is_empty() || cap.stop_at.is_some() || cap.pc_from.is_some() {
         chunk = chunk.min(CAPTURE_CHUNK);
     }
+    let (mut pcs, mut ras) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    let mut sampling = false;
     let mut rep = CaptureReport::default();
     let mut next = 0usize;
     let mut left = max_steps;
     let mut outcome = None;
     while left > 0 && outcome.is_none() {
-        let n = left.min(chunk);
+        let fpu = cap.fpu_from.is_some_and(|k| session.hs.intc.vblanks >= k)
+            && rep.fpu_events.len() < MAX_FPU_EVENTS;
+        let n = left.min(if fpu {
+            1
+        } else if sampling {
+            PC_SAMPLE_CHUNK
+        } else {
+            chunk
+        });
+        let pre = fpu.then(|| {
+            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
+            let insn = peek_word(machine, pc);
+            let f = |i: u32| machine.state.reg(pc_port_arch_mips::fpr(i as u8)) as u32;
+            (pc, insn, f(insn >> 11 & 31), f(insn >> 16 & 31))
+        });
         outcome = session.run(machine, n);
+        if let Some((pc, insn, fs, ft)) = pre.filter(|p| fpu_arith(p.1)) {
+            let fd = machine
+                .state
+                .reg(pc_port_arch_mips::fpr((insn >> 6 & 31) as u8)) as u32;
+            let div0 = insn & 0x3F == 3 && ft & 0x7FFF_FFFF < 0x0080_0000;
+            if div0 || fd >> 23 & 0xFF == 0xFF {
+                rep.fpu_events.push(FpuEvent {
+                    vsync: session.hs.intc.vblanks,
+                    pc,
+                    insn,
+                    fs,
+                    ft,
+                    fd,
+                    ra: machine.state.reg(pc_port_arch_mips::RA) as u32,
+                });
+            }
+        }
         left -= n;
+        if sampling {
+            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
+            let ra = machine.state.reg(pc_port_arch_mips::RA) as u32;
+            *pcs.entry(pc).or_insert(0u64) += 1;
+            *ras.entry(ra).or_insert(0u64) += 1;
+            rep.samples += 1;
+        }
         if let Some(s) = sink.as_mut() {
             s(&session.take_audio());
         }
         let vblanks = session.hs.intc.vblanks;
+        sampling = cap.pc_from.is_some_and(|k| vblanks >= k);
         while next < cap.frames.len() && cap.frames[next].vsync <= vblanks {
             let t = &cap.frames[next];
             next += 1;
+            if !cap.peek.is_empty() {
+                let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
+                rep.peeks.push((vblanks, w));
+            }
             match session.frame() {
                 Some(f) => {
                     std::fs::write(
@@ -166,6 +274,12 @@ pub fn run_headless(
             t.path.display()
         ));
     }
+    if !cap.peek.is_empty() {
+        let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
+        rep.peeks.push((session.hs.intc.vblanks, w));
+    }
+    rep.pc_hist = top(pcs);
+    rep.ra_hist = top(ras);
     Ok((outcome, rep))
 }
 

@@ -753,10 +753,32 @@ fn mmio_registers_physical_and_kseg1() {
     d.clock = 210;
     assert_eq!(rd(&mut d, 0x1000_1000), 12);
     // Other timers did not move.
-    for (n, base) in [(0, 0x1000_0000u32), (1, 0x1000_0800), (3, 0x1000_1800)] {
+    for (n, base) in [(0, 0x1000_0000u32), (1, 0x1000_0800)] {
         assert_eq!(rd(&mut d, base + 0x10), 0, "T{n} mode");
         assert_eq!(rd(&mut d, base), 0, "T{n} count");
     }
+    // T3 is the kernel's H-BLANK clock (D80): counting, but 210 cycles are
+    // less than one line.
+    assert_eq!(rd(&mut d, 0x1000_1810), CUE | 3, "T3 mode");
+    assert_eq!(rd(&mut d, 0x1000_1800), 0, "T3 count");
+}
+
+/// D80: from boot, T3 counts H-BLANKs (262 per VSync interval) without any
+/// guest setup and raises no interrupt; a frame-rate counter reading it sees
+/// ~262 ticks per frame and 16-bit wrap-around.
+#[test]
+fn t3_counts_hblanks_from_boot() {
+    use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
+    let mut d = Devices::default();
+    d.clock = VSYNC_INTERVAL;
+    assert_eq!(rd(&mut d, 0x1000_1800), 262);
+    d.clock = 10 * VSYNC_INTERVAL + VSYNC_INTERVAL / 2;
+    assert_eq!(rd(&mut d, 0x1000_1800), 2751); // 10.5 × 262
+                                               // 0x10000 ticks = 250.14 VSyncs: wraps.
+    d.clock = 251 * VSYNC_INTERVAL;
+    assert_eq!(rd(&mut d, 0x1000_1800), (251 * 262 - 0x1_0000) as u32);
+    d.sync_timers(d.clock);
+    assert_eq!(d.irq_causes, 0, "no interrupt without CMPE/OVFE");
 }
 
 #[test]

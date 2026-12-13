@@ -124,6 +124,21 @@ enum Cmd {
         /// `--window` or `--trace-pc`.
         #[arg(long)]
         stop_at_vsync: Option<u64>,
+        /// Debugging: from guest VSync N on, sample the pc and ra every 1009
+        /// instructions and print the most frequent ones (find busy loops).
+        /// Headless only: not with `--window` or `--trace-pc`.
+        #[arg(long)]
+        pc_histogram_from: Option<u64>,
+        /// Debugging: comma-separated RAM addresses whose 32-bit words are
+        /// logged (hex and as f32) at every `--frame-at` VSync and at the
+        /// end. Headless only.
+        #[arg(long)]
+        peek: Option<String>,
+        /// Debugging: from guest VSync N on, single-step and log FPU
+        /// arithmetic that divides by zero or gives ±max (first 32 events).
+        /// Slow; use with `--stop-at-vsync`. Headless only.
+        #[arg(long)]
+        fpu_watch_from: Option<u64>,
         /// Writable directory for the program's files (saves, settings;
         /// D69). Default: `pcport-saves` next to the ELF, created on the
         /// first write. Files next to the ELF are never modified.
@@ -398,6 +413,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             audio_out,
             frame_at,
             stop_at_vsync,
+            pc_histogram_from,
+            peek,
+            fpu_watch_from,
             save_dir,
             no_saves,
             keys,
@@ -414,7 +432,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 trace_pc.is_some(),
                 pad_script.is_some(),
                 audio_out.is_some(),
-                frame_at.is_some() || stop_at_vsync.is_some(),
+                frame_at.is_some()
+                    || stop_at_vsync.is_some()
+                    || pc_histogram_from.is_some()
+                    || peek.is_some()
+                    || fpu_watch_from.is_some(),
                 scale.is_some(),
             )?;
             if let Some(n) = scale {
@@ -451,6 +473,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 audio_out,
                 frame_at,
                 stop_at_vsync,
+                pc_histogram_from,
+                fpu_watch_from,
+                peek: peek
+                    .map(|s| {
+                        s.split(',')
+                            .map(|a| {
+                                tools::parse_addr(a.trim())
+                                    .map(|a| a as u32)
+                                    .map_err(anyhow::Error::from)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
                 json: cli.json,
                 profile,
                 keys,
@@ -609,6 +645,9 @@ struct RunOpts {
     audio_out: Option<PathBuf>,
     frame_at: Vec<capture::FrameTarget>,
     stop_at_vsync: Option<u64>,
+    pc_histogram_from: Option<u64>,
+    peek: Vec<u32>,
+    fpu_watch_from: Option<u64>,
     json: bool,
     profile: bool,
     keys: Option<PathBuf>,
@@ -710,6 +749,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         audio_out,
         frame_at,
         stop_at_vsync,
+        pc_histogram_from,
+        peek,
+        fpu_watch_from,
         json,
         profile,
         keys,
@@ -813,6 +855,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         let cap = capture::CaptureOpts {
             frames: frame_at,
             stop_at: stop_at_vsync,
+            pc_from: pc_histogram_from,
+            peek: peek.clone(),
+            fpu_from: fpu_watch_from,
         };
         if let Some(path) = &audio_out {
             session.set_audio_capture(true);
@@ -883,6 +928,10 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "frames_at": cap_report.frames.iter().map(|f| serde_json::json!({"vsync": f.vsync, "taken_at_vsync": f.taken_at, "path": f.path.display().to_string(), "width": f.width, "height": f.height, "bytes": std::fs::metadata(&f.path).map(|m| m.len()).ok()})).collect::<Vec<_>>(),
             "capture_notes": cap_report.notes,
             "stopped_at_vsync": cap_report.stopped_at,
+            "pc_samples": cap_report.samples,
+            "peeks": cap_report.peeks.iter().map(|(v, ws)| serde_json::json!({"vsync": v, "words": ws.iter().map(|w| format!("{w:#010x}")).collect::<Vec<_>>(), "f32": ws.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "pc_histogram": cap_report.pc_hist.iter().map(|(a, n)| serde_json::json!({"pc": format!("{a:#010x}"), "samples": n})).collect::<Vec<_>>(),
+            "ra_histogram": cap_report.ra_hist.iter().map(|(a, n)| serde_json::json!({"ra": format!("{a:#010x}"), "samples": n})).collect::<Vec<_>>(),
             "library_hle": m.lib_patches.iter().map(|p| serde_json::json!({"function": p.name, "entry": format!("{:#010x}", p.entry)})).collect::<Vec<_>>(),
             "gs": {
                 "prims_drawn": r.gs_prims,
@@ -930,6 +979,39 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         }
         for n in &cap_report.notes {
             eprintln!("[pc-port] note: {n}");
+        }
+        for e in &cap_report.fpu_events {
+            eprintln!(
+                "[pc-port] fpu VSync {} pc {:#010x} insn {:#010x} fs {:#010x} ({}) ft {:#010x} ({}) -> fd {:#010x} ra {:#010x}",
+                e.vsync,
+                e.pc,
+                e.insn,
+                e.fs,
+                f32::from_bits(e.fs),
+                e.ft,
+                f32::from_bits(e.ft),
+                e.fd,
+                e.ra
+            );
+        }
+        for (v, ws) in &cap_report.peeks {
+            let items: Vec<String> = peek
+                .iter()
+                .zip(ws)
+                .map(|(a, w)| format!("{a:#010x}={w:#010x} ({})", f32::from_bits(*w)))
+                .collect();
+            eprintln!("[pc-port] peek at VSync {v}: {}", items.join("  "));
+        }
+        if cap_report.samples > 0 {
+            let pct = |n: u64| 100.0 * n as f64 / cap_report.samples as f64;
+            eprintln!("[pc-port] {} pc samples; top pcs:", cap_report.samples);
+            for (a, n) in &cap_report.pc_hist {
+                eprintln!("  {a:#010x}  {n:>8}  {:5.1} %", pct(*n));
+            }
+            eprintln!("[pc-port] top ra values:");
+            for (a, n) in &cap_report.ra_hist {
+                eprintln!("  {a:#010x}  {n:>8}  {:5.1} %", pct(*n));
+            }
         }
         if let Some(p) = &r.profile {
             eprintln!("[pc-port] profile (wall time):");
@@ -1052,6 +1134,9 @@ mod tests {
             Cmd::Run {
                 frame_at: Some(_),
                 stop_at_vsync: Some(2),
+                pc_histogram_from: None,
+                peek: None,
+                fpu_watch_from: None,
                 ..
             }
         ));

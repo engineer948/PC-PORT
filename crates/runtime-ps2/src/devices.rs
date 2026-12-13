@@ -134,7 +134,7 @@ impl Default for Devices {
             irq_causes: 0,
             vif1_dma_suspended: None,
             path3_held: false,
-            timers: crate::timers::Timers::default(),
+            timers: crate::timers::Timers::at_boot(),
             clock: 0,
             profile: None,
         }
