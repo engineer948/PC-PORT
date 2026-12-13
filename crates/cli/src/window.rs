@@ -5,12 +5,15 @@
 use crate::gamepad::{combine, Gamepads};
 use crate::host_audio::HostAudio;
 use crate::keys::{stick_bytes, Bindings, HeldKeys};
+use crate::overlay::{map_key, Action, Overlay};
+use crate::settings::{self, Settings};
 use crate::pacing::Pacer;
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
 use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -37,6 +40,10 @@ struct App<'a> {
     /// Extra sink for the captured samples (e.g. a WAV writer).
     extra_audio: Option<AudioSink<'a>>,
     help: String,
+    /// F1 settings overlay (D79); the guest is paused while it is open.
+    overlay: Overlay,
+    /// Where the overlay saves changed settings (`None`: not saved).
+    settings_path: Option<PathBuf>,
     origin: Instant,
     pacer: Option<Pacer>,
     /// Time (since `origin`) the next chunk may start.
@@ -59,10 +66,70 @@ impl App<'_> {
 
     fn present(&mut self) -> Result<()> {
         if let (Some(p), Some((rgba, w, h))) = (self.presenter.as_mut(), self.last.as_ref()) {
+            let shown;
+            let rgba = if self.overlay.is_open() {
+                let mut c = rgba.clone();
+                self.overlay.draw(&mut c, *w, *h);
+                shown = c;
+                &shown
+            } else {
+                rgba
+            };
             p.present(rgba, *w, *h)
                 .map_err(|e| anyhow!("--window: presenting the frame failed: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Takes the frame on screen from the session (black when none).
+    fn grab_frame(&mut self) {
+        self.last = Some(match self.session.frame() {
+            Some(f) => (f.rgba, f.width, f.height),
+            None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
+        });
+    }
+
+    /// Handles an overlay key press; returns whether the overlay used it
+    /// (otherwise it goes to the game).
+    fn overlay_key(&mut self, code: winit::keyboard::KeyCode) -> bool {
+        let was_open = self.overlay.is_open();
+        let Some(k) = map_key(code) else {
+            return was_open;
+        };
+        match self.overlay.key(k) {
+            Action::None => return was_open,
+            Action::Opened => self.held.clear(),
+            Action::Applied(s) => {
+                let msg = self.apply(s).err();
+                self.overlay.set_message(msg);
+                self.grab_frame();
+            }
+            Action::Closed { changed, settings } => {
+                if changed {
+                    self.save(settings);
+                }
+                // Paused time is not caught up afterwards.
+                self.pacer = None;
+                self.deadline = None;
+                self.overlay.set_message(None);
+            }
+        }
+        true
+    }
+
+    /// Applies settings to the running session (D79).
+    fn apply(&mut self, s: Settings) -> std::result::Result<(), String> {
+        self.session.set_scale(s.scale)
+    }
+
+    fn save(&mut self, s: Settings) {
+        match &self.settings_path {
+            Some(path) => match settings::save(path, &s) {
+                Ok(()) => eprintln!("settings saved to {}", path.display()),
+                Err(e) => eprintln!("settings not saved: {e:#}"),
+            },
+            None => eprintln!("settings not saved (no settings file path)"),
+        }
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -134,7 +201,15 @@ impl ApplicationHandler for App<'_> {
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
-                        ElementState::Pressed => self.held.press(code),
+                        ElementState::Pressed => {
+                            if self.overlay_key(code) {
+                                if let Err(e) = self.present() {
+                                    self.fail(event_loop, e);
+                                }
+                            } else {
+                                self.held.press(code);
+                            }
+                        }
                         ElementState::Released => self.held.release(code),
                     }
                 }
@@ -150,7 +225,7 @@ impl ApplicationHandler for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.presenter.is_none() || self.finished {
+        if self.presenter.is_none() || self.finished || self.overlay.is_open() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -190,10 +265,7 @@ impl ApplicationHandler for App<'_> {
                 f(&samples);
             }
         }
-        self.last = Some(match self.session.frame() {
-            Some(f) => (f.rgba, f.width, f.height),
-            None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
-        });
+        self.grab_frame();
         // Unthrottled: FIFO present blocks on the display refresh, so only
         // present about every 1/60 s (and always on the final frame).
         let due = !self.unthrottled
@@ -237,6 +309,8 @@ pub fn run_windowed<'a>(
     unthrottled: bool,
     bindings: Bindings,
     extra_audio: Option<AudioSink<'a>>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
 ) -> Result<()> {
     let event_loop = new_event_loop()?;
     let gamepads = match Gamepads::new() {
@@ -262,8 +336,10 @@ pub fn run_windowed<'a>(
         max_steps,
         outcome_text,
         unthrottled,
-        help: bindings.help(),
+        help: format!("{}\nF1: settings overlay (pauses the game)", bindings.help()),
         held: HeldKeys::new(bindings),
+        overlay: Overlay::new(settings),
+        settings_path,
         gamepads,
         audio,
         extra_audio,
