@@ -1105,3 +1105,40 @@ All register/cause/format details below are from memory of public PS2 hardware d
   server, which parses client JSON) and a yanked serde 1.0.229 → pins moved to serde_json =1.0.157 and serde
   =1.0.230 (lockfile: serde_core/serde_derive 1.0.230, pin-project-lite 0.2.19). Left: chrono "unmaintained"
   warning, pulled in by rmcp/schemars (no fixed version; no action until those crates move).
+
+## D75 — 2026-12-12 — Audio 1: audsrv PCM capture, `--audio-out`, host output, fill-buffer callback (SCHEDULE 14)
+- **Why now:** SCHEDULE 12's leftover needs a real display; 14 is the first item the session container can do. The
+  ELF is not in `.quarantine/` this session.
+- **PCM model (`runtime-ps2/src/audsrv.rs`):** PLAY_AUDIO copies the accepted bytes (send data after the length
+  word) into a real ring buffer of `ring` bytes at the write head, wrapping. Each 512-sample SPU2 block (the D71
+  VSync accumulator: 800.8 frames per NTSC VSync, exact) renders 512 **48 kHz stereo s16** frames: while playing, the
+  block reads `feed` bytes at the read head with zero-order hold, source sample `j · freq / 48000` for output frame
+  `j` (facts: ps2sdk audsrv upsampler tables, LGPL-2, facts only; checked against the 44.1 kHz table), 8-bit
+  unsigned → `b · 257 − 32768`, mono → both channels; not playing / not initialised → 512 silent frames (the IOP
+  play thread also sends zero blocks), so the output timeline always equals guest time (A/V sync for free). Volume:
+  SET_VOLUME takes the raw SPU2 value 0..0x3fff (the EE client maps 0..100 through a table), out of range →
+  ERR_ARGS (fixed: D71 accepted anything); gain = vol / 0x3fff, default 0x3fff. Output frames are kept only while
+  capture is on (`Audsrv::capture`, set by the CLI when a sink exists) and are drained with `take_output()`; at most
+  ~10 s stay buffered (older frames dropped) so a forgotten drain cannot grow memory. ADPCM voices stay silent
+  (SCHEDULE 15).
+- **Fill-buffer callback = IOP → EE RPC:** audsrv's IOP side binds the **EE-side** RPC server 0x0870884e (started by
+  `audsrv_init` on its own EE thread) during INIT, and after each block, if threshold > 0 and available ≥ threshold,
+  calls function 1 (`AUDSRV_FILLBUF_CALLBACK`; 2 = CDDA stop) with no data, one call in flight at a time. The HLE
+  acts as that client with the EE's own sifrpc code doing the server work: it queues a BIND packet (rec_id, pkt_addr,
+  rpc_id, cd, sid) right before the INIT reply; the EE's `_request_bind` answers with RPC_END (word 8 = BIND, word 9
+  = sd, or 0 if the server is not registered yet → re-sent at the next VSync, like the IOP's 0.5 ms retry). Calls
+  are CALL packets (cd, rpc_number 1, send_size 0, recvbuf 0, recv_size 0, **rmode 1** so the EE's
+  `sceSifExecRequest` answers with an RPC_END command instead of a raw DMA, sd); the RPC_END with word 8 = CALL and
+  our `cd` ends the call. Packet layouts: ps2sdk `common/include/sifrpc-common.h`, `ee/kernel/src/sifrpc.c`
+  (AFL-2.0, facts only). Simplification: the real play thread blocks while a callback is in flight; the HLE keeps
+  consuming and just skips the callback (no audio stall). STOP_AUDIO clears the threshold (as before).
+- **`--audio-out out.wav` (CLI):** streams the captured frames into a 48 kHz stereo 16-bit PCM WAV (own ~60-line
+  writer, header sizes patched on close; no dependency), headless and window runs.
+- **Host output (`cli/src/host_audio.rs`):** cpal =0.18.2 (Apache-2.0; 14 new transitive crates, all MIT/Apache/BSD/Zlib —
+  alsa/alsa-sys on Linux, coreaudio-rs/objc2-* on macOS, the existing `windows` crates on Windows; ALSA on Linux via alsa-sys → `libasound2-dev` /
+  `alsa-lib-devel`, CoreAudio, WASAPI) behind the cargo feature **`audio`** of `pc-port` (off by default, like
+  `gamepad`; CI + release enable it). Only `run --window` plays sound (headless runs are not real time). The EE
+  thread pushes frames into a shared queue; the cpal callback pulls, plays silence on underrun, and the queue is
+  capped (~200 ms) so a fast `--unthrottled` run drops audio instead of lagging. Device rate ≠ 48 kHz → linear
+  resampling in the sink. No device / no feature → silent, the run goes on. Alternatives: rodio (more on top of
+  cpal than we need), SDL2 audio (C library), per-OS backends (three to maintain).

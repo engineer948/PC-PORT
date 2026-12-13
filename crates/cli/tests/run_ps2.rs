@@ -304,3 +304,65 @@ fn pad_script_headless() {
     assert!(!both.status.success());
     assert!(String::from_utf8_lossy(&both.stderr).contains("--pad-script"));
 }
+
+fn wav_data_size(path: &std::path::Path) -> u32 {
+    let w = std::fs::read(path).unwrap();
+    assert_eq!(&w[0..4], b"RIFF");
+    assert_eq!(&w[8..16], b"WAVEfmt ");
+    assert_eq!(&w[36..40], b"data");
+    let data = u32::from_le_bytes(w[40..44].try_into().unwrap());
+    assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + data);
+    assert_eq!(w.len(), 44 + data as usize);
+    assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 48000);
+    assert_eq!(u32::from_le_bytes(w[28..32].try_into().unwrap()), 192000);
+    data
+}
+
+#[test]
+fn audio_out_writes_a_valid_wav() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.elf");
+    let wav = dir.path().join("o.wav");
+    std::fs::write(&path, elf(0)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("--json")
+        .arg("run")
+        .arg(&path)
+        .arg("--audio-out")
+        .arg(&wav)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let info = v["audio"].as_str().unwrap();
+    let frames: u64 = info.split(' ').next().unwrap().parse().unwrap();
+    let data = wav_data_size(&wav);
+    assert_eq!(data % 4, 0);
+    assert_eq!(u64::from(data), 4 * frames, "{info}");
+}
+
+/// An endless loop with a step budget that is not a multiple of the 10M chunk:
+/// the chunks must add up to exactly the budget, and silence is captured.
+#[test]
+fn audio_out_chunks_sum_to_max_steps() {
+    let code: Vec<u8> = [0x1000_ffffu32, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let img = build_elf32(0x0010_0000, &[(0x0010_0000, &code, PF_R | PF_X)], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.elf");
+    let wav = dir.path().join("o.wav");
+    std::fs::write(&path, img).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("--json")
+        .arg("run")
+        .arg(&path)
+        .args(["--max-steps", "25000000", "--audio-out"])
+        .arg(&wav)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["steps"], 25_000_000, "{v}");
+    assert_eq!(wav_data_size(&wav) % 4, 0);
+}

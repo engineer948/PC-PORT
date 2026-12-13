@@ -261,6 +261,18 @@ impl Session {
         self.hs.devices.frame()
     }
 
+    /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
+    pub fn set_audio_capture(&mut self, on: bool) {
+        self.hs.iop.audsrv.capture = on;
+    }
+
+    /// Audio rendered since the last call: interleaved L/R signed 16-bit
+    /// samples at [`audsrv::OUT_RATE`] Hz (800.8 frames per guest VSync,
+    /// silence included). Empty unless capture is on.
+    pub fn take_audio(&mut self) -> Vec<i16> {
+        self.hs.iop.audsrv.take_output()
+    }
+
     /// Report of the run so far; a run that has not ended reports `StepLimit`.
     pub fn report(&self) -> RunReport {
         let hs = &self.hs;
@@ -438,7 +450,7 @@ pub fn service_interrupts(
     for cause in hs.intc.poll() {
         if cause == intc::INTC_VBLANK_S {
             hs.devices.vsync();
-            hs.iop.audsrv.vsync();
+            hs.iop.audsrv_vsync();
             // The pad driver's per-frame DMA into the game's pad areas (D67).
             let mask = mm.mask();
             for (addr, data) in hs.iop.pads.vsync() {

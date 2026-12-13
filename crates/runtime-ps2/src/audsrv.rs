@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HLE of the IOP audio server "audsrv" (RPC server [`SID_AUDSRV`], DECISIONS
-//! D71): silent, but with a consistent ring-buffer model so a game's
-//! `audsrv_*` calls succeed and its write/queue bookkeeping stays sane.
+//! D71, D75): a ring buffer holding the PCM bytes a game streams, drained by
+//! the SPU2 block clock (guest VSyncs) into 48 kHz stereo s16 frames
+//! ([`Audsrv::take_output`]), plus the IOP → EE fill-buffer callback (an RPC
+//! call to the EE-side server the EE library registers).
 //!
 //! Protocol facts (function numbers, error codes, supported formats, ring
-//! sizing, the SPU2 block rate) come from ps2sdk `ee/rpc/audsrv` and
-//! `iop/sound/audsrv` (LGPL-2, facts only, no code copied; see CREDITS.md).
+//! sizing, the SPU2 block rate, the upsampling rule, the callback RPC) come
+//! from ps2sdk `ee/rpc/audsrv` and `iop/sound/audsrv` (LGPL-2) and the SIF RPC
+//! packet layouts from `common/include/sifrpc-common.h` (AFL-2.0): facts
+//! only, no code copied; see CREDITS.md.
 //!
 //! The CD functions (0x09-0x0e, 0x11-0x15) are not served; the caller
 //! reports them as unimplemented RPC calls.
@@ -70,6 +74,35 @@ const BLOCK_SAMPLES: u64 = 512;
 /// kept exact in units of 1/60 sample (800.8 * 60 = 48048).
 const VSYNC_UNITS: u64 = 48048;
 const BLOCK_UNITS: u64 = BLOCK_SAMPLES * 60;
+/// Output sample rate (SPU2): every rendered frame is 48 kHz stereo s16.
+pub const OUT_RATE: u32 = 48000;
+/// Most output frames kept for [`Audsrv::take_output`] (10 s); older ones
+/// are dropped.
+pub const MAX_OUT_FRAMES: usize = 10 * OUT_RATE as usize;
+/// Largest SPU2 volume (SET_VOLUME takes the raw value).
+pub const MAX_VOLUME: i32 = 0x3fff;
+
+/// EE-side callback functions (IOP → EE RPC on [`SID_AUDSRV`]).
+pub const CB_FILLBUF: u32 = 1;
+pub const CB_CDDA: u32 = 2;
+/// Placeholder IOP addresses of the HLE's callback client data and packet
+/// (the EE only echoes them back; nothing is stored there).
+pub const CB_CLIENT: u32 = 0x0001_F000;
+pub const CB_PKT: u32 = 0x0001_F100;
+
+/// State of the HLE's RPC client binding the EE-side callback server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CbClient {
+    /// Not bound (before INIT, after QUIT).
+    #[default]
+    Unbound,
+    /// A BIND packet is on its way; waiting for the EE's RPC_END.
+    Binding,
+    /// The EE had no server yet: bind again at the next VSync.
+    Retry,
+    /// Bound to the EE server data at this EE address.
+    Bound(u32),
+}
 
 /// A loaded ADPCM sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +123,30 @@ pub struct Audsrv {
     pub readpos: i64,
     pub threshold: i32,
     pub volume: i32,
-    /// Total bytes accepted by PLAY_AUDIO (for later audio output).
+    /// Total bytes accepted by PLAY_AUDIO.
     pub bytes_accepted: u64,
     pub samples: Vec<Sample>,
     next_spu_addr: i64,
     next_channel: u32,
     /// VSync accumulator in 1/60 sample units.
     acc: u64,
+    /// Current format (freq, bits, channels).
+    pub format: (u32, u32, u32),
+    /// The ring buffer bytes (`ring` long).
+    pub buf: Vec<u8>,
+    /// Keep rendered frames for [`Audsrv::take_output`] (set by a sink).
+    pub capture: bool,
+    /// Rendered interleaved L/R samples not taken yet.
+    out: std::collections::VecDeque<i16>,
+    /// IOP → EE callback client.
+    pub cb: CbClient,
+    /// A fill-buffer callback call is in flight.
+    pub cb_in_flight: bool,
+    /// Callback calls sent so far.
+    pub cb_calls: u64,
+    rpc_id: u32,
+    /// IOP → EE packets to queue (drained by [`Audsrv::take_packets`]).
+    outbox: Vec<Vec<u8>>,
 }
 
 impl Default for Audsrv {
@@ -115,6 +165,15 @@ impl Default for Audsrv {
             next_spu_addr: SPU_FIRST_FREE,
             next_channel: 0,
             acc: 0,
+            format: (0, 0, 0),
+            buf: Vec::new(),
+            capture: false,
+            out: std::collections::VecDeque::new(),
+            cb: CbClient::Unbound,
+            cb_in_flight: false,
+            cb_calls: 0,
+            rpc_id: 0,
+            outbox: Vec::new(),
         }
     }
 }
@@ -138,6 +197,8 @@ impl Audsrv {
         self.ring = self.feed * 10;
         self.writepos = 0;
         self.readpos = (self.feed * 5) & !3;
+        self.format = (freq, bits, ch);
+        self.buf = vec![0; self.ring as usize];
         0
     }
 
@@ -157,17 +218,130 @@ impl Audsrv {
         }
     }
 
-    fn play_audio(&mut self, len: i32) -> i32 {
+    /// Accepts min(len, available) bytes; `byte(k)` = k-th data byte.
+    fn play_audio(&mut self, len: i32, byte: impl Fn(u32) -> u8) -> i32 {
         if !self.initialized {
             return -ERR_NOT_INITIALIZED;
         }
         self.playing = true;
         let n = (len.max(0) as i64).min(self.available());
         if self.ring > 0 {
+            for k in 0..n {
+                self.buf[((self.writepos + k) % self.ring) as usize] = byte(k as u32);
+            }
             self.writepos = (self.writepos + n) % self.ring;
         }
         self.bytes_accepted += n as u64;
         n as i32
+    }
+
+    /// Frames rendered and not taken yet are returned as interleaved L/R
+    /// 48 kHz s16 samples.
+    pub fn take_output(&mut self) -> Vec<i16> {
+        self.out.drain(..).collect()
+    }
+
+    /// What survives an IOP reboot: the host sink (capture flag, frames not
+    /// taken yet) and the block clock, so the output timeline stays equal to
+    /// guest time. The server itself starts over (not initialised, unbound).
+    pub fn after_iop_reboot(self) -> Audsrv {
+        Audsrv {
+            capture: self.capture,
+            out: self.out,
+            acc: self.acc,
+            ..Audsrv::default()
+        }
+    }
+
+    /// IOP → EE packets produced since the last call (queue them in order).
+    pub fn take_packets(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    fn send_bind(&mut self) {
+        self.rpc_id = self.rpc_id.wrapping_add(1);
+        // Bind packet: rec_id, pkt_addr, rpc_id, cd, sid.
+        self.outbox.push(crate::iop::packet(
+            crate::iop::SIF_CMD_RPC_BIND,
+            &[0, CB_PKT, self.rpc_id, CB_CLIENT, SID_AUDSRV],
+        ));
+        self.cb = CbClient::Binding;
+    }
+
+    fn send_callback(&mut self, sd: u32, func: u32) {
+        self.rpc_id = self.rpc_id.wrapping_add(1);
+        // Call packet: rec_id, pkt_addr, rpc_id, cd, rpc_number, send_size,
+        // recvbuf, recv_size, rmode 1 (answer with an RPC_END command), sd.
+        self.outbox.push(crate::iop::packet(
+            crate::iop::SIF_CMD_RPC_CALL,
+            &[0, CB_PKT, self.rpc_id, CB_CLIENT, func, 0, 0, 0, 1, sd],
+        ));
+        self.cb_in_flight = true;
+        self.cb_calls += 1;
+    }
+
+    /// The EE answered one of our packets with RPC_END (`cid` = word 8 =
+    /// the command it ends, `sd` = word 9).
+    pub fn rpc_end(&mut self, cid: u32, sd: u32) {
+        match cid {
+            crate::iop::SIF_CMD_RPC_BIND if self.cb == CbClient::Binding => {
+                self.cb = if sd == 0 {
+                    CbClient::Retry
+                } else {
+                    CbClient::Bound(sd)
+                };
+            }
+            crate::iop::SIF_CMD_RPC_CALL => self.cb_in_flight = false,
+            _ => {}
+        }
+    }
+
+    /// Renders one 512-frame SPU2 block (zero-order hold to 48 kHz stereo)
+    /// and advances the read head while playing.
+    fn block(&mut self) {
+        let active = self.initialized && self.playing && self.ring > 0;
+        if self.capture {
+            let (freq, bits, ch) = self.format;
+            let bpf = (bits / 8 * ch) as i64;
+            let at = |i: i64| self.buf[((self.readpos + i) % self.ring) as usize];
+            let sample = |i: i64| -> i32 {
+                if bits == 8 {
+                    at(i) as i32 * 257 - 32768
+                } else {
+                    i16::from_le_bytes([at(i), at(i + 1)]) as i32
+                }
+            };
+            let vol = self.volume;
+            for j in 0..BLOCK_SAMPLES as i64 {
+                let (l, r) = if active {
+                    let off = j * freq as i64 / OUT_RATE as i64 * bpf;
+                    let l = sample(off);
+                    let r = if ch == 2 {
+                        sample(off + (bits / 8) as i64)
+                    } else {
+                        l
+                    };
+                    (l * vol / MAX_VOLUME, r * vol / MAX_VOLUME)
+                } else {
+                    (0, 0)
+                };
+                self.out.push_back(l as i16);
+                self.out.push_back(r as i16);
+            }
+            let excess = self.out.len().saturating_sub(2 * MAX_OUT_FRAMES);
+            self.out.drain(..excess);
+        }
+        if active {
+            self.readpos += self.feed;
+            if self.readpos >= self.ring {
+                self.readpos = 0;
+            }
+        }
+        if self.initialized && self.threshold > 0 && self.available() >= self.threshold as i64 {
+            if let (CbClient::Bound(sd), false) = (self.cb, self.cb_in_flight) {
+                self.send_callback(sd, CB_FILLBUF);
+            }
+        }
     }
 
     /// Registers a sample from its header words (`h1` = header word 1,
@@ -218,18 +392,28 @@ impl Audsrv {
                 if !self.initialized {
                     self.initialized = true;
                     self.playing = false;
+                    self.volume = MAX_VOLUME;
                     self.set_format(48000, 16, 2);
+                }
+                // The IOP binds the EE's callback server before answering.
+                if matches!(self.cb, CbClient::Unbound | CbClient::Retry) {
+                    self.send_bind();
                 }
                 0
             }
             F_QUIT => {
                 self.initialized = false;
                 self.playing = false;
+                self.cb = CbClient::Unbound;
+                self.cb_in_flight = false;
                 0
             }
             F_FORMAT_OK => Self::format_ok(arg(0), arg(1), arg(2)) as i32,
             F_SET_FORMAT => self.set_format(arg(0), arg(1), arg(2)),
-            F_PLAY_AUDIO => self.play_audio(arg(0) as i32),
+            // Send data: length word, then the PCM bytes.
+            F_PLAY_AUDIO => {
+                self.play_audio(arg(0) as i32, |k| (arg(1 + k / 4) >> (8 * (k % 4))) as u8)
+            }
             // The real server blocks until the ring has room; an HLE RPC
             // cannot block, so only the argument check is kept.
             F_WAIT_AUDIO => {
@@ -245,8 +429,13 @@ impl Audsrv {
                 0
             }
             F_SET_VOLUME => {
-                self.volume = arg(0) as i32;
-                0
+                let v = arg(0) as i32;
+                if (0..=MAX_VOLUME).contains(&v) {
+                    self.volume = v;
+                    0
+                } else {
+                    ERR_ARGS
+                }
             }
             F_SET_THRESHOLD => {
                 let amount = arg(0) as i32;
@@ -293,17 +482,15 @@ impl Audsrv {
     /// One NTSC VSync of SPU2 consumption: whole 512-sample blocks move the
     /// read head by `feed`, wrapping like the IOP play thread (it reads on
     /// regardless of the write position). The accumulator runs while
-    /// stopped, the head does not.
+    /// stopped, the head does not. A failed callback bind is retried here.
     pub fn vsync(&mut self) {
+        if self.cb == CbClient::Retry && self.initialized {
+            self.send_bind();
+        }
         self.acc += VSYNC_UNITS;
         while self.acc >= BLOCK_UNITS {
             self.acc -= BLOCK_UNITS;
-            if self.initialized && self.playing {
-                self.readpos += self.feed;
-                if self.readpos >= self.ring {
-                    self.readpos = 0;
-                }
-            }
+            self.block();
         }
     }
 }
@@ -555,5 +742,199 @@ mod tests {
         }
         assert_eq!(ret(&mut a, 0x40, &[]), -1);
         assert_eq!(ret(&mut a, 0x0f, &[]), -1);
+    }
+
+    fn words(p: &[u8]) -> Vec<u32> {
+        p.chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// PLAY_AUDIO with real bytes (length word + data, as the EE client sends).
+    fn play(a: &mut Audsrv, data: &[u8]) -> i32 {
+        let mut w = vec![data.len() as u32];
+        let mut d = data.to_vec();
+        d.resize(data.len().div_ceil(4) * 4, 0);
+        w.extend(
+            d.chunks(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
+        ret(a, F_PLAY_AUDIO, &w)
+    }
+
+    fn frames(a: &mut Audsrv) -> Vec<(i16, i16)> {
+        a.take_output().chunks(2).map(|c| (c[0], c[1])).collect()
+    }
+
+    #[test]
+    fn pcm_48k_stereo_is_copied_after_the_five_block_lead() {
+        let mut a = inited();
+        a.capture = true;
+        // 10240 bytes = 2560 frames: frame i = (i, -i).
+        let mut data = Vec::new();
+        for i in 0..2560i16 {
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(&(-i).to_le_bytes());
+        }
+        assert_eq!(play(&mut a, &data), 10240);
+        // The read head starts 5 feeds ahead: 5 blocks of the zeroed ring.
+        for _ in 0..5 {
+            a.block();
+        }
+        assert!(frames(&mut a).iter().all(|&f| f == (0, 0)));
+        assert_eq!(a.readpos, 0, "wrapped at the ring end");
+        a.block();
+        let f = frames(&mut a);
+        assert_eq!(f.len(), 512);
+        assert_eq!((f[0], f[1], f[511]), ((0, 0), (1, -1), (511, -511)));
+        a.block();
+        assert_eq!(frames(&mut a)[0], (512, -512));
+    }
+
+    #[test]
+    fn pcm_44k_uses_zero_order_hold() {
+        let mut a = inited();
+        a.capture = true;
+        assert_eq!(ret(&mut a, F_SET_FORMAT, &[44100, 16, 2]), 0);
+        let mut data = Vec::new();
+        for i in 0..470i16 {
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(&(1000 + i).to_le_bytes());
+        }
+        assert_eq!(play(&mut a, &data), 1880);
+        a.readpos = 0; // read where the data landed
+        a.block();
+        let f = frames(&mut a);
+        // Source sample floor(j * 44100 / 48000) (ps2sdk 44.1 kHz table).
+        assert_eq!(f[320], (294, 1294));
+        assert_eq!(f[321], (294, 1294));
+        assert_eq!(f[322], (295, 1295));
+        assert_eq!(f[511], (469, 1469));
+        assert_eq!(a.readpos, 1880, "one feed consumed");
+    }
+
+    #[test]
+    fn pcm_8bit_mono_converts_and_duplicates() {
+        let mut a = inited();
+        a.capture = true;
+        assert_eq!(ret(&mut a, F_SET_FORMAT, &[48000, 16, 1]), 0);
+        // 16-bit mono first: left == right.
+        play(&mut a, &[0x34, 0x12, 0xff, 0xff]);
+        a.readpos = 0;
+        a.block();
+        let f = frames(&mut a);
+        assert_eq!((f[0], f[1]), ((0x1234, 0x1234), (-1, -1)));
+        assert_eq!(ret(&mut a, F_SET_FORMAT, &[11025, 8, 1]), 0);
+        play(&mut a, &[0, 255, 128]);
+        a.readpos = 0;
+        a.block();
+        let f = frames(&mut a);
+        // floor(j * 11025 / 48000): j 0..4 -> sample 0, j 5..8 -> 1, 9 -> 2.
+        assert_eq!(f[0], (-32768, -32768));
+        assert_eq!(f[4], (-32768, -32768));
+        assert_eq!(f[5], (32767, 32767));
+        assert_eq!(f[9], (128, 128));
+    }
+
+    #[test]
+    fn volume_scales_and_rejects_out_of_range() {
+        let mut a = inited();
+        a.capture = true;
+        assert_eq!(a.volume, MAX_VOLUME, "INIT sets full volume");
+        assert_eq!(ret(&mut a, F_SET_VOLUME, &[0x4000]), 5);
+        assert_eq!(ret(&mut a, F_SET_VOLUME, &[-1i32 as u32]), 5);
+        assert_eq!(a.volume, MAX_VOLUME);
+        assert_eq!(ret(&mut a, F_SET_VOLUME, &[0x2000]), 0);
+        play(&mut a, &[0x00, 0x40, 0x00, 0xc0]); // (16384, -16384)
+        a.readpos = 0;
+        a.block();
+        // 16384 * 0x2000 / 0x3fff = 8192.5 -> 8192 (truncating division).
+        assert_eq!(frames(&mut a)[0], (8192, -8192));
+    }
+
+    #[test]
+    fn silence_keeps_the_timeline_and_output_is_capped() {
+        let mut a = Audsrv {
+            capture: true,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            a.vsync();
+        }
+        // 46 blocks (see vsync_drain_30_vsyncs_is_46_blocks), all silent,
+        // even before INIT.
+        let out = a.take_output();
+        assert_eq!(out.len(), 46 * 512 * 2);
+        assert!(out.iter().all(|&s| s == 0));
+        // Without capture nothing is kept.
+        let mut b = inited();
+        b.vsync();
+        assert!(b.take_output().is_empty());
+        // Cap: never more than MAX_OUT_FRAMES frames buffered.
+        for _ in 0..(MAX_OUT_FRAMES / 512 + 3) {
+            a.block();
+        }
+        assert_eq!(a.take_output().len(), 2 * MAX_OUT_FRAMES);
+    }
+
+    #[test]
+    fn fill_buffer_callback_binds_retries_and_calls_one_at_a_time() {
+        let mut a = inited();
+        let bind = a.take_packets();
+        assert_eq!(bind.len(), 1);
+        let w = words(&bind[0]);
+        assert_eq!(w[0], 36, "psize");
+        assert_eq!(w[2], crate::iop::SIF_CMD_RPC_BIND);
+        assert_eq!((w[4], w[5], w[7], w[8]), (0, CB_PKT, CB_CLIENT, SID_AUDSRV));
+        assert_eq!(a.cb, CbClient::Binding);
+        // A second INIT while binding sends nothing new.
+        ret(&mut a, F_INIT, &[]);
+        assert!(a.take_packets().is_empty());
+        // No EE server yet: retried at the next VSync.
+        a.rpc_end(crate::iop::SIF_CMD_RPC_BIND, 0);
+        assert_eq!(a.cb, CbClient::Retry);
+        a.vsync();
+        assert_eq!(words(&a.take_packets()[0])[2], crate::iop::SIF_CMD_RPC_BIND);
+        a.rpc_end(crate::iop::SIF_CMD_RPC_BIND, 0x0012_3450);
+        assert_eq!(a.cb, CbClient::Bound(0x0012_3450));
+        // Threshold 2048, playing: available (10240) >= 2048 after a block.
+        assert_eq!(ret(&mut a, F_SET_THRESHOLD, &[2048]), 0);
+        play(&mut a, &[]);
+        a.block();
+        let p = a.take_packets();
+        assert_eq!(p.len(), 1);
+        let w = words(&p[0]);
+        assert_eq!(w[0], 56);
+        assert_eq!(w[2], crate::iop::SIF_CMD_RPC_CALL);
+        assert_eq!(&w[7..14], &[CB_CLIENT, CB_FILLBUF, 0, 0, 0, 1, 0x0012_3450]);
+        // In flight: the next blocks send nothing until the EE's RPC_END.
+        a.block();
+        a.block();
+        assert!(a.take_packets().is_empty());
+        a.rpc_end(crate::iop::SIF_CMD_RPC_CALL, 0);
+        a.block();
+        assert_eq!(a.take_packets().len(), 1);
+        assert_eq!(a.cb_calls, 2);
+        // Below the threshold: no call.
+        a.rpc_end(crate::iop::SIF_CMD_RPC_CALL, 0);
+        a.writepos = a.readpos - 4; // available 4
+        a.playing = false;
+        a.block();
+        assert!(a.take_packets().is_empty());
+        // QUIT forgets the binding; STOP clears the threshold.
+        ret(&mut a, F_QUIT, &[]);
+        assert_eq!(a.cb, CbClient::Unbound);
+    }
+
+    #[test]
+    fn reboot_keeps_sink_and_clock() {
+        let mut a = inited();
+        a.capture = true;
+        a.vsync(); // 1 block, 16_128 units carried
+        let b = a.after_iop_reboot();
+        assert!(b.capture && !b.initialized && b.cb == CbClient::Unbound);
+        assert_eq!(b.acc, 48048 - 30720);
+        let mut b = b;
+        assert_eq!(b.take_output().len(), 1024, "frames not taken survive");
     }
 }

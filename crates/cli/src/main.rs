@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod gamepad;
+mod host_audio;
 mod keys;
 mod pacing;
+mod wav;
 mod window;
 
 #[derive(Parser)]
@@ -99,6 +101,10 @@ enum Cmd {
         /// ignored while a script is set. Not with `--trace-pc`.
         #[arg(long)]
         pad_script: Option<String>,
+        /// Write the audio the program plays to a WAV file (48 kHz stereo,
+        /// 16-bit; D75). Not with `--trace-pc`.
+        #[arg(long)]
+        audio_out: Option<PathBuf>,
         /// Writable directory for the program's files (saves, settings;
         /// D69). Default: `pcport-saves` next to the ELF, created on the
         /// first write. Files next to the ELF are never modified.
@@ -350,11 +356,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             window,
             unthrottled,
             pad_script,
+            audio_out,
             save_dir,
             no_saves,
             keys,
         } => {
-            check_run_flags(window, trace_pc.is_some(), pad_script.is_some())?;
+            check_run_flags(
+                window,
+                trace_pc.is_some(),
+                pad_script.is_some(),
+                audio_out.is_some(),
+            )?;
             let pad_script = pad_script
                 .map(|s| {
                     pc_port_runtime_ps2::pad::PadScript::parse(&s)
@@ -369,6 +381,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 window,
                 unthrottled,
                 pad_script,
+                audio_out,
                 json: cli.json,
                 keys,
                 save_dir: if no_saves {
@@ -521,13 +534,14 @@ struct RunOpts {
     window: bool,
     unthrottled: bool,
     pad_script: Option<pc_port_runtime_ps2::pad::PadScript>,
+    audio_out: Option<PathBuf>,
     json: bool,
     keys: Option<PathBuf>,
     save_dir: SaveDir,
 }
 
 /// Rejects flag combinations `run` cannot honour.
-fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool) -> Result<()> {
+fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool, audio: bool) -> Result<()> {
     anyhow::ensure!(
         !(window && trace_pc),
         "--trace-pc cannot be combined with --window"
@@ -535,6 +549,10 @@ fn check_run_flags(window: bool, trace_pc: bool, pad_script: bool) -> Result<()>
     anyhow::ensure!(
         !(pad_script && trace_pc),
         "--pad-script cannot be combined with --trace-pc"
+    );
+    anyhow::ensure!(
+        !(audio && trace_pc),
+        "--audio-out cannot be combined with --trace-pc"
     );
     Ok(())
 }
@@ -588,6 +606,30 @@ fn outcome_text(o: pc_port_runtime_ps2::Outcome, max_steps: u64) -> String {
     }
 }
 
+/// Instructions per chunk when audio is captured (the audio is drained after
+/// each chunk; the session buffers at most 10 s).
+const AUDIO_CHUNK: u64 = 10_000_000;
+
+/// Runs `session` for `max_steps` in chunks of at most `chunk` (the sum equals
+/// `max_steps`), handing the audio rendered during each chunk to `sink`.
+fn run_chunked(
+    session: &mut pc_port_runtime_ps2::Session,
+    machine: &mut pc_port_runtime_ps2::Machine,
+    max_steps: u64,
+    chunk: u64,
+    sink: &mut dyn FnMut(&[i16]),
+) -> Option<pc_port_runtime_ps2::Outcome> {
+    let mut left = max_steps;
+    let mut outcome = None;
+    while left > 0 && outcome.is_none() {
+        let n = left.min(chunk);
+        outcome = session.run(machine, n);
+        left -= n;
+        sink(&session.take_audio());
+    }
+    outcome
+}
+
 fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     use pc_port_runtime_ps2::{Machine, Outcome, Session};
     let RunOpts {
@@ -597,10 +639,12 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         window,
         unthrottled,
         pad_script,
+        audio_out,
         json,
         keys,
         save_dir,
     } = opts;
+    let mut audio_info: Option<String> = None;
     let bytes = ws.read(file)?;
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
@@ -625,6 +669,23 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
+        // `--audio-out` in a window run: the WAV gets the same frames as
+        // the host device (D75).
+        let mut wav_out = match &audio_out {
+            Some(path) => Some((
+                wav::WavWriter::create(path, pc_port_runtime_ps2::audsrv::OUT_RATE, 2)
+                    .with_context(|| format!("creating {}", path.display()))?,
+                None::<std::io::Error>,
+            )),
+            None => None,
+        };
+        let mut sink = |s: &[i16]| {
+            if let Some((w, err)) = wav_out.as_mut() {
+                if err.is_none() {
+                    *err = w.write_samples(s).err();
+                }
+            }
+        };
         window::run_windowed(
             &mut m,
             &mut session,
@@ -632,7 +693,19 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             &|o| outcome_text(o, max_steps),
             unthrottled,
             bindings,
+            audio_out.as_ref().map(|_| &mut sink as window::AudioSink),
         )?;
+        if let (Some((w, err)), Some(path)) = (wav_out, &audio_out) {
+            let frames = w.data_bytes() / 4;
+            w.finish()
+                .and(err.map_or(Ok(()), Err))
+                .with_context(|| format!("writing {}", path.display()))?;
+            audio_info = Some(format!(
+                "{frames} frames ({:.2} s) written to {}",
+                frames as f64 / f64::from(pc_port_runtime_ps2::audsrv::OUT_RATE),
+                path.display()
+            ));
+        }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)
@@ -641,7 +714,31 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
         }
-        session.run(&mut m, max_steps);
+        if let Some(path) = &audio_out {
+            session.set_audio_capture(true);
+            let mut w = wav::WavWriter::create(path, pc_port_runtime_ps2::audsrv::OUT_RATE, 2)
+                .with_context(|| format!("creating {}", path.display()))?;
+            let mut werr = None;
+            run_chunked(&mut session, &mut m, max_steps, AUDIO_CHUNK, &mut |s| {
+                if werr.is_none() {
+                    werr = w.write_samples(s).err();
+                }
+            });
+            if werr.is_none() {
+                werr = w.write_samples(&session.take_audio()).err();
+            }
+            let frames = w.data_bytes() / 4;
+            w.finish()
+                .and(werr.map_or(Ok(()), Err))
+                .with_context(|| format!("writing {}", path.display()))?;
+            audio_info = Some(format!(
+                "{frames} frames ({:.2} s) written to {}",
+                frames as f64 / f64::from(pc_port_runtime_ps2::audsrv::OUT_RATE),
+                path.display()
+            ));
+        } else {
+            session.run(&mut m, max_steps);
+        }
         (session.report(), Vec::new())
     };
     let trace: Vec<_> = trace.iter().map(|a| a.map(|v| format!("{v:#x}"))).collect();
@@ -676,6 +773,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
             "unimplemented_syscalls": unimplemented,
             "trace": trace,
+            "audio": audio_info,
             "library_hle": m.lib_patches.iter().map(|p| serde_json::json!({"function": p.name, "entry": format!("{:#010x}", p.entry)})).collect::<Vec<_>>(),
             "gs": {
                 "prims_drawn": r.gs_prims,
@@ -704,6 +802,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     } else {
         print!("{}", escape_guest_output(&r.stdout));
         eprintln!("[pc-port] {outcome} after {} instructions", r.steps);
+        if let Some(a) = &audio_info {
+            eprintln!("[pc-port] audio: {a}");
+        }
         for u in &r.unimplemented {
             eprintln!(
                 "[pc-port] unimplemented syscall {} (first at {:#010x}, {} calls)",
@@ -792,9 +893,25 @@ mod tests {
 
     #[test]
     fn pad_script_rejects_trace_pc() {
-        assert!(check_run_flags(false, true, true).is_err());
-        assert!(check_run_flags(false, false, true).is_ok());
-        assert!(check_run_flags(true, false, true).is_ok());
+        assert!(check_run_flags(false, true, true, false).is_err());
+        assert!(check_run_flags(false, false, true, false).is_ok());
+        assert!(check_run_flags(true, false, true, false).is_ok());
+    }
+
+    #[test]
+    fn audio_out_parses_and_rejects_trace_pc() {
+        let c = Cli::try_parse_from(["pc-port", "run", "x.elf", "--audio-out", "o.wav"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Run {
+                audio_out: Some(_),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--audio-out"]).is_err());
+        assert!(check_run_flags(false, true, false, true).is_err());
+        assert!(check_run_flags(false, false, false, true).is_ok());
+        assert!(check_run_flags(true, false, false, true).is_ok());
     }
 
     #[test]
