@@ -96,6 +96,8 @@ pub struct CaptureReport {
     pub pc_hist: Vec<(u32, u64)>,
     pub ra_hist: Vec<(u32, u64)>,
     pub samples: u64,
+    /// (VSync, word per `--peek` address) at each frame target and the end.
+    pub peeks: Vec<(u64, Vec<u32>)>,
 }
 
 /// Instructions between two pc samples (prime, so loops do not alias).
@@ -117,6 +119,17 @@ pub struct CaptureOpts {
     /// Sample pc and ra every [`PC_SAMPLE_CHUNK`] instructions once the guest
     /// VSync counter reaches this value (north-star debugging, NEXT 1a).
     pub pc_from: Option<u64>,
+    /// RAM words to log at every frame target and at the end (`--peek`).
+    pub peek: Vec<u32>,
+}
+
+/// The 32-bit little-endian RAM word at `addr` (masked to 32 MiB RAM).
+pub fn peek_word(machine: &Machine, addr: u32) -> u32 {
+    let mem = &machine.state.mem;
+    let m = mem.len() - 1;
+    (0..4).fold(0, |v, i| {
+        v | (mem[(addr as usize + i) & m] as u32) << (8 * i)
+    })
 }
 
 /// Receives the audio rendered by each chunk.
@@ -166,6 +179,10 @@ pub fn run_headless(
         while next < cap.frames.len() && cap.frames[next].vsync <= vblanks {
             let t = &cap.frames[next];
             next += 1;
+            if !cap.peek.is_empty() {
+                let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
+                rep.peeks.push((vblanks, w));
+            }
             match session.frame() {
                 Some(f) => {
                     std::fs::write(
@@ -199,6 +216,10 @@ pub fn run_headless(
             t.vsync,
             t.path.display()
         ));
+    }
+    if !cap.peek.is_empty() {
+        let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
+        rep.peeks.push((session.hs.intc.vblanks, w));
     }
     rep.pc_hist = top(pcs);
     rep.ra_hist = top(ras);
