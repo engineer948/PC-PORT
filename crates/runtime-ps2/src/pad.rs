@@ -196,19 +196,56 @@ pub fn parse_buttons(s: &str) -> Result<u16, String> {
 /// Most events a pad script may hold.
 pub const MAX_SCRIPT_EVENTS: usize = 4096;
 
-/// A deterministic button script for port 0 (D71): at the start of guest
-/// VSync `n` (counting from 1) the held buttons become `pressed` and stay
-/// until the next event.
+/// Stick names accepted in a pad script (D77), as indices into
+/// [`PadInput::sticks`] (`[right_x, right_y, left_x, left_y]`).
+pub const STICK_NAMES: [(&str, usize); 4] = [("rx", 0), ("ry", 1), ("lx", 2), ("ly", 3)];
+
+/// Parses one pad-script state (D77): `+`-joined tokens, each a button name
+/// ([`parse_buttons`]), `none`, or `<stick>=<0..255>` with stick `lx`, `ly`,
+/// `rx`, `ry` (0 = left/up, 128 = centre, 255 = right/down). The state is
+/// complete: buttons not named are released, sticks not named are centred.
+pub fn parse_pad_state(s: &str) -> Result<PadInput, String> {
+    let mut pressed = 0u16;
+    let mut sticks = [0x80u8; 4];
+    let mut seen = [false; 4];
+    for tok in s.split('+').map(str::trim) {
+        if let Some((name, val)) = tok.split_once('=') {
+            let i = STICK_NAMES
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
+                .map(|&(_, i)| i)
+                .ok_or_else(|| format!("unknown stick {name:?} (use lx, ly, rx, ry)"))?;
+            if std::mem::replace(&mut seen[i], true) {
+                return Err(format!("stick {name:?} given twice"));
+            }
+            sticks[i] = val
+                .trim()
+                .parse()
+                .map_err(|_| format!("stick {tok:?}: value must be 0..255"))?;
+        } else {
+            pressed |= parse_buttons(tok)?;
+        }
+    }
+    Ok(PadInput {
+        buttons: !pressed,
+        sticks,
+    })
+}
+
+/// A deterministic input script for port 0 (D71, sticks D77): at the start
+/// of guest VSync `n` (counting from 1) the pad state becomes the event's
+/// state (held buttons + stick positions) and stays until the next event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PadScript {
-    /// `(vsync, pressed mask)`, strictly increasing vsync.
-    pub events: Vec<(u64, u16)>,
+    /// `(vsync, state)`, strictly increasing vsync.
+    pub events: Vec<(u64, PadInput)>,
 }
 
 impl PadScript {
-    /// Parses `"<vsync>:<buttons>,…"`, e.g. `"600:cross,606:none"`.
+    /// Parses `"<vsync>:<state>,…"`, e.g. `"600:cross,606:none,700:lx=0+square"`
+    /// (state syntax: [`parse_pad_state`]).
     pub fn parse(s: &str) -> Result<Self, String> {
-        let mut events: Vec<(u64, u16)> = Vec::new();
+        let mut events: Vec<(u64, PadInput)> = Vec::new();
         for item in s.split(',').map(str::trim).filter(|i| !i.is_empty()) {
             let (v, b) = item
                 .split_once(':')
@@ -228,7 +265,7 @@ impl PadScript {
             if events.len() == MAX_SCRIPT_EVENTS {
                 return Err(format!("pad script: more than {MAX_SCRIPT_EVENTS} events"));
             }
-            events.push((v, parse_buttons(b)?));
+            events.push((v, parse_pad_state(b)?));
         }
         if events.is_empty() {
             return Err("pad script is empty".into());
@@ -429,11 +466,11 @@ impl Pads {
     /// VSync `n` already carries the buttons of an event at `n`.
     pub fn vsync(&mut self) -> Vec<(u32, Vec<u8>)> {
         self.vsyncs += 1;
-        while let Some(&(v, pressed)) = self.script.events.get(self.script_pos) {
+        while let Some(&(v, state)) = self.script.events.get(self.script_pos) {
             if v > self.vsyncs {
                 break;
             }
-            self.input = PadInput::pressed(pressed);
+            self.input = state;
             self.script_pos += 1;
         }
         (0..self.open.len()).map(|i| self.next_record(i)).collect()
@@ -604,7 +641,9 @@ mod tests {
     #[test]
     fn script_parsing_rules() {
         let s = PadScript::parse("600:cross, 606:none,700:start+cross").unwrap();
-        assert_eq!(s.events, vec![(600, 0x4000), (606, 0), (700, 0x4008)]);
+        let ev: Vec<(u64, u16)> = s.events.iter().map(|&(v, i)| (v, !i.buttons)).collect();
+        assert_eq!(ev, vec![(600, 0x4000), (606, 0), (700, 0x4008)]);
+        assert!(s.events.iter().all(|e| e.1.sticks == [0x80; 4]));
         assert!(PadScript::parse("").is_err());
         assert!(PadScript::parse("0:cross").is_err());
         assert!(PadScript::parse("5:cross,5:none").is_err());
@@ -690,6 +729,46 @@ mod tests {
         assert_eq!((p.vsyncs, p.input.buttons), (2, !BTN_CROSS));
         p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
         assert_eq!(buttons_per_vsync(&mut p, 2), [0xBFFF, 0xFFFF]); // VSync 3, 4
+    }
+
+    #[test]
+    fn script_stick_items() {
+        // Known values: the state is complete, sticks default to centre.
+        let s = PadScript::parse("10:lx=0+ly=255+cross, 20:RX=7+ry=128, 30:none").unwrap();
+        let st = |i: usize| (!s.events[i].1.buttons, s.events[i].1.sticks);
+        assert_eq!(st(0), (BTN_CROSS, [0x80, 0x80, 0, 255]));
+        assert_eq!(st(1), (0, [7, 128, 0x80, 0x80]));
+        assert_eq!(st(2), (0, [0x80; 4]));
+        let st = parse_pad_state("square + lx = 200").unwrap();
+        assert_eq!(
+            (st.buttons, st.sticks),
+            (!BTN_SQUARE, [0x80, 0x80, 200, 0x80])
+        );
+        for bad in [
+            "5:lx=256",
+            "5:lx=-1",
+            "5:lx=",
+            "5:zx=3",
+            "5:lx=1+lx=2",
+            "5:lx=0x10",
+        ] {
+            assert!(PadScript::parse(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn script_sticks_reach_the_record_at_their_vsync() {
+        let mut p = Pads {
+            script: PadScript::parse("2:ly=0+cross,3:none").unwrap(),
+            ..Pads::default()
+        };
+        p.call(&req(&[CMD_OPEN, 0, 0, 0, 0x2000]));
+        // Record bytes 12..16 = data bytes 4..8 = rx, ry, lx, ly.
+        let sticks: Vec<[u8; 4]> = (0..3)
+            .map(|_| p.vsync()[0].1[12..16].try_into().unwrap())
+            .collect();
+        assert_eq!(sticks, [[0x80; 4], [0x80, 0x80, 0x80, 0], [0x80; 4]]);
+        assert_eq!(p.input, PadInput::default());
     }
 
     // ---- New-padman protocol (D73) -------------------------------------

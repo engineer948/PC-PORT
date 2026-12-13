@@ -72,7 +72,9 @@ impl Gs {
                 }
             }
             Mode::Image => {
+                let t = self.tick();
                 self.image_qword(qw);
+                self.tock(t, false);
                 self.gif.nloop -= 1;
                 if self.gif.nloop == 0 {
                     self.gif.mode = Mode::Tag;

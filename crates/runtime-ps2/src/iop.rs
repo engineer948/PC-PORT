@@ -1334,6 +1334,9 @@ mod tests {
         assert_eq!(iop.reboots, 1);
         assert!(iop.pads.open.is_empty());
         assert_eq!(iop.pads.vsyncs, 1);
-        assert_eq!(iop.pads.script.events, vec![(3, crate::pad::BTN_START)]);
+        assert_eq!(
+            iop.pads.script.events,
+            vec![(3, crate::pad::PadInput::pressed(crate::pad::BTN_START))]
+        );
     }
 }

@@ -1171,3 +1171,44 @@ All register/cause/format details below are from memory of public PS2 hardware d
   the voice counts as free while it still sounds.
 - **Not covered:** games driving libsd/freesd directly (sdrdrv `sceSdRemote` RPC, register-level SPU2 over IOP LLE)
   — SCHEDULE 26 (IOP devices) or a later HLE item; this model is the backend they will use.
+
+## D77 — 2026-12-13 — North star tools: stick items in `--pad-script`, frame capture by VSync, `--profile` (NEXT 1)
+- **Why now:** the owner uploaded the TyraCraft ELF + assets (sha256 match) → NEXT 1 (playable) comes before
+  SCHEDULE 16. Checking "past the welcome popup, does the player move?" needs scripted sticks, frames at chosen
+  VSyncs (one 11G-instruction run costs ~35 min, so several frames per run) and a time breakdown for the speed work.
+- **Stick items (`runtime-ps2/src/pad.rs`):** a script state is `+`-joined tokens: button names, `none`, or
+  `lx|ly|rx|ry=<0..255>` (decimal; 0 = left/up, 128 = centre, 255 = right/down, the DualShock byte convention; the
+  record carries rx, ry, lx, ly in data bytes 4..8). **Each event is a complete state**: unnamed buttons released,
+  unnamed sticks centred (same rule as buttons in D71, so an event never depends on earlier ones). A stick named twice
+  is an error. `PadScript::events` became `(vsync, PadInput)`. Alternative (sticks persist until changed): rejected,
+  makes `none` ambiguous.
+- **Frame capture by VSync (`run --frame-at "<vsync>:<png>,…"`, `--stop-at-vsync N`):** headless only; the run is
+  split into chunks and after each chunk the guest VSync counter (`intc.vblanks`, counts idle skips too) is
+  compared with the next target; the frame displayed then is written. Chunks are an exact split of one run (D68),
+  so capture does not change the run; a frame is taken at most one chunk (VSYNC_INTERVAL / 4 instructions) after
+  its VSync — deterministic, not frame-exact (frame-exact would need a hook in `interp_loop`, shared with native
+  ports). `--stop-at-vsync` ends the run at the first chunk boundary at or after VSync N (report: step limit).
+- **`run --profile`:** wall-time totals for coarse subsystems (GS primitive drawing, GS transfers, VIF/VU1, DMA
+  outside GS/VIF, IOP HLE per VSync incl. audio mixing, syscall HLE); "EE interpreter + rest" = total − their sum.
+  Timers sit at subsystem entry points (not per instruction), behind an `Option` so a run without `--profile` pays
+  one branch per entry. Reported in the run report (`profile`, JSON + text). Host-dependent numbers, never in tests'
+  expected values (tests check that the fields exist and add up).
+
+## D78 — 2026-12-13 — GS software rasterizer speed-up, bit-exact against a frozen reference (NEXT 1c)
+- **Why:** the first `--profile` of TyraCraft (3G instructions, main menu) spent **81 % of wall time in GS primitive
+  drawing** (0.55 ms per primitive), 18 % in the EE interpreter + rest, < 1 % in everything else. So the software
+  renderer, not the interpreter, is the first speed lever; the Vulkan path (NEXT 2) and native ports come after.
+- **Rule: output stays bit-identical.** The pre-D78 `raster.rs` is frozen as `raster/reference.rs` (test-only
+  oracle); random scenes (all frame/Z/texture formats, blend, alpha/depth tests, CLAMP, bilinear/LCM, scissors,
+  slivers, degenerate and huge coordinates) must leave the whole VRAM identical after every primitive.
+- **What changed:** triangles walk exact per-row spans from the integer edge functions (top-left rule as a threshold
+  0/1) with exact i64 stepping; Z/Gouraud sums in i64 when `area < 2^31` (else i128) and skipped when all three
+  vertices agree; per-primitive hoisting (CLAMP/ALPHA fields, `linear()` for LCM/FST, locators); a per-format page
+  table (`mem::Locator`, checked against `locate()` for all formats) replaces per-pixel swizzle math; power-of-two
+  REPEAT wrap by mask; a `floor_i32` without the libm call (falls back on huge/NaN). **Floating-point texture
+  coordinate expressions are unchanged** (incremental float stepping would change rounding). Measured ×1.5–2.3 per
+  scene (×1.9 on the bench mix, `bench_raster_old_vs_new`, ignored test).
+- **Bug fixed on the way:** bilinear's `floor(16·c) − 8` panicked in debug builds for huge/NaN coordinates (guest-
+  controlled); now `wrapping_sub` (release behaviour unchanged).
+- **Next levers:** textured sampling (~50 ns/pixel: f64 divides, 4 texel reads, TFX/blend); per-scene primitive
+  statistics in `--profile` to know which shapes dominate; then the GPU path.

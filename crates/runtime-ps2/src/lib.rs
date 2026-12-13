@@ -29,6 +29,7 @@ pub mod libhle;
 pub mod native;
 pub mod pad;
 pub mod port;
+pub mod profile;
 pub mod spu2;
 pub mod threads;
 pub mod timers;
@@ -101,6 +102,8 @@ pub struct RunReport {
     pub gs_prims: u64,
     pub gs_unsupported: pc_port_gpu_ps2::Unsupported,
     pub frame: Option<pc_port_gpu_ps2::Frame>,
+    /// Wall-clock profile (`None` unless [`Session::set_profile`], D77).
+    pub profile: Option<profile::Profile>,
 }
 
 pub struct Machine {
@@ -229,6 +232,12 @@ impl Session {
             return self.end;
         }
         let stdout = &mut self.stdout;
+        let t0 = self
+            .hs
+            .devices
+            .profile
+            .is_some()
+            .then(std::time::Instant::now);
         let (end, steps) = interp_loop(
             &m.image,
             &m.mm,
@@ -239,6 +248,9 @@ impl Session {
             max_steps,
             stop,
         );
+        if let (Some(t0), Some(p)) = (t0, self.hs.devices.profile.as_mut()) {
+            p.total += t0.elapsed();
+        }
         self.steps += steps;
         match end {
             LoopEnd::Done(Outcome::StepLimit) | LoopEnd::Stopped => {}
@@ -260,6 +272,13 @@ impl Session {
     /// The frame the GS displays right now (D39), if any.
     pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
         self.hs.devices.frame()
+    }
+
+    /// Turns the wall-clock profile on (fresh, zeroed) or off (D77). Call
+    /// before running; it does not change what the guest does.
+    pub fn set_profile(&mut self, on: bool) {
+        self.hs.devices.profile = on.then(profile::Profile::default);
+        self.hs.devices.gs.timing = on.then(Default::default);
     }
 
     /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
@@ -295,6 +314,7 @@ impl Session {
             gs_prims: hs.devices.gs.prims_drawn,
             frame: hs.devices.frame(),
             gs_unsupported: hs.devices.gs.unsupported.clone(),
+            profile: hs.devices.profile.clone(),
         }
     }
 }
@@ -450,6 +470,7 @@ pub fn service_interrupts(
     }
     for cause in hs.intc.poll() {
         if cause == intc::INTC_VBLANK_S {
+            let prof = hs.devices.prof_in(profile::Cat::IopVsync);
             hs.devices.vsync();
             hs.iop.audsrv_vsync();
             // The pad driver's per-frame DMA into the game's pad areas (D67).
@@ -459,6 +480,7 @@ pub fn service_interrupts(
                     st.mem[(addr.wrapping_add(k as u32) as u64 & mask) as usize] = *b;
                 }
             }
+            hs.devices.prof_out(prof);
         }
         hs.devices.raise(cause);
         for (addr, arg) in hs.intc.handlers_for(cause) {

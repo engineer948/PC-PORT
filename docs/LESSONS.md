@@ -3,10 +3,7 @@
 Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete obsolete entries.
 
 ## Gotchas
-- **CI confirmed (2026-12-01):** `windows-latest` has LLVM clang on PATH and it links with the preinstalled MSVC toolchain; ubuntu/macos/windows + lint all green on first run.
 - **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
-- **Windows binary I/O:** stdin/stdout are text mode on Windows; the C harness exchanges state via files opened `rb`/`wb`.
-- **Harness executable name:** needs `.exe` on Windows (`cfg!(windows)` in `difftest/src/cc.rs`).
 - **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
 - **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
@@ -14,7 +11,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-- **Detector gaps found by the MCP injection suite:** C0/C1 controls (ANSI escapes) were escaped but not *flagged*; the ASCII fast path skipped them. Fixed with rule `unicode.control`.
 
 - **Decoded-text rescans create false positives** (D58): decoding `'\u{FEFF}'` written in source code yields a real
   hidden char. From decoded variants take only High directive/action/secret findings, never `unicode.*`.
@@ -31,19 +27,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   2026-12-01 came from hand-aligned comments / reflowed lines. Constant-size `chunks_exact` → use `as_chunks`.
   The same lint then failed CI again in new code: **lint with CI's toolchain** — `rustup toolchain install stable`
   works in the session; run `cargo +stable clippy --workspace --all-targets -- -D warnings` before pushing.
-- **Toolchain drift:** CI uses `stable` (was 1.100 on 2026-12-01) while the local container had 1.97 → new clippy lints (e.g. `chunks_exact_to_as_chunks`) fail CI only. Run `rustup update stable` locally if possible, and treat new-lint CI failures as normal fixes.
 
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
-- **IR budget vs oracle budget:** the IR evaluator counts blocks, the oracle counts instructions; one MIPS step can cost several IR blocks (trap splits, jr dispatch). Fixed: IR budget = `max_steps × IR_BLOCKS_PER_STEP` (64).
 
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
-- **Form feed in license texts:** GPL texts contain \f page breaks; `unicode.control` no longer flags 0x0C (still escaped on output).
 
 - **Mutation-testing an untracked file:** `git checkout -- f` cannot restore a file that was never committed; back it
   up first (scratchpad) or commit before mutating.
-- **Hardware registers alias RAM today:** guest memory is `addr & (32 MiB - 1)`, so a store to 0x1000A000 (DMAC)
-  silently writes RAM 0xA000. TyraCraft hit this (D37). Fix with an MMIO layer before trusting any run past it.
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
   runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
@@ -297,3 +288,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   cpal 0.18 made `SampleRate`/`ChannelCount` plain integers and uses `cpal::Error` everywhere (older examples break).
 - **Check that a sed mutant applied** (D76): a pattern with the wrong indentation matched nothing, and the
   "surviving mutant" was the unchanged file. `grep -c` the mutated text before running the tests.
+- **TyraCraft assets come as `.7z`** and the container has no 7z: `pip install py7zr` + `python3 -I -m py7zr x
+  ASSETS.7z <dir>` inside `.quarantine/`; layout: `tyracraft-assets/{tyracraft.elf,textures,sounds,models,lang}` (D77).
+- **`pgrep -f pc-port-run` matches the waiting shell loop itself** (its command line contains the name): use
+  `pgrep -x <binary name>` to wait for a background run. Agents' cargo builds triple the wall time of a long run
+  on the 4-core container — start long north-star runs before or after agents, not alongside (D77).
+- **A run that ends at the step limit exits with code 1**: end-to-end tests check the JSON report, not the status.
+  `--frame-at` paths cannot contain `,` (item separator; `C:\x.png` works, the first `:` splits) (D77 agent).
+- **Identical frames do not mean "input ignored"** (D77): TyraCraft's frames stayed byte-identical with/without stick
+  input because the game drew *nothing* after the popup. Compare `gs.prims_drawn` between runs/VSyncs first.

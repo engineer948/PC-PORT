@@ -207,6 +207,19 @@ pub fn syscall(
     hs: &mut HleState,
     out: &mut dyn FnMut(&[u8]),
 ) -> Action {
+    let prof = hs.devices.prof_in(crate::profile::Cat::Syscall);
+    let a = syscall_inner(st, rf, mem_mask, hs, out);
+    hs.devices.prof_out(prof);
+    a
+}
+
+fn syscall_inner(
+    st: &mut GuestState,
+    rf: &RegFile,
+    mem_mask: u64,
+    hs: &mut HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Action {
     let pc = st.reg(PC) as u32;
     let num = st.reg(gpr(V1)) as u32 as i32;
     let mut new_unimplemented = None;
