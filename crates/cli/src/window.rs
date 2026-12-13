@@ -6,8 +6,8 @@ use crate::gamepad::{combine, Gamepads};
 use crate::host_audio::HostAudio;
 use crate::keys::{stick_bytes, Bindings, HeldKeys};
 use crate::overlay::{map_key, Action, Overlay};
-use crate::settings::{self, Settings};
 use crate::pacing::Pacer;
+use crate::settings::{self, Settings};
 use anyhow::{anyhow, Result};
 use pc_port_gpu_vk::WindowPresenter;
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
@@ -67,15 +67,15 @@ impl App<'_> {
     fn present(&mut self) -> Result<()> {
         if let (Some(p), Some((rgba, w, h))) = (self.presenter.as_mut(), self.last.as_ref()) {
             let shown;
-            let rgba = if self.overlay.is_open() {
-                let mut c = rgba.clone();
-                self.overlay.draw(&mut c, *w, *h);
+            let (rgba, w, h) = if self.overlay.is_open() {
+                let (mut c, w, h) = enlarge_for_overlay(rgba, *w, *h);
+                self.overlay.draw(&mut c, w, h);
                 shown = c;
-                &shown
+                (&shown, w, h)
             } else {
-                rgba
+                (rgba, *w, *h)
             };
-            p.present(rgba, *w, *h)
+            p.present(rgba, w, h)
                 .map_err(|e| anyhow!("--window: presenting the frame failed: {e}"))?;
         }
         Ok(())
@@ -296,11 +296,35 @@ impl ApplicationHandler for App<'_> {
     }
 }
 
+/// A copy of the frame, enlarged by an integer factor (nearest) when it is
+/// narrower than the window's default width, so the overlay text fits even
+/// on tiny guest frames.
+fn enlarge_for_overlay(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let k = WIDTH.div_ceil(w.max(1)).clamp(1, 16);
+    if k == 1 || rgba.len() < (w * h * 4) as usize {
+        return (rgba.to_vec(), w, h);
+    }
+    let mut out = Vec::with_capacity((w * k * h * k * 4) as usize);
+    for row in rgba.chunks((w * 4) as usize).take(h as usize) {
+        let mut line = Vec::with_capacity((w * k * 4) as usize);
+        for px in row.as_chunks::<4>().0 {
+            for _ in 0..k {
+                line.extend_from_slice(px);
+            }
+        }
+        for _ in 0..k {
+            out.extend_from_slice(&line);
+        }
+    }
+    (out, w * k, h * k)
+}
+
 /// Extra consumer of the captured guest samples (interleaved L/R s16, 48 kHz).
 pub type AudioSink<'a> = &'a mut (dyn FnMut(&[i16]) + 'a);
 
 /// Runs `session` in a window until the program ends (or `max_steps` is
 /// reached) and the window is closed, or the window is closed earlier.
+#[allow(clippy::too_many_arguments)]
 pub fn run_windowed<'a>(
     machine: &'a mut Machine,
     session: &'a mut Session,
@@ -336,7 +360,10 @@ pub fn run_windowed<'a>(
         max_steps,
         outcome_text,
         unthrottled,
-        help: format!("{}\nF1: settings overlay (pauses the game)", bindings.help()),
+        help: format!(
+            "{}\nF1: settings overlay (pauses the game)",
+            bindings.help()
+        ),
         held: HeldKeys::new(bindings),
         overlay: Overlay::new(settings),
         settings_path,
@@ -385,5 +412,27 @@ fn new_event_loop() -> Result<EventLoop<()>> {
                 "--window: the window system failed to start ({msg}); on Linux install libxkbcommon-x11 / libxkbcommon"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_frames_are_enlarged_for_the_overlay() {
+        // 2×1 frame: red, green → k = 320.clamp(..16) = 16.
+        let f = [255, 0, 0, 255, 0, 255, 0, 255];
+        let (c, w, h) = enlarge_for_overlay(&f, 2, 1);
+        assert_eq!((w, h), (32, 16));
+        assert_eq!(&c[0..4], &f[0..4]);
+        assert_eq!(&c[15 * 4..16 * 4], &f[0..4]);
+        assert_eq!(&c[16 * 4..17 * 4], &f[4..8]);
+        assert_eq!(&c[(15 * 32 + 31) * 4..], &f[4..8]);
+        // Wide frames stay as they are.
+        let big = vec![7u8; 640 * 2 * 4];
+        assert_eq!(enlarge_for_overlay(&big, 640, 2), (big.clone(), 640, 2));
+        // 128 wide → ×5.
+        assert_eq!(enlarge_for_overlay(&vec![0; 128 * 4], 128, 1).1, 640);
     }
 }

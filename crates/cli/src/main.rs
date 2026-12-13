@@ -15,7 +15,6 @@ mod capture;
 mod gamepad;
 mod host_audio;
 mod keys;
-#[allow(dead_code)] // wired into run --window by D79 step 3
 mod overlay;
 mod pacing;
 mod settings;
@@ -777,7 +776,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 }
             }
         };
-        let _ = &settings_path; // passed to the window with the overlay (D79)
         window::run_windowed(
             &mut m,
             &mut session,
@@ -786,6 +784,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             unthrottled,
             bindings,
             audio_out.as_ref().map(|_| &mut sink as window::AudioSink),
+            settings,
+            settings_path.clone(),
         )?;
         if let (Some((w, err)), Some(path)) = (wav_out, &audio_out) {
             let frames = w.data_bytes() / 4;

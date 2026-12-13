@@ -95,6 +95,7 @@ impl Overlay {
         self.open
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // item 17 reads it
     pub fn settings(&self) -> Settings {
         self.settings
     }

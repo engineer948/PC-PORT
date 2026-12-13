@@ -126,7 +126,6 @@ pub fn load(path: &Path) -> Result<Settings> {
 }
 
 /// Writes the settings file atomically (temp file, then rename over).
-#[allow(dead_code)] // used by the F1 overlay (D79 step 3)
 pub fn save(path: &Path, s: &Settings) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
