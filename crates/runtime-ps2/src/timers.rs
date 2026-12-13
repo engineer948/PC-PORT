@@ -170,6 +170,23 @@ impl Default for Timers {
     }
 }
 
+/// MODE of Timer 3 at boot (D80): the PS2 kernel owns T3 (its alarm timer)
+/// and keeps it counting H-BLANKs from boot, without interrupts until an
+/// alarm sets CMPE. Programs read T3 COUNT as a free-running clock (e.g. a
+/// frame-rate counter: ~262 ticks per NTSC frame); our HLE kernel must do the
+/// same or such a clock stands still.
+pub const T3_BOOT_MODE: u32 = MODE_CUE | 3;
+
+impl Timers {
+    /// Timers as the EE kernel leaves them at program start: T0..T2 off,
+    /// T3 counting H-BLANKs ([`T3_BOOT_MODE`], D80).
+    pub fn at_boot() -> Self {
+        let mut ts = Timers::default();
+        ts.t[3].mode = T3_BOOT_MODE;
+        ts
+    }
+}
+
 /// (timer index, register offset) of a timer register address.
 pub fn decode(addr: u32) -> Option<(usize, u32)> {
     let off = addr.checked_sub(TIMER_BASE)?;
