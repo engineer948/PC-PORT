@@ -201,6 +201,90 @@ pub fn locate(psm: u8, base: u32, bw: u32, x: u32, y: u32) -> Option<Loc> {
     })
 }
 
+/// One cell of a per-format page table: where a pixel inside page 0 lives.
+#[derive(Clone, Copy)]
+struct Cell {
+    word: u16,
+    shift: u8,
+}
+
+/// Page geometry of `psm`: (page width, page height, pages per row) for a
+/// buffer `bw` units wide. Same numbers as [`locate`] uses.
+fn page_geometry(psm: u8, bw: u32) -> (u32, u32, u32) {
+    let bw = bw.max(1);
+    match psm {
+        PSMT8 => (128, 64, (bw / 2).max(1)),
+        PSMT4 => (128, 128, (bw / 2).max(1)),
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => (64, 64, bw),
+        _ => (64, 32, bw),
+    }
+}
+
+/// Table of every (x % pw, y % ph) cell of page 0 for `psm`, built once from
+/// [`locate`] itself (so it cannot disagree with it).
+fn page_table(psm: u8) -> &'static [Cell] {
+    use std::sync::OnceLock;
+    static TABLES: [OnceLock<Vec<Cell>>; 64] = [const { OnceLock::new() }; 64];
+    TABLES[psm as usize & 63].get_or_init(|| {
+        let (pw, ph, _) = page_geometry(psm, 1);
+        let mut t = Vec::with_capacity((pw * ph) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                let l = locate(psm, 0, 1, x, y).expect("supported format");
+                t.push(Cell {
+                    word: l.word as u16,
+                    shift: l.shift as u8,
+                });
+            }
+        }
+        t
+    })
+}
+
+/// [`locate`] for many pixels of one buffer: the format's page layout is
+/// looked up in a precomputed table, leaving a few shifts and adds per
+/// pixel. `at(x, y)` returns exactly `locate(psm, base, bw, x, y)`
+/// (checked exhaustively in the tests).
+#[derive(Clone, Copy)]
+pub struct Locator {
+    cells: &'static [Cell],
+    base: u32,
+    ppr: u32,
+    pw_log: u32,
+    ph_log: u32,
+    bits: u32,
+}
+
+impl Locator {
+    /// `None` for formats [`locate`] does not know.
+    pub fn new(psm: u8, base: u32, bw: u32) -> Option<Locator> {
+        let bits = bpp(psm)?;
+        let (pw, ph, ppr) = page_geometry(psm, bw);
+        Some(Locator {
+            cells: page_table(psm),
+            base,
+            ppr,
+            pw_log: pw.trailing_zeros(),
+            ph_log: ph.trailing_zeros(),
+            bits,
+        })
+    }
+
+    /// Same as `locate(psm, base, bw, x, y).unwrap()`.
+    #[inline]
+    pub fn at(&self, x: u32, y: u32) -> Loc {
+        let (pw_mask, ph_mask) = ((1u32 << self.pw_log) - 1, (1u32 << self.ph_log) - 1);
+        let page = (y >> self.ph_log) * self.ppr + (x >> self.pw_log);
+        let c = self.cells[(((y & ph_mask) << self.pw_log) | (x & pw_mask)) as usize];
+        let a = self.base.wrapping_add(page * 2048 + c.word as u32);
+        Loc {
+            word: a as usize & (VRAM_WORDS - 1),
+            shift: c.shift as u32,
+            bits: self.bits,
+        }
+    }
+}
+
 /// Word address of pixel (x, y) for formats with one pixel per word
 /// (32/24-bit colour and Z, T8H, T4HL/HH); `None` otherwise.
 pub fn addr(psm: u8, base: u32, bw: u32, x: u32, y: u32) -> Option<usize> {
@@ -251,4 +335,36 @@ pub fn expand16(v: u32, texa: u64) -> [u8; 4] {
         texa as u8
     };
     [r, g, b, a]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Locator::at` equals `locate` for every supported format over a grid
+    /// of buffer bases and widths, including coordinates beyond one page.
+    #[test]
+    fn locator_matches_locate() {
+        let fmts = [
+            PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH, PSMZ32,
+            PSMZ24, PSMZ16, PSMZ16S,
+        ];
+        for psm in fmts {
+            for (base, bw) in [
+                (0, 1),
+                (2048 * 3, 10),
+                (0xFFFF_F000, 0),
+                (777, 33),
+                (64, 63),
+            ] {
+                let l = Locator::new(psm, base, bw).unwrap();
+                for y in (0..300).chain([1000, 2047, 4095]) {
+                    for x in (0..300).chain([1000, 2047, 4095]) {
+                        assert_eq!(Some(l.at(x, y)), locate(psm, base, bw, x, y), "{psm:#x}");
+                    }
+                }
+            }
+        }
+        assert!(Locator::new(0x05, 0, 1).is_none() && locate(0x05, 0, 1, 0, 0).is_none());
+    }
 }

@@ -12,28 +12,58 @@
 //! Bilinear sampling uses texel centres (coordinate − 0.5) with 4 fraction
 //! bits per axis; mipmap levels are not implemented (level 0 only).
 
+//! Speed (D78): everything that is constant per primitive is computed once
+//! (`target`), triangles walk an exact per-row span instead of the whole
+//! bounding box, and the hot per-pixel paths avoid redundant work. Every
+//! shortcut is bit-exact; `raster/reference.rs` keeps the old implementation
+//! as the oracle of a randomized differential test (`raster/tests.rs`).
+
 use crate::{bits, mem, reg, Gs, Vertex};
 
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod tests;
+
 struct Target {
-    psm: u8,
-    base: u32,
-    bw: u32,
+    /// Frame buffer pixel locator, `None` for formats the GS does not know.
+    loc: Option<mem::Locator>,
     mask: u32,
     sc: (i32, i32, i32, i32), // x0, x1, y0, y1 inclusive
-    /// ALPHA register when blending is on (PRIM.ABE).
-    alpha: Option<u64>,
+    /// ALPHA register fields when blending is on (PRIM.ABE).
+    alpha: Option<Blend>,
     tex: Option<Tex>,
     depth: Option<Depth>,
     /// Alpha test (TEST.ATE): ATST, AREF, AFAIL.
     atest: Option<(u64, u8, u64)>,
 }
 
+/// ALPHA register fields (A, B, C, D selectors and FIX), extracted once.
+#[derive(Clone, Copy)]
+struct Blend {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    fix: i32,
+}
+
+impl Blend {
+    fn new(al: u64) -> Blend {
+        Blend {
+            a: bits(al, 0, 2),
+            b: bits(al, 2, 2),
+            c: bits(al, 4, 2),
+            d: bits(al, 6, 2),
+            fix: bits(al, 32, 8) as i32,
+        }
+    }
+}
+
 /// Depth buffer and test (TEST.ZTE, ZBUF), D46.
 #[derive(Clone, Copy)]
 struct Depth {
-    psm: u8,
-    base: u32,
-    bw: u32,
+    loc: mem::Locator,
     ztst: u64,
     write: bool,
 }
@@ -41,18 +71,21 @@ struct Depth {
 /// Texture state of one primitive (TEX0, CLAMP, TEXA, PRIM.FST).
 #[derive(Clone, Copy)]
 struct Tex {
-    psm: u8,
-    base: u32,
-    bw: u32,
+    loc: mem::Locator,
     w: i32,
     h: i32,
     tcc: bool,
     tfx: u8,
-    clamp: u64,
+    /// CLAMP fields (WMS, WMT, MINU, MAXU, MINV, MAXV), extracted once.
+    wms: u64,
+    wmt: u64,
+    minu: i32,
+    maxu: i32,
+    minv: i32,
+    maxv: i32,
     texa: u64,
     fst: bool,
     /// CLUT entry format and offset (CSA) for indexed textures (D47).
-    cpsm: u8,
     csa: usize,
     /// TEX1 fields: LCM, MMAG (linear), MMIN (0..5), L, K (signed, 1/16).
     lcm: bool,
@@ -60,6 +93,19 @@ struct Tex {
     mmin: u8,
     l: u32,
     k: i32,
+    /// Texel source format: the CLUT entry format for indexed textures.
+    indexed: bool,
+    fmt: u8,
+    /// `linear(tx, q)` when it does not depend on q (see [`const_linear`]).
+    lin: Option<bool>,
+}
+
+/// `linear` is independent of q when LCM = 1 (LOD = K) and for FST = 1 where
+/// q is the constant 1.0: log2(1.0) = 0.0 exactly, so LOD = 0.0 · 2^L + K = K
+/// (K / 16 is never -0.0). Evaluating it once per primitive is therefore the
+/// same value the per-pixel call would return.
+fn const_linear(tx: &Tex) -> Option<bool> {
+    (tx.lcm || tx.fst).then(|| linear(tx, 1.0))
 }
 
 /// Texture coordinates of a vertex in 1/16 texel units (FST = 1) or as
@@ -80,7 +126,7 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
         gs.note_format(psm);
     }
     let attrs = gs.attrs();
-    let alpha = (bits(attrs, 6, 1) == 1).then(|| gs.regs[reg::ALPHA_1 as usize + ctxt]);
+    let alpha = (bits(attrs, 6, 1) == 1).then(|| Blend::new(gs.regs[reg::ALPHA_1 as usize + ctxt]));
     let tex = if bits(attrs, 4, 1) == 1 {
         let t0 = gs.regs[reg::TEX0_1 as usize + ctxt];
         let tpsm = bits(t0, 20, 6) as u8;
@@ -90,25 +136,36 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
             if bits(t1, 2, 3) > 0 && mmin >= 2 {
                 gs.unsupported.mipmapped_prims += 1;
             }
-            Some(Tex {
+            let clamp = gs.regs[reg::CLAMP_1 as usize + ctxt];
+            let indexed = mem::indexed(tpsm);
+            let cpsm = bits(t0, 51, 4) as u8;
+            let mut tx = Tex {
                 lcm: bits(t1, 0, 1) == 1,
                 mmag: bits(t1, 5, 1) == 1,
                 mmin,
                 l: bits(t1, 19, 2) as u32,
                 k: ((bits(t1, 32, 12) as i32) << 20) >> 20,
-                psm: tpsm,
-                base: bits(t0, 0, 14) as u32 * 64,
-                bw: bits(t0, 14, 6) as u32,
+                loc: mem::Locator::new(tpsm, bits(t0, 0, 14) as u32 * 64, bits(t0, 14, 6) as u32)
+                    .expect("bpp checked"),
                 w: 1 << bits(t0, 26, 4).min(10),
                 h: 1 << bits(t0, 30, 4).min(10),
                 tcc: bits(t0, 34, 1) == 1,
                 tfx: bits(t0, 35, 2) as u8,
-                clamp: gs.regs[reg::CLAMP_1 as usize + ctxt],
+                wms: bits(clamp, 0, 2),
+                wmt: bits(clamp, 2, 2),
+                minu: bits(clamp, 4, 10) as i32,
+                maxu: bits(clamp, 14, 10) as i32,
+                minv: bits(clamp, 24, 10) as i32,
+                maxv: bits(clamp, 34, 10) as i32,
                 texa: gs.regs[reg::TEXA as usize],
                 fst: bits(attrs, 8, 1) == 1,
-                cpsm: bits(t0, 51, 4) as u8,
                 csa: bits(t0, 56, 5) as usize,
-            })
+                indexed,
+                fmt: if indexed { cpsm } else { tpsm },
+                lin: None,
+            };
+            tx.lin = const_linear(&tx);
+            Some(tx)
         } else {
             gs.note_format(tpsm);
             gs.unsupported.textured_prims += 1;
@@ -123,9 +180,9 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     let depth = if bits(test, 16, 1) == 1 {
         if mem::bpp(zpsm).is_some() {
             Some(Depth {
-                psm: zpsm,
-                base: bits(zb, 0, 9) as u32 * 2048,
-                bw: bits(f, 16, 6) as u32, // the Z buffer has the frame's width
+                // the Z buffer has the frame's width
+                loc: mem::Locator::new(zpsm, bits(zb, 0, 9) as u32 * 2048, bits(f, 16, 6) as u32)
+                    .expect("bpp checked"),
                 ztst: bits(test, 17, 2),
                 write: bits(zb, 32, 1) == 0,
             })
@@ -144,9 +201,7 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
         tex,
         depth,
         atest,
-        psm,
-        base: bits(f, 0, 9) as u32 * 2048,
-        bw: bits(f, 16, 6) as u32,
+        loc: mem::Locator::new(psm, bits(f, 0, 9) as u32 * 2048, bits(f, 16, 6) as u32),
         mask: (f >> 32) as u32,
         sc: (
             bits(s, 0, 11) as i32,
@@ -161,6 +216,11 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     if x < t.sc.0 || x > t.sc.1 || y < t.sc.2 || y > t.sc.3 || x < 0 || y < 0 {
         return;
     }
+    plot_in(gs, t, x, y, c, z);
+}
+
+/// [`plot`] for a pixel already known to be inside the scissor and >= 0.
+fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     // Alpha test: on failure AFAIL picks what is still written
     // (0 nothing, 1 frame only, 2 Z only, 3 frame RGB only).
     let (mut write_fb, mut write_z, mut mask) = (true, true, t.mask);
@@ -191,9 +251,7 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     // Depth test (ZTST 0 never, 1 always, 2 ≥, 3 >) against the Z buffer;
     // z saturates at the format's maximum (D46, D47).
     if let Some(d) = &t.depth {
-        let Some(za) = mem::locate(d.psm, d.base, d.bw, x as u32, y as u32) else {
-            return;
-        };
+        let za = d.loc.at(x as u32, y as u32);
         let max = za.mask();
         let (z, old) = (z.min(max), mem::read(&gs.vram, za));
         let pass = match d.ztst {
@@ -206,16 +264,33 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
             return;
         }
         if write_z && d.write {
-            mem::write(&mut gs.vram, za, z, 0);
+            if za.bits == 32 {
+                // A full-word field: `mem::write(.., z, 0)` stores z as is.
+                gs.vram[za.word] = z;
+            } else {
+                mem::write(&mut gs.vram, za, z, 0);
+            }
         }
     }
     if !write_fb {
         return;
     }
-    if let Some(l) = mem::locate(t.psm, t.base, t.bw, x as u32, y as u32) {
+    if let Some(fl) = &t.loc {
+        let l = fl.at(x as u32, y as u32);
+        if l.bits == 32 {
+            // Full-word field (shift 0, mask u32::MAX): `mem::read` is the
+            // word and `mem::write(v, keep)` is `(old & keep) | (v & !keep)`.
+            let old = gs.vram[l.word];
+            let c = match &t.alpha {
+                Some(al) => blend(al, c, old.to_le_bytes()),
+                None => c,
+            };
+            gs.vram[l.word] = (old & mask) | (u32::from_le_bytes(c) & !mask);
+            return;
+        }
         let old = mem::read(&gs.vram, l);
         let c16 = l.bits == 16;
-        let c = match t.alpha {
+        let c = match &t.alpha {
             // A 16-bit destination's alpha is 0x80 when its A bit is set.
             Some(al) if c16 => blend(al, c, mem::expand16(old, 0x80 << 32)),
             Some(al) => blend(al, c, old.to_le_bytes()),
@@ -232,21 +307,20 @@ fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
 /// `((A - B) * C >> 7) + D` per colour channel, clamped to 0..=255; the
 /// source alpha is kept. A/B/D: 0 = source, 1 = destination, 2 = 0;
 /// C: 0 = source alpha, 1 = destination alpha, 2 = FIX.
-fn blend(al: u64, cs: [u8; 4], cd: [u8; 4]) -> [u8; 4] {
+fn blend(al: &Blend, cs: [u8; 4], cd: [u8; 4]) -> [u8; 4] {
     let col = |sel: u64, i: usize| match sel {
         0 => cs[i] as i32,
         1 => cd[i] as i32,
         _ => 0,
     };
-    let c = match bits(al, 4, 2) {
+    let c = match al.c {
         0 => cs[3] as i32,
         1 => cd[3] as i32,
-        _ => bits(al, 32, 8) as i32,
+        _ => al.fix,
     };
     let mut out = cs;
     for (i, o) in out.iter_mut().enumerate().take(3) {
-        let v =
-            (((col(bits(al, 0, 2), i) - col(bits(al, 2, 2), i)) * c) >> 7) + col(bits(al, 6, 2), i);
+        let v = (((col(al.a, i) - col(al.b, i)) * c) >> 7) + col(al.d, i);
         *o = v.clamp(0, 255) as u8;
     }
     out
@@ -258,7 +332,12 @@ fn blend(al: u64, cs: [u8; 4], cd: [u8; 4]) -> [u8; 4] {
 /// hardware behaviour UNVERIFIED).
 fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
     match mode {
-        0 => c.rem_euclid(size),
+        // `size` is a power of two (1 << 0..=10), where two's-complement
+        // masking equals the Euclidean remainder, also for negative `c`.
+        0 => {
+            debug_assert!(size > 0 && size & (size - 1) == 0);
+            c & (size - 1)
+        }
         1 => c.clamp(0, size - 1),
         2 => c.max(lo).min(hi),
         _ => (c & lo) | hi,
@@ -268,32 +347,27 @@ fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
 /// Texel colour at (u, v) in texels, after wrapping. PSMCT24 and 16-bit
 /// alpha come from TEXA; indexed formats go through the CLUT (D47).
 fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
-    let cl = t.clamp;
-    let u = wrap(
-        bits(cl, 0, 2),
-        u,
-        t.w,
-        bits(cl, 4, 10) as i32,
-        bits(cl, 14, 10) as i32,
-    );
-    let v = wrap(
-        bits(cl, 2, 2),
-        v,
-        t.h,
-        bits(cl, 24, 10) as i32,
-        bits(cl, 34, 10) as i32,
-    );
-    let l = mem::locate(t.psm, t.base, t.bw, u as u32 & 0x7FF, v as u32 & 0x7FF);
-    let raw = l.map_or(0, |l| mem::read(&gs.vram, l));
-    let (raw, fmt) = if mem::indexed(t.psm) {
-        let i = if l.is_some_and(|l| l.bits == 4) {
+    texel_wrapped(
+        gs,
+        t,
+        wrap(t.wms, u, t.w, t.minu, t.maxu),
+        wrap(t.wmt, v, t.h, t.minv, t.maxv),
+    )
+}
+
+/// [`texel`] for coordinates that already went through [`wrap`].
+fn texel_wrapped(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
+    let l = t.loc.at(u as u32 & 0x7FF, v as u32 & 0x7FF);
+    let raw = mem::read(&gs.vram, l);
+    let (raw, fmt) = if t.indexed {
+        let i = if l.bits == 4 {
             t.csa * 16 + raw as usize
         } else {
             raw as usize
         };
-        (gs.clut[i & 511], t.cpsm)
+        (gs.clut[i & 511], t.fmt)
     } else {
-        (raw, t.psm)
+        (raw, t.fmt)
     };
     if mem::bpp(fmt) == Some(16) {
         return mem::expand16(raw, t.texa);
@@ -342,12 +416,30 @@ fn shade(gs: &Gs, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
         (0.0, 0.0)
     };
     let q = if tx.fst { 1.0 } else { c[2].abs() };
-    let tc = if linear(tx, q) {
+    let tc = if tx.lin.unwrap_or_else(|| linear(tx, q)) {
         bilinear(gs, tx, u, v)
     } else {
-        texel(gs, tx, u.floor() as i32, v.floor() as i32)
+        texel(gs, tx, floor_i32(u), floor_i32(v))
     };
     tfx(tx, tc, f)
+}
+
+/// `c.floor() as i32` (saturating, NaN = 0) without the libm `floor` call
+/// the baseline x86-64 target needs. Inside (-2^31, 2^31) the truncating cast
+/// is exact and floor differs from it only for negative non-integers, by one;
+/// everything else (huge, NaN, infinities) takes the original expression.
+#[inline]
+fn floor_i32(c: f64) -> i32 {
+    if c > -2147483648.0 && c < 2147483648.0 {
+        let t = c as i32;
+        if (t as f64) > c {
+            t - 1
+        } else {
+            t
+        }
+    } else {
+        c.floor() as i32
+    }
 }
 
 /// Whether TEX1 asks for bilinear sampling at interpolated `q` (> 0).
@@ -369,15 +461,25 @@ fn linear(tx: &Tex, q: f64) -> bool {
 /// Bilinear sample at (u, v) texels: the four texels around the point
 /// (u − 0.5, v − 0.5), each wrapped by CLAMP, weighted in 1/16 steps.
 fn bilinear(gs: &Gs, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
-    let fix = |c: f64| (c * 16.0).floor() as i32 - 8;
+    let fix = |c: f64| floor_i32(c * 16.0) - 8;
     let (uu, vv) = (fix(u), fix(v));
     let (u0, v0) = (uu >> 4, vv >> 4);
     let (fu, fv) = ((uu & 15) as u32, (vv & 15) as u32);
+    // Each wrapped coordinate is shared by two of the four texels, so wrap
+    // each of the four distinct ones once (`wrap` is a pure function).
+    let wu = [
+        wrap(tx.wms, u0, tx.w, tx.minu, tx.maxu),
+        wrap(tx.wms, u0 + 1, tx.w, tx.minu, tx.maxu),
+    ];
+    let wv = [
+        wrap(tx.wmt, v0, tx.h, tx.minv, tx.maxv),
+        wrap(tx.wmt, v0 + 1, tx.h, tx.minv, tx.maxv),
+    ];
     let t = [
-        texel(gs, tx, u0, v0),
-        texel(gs, tx, u0 + 1, v0),
-        texel(gs, tx, u0, v0 + 1),
-        texel(gs, tx, u0 + 1, v0 + 1),
+        texel_wrapped(gs, tx, wu[0], wv[0]),
+        texel_wrapped(gs, tx, wu[1], wv[0]),
+        texel_wrapped(gs, tx, wu[0], wv[1]),
+        texel_wrapped(gs, tx, wu[1], wv[1]),
     ];
     let w = [
         (16 - fu) * (16 - fv),
@@ -419,18 +521,29 @@ pub fn sprite(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex) {
         }
     };
     let (swx, swy) = (a.x > b.x, a.y > b.y);
+    // The coordinates are separable: u depends on x only, v on y only and q
+    // is constant, so each is evaluated once (same expression as before)
+    // instead of once per pixel. Clamped to the scissor, so at most 2048.
+    let textured = t.tex.is_some();
+    let cu: Vec<f64> = if textured {
+        (px0..=px1).map(|x| at(x, x0, x1, 0, swx)).collect()
+    } else {
+        Vec::new()
+    };
+    let q = if swx { cb[2] } else { ca[2] };
     for y in py0..=py1 {
-        for x in px0..=px1 {
-            let c = if t.tex.is_some() {
-                let cv = at(y, y0, y1, 1, swy);
-                let cu = at(x, x0, x1, 0, swx);
-                let q = if swx { [cb[2], ca[2]] } else { [ca[2], cb[2]] };
-                [cu, cv, q[0]]
-            } else {
-                [0.0; 3]
-            };
-            let px = shade(gs, &t, c, b.rgba);
-            plot(gs, &t, x, y, px, b.z);
+        if !textured {
+            // No texture: every pixel is the flat colour (inside the scissor
+            // by construction, so no bounds test).
+            for x in px0..=px1 {
+                plot_in(gs, &t, x, y, b.rgba, b.z);
+            }
+            continue;
+        }
+        let cv = at(y, y0, y1, 1, swy);
+        for (i, x) in (px0..=px1).enumerate() {
+            let px = shade(gs, &t, [cu[i], cv, q], b.rgba);
+            plot_in(gs, &t, x, y, px, b.z);
         }
     }
 }
@@ -500,47 +613,104 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
     let incl = |a: Vertex, b: Vertex| (a.y == b.y && b.x > a.x) || b.y < a.y;
     let edges = [(v[1], v[2]), (v[2], v[0]), (v[0], v[1])];
     let cs: [[f64; 3]; 3] = std::array::from_fn(|k| coords(&t, &v[k]));
-    for py in miny..=maxy {
-        for px in minx..=maxx {
-            let (sx, sy) = (16 * px as i64, 16 * py as i64);
-            let w: [i64; 3] = std::array::from_fn(|k| e(edges[k].0, edges[k].1, sx, sy));
-            let inside = (0..3).all(|k| w[k] > 0 || (w[k] == 0 && incl(edges[k].0, edges[k].1)));
-            if !inside {
-                continue;
-            }
-            let c = if gouraud {
-                std::array::from_fn(|i| {
-                    let s: i64 = (0..3).map(|k| w[k] * v[k].rgba[i] as i64).sum();
-                    (s / area).clamp(0, 255) as u8
-                })
-            } else {
-                flat
-            };
-            // Edge weight k belongs to the vertex opposite edge k.
-            let tcs = if t.tex.is_some() {
-                std::array::from_fn(|i| {
-                    (0..3).map(|k| w[k] as f64 * cs[k][i]).sum::<f64>() / area as f64
-                })
-            } else {
-                [0.0; 3]
-            };
-            let c = shade(gs, &t, tcs, c);
-            let z = ((0..3).map(|k| w[k] as i128 * v[k].z as i128).sum::<i128>() / area as i128)
-                .clamp(0, u32::MAX as i128) as u32;
-            plot(gs, &t, px, py, c, z);
-        }
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn region_clamp_with_min_above_max_gives_max_instead_of_panicking() {
-        // Guest-controlled CLAMP fields (D70): MINU > MAXU must not panic.
-        assert_eq!(super::wrap(2, 5, 64, 30, 10), 10);
-        assert_eq!(super::wrap(2, 40, 64, 30, 10), 10);
-        assert_eq!(super::wrap(2, 5, 64, 10, 30), 10);
-        assert_eq!(super::wrap(2, 20, 64, 10, 30), 20);
-        assert_eq!(super::wrap(2, 40, 64, 10, 30), 30);
+    // Edge function k at pixel (px, py) is exactly
+    //   w_k = ca_k + sx_k * px,   ca_k = dx_k * (16 py - a.y) + dy_k * a.x,
+    //   sx_k = -16 * dy_k         (dx = b.x - a.x, dy = b.y - a.y),
+    // all in i64 (|coordinates| < 2^17 from the 16-bit XYZ registers minus
+    // XYOFFSET, so every product is far below 2^63), i.e. the very same
+    // integers the per-pixel `e()` produced. A pixel is inside iff
+    // w_k >= thr_k for all k, where thr_k = 0 for top/left edges (w = 0 is
+    // drawn) and 1 otherwise (need w > 0).
+    let dx: [i64; 3] = std::array::from_fn(|k| edges[k].1.x as i64 - edges[k].0.x as i64);
+    let dy: [i64; 3] = std::array::from_fn(|k| edges[k].1.y as i64 - edges[k].0.y as i64);
+    let sx: [i64; 3] = dy.map(|d| -16 * d);
+    let thr: [i64; 3] = std::array::from_fn(|k| i64::from(!incl(edges[k].0, edges[k].1)));
+    let row_base = |py: i32| -> [i64; 3] {
+        std::array::from_fn(|k| {
+            dx[k] * (16 * py as i64 - edges[k].0.y as i64) + dy[k] * edges[k].0.x as i64
+        })
+    };
+
+    // Per-primitive decisions (each only skips work whose result is unused
+    // or provably equal to what the general formula gives).
+    let textured = t.tex.is_some();
+    let fst = t.tex.as_ref().is_some_and(|tx| tx.fst);
+    // Z is only consumed by the depth test.
+    let need_z = t.depth.is_some();
+    // Inside the triangle w_k >= 0 and w_0 + w_1 + w_2 = area (the sum of
+    // the three edge functions is the area expression itself), so
+    // sum(w_k * z_k) <= area * (2^32 - 1): fits i64 when area < 2^31 and is
+    // then non-negative, making the i64 quotient identical to the i128 one.
+    let z_small = area < 1 << 31;
+    let z_const = v[0].z == v[1].z && v[1].z == v[2].z; // sum(w_k) z / area = z
+    let chan_const: [bool; 4] =
+        std::array::from_fn(|i| v[0].rgba[i] == v[1].rgba[i] && v[1].rgba[i] == v[2].rgba[i]);
+
+    let mut base = row_base(miny);
+    for py in miny..=maxy {
+        // Exact [lo, hi] of the pixels with all three tests passing.
+        let (mut lo, mut hi) = (minx as i64, maxx as i64);
+        for k in 0..3 {
+            let (c, s) = (base[k], sx[k]);
+            if s == 0 {
+                if c < thr[k] {
+                    hi = lo - 1;
+                }
+            } else if s > 0 {
+                // c + s*px >= thr  <=>  px >= ceil((thr - c) / s)
+                lo = lo.max((thr[k] - c + s - 1).div_euclid(s));
+            } else {
+                // c + s*px >= thr  <=>  px <= floor((c - thr) / -s)
+                hi = hi.min((c - thr[k]).div_euclid(-s));
+            }
+        }
+        if lo <= hi {
+            let mut w: [i64; 3] = std::array::from_fn(|k| base[k] + sx[k] * lo);
+            for px in lo as i32..=hi as i32 {
+                let c = if gouraud {
+                    std::array::from_fn(|i| {
+                        if chan_const[i] {
+                            // sum(w_k) c / area = c exactly.
+                            return v[0].rgba[i];
+                        }
+                        let s: i64 = (0..3).map(|k| w[k] * v[k].rgba[i] as i64).sum();
+                        (s / area).clamp(0, 255) as u8
+                    })
+                } else {
+                    flat
+                };
+                // Edge weight k belongs to the vertex opposite edge k.
+                // Same float expression and order as ever (no stepping).
+                let c = if textured {
+                    let tcs = std::array::from_fn(|i| {
+                        if fst && i == 2 {
+                            return 0.0; // q is 1.0 for FST, never read
+                        }
+                        (0..3).map(|k| w[k] as f64 * cs[k][i]).sum::<f64>() / area as f64
+                    });
+                    shade(gs, &t, tcs, c)
+                } else {
+                    c
+                };
+                let z = if !need_z {
+                    0
+                } else if z_const {
+                    v[0].z
+                } else if z_small {
+                    ((0..3).map(|k| w[k] * v[k].z as i64).sum::<i64>() / area) as u32
+                } else {
+                    ((0..3).map(|k| w[k] as i128 * v[k].z as i128).sum::<i128>() / area as i128)
+                        .clamp(0, u32::MAX as i128) as u32
+                };
+                plot_in(gs, &t, px, py, c, z);
+                for k in 0..3 {
+                    w[k] += sx[k];
+                }
+            }
+        }
+        for k in 0..3 {
+            base[k] += 16 * dx[k];
+        }
     }
 }
