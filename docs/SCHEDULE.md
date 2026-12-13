@@ -12,6 +12,7 @@ host input, button script, live real-time loop, audsrv) — with or without the 
 without the ELF; NEXT 1 stays first until TyraCraft is checked past its language menu (needs the ELF).
 2026-12-12 (PR #48, D72): item 11 done; item 12's leftover needs a real display (not possible in the session container).
 2026-12-12 (PR #49): item 13 done (D73); ELF uploaded → north star first: CD clock runs with guest time (D74).
+2026-12-13 (PR #50): item 14 done (D75); item 12 still waits for the owner's real-display check.
 
 | # | planned | item | status |
 |---|---|---|---|
@@ -28,7 +29,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 | 11 | 12-14 | Vulkan 3: blending, depth/alpha test, texture cache + VRAM transfer sync, all formats/CLUT | done (PR #48, D72: + lines; texture cache moot on the VRAM mirror; wiring into `run --window` = NEXT 2) |
 | 12 | 12-15 | Live window run loop: continuous run, real-time VSync pacing (fake-clock tests), unthrottled option | partial: done in D71 (PR #45: 59.94 Hz deadlines, re-anchor, `--unthrottled`); left: runtime check on a real display (no Vulkan driver in the session container) |
 | 13 | 12-16 | Pad input: keyboard + gamepad (open-source dependency), padman/libpad HLE (ps2sdk facts only), key bindings next to the port | done (PR #49, D73: new-padman protocol 0x80000100, `--keys`/`pc-port-keys.txt`, gilrs gamepads behind feature `gamepad`; D67/D71 earlier parts) |
-| 14 | 12-17 | Audio 1: audsrv RPC HLE, host audio output (dependency decision), `--audio-out out.wav` | partial: silent audsrv HLE with ring-buffer model + VSync drain done in D71 (PR #45); left: keep the PCM bytes, `--audio-out out.wav`, host output (dependency), fill-buffer callback (IOP → EE RPC) |
+| 14 | 12-17 | Audio 1: audsrv RPC HLE, host audio output (dependency decision), `--audio-out out.wav` | done (PR #50, D75: PCM ring → 48 kHz frames, `--audio-out`, cpal behind feature `audio`, IOP → EE callback RPC; D71 earlier part) |
 | 15 | 12-18 | Audio 2: minimal SPU2 (voices, ADPCM decode, volume) for libsd/freesd users | open |
 | 16 | 12-19 | Settings overlay 1: F1 overlay, config file next to the port, internal resolution scaling | open |
 | 17 | 12-20 | Settings overlay 2: FSR 1 (MIT, license check + CREDITS), texture filtering, aspect ratio, frame limiter | open |

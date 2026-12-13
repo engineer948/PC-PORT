@@ -1134,7 +1134,8 @@ All register/cause/format details below are from memory of public PS2 hardware d
   consuming and just skips the callback (no audio stall). STOP_AUDIO clears the threshold (as before).
 - **`--audio-out out.wav` (CLI):** streams the captured frames into a 48 kHz stereo 16-bit PCM WAV (own ~60-line
   writer, header sizes patched on close; no dependency), headless and window runs.
-- **Host output (`cli/src/host_audio.rs`):** cpal (Apache-2.0; ALSA on Linux via alsa-sys → `libasound2-dev` /
+- **Host output (`cli/src/host_audio.rs`):** cpal =0.18.2 (Apache-2.0; 14 new transitive crates, all MIT/Apache/BSD/Zlib —
+  alsa/alsa-sys on Linux, coreaudio-rs/objc2-* on macOS, the existing `windows` crates on Windows; ALSA on Linux via alsa-sys → `libasound2-dev` /
   `alsa-lib-devel`, CoreAudio, WASAPI) behind the cargo feature **`audio`** of `pc-port` (off by default, like
   `gamepad`; CI + release enable it). Only `run --window` plays sound (headless runs are not real time). The EE
   thread pushes frames into a shared queue; the cpal callback pulls, plays silence on underrun, and the queue is

@@ -3,17 +3,18 @@
 Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-by-day big tasks), `docs/STATUS.md`,
 `docs/LESSONS.md` first. Principles: DECISIONS D17 (generic PS2 conversion, no per-game hacks), D18 (no closed
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
-`cargo +stable clippy --workspace --all-targets --features pc-port/gamepad -- -D warnings` (CI toolchain; run
-`rustup update stable` first, LESSONS). Linux builds with the gamepad feature need `libudev-dev` (`systemd-devel`).
+`cargo +stable clippy --workspace --all-targets --features pc-port/gamepad,pc-port/audio -- -D warnings` (CI toolchain; run
+`rustup update stable` first, LESSONS). Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
 
-## Where we are (2026-12-12, after D73/D74)
-- **North star TyraCraft** (D28/D29): with the running CD clock (D74) it **loads its world**: "Welcome to TyraCraft!"
-  popup over the world (hotbar, sky, textured blocks) at 11G insns / 4458 VSyncs. The owner ran it in the window on
-  Fedora: world visible, very slow, no movement before the keyboard sticks (D73) existed. ELF + assets come from the
-  owner per session (sha256 f4f62a54…7b1eb; both downloadable from github.com/Wellinator/tyracraft release
-  v0.86.140: `Tyracraft.-.v0.86.140-pre-alpha.elf`, `ASSETS.7z` sha256 2505a87b…a661) into `.quarantine/`.
-- **SCHEDULE 13 done** (D73, PR #49): new-padman protocol, bindings file, gilrs gamepads, keyboard sticks, tap hold.
-- Run report now has `threads` + `semas` (use them first when a run "hangs").
+## Where we are (2026-12-13, after D75)
+- **North star TyraCraft** (D28/D29): loads its world (D74; "Welcome to TyraCraft!" popup at 11G insns / 4458
+  VSyncs); the owner ran it in the window on Fedora (very slow). ELF + assets come from the owner per session
+  (sha256 f4f62a54…7b1eb; github.com/Wellinator/tyracraft release v0.86.140: `Tyracraft.-.v0.86.140-pre-alpha.elf`,
+  `ASSETS.7z` sha256 2505a87b…a661) into `.quarantine/`. Not uploaded in the D75 session.
+- **SCHEDULE 14 done** (D75): audsrv renders real PCM (48 kHz stereo), `run --audio-out out.wav`, cpal output in
+  `run --window` (feature `audio`), IOP → EE fill-buffer callback RPC. **Unverified:** the callback against a real
+  ps2sdk EE library and playback on a real device → with the ELF, run `--audio-out` and check `cb_calls`/the WAV;
+  ask the owner whether the window plays sound on Fedora (`--features pc-port/gamepad,pc-port/audio` build).
 
 ## ORDER
 1. **OWNER GOAL: TyraCraft PLAYABLE in the window** (ELF needed for checks; without it, work on 1c/2).
@@ -30,8 +31,9 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
    DECISIONS first: VRAM ownership (GPU mirror as truth, CPU copy only for `--frame`), present from the mirror,
    batching many primitives per dispatch. Test: a headless `Session` run with both renderers gives the same frames.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs a real display (the owner's window run on
-   Fedora counts as a smoke test once they confirm pacing) → then **14 Audio 1** (keep PCM, `--audio-out out.wav`,
-   host output dependency decision, IOP → EE fill-buffer callback), 15 SPU2.
+   Fedora counts once they confirm pacing) → then **15 Audio 2: minimal SPU2** (ADPCM decode, voices, volume; start
+   with audsrv's ADPCM path — `load_adpcm` already knows the sample address/size in IOP RAM, play/is-playing are
+   stubs in `runtime-ps2/src/audsrv.rs`; mix voices into the same 512-frame blocks as the PCM stream, D75).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — TyraCraft runs past them, but check.
 5. VIF/VU leftovers (VIF0 + VU0 microprograms, path arbitration, ESIN/EATAN*/EEXP), timer leftovers (D64), VU0 macro

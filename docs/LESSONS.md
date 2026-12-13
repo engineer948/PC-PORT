@@ -294,3 +294,5 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   the call packet's `rmode` = 1; with 0 it raw-DMAs the end packet to `pkt_addr` (invisible to the HLE).
 - **audsrv's ring starts "5 feeds ahead"**: data written at write head 0 is heard only after 5 silent blocks; a test
   that sets `readpos = writepos` gets `available() == 0` (equal heads = full), not an empty ring.
+- **Current stable clippy wants `as_chunks::<N>().0` over `chunks_exact(N)`** (`chunks_exact_to_as_chunks`, D75);
+  cpal 0.18 made `SampleRate`/`ChannelCount` plain integers and uses `cpal::Error` everywhere (older examples break).
