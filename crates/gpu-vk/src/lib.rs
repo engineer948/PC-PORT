@@ -14,6 +14,7 @@
 //! builds and runs headless on machines without Vulkan; [`Gpu::headless`] then
 //! returns [`VkError::NoLoader`]. One frame in flight, Vulkan 1.0 only.
 
+pub mod fsr;
 pub mod hwpack;
 pub mod hwraster;
 
@@ -80,6 +81,49 @@ pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
         y: ((dh - h) / 2) as u32,
         w: w as u32,
         h: h as u32,
+    }
+}
+
+/// How the frame is scaled into its target rectangle (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Upscale {
+    /// Nearest-neighbour blit (the original look; default).
+    #[default]
+    Nearest,
+    /// Bilinear blit.
+    Linear,
+    /// AMD FSR 1: EASU upscaling + RCAS sharpening ([`fsr`]); `sharpness` in
+    /// stops (0 = sharpest, each +1 halves the effect).
+    Fsr { sharpness: f32 },
+}
+
+/// Shape of the target rectangle (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Aspect {
+    /// Square frame pixels (the frame's own width:height; default of the API).
+    #[default]
+    Square,
+    /// A fixed display aspect ratio, e.g. 4:3 (a PS2 on a TV) or 16:9.
+    Ratio(u32, u32),
+    /// The whole target.
+    Stretch,
+}
+
+/// Presentation options (D81). `Default` = nearest + square pixels, the D68
+/// behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PresentOptions {
+    pub upscale: Upscale,
+    pub aspect: Aspect,
+}
+
+/// The rectangle the frame is drawn into: [`fit_rect`] with the frame's size
+/// (`Square`), with the ratio (`Ratio`), or the whole target (`Stretch`).
+pub fn target_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, aspect: Aspect) -> Rect {
+    match aspect {
+        Aspect::Square => fit_rect(src_w, src_h, dst_w, dst_h),
+        Aspect::Ratio(a, b) => fit_rect(a, b, dst_w, dst_h),
+        Aspect::Stretch => fit_rect(dst_w, dst_h, dst_w, dst_h),
     }
 }
 
@@ -1328,6 +1372,57 @@ mod tests {
                 h: 1
             }
         );
+    }
+
+    #[test]
+    fn target_rect_known_values() {
+        // 640×448 frame in a 1920×1080 window.
+        let sq = target_rect(640, 448, 1920, 1080, Aspect::Square);
+        assert_eq!(sq, fit_rect(640, 448, 1920, 1080));
+        assert_eq!((sq.w, sq.h), (1542, 1080));
+        // 4:3 → 1440×1080 centred (x = 240).
+        let tv = target_rect(640, 448, 1920, 1080, Aspect::Ratio(4, 3));
+        assert_eq!(
+            tv,
+            Rect {
+                x: 240,
+                y: 0,
+                w: 1440,
+                h: 1080
+            }
+        );
+        // 16:9 fills a 16:9 window.
+        let wide = target_rect(640, 448, 1920, 1080, Aspect::Ratio(16, 9));
+        assert_eq!(
+            wide,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080
+            }
+        );
+        // 16:9 in a 4:3 window → letterbox top/bottom.
+        let lb = target_rect(640, 448, 800, 600, Aspect::Ratio(16, 9));
+        assert_eq!(
+            lb,
+            Rect {
+                x: 0,
+                y: 75,
+                w: 800,
+                h: 450
+            }
+        );
+        assert_eq!(
+            target_rect(640, 448, 333, 777, Aspect::Stretch),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 333,
+                h: 777
+            }
+        );
+        assert_eq!(target_rect(640, 448, 0, 10, Aspect::Stretch).w, 0);
     }
 
     #[test]
