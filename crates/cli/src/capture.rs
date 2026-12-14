@@ -174,7 +174,13 @@ pub fn run_headless(
     if sink.is_some() {
         chunk = chunk.min(AUDIO_CHUNK);
     }
-    if !cap.frames.is_empty() || cap.stop_at.is_some() || cap.pc_from.is_some() {
+    // The Vulkan renderer (D82) replays each chunk's recorded GS ops: keep
+    // chunks short so the record stays small and below its cap.
+    if !cap.frames.is_empty()
+        || cap.stop_at.is_some()
+        || cap.pc_from.is_some()
+        || session.hs.devices.gs.hw_replay()
+    {
         chunk = chunk.min(CAPTURE_CHUNK);
     }
     let (mut pcs, mut ras) = (

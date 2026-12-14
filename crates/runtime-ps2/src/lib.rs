@@ -197,7 +197,13 @@ pub struct Session {
     stdout: Vec<u8>,
     steps: u64,
     end: Option<Outcome>,
+    /// Called with the GS at the end of every [`Session::run`] chunk (D82:
+    /// the Vulkan renderer replays the chunk's recorded draws there).
+    gs_flush: Option<GsFlush>,
 }
+
+/// See [`Session::set_gs_flush`].
+pub type GsFlush = Box<dyn FnMut(&mut pc_port_gpu_ps2::Gs)>;
 
 impl Session {
     /// Fresh runtime state for a run of `machine` from its current state
@@ -211,7 +217,16 @@ impl Session {
             stdout: Vec::new(),
             steps: 0,
             end: None,
+            gs_flush: None,
         }
+    }
+
+    /// Installs (or removes) a hook that runs with the GS at the end of every
+    /// run chunk, before frames are read (D82). With the GS in hardware
+    /// replay mode (`Gs::set_hw_replay`) the hook must replay the recorded
+    /// ops; time spent in it counts as GS drawing in `--profile`.
+    pub fn set_gs_flush(&mut self, f: Option<GsFlush>) {
+        self.gs_flush = f;
     }
 
     /// Runs at most about `max_steps` more instructions (interrupt handlers and
@@ -248,6 +263,19 @@ impl Session {
             max_steps,
             stop,
         );
+        if let Some(f) = self.gs_flush.as_mut() {
+            let t = self
+                .hs
+                .devices
+                .profile
+                .is_some()
+                .then(std::time::Instant::now);
+            f(&mut self.hs.devices.gs);
+            if let (Some(t), Some(p)) = (t, self.hs.devices.profile.as_mut()) {
+                p.gs_vulkan.time += t.elapsed();
+                p.gs_vulkan.calls += 1;
+            }
+        }
         if let (Some(t0), Some(p)) = (t0, self.hs.devices.profile.as_mut()) {
             p.total += t0.elapsed();
         }

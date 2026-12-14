@@ -44,6 +44,9 @@ pub struct Profile {
     pub dma_other: Stat,
     pub iop_vsync: Stat,
     pub syscall: Stat,
+    /// GPU replay of the recorded draws at the end of each chunk (D82,
+    /// `--renderer vulkan`; includes waiting for the GPU).
+    pub gs_vulkan: Stat,
     cur: Cat,
     last: Option<Instant>,
     /// Time credited to other categories during the current section.
@@ -60,6 +63,7 @@ impl Default for Profile {
             dma_other: Stat::default(),
             iop_vsync: Stat::default(),
             syscall: Stat::default(),
+            gs_vulkan: Stat::default(),
             cur: Cat::Ee,
             last: None,
             sub: Duration::ZERO,
@@ -134,7 +138,7 @@ impl Profile {
     }
 
     /// The timed categories in report order.
-    pub fn rows(&self) -> [(&'static str, Stat); 6] {
+    pub fn rows(&self) -> [(&'static str, Stat); 7] {
         [
             ("gs_draw", self.gs_draw),
             ("gs_transfer", self.gs_transfer),
@@ -142,6 +146,7 @@ impl Profile {
             ("dma_other", self.dma_other),
             ("iop_vsync", self.iop_vsync),
             ("syscall", self.syscall),
+            ("gs_vulkan", self.gs_vulkan),
         ]
     }
 

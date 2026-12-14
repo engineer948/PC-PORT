@@ -59,7 +59,8 @@ crates/
                mapped buffer between them, CLUT snapshots in a third buffer, D72);
                `PresentOptions` (D81): `target_rect` (square/4:3/16:9/stretch), NEAREST/LINEAR blit or FSR 1 =
                fsrpass (EASU → RCAS compute on RGBA8 storage images, `shaders/fsr_*.comp`) checked against the
-               CPU oracle `fsr.rs`
+               CPU oracle `fsr.rs`; hwgs (D82): `HwGs` replays a record-only `Gs` (`set_hw_replay`) per run chunk
+               through `Session::set_gs_flush`, on its own headless device, base = VRAM at chunk start
   port-rt/     staticlib `pcport_rt` linked into every native port: C ABI over runtime-ps2::port
   arch-ppc, arch-x86, arch-spu                      placeholders (phases 2–5)
   platform-ps2, -x360, -xbox, -ps3, -ps4, -xboxone placeholders (loaders, HLE, GPU)

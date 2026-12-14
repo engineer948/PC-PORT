@@ -164,6 +164,12 @@ enum Cmd {
         /// `--trace-pc`.
         #[arg(long)]
         scale: Option<u32>,
+        /// GS renderer: `software` (default) or `vulkan` (D82: draws on the
+        /// GPU, falls back to software when Vulkan is unavailable; no
+        /// `--scale` > 1 or forced texture filtering yet). Not with
+        /// `--trace-pc`.
+        #[arg(long, default_value = "software", value_parser = ["software", "vulkan"])]
+        renderer: String,
     },
     /// Print the default settings file for `run` (save it as
     /// `pc-port-settings.txt` next to the ELF and edit it).
@@ -422,10 +428,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             profile,
             settings,
             scale,
+            renderer,
         } => {
             anyhow::ensure!(
                 !(profile && trace_pc.is_some()),
                 "--profile cannot be combined with --trace-pc"
+            );
+            let vulkan = renderer == "vulkan";
+            anyhow::ensure!(
+                !(vulkan && trace_pc.is_some()),
+                "--renderer vulkan cannot be combined with --trace-pc"
             );
             check_run_flags(
                 window,
@@ -492,6 +504,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 keys,
                 settings_flag: settings,
                 scale,
+                vulkan,
                 save_dir: if no_saves {
                     SaveDir::None
                 } else {
@@ -653,7 +666,53 @@ struct RunOpts {
     keys: Option<PathBuf>,
     settings_flag: Option<PathBuf>,
     scale: Option<u32>,
+    /// `--renderer vulkan` (D82).
+    vulkan: bool,
     save_dir: SaveDir,
+}
+
+/// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a
+/// message) when Vulkan is unavailable, then the software renderer stays.
+fn vulkan_renderer(
+    session: &mut pc_port_runtime_ps2::Session,
+    bilinear: bool,
+) -> Option<std::rc::Rc<std::cell::RefCell<pc_port_gpu_vk::hwgs::HwGs>>> {
+    let mut hw = match pc_port_gpu_vk::hwgs::HwGs::new() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("renderer vulkan: unavailable ({e}); using the software renderer");
+            return None;
+        }
+    };
+    if let Err(e) = hw.attach(&mut session.hs.devices.gs) {
+        eprintln!("renderer vulkan: {e}; using the software renderer");
+        return None;
+    }
+    eprintln!("renderer: vulkan on {}", hw.device_name());
+    if bilinear {
+        eprintln!("renderer vulkan: texture_filter = bilinear is ignored (software renderer only)");
+    }
+    let hw = std::rc::Rc::new(std::cell::RefCell::new(hw));
+    let h = hw.clone();
+    session.set_gs_flush(Some(Box::new(move |gs| {
+        if !gs.hw_replay() {
+            return;
+        }
+        if let Err(e) = h.borrow_mut().flush(gs) {
+            eprintln!("renderer vulkan: {e}; switching to the software renderer");
+            let _ = gs.set_hw_replay(false);
+        }
+    })));
+    Some(hw)
+}
+
+/// One line about the Vulkan renderer's work (D82).
+fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
+    let s = hw.stats;
+    format!(
+        "renderer vulkan: {} primitives drawn on the GPU, {} skipped, {} ops dropped, {} flushes",
+        s.drawn, s.skipped, s.dropped, s.flushes
+    )
 }
 
 /// Rejects flag combinations `run` cannot honour.
@@ -757,6 +816,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         keys,
         settings_flag,
         scale,
+        vulkan,
         save_dir,
     } = opts;
     let mut audio_info: Option<String> = None;
@@ -798,10 +858,20 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        if vulkan && settings.scale != 1 {
+            eprintln!(
+                "renderer vulkan: internal resolution {}x is not supported yet, using 1x",
+                settings.scale
+            );
+            settings.scale = 1;
+        }
         session
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
+        let hw = vulkan
+            .then(|| vulkan_renderer(&mut session, bilinear))
+            .flatten();
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -844,15 +914,28 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 path.display()
             ));
         }
+        if let Some(h) = &hw {
+            eprintln!("{}", vulkan_summary(&h.borrow()));
+        }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        if vulkan && settings.scale != 1 {
+            eprintln!(
+                "renderer vulkan: internal resolution {}x is not supported yet, using 1x",
+                settings.scale
+            );
+            settings.scale = 1;
+        }
         session
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
+        let hw = vulkan
+            .then(|| vulkan_renderer(&mut session, bilinear))
+            .flatten();
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -890,6 +973,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             ));
         } else {
             cap_report = capture::run_headless(&mut session, &mut m, max_steps, &cap, None)?.1;
+        }
+        if let Some(h) = &hw {
+            eprintln!("{}", vulkan_summary(&h.borrow()));
         }
         (session.report(), Vec::new())
     };
