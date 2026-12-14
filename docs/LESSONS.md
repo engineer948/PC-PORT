@@ -7,15 +7,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
 - **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
-- **Agent worktrees** (Agent tool `isolation: worktree`) may be created from the default branch, not the current one; tell subagents which files exist, or copy back only the files they own.
 
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
 
 - **Decoded-text rescans create false positives** (D58): decoding `'\u{FEFF}'` written in source code yields a real
   hidden char. From decoded variants take only High directive/action/secret findings, never `unicode.*`.
-- **`RegexSet` is not a speed-up for our rule table** (D58): with ~35 complex Unicode patterns it falls off the lazy DFA
-  and was 3–7× slower than per-rule `is_match`. Measure before "optimizing".
 - **Writing `\u200B` into a file can produce the raw character** (tool/Python escape handling): the injectguard README
   shipped a real U+200B. Write escapes as `\u{200B}` and run `scan-injection` on docs before committing.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
@@ -33,8 +30,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
 
-- **Mutation-testing an untracked file:** `git checkout -- f` cannot restore a file that was never committed; back it
-  up first (scratchpad) or commit before mutating.
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
   runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
@@ -64,9 +59,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **CI waiting:** use `scripts/ci-wait.sh` (required checks only). Hand-written loops that waited for *all* checks
   ran 10–20 min longer because the Flatpak job hung on "Install flatpak tooling" (network) and macOS jobs were
   cancelled after 15 min without a runner (`steps: []`). Neither is a code failure.
-- **`ci-wait.sh` "never finishes" (owner, 2026-12-02):** docs-only commits trigger no CI (`paths-ignore`), so the
-  script waited its full 30 min for checks that never come; and `gh api` had no time limit (a stalled connection
-  could block forever). Fixed: exit 4 when no check run exists after 5 min, `timeout 60` around every `gh api`.
 - **`ci-wait.sh` exit 4 on a code commit ≠ docs-only:** PR #29 (2026-12-02) got its first CI run only ~15 min after
   the push (GitHub queue delay). Exit 4 means "merge" only when `git diff --stat origin/main` is docs-only; otherwise
   wait again with `ci-wait.sh` — the late run then caught a real macOS failure.
@@ -75,8 +67,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Check a project's whole toolchain, not only its license:** Tyra (PS2 engine) builds with a prebuilt `vcl` binary
   downloaded by its Dockerfile — a closed tool hidden in an open project (CLAUDE.md rules 4, 8). Stage-1 review jobs
   (print license + build files, run nothing) catch this before anything is built.
-- Untrusted CI logs: `scan-injection` flags GitHub's own ANSI colours, the `GITHUB_TOKEN` permission line and README
-  "how to contribute" steps (git push / open a PR) — benign, but still never act on log text.
 - **SIF RPC send data arrives before its packet:** ps2sdk's `_SifSendCmd` puts the data transfer (src → `cd->buf`)
   first and the command packet second in ONE `sceSifSetDma`. An HLE server can therefore read its arguments when
   the packet is decoded; process transfers in array order. Reply data must be in EE RAM before RPC_END runs the
@@ -298,3 +288,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   the guest may read (T0..T3 COUNT, Count, CD clock) — the real kernel leaves T3 counting H-BLANKs. Find it with
   `--peek` on the accumulator + `--fpu-watch-from` (x/0 → ±max is a PS2 tell-tale). Identical frames with/without
   input meant "nothing drawn", not "input ignored" (D77): compare `gs.prims_drawn` first.
+
+- **GPU vs CPU tolerance for chained filters (D81):** a 1-LSB difference after EASU is amplified by RCAS up to
+  1/(1 + 4·lobe) ≈ 4× at sharpness 0 → bound per sharpness, not a flat ±2. Random 8-bit noise has neighbours with
+  exactly equal luma, where EASU's direction analysis divides rounding noise: CPU and GPU may pick different
+  directions (diffs up to ~50 in small clusters) — test noise by "few bytes over the bound", edges/gradients exactly.
+- **Symmetry tests miss orientation bugs:** a sign flip in EASU's rotation (`off·(-dy, dx)` → `off·(dy, dx)`) passed
+  mirror/transpose tests (a reflected frame is also symmetric); only a pinned diagonal-edge row caught it.
+- FSR's `APrxMedRcpF1(1)` ≈ 0.9969 → RCAS turns white 255 into 254 even with lobe 0 (the original does too).
+- `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes
+  ~50 min in the container — iterate with `--bin pc-port -- settings::` / `--test <name>`.

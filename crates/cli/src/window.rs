@@ -7,9 +7,9 @@ use crate::host_audio::HostAudio;
 use crate::keys::{stick_bytes, Bindings, HeldKeys};
 use crate::overlay::{map_key, Action, Overlay};
 use crate::pacing::Pacer;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Aspect, Settings, TextureFilter, Upscale};
 use anyhow::{anyhow, Result};
-use pc_port_gpu_vk::WindowPresenter;
+use pc_port_gpu_vk::{PresentOptions, WindowPresenter};
 use pc_port_runtime_ps2::intc::VSYNC_INTERVAL;
 use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -30,7 +30,10 @@ struct App<'a> {
     session: &'a mut Session,
     max_steps: u64,
     outcome_text: &'a dyn Fn(Outcome) -> String,
+    /// Frame limiter off (`frame_limiter = off` or `--unthrottled`).
     unthrottled: bool,
+    /// How frames are scaled into the window (D81).
+    options: PresentOptions,
     held: HeldKeys,
     /// Host gamepads (D73); `None` without the `gamepad` feature or when
     /// the backend cannot start.
@@ -119,6 +122,15 @@ impl App<'_> {
 
     /// Applies settings to the running session (D79).
     fn apply(&mut self, s: Settings) -> std::result::Result<(), String> {
+        self.session
+            .set_texture_filter(s.texture_filter == TextureFilter::Bilinear);
+        self.unthrottled = !s.frame_limiter;
+        self.pacer = None;
+        self.deadline = None;
+        self.options = present_options(&s);
+        if let Some(p) = self.presenter.as_mut() {
+            p.set_options(self.options);
+        }
         self.session.set_scale(s.scale)
     }
 
@@ -172,7 +184,8 @@ impl ApplicationHandler for App<'_> {
         // after (and so dropped after) the presenter, and is never replaced.
         let presenter = unsafe { WindowPresenter::new(display, win, (size.width, size.height)) };
         match presenter {
-            Ok(p) => {
+            Ok(mut p) => {
+                p.set_options(self.options);
                 self.presenter = Some(p);
                 self.window = Some(window);
                 eprintln!("{}", self.help);
@@ -319,6 +332,26 @@ fn enlarge_for_overlay(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     (out, w * k, h * k)
 }
 
+/// The presentation options of a settings value (D81).
+fn present_options(s: &Settings) -> PresentOptions {
+    use pc_port_gpu_vk::{Aspect as A, Upscale as U};
+    PresentOptions {
+        upscale: match s.upscale {
+            Upscale::Nearest => U::Nearest,
+            Upscale::Linear => U::Linear,
+            Upscale::Fsr => U::Fsr {
+                sharpness: s.sharpness.stops(),
+            },
+        },
+        aspect: match s.aspect {
+            Aspect::Tv4x3 => A::Ratio(4, 3),
+            Aspect::Wide16x9 => A::Ratio(16, 9),
+            Aspect::Stretch => A::Stretch,
+            Aspect::Square => A::Square,
+        },
+    }
+}
+
 /// Extra consumer of the captured guest samples (interleaved L/R s16, 48 kHz).
 pub type AudioSink<'a> = &'a mut (dyn FnMut(&[i16]) + 'a);
 
@@ -330,7 +363,6 @@ pub fn run_windowed<'a>(
     session: &'a mut Session,
     max_steps: u64,
     outcome_text: &'a dyn Fn(Outcome) -> String,
-    unthrottled: bool,
     bindings: Bindings,
     extra_audio: Option<AudioSink<'a>>,
     settings: Settings,
@@ -359,7 +391,8 @@ pub fn run_windowed<'a>(
         session,
         max_steps,
         outcome_text,
-        unthrottled,
+        unthrottled: !settings.frame_limiter,
+        options: present_options(&settings),
         help: format!(
             "{}\nF1: settings overlay (pauses the game)",
             bindings.help()
@@ -418,6 +451,36 @@ fn new_event_loop() -> Result<EventLoop<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_map_to_present_options() {
+        use pc_port_gpu_vk::{Aspect as A, Upscale as U};
+        let d = present_options(&Settings::default());
+        assert_eq!(d.upscale, U::Nearest);
+        assert_eq!(d.aspect, A::Ratio(4, 3));
+        let s = Settings {
+            upscale: Upscale::Fsr,
+            sharpness: settings::Sharpness(8),
+            aspect: Aspect::Wide16x9,
+            ..Settings::default()
+        };
+        let o = present_options(&s);
+        assert_eq!(o.upscale, U::Fsr { sharpness: 2.0 });
+        assert_eq!(o.aspect, A::Ratio(16, 9));
+        let all: Vec<_> = Aspect::ALL
+            .iter()
+            .map(|&aspect| present_options(&Settings { aspect, ..s }).aspect)
+            .collect();
+        assert_eq!(
+            all,
+            [A::Ratio(4, 3), A::Ratio(16, 9), A::Stretch, A::Square]
+        );
+        let up: Vec<_> = Upscale::ALL
+            .iter()
+            .map(|&upscale| present_options(&Settings { upscale, ..s }).upscale)
+            .collect();
+        assert_eq!(up, [U::Nearest, U::Linear, U::Fsr { sharpness: 2.0 }]);
+    }
 
     #[test]
     fn small_frames_are_enlarged_for_the_overlay() {

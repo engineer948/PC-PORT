@@ -1,6 +1,5 @@
 # STATUS
-
-_Last updated: 2026-12-13 (D79 settings overlay 1; D80 Timer 3 from boot → **TyraCraft plays past the welcome popup**, world drawn, player moves)._
+_Last updated: 2026-12-14 (D81 settings overlay 2: FSR 1, aspect ratio, texture filtering, frame limiter; D80 earlier: **TyraCraft plays past the welcome popup**)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -50,11 +49,13 @@ KON/KOFF; audsrv LOAD copies sample data into sound RAM, PLAY/IS_PLAYING/SET_ADP
 ps2sdk's rules, voices mix with the PCM stream (clamped). No ADSR, interpolation, reverb; libsd/freesd direct users
 need IOP LLE. Not checked on a real device or game.
 
-**Settings overlay 1 DONE (D79, SCHEDULE 16):** internal resolution N ∈ {1, 2, 4} = N² − 1 shadow `Gs` copies fed the
-same GIF stream with sub-pixel shifted vertices, interleaved by `Gs::snapshot_scaled` (exactly equal to the scene with
-coordinates ×N drawn natively — random flat/Gouraud/Z scenes; real GS bit-identical). `pc-port-settings.txt` next to
-the ELF (`--settings`, `--scale`, `pc-port settings`); F1 overlay in `run --window` pauses the guest, ←/→ change, saved
-on close (checked on Xvfb + lavapipe with xdotool). Cost N² × GS drawing; not yet in the Vulkan path.
+**Settings overlay 1+2 DONE (D79, D81, SCHEDULE 16/17):** internal resolution N ∈ {1, 2, 4} = N² − 1 sub-pixel
+shifted shadow `Gs` copies (exactly the scene ×N; real GS bit-identical). `pc-port-settings.txt` next to the ELF
+(`--settings`, `--scale`, `pc-port settings`) with `upscale = nearest|linear|fsr`, `sharpness`, `aspect = 4:3|16:9|
+stretch|square` (default 4:3), `texture_filter = original|bilinear`, `frame_limiter`; F1 overlay (6 rows) in
+`run --window` pauses the guest. **FSR 1** (AMD, MIT): CPU oracle `gpu-vk/src/fsr.rs` + EASU/RCAS compute shaders
+(`fsrpass.rs`), GPU vs CPU within 1 LSB before RCAS (≤ 4 after, RCAS amplifies; equal-luma noise ties may diverge);
+`render_offscreen_with` + `WindowPresenter::set_options`. Window wiring not checked on a real display (no driver here).
 
 **North-star tools + speed (D77, D78, 2026-12-13, with the ELF):** `--pad-script` takes sticks (`lx=0+cross`, each
 event a complete state); `run --frame-at "<vsync>:<png>,…"` and `--stop-at-vsync N` (headless, chunked, capture does
@@ -106,7 +107,7 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (830 passed without features, 2026-12-13 D80; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (see the end of this session's run in NEXT, 2026-12-14 D81; 830 on 2026-12-13; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -139,12 +140,11 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
-| gpu-vk | 49 release (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
+| gpu-vk | 49 + D81: fsr ×9, target_rect ×1, present ×5 on lavapipe (FSR GPU vs CPU, linear blit, aspect, default = old) (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
 | runtime-ps2 | 240 (SPU2 D76 ×32: decode known values, encoder round trips exact, voices/pitch/loops/ENDX, audsrv ADPCM RPC path end to end ×4, mixing + clamp; audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 53 (upscale D79 ×6: scale N ≡ coordinates ×N for flat/Gouraud/Z, real GS unchanged, mid-strip switch, uploads; xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 5 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
-28. 2026-12-13 (same session, owner uploaded the ELF) — D80: diagnosed the post-popup freeze with 3 new debug flags,
-    Timer 3 from boot; TyraCraft renders and reacts to input. Tests re-run, T3 mutation checked.
-27. 2026-12-13 (SCHEDULE 16 settings overlay 1, no ELF) — D79: Opus: design, GS shadow upscaling core + tests,
-    window wiring; Sonnet ×2: settings file + `--scale`, overlay state machine + own font. Tests re-run, mutations checked.
+29. 2026-12-14 (SCHEDULE 17 settings overlay 2, no ELF) — D81: Opus: design, FSR CPU oracle + tests, window wiring;
+    Sonnet ×2: GPU FSR/linear/aspect pass, settings keys + overlay rows + forced bilinear. Tests re-run, mutations checked.
+28. 2026-12-13 (owner uploaded the ELF) — D80: post-popup freeze diagnosed, Timer 3 from boot; TyraCraft renders.

@@ -52,7 +52,6 @@ pub const SHARPNESS: [Sharpness; 5] = [
 
 impl Sharpness {
     /// Stops as used by `Fsr { sharpness }`: 0, 0.25, 0.5, 1, 2.
-    #[cfg_attr(not(test), allow(dead_code))] // the window wiring reads it
     pub fn stops(self) -> f32 {
         f32::from(self.0) / 4.0
     }
