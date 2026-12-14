@@ -166,13 +166,19 @@ fn set(st: &mut GuestState, id: pc_port_ir::RegId, v: u64) {
 
 /// Normal sequential advance: `pc = npc; npc = npc + 4; ds = 0`.
 fn advance(st: &mut GuestState) {
+    tick(st);
     let npc = st.reg(NPC) as u32;
     set(st, PC, npc as u64);
     set(st, NPC, npc.wrapping_add(4) as u64);
     set(st, DS, 0);
 }
 
-/// Executes one instruction at `pc`.
+/// One completed step: `clk += 1` (D83).
+fn tick(st: &mut GuestState) {
+    let c = crate::CLK.0 as usize;
+    st.regs[c] = st.regs[c].wrapping_add(1);
+}
+
 /// Memory-mapped devices (e.g. PS2 hardware registers, scratchpad). The
 /// interpreter asks the bus first for every data access; addresses it does not
 /// claim go to guest RAM. Device accesses are not part of the differential
@@ -927,5 +933,6 @@ fn branch(st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
         set(st, NPC, npc.wrapping_add(4) as u64);
         set(st, DS, 1);
     }
+    tick(st);
     StepResult::Continue
 }

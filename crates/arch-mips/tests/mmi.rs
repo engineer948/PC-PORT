@@ -351,9 +351,13 @@ fn rd_equal_to_sources_and_r0_destination() {
         let before = c.st.clone();
         c.ok();
         let mut after = c.st.clone();
-        // only pc/npc differ
+        // only pc/npc (and the clock, D83) differ
         let rf = c.arch.reg_file();
-        for r in [pc_port_arch_mips::PC, pc_port_arch_mips::NPC] {
+        for r in [
+            pc_port_arch_mips::PC,
+            pc_port_arch_mips::NPC,
+            pc_port_arch_mips::CLK,
+        ] {
             after.set_reg(rf, r, before.reg(r));
         }
         assert_eq!(after, before, "{op:?} rd=r0 changed state");

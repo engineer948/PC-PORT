@@ -692,3 +692,27 @@ pub const TRAP_HANDLER_HANG: u32 = 0x200;
 /// Outcome trap code: every EE thread waits or is dormant and nothing can
 /// wake them (no interrupts/alarms yet, D43). `pc` = the last live thread's.
 pub const TRAP_DEADLOCK: u32 = 0x201;
+
+/// The parts of a run report that a native port and the interpreter must
+/// agree on for programs that synchronize properly (D83), one `key=value`
+/// per line. Instruction counts are left out: native code takes interrupts
+/// a few instructions later than the interpreter (polling loops may spin a
+/// different number of times). Written by ports to `$PCPORT_REPORT`.
+pub fn report_lines(r: &RunReport) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let outcome = match r.outcome {
+        Outcome::Exited(c) => format!("exit {c}"),
+        Outcome::Trap { code, pc } => format!("trap {code:#x} at {pc:#010x}"),
+        Outcome::StepLimit => "step limit".into(),
+    };
+    let _ = writeln!(s, "outcome={outcome}");
+    let _ = writeln!(s, "vblanks={}", r.vblanks);
+    let _ = writeln!(s, "gs_prims={}", r.gs_prims);
+    let _ = writeln!(s, "dma_qwords={:?}", r.dma_qwords);
+    let _ = writeln!(s, "dma_transfers={:?}", r.dma_transfers);
+    let _ = writeln!(s, "thread_switches={}", r.thread_switches);
+    let nums: Vec<String> = r.unimplemented.iter().map(|u| u.num.to_string()).collect();
+    let _ = writeln!(s, "unimplemented={}", nums.join(","));
+    s
+}

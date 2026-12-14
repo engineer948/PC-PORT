@@ -19,7 +19,8 @@
 //! `vu0i`, `vu0q` (i32, VU0 I/Q, D51), then `vi1..vi15` (i16, VU0 integer
 //! registers) and `vu0st`, `vu0mac`, `vu0clip`, `vu0r` (i32: status, MAC,
 //! clip flags and R, D54), then `sa` (i32, the SA register as a byte count,
-//! D66).
+//! D66), then `clk`, `clk_limit` (i64, D83): instructions retired and the
+//! clock at which lifted code leaves loops for the runtime (not R5900 state).
 
 pub mod discover;
 pub mod fuzz;
@@ -135,6 +136,15 @@ pub const VU0_R: RegId = RegId(223);
 /// The R5900 SA register (QFSRV shift amount), held as a byte count 0..=15
 /// (D66).
 pub const SA: RegId = RegId(224);
+/// Instructions retired (D83): +1 for every completed step of the oracle
+/// (a trapping step writes nothing, so it does not count); lifted code adds
+/// the same counts. The PS2 runtime keeps its clock here while native code runs.
+pub const CLK: RegId = RegId(225);
+/// Clock limit for lifted code (D83): at a loop back edge (or a dynamic jump)
+/// with `clk >= clk_limit` lifted code exits to the target instead of
+/// continuing, so the runtime can deliver interrupts. The oracle never reads
+/// it (it has no loops to leave); differential tests keep it at `u64::MAX`.
+pub const CLK_LIMIT: RegId = RegId(226);
 /// Valid bits of status, MAC, clip and R.
 pub const VU0_STATUS_MASK: u32 = 0xFFF;
 pub const VU0_MAC_MASK: u32 = 0xFFFF;
@@ -260,6 +270,12 @@ impl MipsArch {
                 ty: Ty::I32,
             });
         }
+        for name in ["clk", "clk_limit"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I64,
+            });
+        }
         MipsArch {
             rf: RegFile { regs, pc: PC },
             mm: MemModel::new(MEM_SIZE, Endian::Little),
@@ -303,6 +319,9 @@ impl Arch for MipsArch {
         state.set_reg(&self.rf, DS, 0);
         state.set_reg(&self.rf, gpr(0), 0);
         state.set_reg(&self.rf, gpr_hi(0), 0);
+        // Loop exits for the runtime (D83) are not oracle behaviour; their own
+        // test (`tests/clock.rs`) compares them with an oracle prefix.
+        state.set_reg(&self.rf, CLK_LIMIT, u64::MAX);
         // Random FPU values are mostly garbage patterns, which would make
         // compares almost never true: swap about 1 in 4 for an interesting
         // float (a deterministic function of the random value).

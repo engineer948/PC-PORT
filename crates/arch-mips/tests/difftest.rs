@@ -902,7 +902,11 @@ fn broken_lifter_cond_after_slot_is_detected() {
 
 #[test]
 fn broken_lifters_are_detected_on_random_programs() {
-    for m in [Mutation::DropTakenSlot, Mutation::CondAfterSlot] {
+    for m in [
+        Mutation::DropTakenSlot,
+        Mutation::CondAfterSlot,
+        Mutation::ClkOffByOne,
+    ] {
         let mut failed = 0;
         for seed in 0..40u64 {
             let mut rng = SplitMix64::new(seed);

@@ -1331,3 +1331,38 @@ All register/cause/format details below are from memory of public PS2 hardware d
   draws. Only local→local copies and CLUT loads still sync through the host. Mutation (ignore the mask) caught by
   two differential tests; validation layers clean.
 
+
+## D83 — 2026-12-14 — Native ports 1: device bus, instruction clock and interrupts in lifted code (SCHEDULE 18)
+- **Instruction clock as two CPU pseudo-registers** `clk`, `clk_limit` (i64, RegId 225/226, after `sa`). The oracle
+  adds 1 to `clk` for every *completed* step (a trapping step writes nothing, so it does not count). The lifter keeps
+  a pending count per straight-line block and flushes `clk += n` before every terminator and every load/store, so a
+  trap path counts exactly the steps before the trapping one and device accesses see the exact clock. Because `clk`
+  is in the register file, every existing differential test (oracle == IR == C) now also checks the counts.
+  Alternatives rejected: an IR "tick" instruction (new IR semantics in evaluator + codegen for one use), counting
+  per function in the dispatcher (loops inside a function would never advance time), reusing COP0 Count (32 bits,
+  guest-writable).
+- **Loop exits:** a taken static branch to `t <= pc` inside the function (a back edge) and every dynamic jump
+  dispatch first test `clk >= clk_limit` (unsigned) and, if due, exit with `pc = t, npc = t + 4, ds = 0` — exactly
+  the oracle's state at that point, so an exit is a prefix of the oracle run (property-tested on random programs
+  incl. nested loops; `fuzz` only branches forward, so `tests/clock.rs` has its own loop generator). Every loop has
+  such an edge (a cycle of strictly increasing addresses is impossible). `sanitize_state` sets `clk_limit = MAX`
+  for differential tests (the oracle has no notion of leaving a loop). The native build makes back-edge targets
+  resume points, so a port continues natively after the runtime ran.
+- **Runtime contract (native port):** the Rust side is authoritative for time. On every call from C (syscall,
+  interpreter fallback, service, bus access) it takes `intc.clock = max(intc.clock, clk)`; on return it writes
+  `clk = intc.clock` and `clk_limit = next_event` (0 if a DMA-end interrupt is pending). The C dispatcher calls
+  `pcp_rt_service` after any function exit with `clk >= clk_limit`: VSync/timer/device interrupts, DMA-end handlers
+  and the thread switch (`schedule`, incl. idle skips) run there, as in `interp_loop`. A SYSCALL trap counts one
+  step (as in `interp_loop`) and idles through `schedule` instead of reporting a deadlock.
+- **Device bus in lifted code:** `codegen-c` gets a bus mode: loads/stores become `PCP_BUS_LOAD/STORE` macros
+  defined by the port; addresses whose top nibble is 1, 7, 9 or 0xB (a superset of what `Devices` claims) call
+  `pcp_rt_bus_read/write` with the current `clk`; the Rust side runs the same `Bus` impl as the interpreter (device
+  clock = `clk + 1`, as `interp_loop` increments before the step) and answers "not claimed" → C uses RAM. Interrupt
+  causes raised by the access are queued (`intc.raise`/`gs_event`) and the returned limit drops to the current
+  clock, so the next back edge or function exit services them. Default codegen (difftests) is unchanged.
+- **Latency vs. the interpreter:** the interpreter takes an interrupt between any two instructions; native code
+  takes it at the next back edge, function exit, syscall or device access → handlers may run a few instructions
+  later. Results equal the interpreter's for programs that synchronize properly (semaphores, polling flags/CSR,
+  timers); `native == interpreter` reports compare outcome, stdout, VSync count, GS prims, DMA counts and thread
+  switches on such programs (`PCPORT_REPORT=<file>` makes a port write `report_lines` at exit). COP0 Count in
+  native code is updated only when the runtime runs (MFC0 Count reads the last value).
