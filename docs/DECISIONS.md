@@ -1366,3 +1366,29 @@ All register/cause/format details below are from memory of public PS2 hardware d
   timers); `native == interpreter` reports compare outcome, stdout, VSync count, GS prims, DMA counts and thread
   switches on such programs (`PCPORT_REPORT=<file>` makes a port write `report_lines` at exit). COP0 Count in
   native code is updated only when the runtime runs (MFC0 Count reads the last value).
+
+## D84 — 2026-12-14 — `pc-port run --native`: lifted code as a shared library inside the normal run (owner: "connect those to native too")
+- Owner request after D83: native code must get the window, pad input, audio, asset/save folders and the Vulkan GS
+  renderer. All of these already live in `pc-port run` around a `runtime-ps2::Session`. Instead of rebuilding them
+  inside the standalone port executable, **the lifted code is compiled into a shared library** (`.so`/`.dylib`/
+  `.dll`, clang `-shared`) that `pc-port run <elf> --native` loads; the `Session` then runs lifted functions natively
+  and everything else (HLE, devices, IOP, GS, window, audio, pads, settings, `--renderer vulkan`, `--frame-at`, …)
+  stays the same code. Alternative rejected: linking winit/ash/cpal/gilrs into `pcport_rt` (a second copy of the
+  whole front end per port, two places to keep in sync). The standalone port (D24/D25/D83) stays for tests and
+  distribution.
+- **Library ABI** (versioned, `pcp_native_abi()`): `pcp_native_entries(&n) -> const uint32_t *` (sorted lifted entry
+  pcs) and `pcp_native_run(host, mem, mem_mask, regs, nregs, &trap_code) -> stop` with stop = SERVICE (`clk >=
+  clk_limit` at a function exit or loop exit), SYSCALL, NEED_INTERP (pc not lifted or `ds = 1`), TRAP. Device
+  accesses call back into the host (`bus_read/bus_write` with `clk` and an out `clk_limit`, as in D83). No guest
+  data in the library: RAM is the `Machine`'s.
+- **Session native loop** (`runtime-ps2/src/native_run.rs`, trait `NativeCode` so tests can plug in any
+  implementation): before entering native code, due events are serviced (as `interp_loop` does between steps);
+  `clk = intc.clock`, `clk_limit = min(next_event, chunk end)` so window chunks (one VSync each) and `--max-steps`
+  keep working; SYSCALL is counted as one step and handled exactly like `interp_loop` (HLE, IOP packets, schedule);
+  NEED_INTERP runs `interp_loop` until the pc is a lifted entry again. Nested handlers (INTC, DMAC, SIF) still run
+  in the interpreter. Steps = native `clk` delta + interpreter steps (idle skips do not count, as before).
+- **Build + cache:** `--native` builds the library once into `pcport-native/` next to the ELF, named by the ELF's
+  SHA-256 (+ ABI version), and reuses it while the ELF and PC-PORT's ABI are unchanged; `--native-rebuild` forces a
+  rebuild. The library is loaded with `libloading` (=0.8.9, ISC; already in the lockfile through `ash`). A library
+  we built ourselves from the user's ELF is trusted like the ELF; a file someone else put in the cache folder is
+  not checked (documented; same trust as the ELF next to it). Build failure or missing clang → message + interpreter.

@@ -27,6 +27,8 @@ pub mod intc;
 pub mod iop;
 pub mod libhle;
 pub mod native;
+pub mod native_run;
+pub mod nativelib;
 pub mod pad;
 pub mod port;
 pub mod profile;
@@ -200,6 +202,8 @@ pub struct Session {
     /// Called with the GS at the end of every [`Session::run`] chunk (D82:
     /// the Vulkan renderer replays the chunk's recorded draws there).
     gs_flush: Option<GsFlush>,
+    /// Lifted code run instead of the interpreter where possible (D84).
+    native: Option<Box<dyn native_run::NativeCode>>,
 }
 
 /// See [`Session::set_gs_flush`].
@@ -218,7 +222,14 @@ impl Session {
             steps: 0,
             end: None,
             gs_flush: None,
+            native: None,
         }
+    }
+
+    /// Runs lifted code (e.g. a [`nativelib`] library built from the same
+    /// ELF) wherever its entries are reached (D84); `None` = interpreter only.
+    pub fn set_native(&mut self, code: Option<Box<dyn native_run::NativeCode>>) {
+        self.native = code;
     }
 
     /// Installs (or removes) a hook that runs with the GS at the end of every
@@ -253,16 +264,28 @@ impl Session {
             .profile
             .is_some()
             .then(std::time::Instant::now);
-        let (end, steps) = interp_loop(
-            &m.image,
-            &m.mm,
-            &m.rf,
-            &mut m.state,
-            &mut self.hs,
-            &mut |b| stdout.extend_from_slice(b),
-            max_steps,
-            stop,
-        );
+        let (end, steps) = match self.native.as_mut() {
+            Some(native) => native_run::native_loop(
+                &m.image,
+                &m.mm,
+                &m.rf,
+                &mut m.state,
+                &mut self.hs,
+                native.as_mut(),
+                &mut |b| stdout.extend_from_slice(b),
+                max_steps,
+            ),
+            None => interp_loop(
+                &m.image,
+                &m.mm,
+                &m.rf,
+                &mut m.state,
+                &mut self.hs,
+                &mut |b| stdout.extend_from_slice(b),
+                max_steps,
+                stop,
+            ),
+        };
         if let Some(f) = self.gs_flush.as_mut() {
             let t = self
                 .hs
