@@ -15,17 +15,139 @@ pub const MAX_BYTES: usize = 64 * 1024;
 /// Most lines a settings file may have.
 pub const MAX_LINES: usize = 1000;
 
-/// All settings of a port. Defaults = original PS2 look.
+/// Upscaling filter of the presented frame (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Upscale {
+    #[default]
+    Nearest,
+    Linear,
+    Fsr,
+}
+
+impl Upscale {
+    pub const ALL: [Upscale; 3] = [Upscale::Nearest, Upscale::Linear, Upscale::Fsr];
+
+    /// The settings-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Upscale::Nearest => "nearest",
+            Upscale::Linear => "linear",
+            Upscale::Fsr => "fsr",
+        }
+    }
+}
+
+/// FSR RCAS sharpness in quarter stops (0, 1, 2, 4, 8 = 0 .. 2 stops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sharpness(pub u8);
+
+/// The selectable sharpness values, sharpest first.
+pub const SHARPNESS: [Sharpness; 5] = [
+    Sharpness(0),
+    Sharpness(1),
+    Sharpness(2),
+    Sharpness(4),
+    Sharpness(8),
+];
+
+impl Sharpness {
+    /// Stops as used by `Fsr { sharpness }`: 0, 0.25, 0.5, 1, 2.
+    #[cfg_attr(not(test), allow(dead_code))] // the window wiring reads it
+    pub fn stops(self) -> f32 {
+        f32::from(self.0) / 4.0
+    }
+
+    /// The settings-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self.0 {
+            0 => "0",
+            1 => "0.25",
+            2 => "0.5",
+            4 => "1",
+            _ => "2",
+        }
+    }
+}
+
+impl Default for Sharpness {
+    fn default() -> Self {
+        Sharpness(1)
+    }
+}
+
+/// Display aspect ratio of the presented frame (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Aspect {
+    #[default]
+    Tv4x3,
+    Wide16x9,
+    Stretch,
+    Square,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 4] = [
+        Aspect::Tv4x3,
+        Aspect::Wide16x9,
+        Aspect::Stretch,
+        Aspect::Square,
+    ];
+
+    /// The settings-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Aspect::Tv4x3 => "4:3",
+            Aspect::Wide16x9 => "16:9",
+            Aspect::Stretch => "stretch",
+            Aspect::Square => "square",
+        }
+    }
+}
+
+/// Texture sampling: as the game asked, or forced bilinear (D81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureFilter {
+    #[default]
+    Original,
+    Bilinear,
+}
+
+impl TextureFilter {
+    pub const ALL: [TextureFilter; 2] = [TextureFilter::Original, TextureFilter::Bilinear];
+
+    /// The settings-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextureFilter::Original => "original",
+            TextureFilter::Bilinear => "bilinear",
+        }
+    }
+}
+
+/// All settings of a port. Defaults = original PS2 look (4:3 display).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// GS internal resolution factor: 1, 2 or 4
     /// (`pc_port_gpu_ps2::SCALES`; D79).
     pub scale: u32,
+    pub upscale: Upscale,
+    pub sharpness: Sharpness,
+    pub aspect: Aspect,
+    pub texture_filter: TextureFilter,
+    /// false = run unthrottled.
+    pub frame_limiter: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { scale: 1 }
+        Settings {
+            scale: 1,
+            upscale: Upscale::default(),
+            sharpness: Sharpness::default(),
+            aspect: Aspect::default(),
+            texture_filter: TextureFilter::default(),
+            frame_limiter: true,
+        }
     }
 }
 
@@ -35,6 +157,15 @@ fn allowed_scales() -> String {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn join<T: Copy>(all: &[T], f: impl Fn(T) -> &'static str) -> String {
+    all.iter().map(|&v| f(v)).collect::<Vec<_>>().join(", ")
+}
+
+/// Looks `value` up among `all` by its file spelling.
+fn pick<T: Copy>(all: &[T], f: impl Fn(T) -> &'static str, value: &str) -> Option<T> {
+    all.iter().copied().find(|&v| f(v) == value)
 }
 
 impl Settings {
@@ -51,7 +182,7 @@ impl Settings {
             return Err(format!("too many lines (more than {MAX_LINES})"));
         }
         let mut s = Settings::default();
-        let mut seen_scale = false;
+        let mut seen: Vec<&str> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
             let n = i + 1;
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -62,24 +193,47 @@ impl Settings {
                 return Err(format!("line {n}: expected `key = value`"));
             };
             let (key, value) = (key.trim(), value.trim());
+            let bad = |allowed: String| {
+                format!("line {n}: bad value `{value}` for `{key}` (allowed: {allowed})")
+            };
+            if !KEYS.contains(&key) {
+                return Err(format!("line {n}: unknown setting `{key}`"));
+            }
+            if seen.contains(&key) {
+                return Err(format!("line {n}: duplicate setting `{key}`"));
+            }
+            seen.push(key);
             match key {
                 "scale" => {
-                    if seen_scale {
-                        return Err(format!("line {n}: duplicate setting `scale`"));
-                    }
-                    seen_scale = true;
                     s.scale = value
                         .parse::<u32>()
                         .ok()
                         .filter(|v| pc_port_gpu_ps2::SCALES.contains(v))
-                        .ok_or_else(|| {
-                            format!(
-                                "line {n}: bad value `{value}` for `scale` (allowed: {})",
-                                allowed_scales()
-                            )
-                        })?;
+                        .ok_or_else(|| bad(allowed_scales()))?;
                 }
-                _ => return Err(format!("line {n}: unknown setting `{key}`")),
+                "upscale" => {
+                    s.upscale = pick(&Upscale::ALL, Upscale::as_str, value)
+                        .ok_or_else(|| bad(join(&Upscale::ALL, Upscale::as_str)))?;
+                }
+                "sharpness" => {
+                    s.sharpness = pick(&SHARPNESS, Sharpness::as_str, value)
+                        .ok_or_else(|| bad(join(&SHARPNESS, Sharpness::as_str)))?;
+                }
+                "aspect" => {
+                    s.aspect = pick(&Aspect::ALL, Aspect::as_str, value)
+                        .ok_or_else(|| bad(join(&Aspect::ALL, Aspect::as_str)))?;
+                }
+                "texture_filter" => {
+                    s.texture_filter = pick(&TextureFilter::ALL, TextureFilter::as_str, value)
+                        .ok_or_else(|| bad(join(&TextureFilter::ALL, TextureFilter::as_str)))?;
+                }
+                _ => {
+                    s.frame_limiter = match value {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad("on, off".to_string())),
+                    };
+                }
             }
         }
         Ok(s)
@@ -92,12 +246,41 @@ impl Settings {
              # Format: `key = value`; `#` starts a comment.\n\
              \n\
              # scale: internal resolution factor ({}); 1 = original\n\
-             scale = {}\n",
+             scale = {}\n\
+             # upscale: filter when the window is larger than the frame ({})\n\
+             upscale = {}\n\
+             # sharpness: FSR sharpening in stops ({}); 0 = sharpest\n\
+             sharpness = {}\n\
+             # aspect: display aspect ratio ({})\n\
+             aspect = {}\n\
+             # texture_filter: texture sampling ({}); bilinear forces smoothing\n\
+             texture_filter = {}\n\
+             # frame_limiter: on = real-time speed, off = as fast as possible\n\
+             frame_limiter = {}\n",
             allowed_scales(),
-            self.scale
+            self.scale,
+            join(&Upscale::ALL, Upscale::as_str),
+            self.upscale.as_str(),
+            join(&SHARPNESS, Sharpness::as_str),
+            self.sharpness.as_str(),
+            join(&Aspect::ALL, Aspect::as_str),
+            self.aspect.as_str(),
+            join(&TextureFilter::ALL, TextureFilter::as_str),
+            self.texture_filter.as_str(),
+            if self.frame_limiter { "on" } else { "off" },
         )
     }
 }
+
+/// Setting keys in file order.
+const KEYS: [&str; 6] = [
+    "scale",
+    "upscale",
+    "sharpness",
+    "aspect",
+    "texture_filter",
+    "frame_limiter",
+];
 
 /// The settings file for a run: the `--settings` file if given, else
 /// `SETTINGS_FILE` in the ELF's folder (None when neither is known).
@@ -177,11 +360,89 @@ mod tests {
     #[test]
     fn round_trips_every_scale() {
         for scale in pc_port_gpu_ps2::SCALES {
-            let s = Settings { scale };
+            let s = Settings {
+                scale,
+                ..Settings::default()
+            };
             assert_eq!(Settings::parse(&s.to_file_text()).unwrap(), s);
         }
         let d = Settings::default();
         assert_eq!(Settings::parse(&d.to_file_text()).unwrap(), d);
+    }
+
+    #[test]
+    fn round_trips_every_combination() {
+        let mut n = 0;
+        for scale in pc_port_gpu_ps2::SCALES {
+            for upscale in Upscale::ALL {
+                for sharpness in SHARPNESS {
+                    for aspect in Aspect::ALL {
+                        for texture_filter in TextureFilter::ALL {
+                            for frame_limiter in [true, false] {
+                                let s = Settings {
+                                    scale,
+                                    upscale,
+                                    sharpness,
+                                    aspect,
+                                    texture_filter,
+                                    frame_limiter,
+                                };
+                                assert_eq!(Settings::parse(&s.to_file_text()).unwrap(), s);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 720);
+    }
+
+    #[test]
+    fn new_keys_parse_strictly() {
+        let s = Settings::parse("upscale = fsr\nsharpness = 0.5\naspect = 16:9\ntexture_filter = bilinear\nframe_limiter = off\n").unwrap();
+        assert_eq!(s.upscale, Upscale::Fsr);
+        assert_eq!(s.sharpness, Sharpness(2));
+        assert!((s.sharpness.stops() - 0.5).abs() < 1e-6);
+        assert_eq!(s.aspect, Aspect::Wide16x9);
+        assert_eq!(s.texture_filter, TextureFilter::Bilinear);
+        assert!(!s.frame_limiter);
+        // old files: other keys default
+        let o = Settings::parse("scale = 2").unwrap();
+        assert_eq!(o.aspect, Aspect::Tv4x3);
+        assert!(o.frame_limiter);
+        for (k, bad) in [
+            ("upscale", "cubic"),
+            ("sharpness", "0.3"),
+            ("sharpness", "1.0"),
+            ("aspect", "4x3"),
+            ("texture_filter", "on"),
+            ("frame_limiter", "yes"),
+            ("frame_limiter", ""),
+        ] {
+            let e = Settings::parse(&format!("\n{k} = {bad}")).unwrap_err();
+            assert!(
+                e.starts_with(&format!("line 2: bad value `{bad}` for `{k}` (allowed: ")),
+                "{e}"
+            );
+        }
+        for k in [
+            "upscale",
+            "sharpness",
+            "aspect",
+            "texture_filter",
+            "frame_limiter",
+        ] {
+            let v = match k {
+                "upscale" => "nearest",
+                "sharpness" => "1",
+                "aspect" => "4:3",
+                "texture_filter" => "original",
+                _ => "on",
+            };
+            let e = Settings::parse(&format!("{k} = {v}\n{k} = {v}\n")).unwrap_err();
+            assert_eq!(e, format!("line 2: duplicate setting `{k}`"));
+        }
     }
 
     #[test]
@@ -203,7 +464,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(SETTINGS_FILE);
         assert_eq!(load(&p).unwrap(), Settings::default());
-        save(&p, &Settings { scale: 4 }).unwrap();
+        save(
+            &p,
+            &Settings {
+                scale: 4,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
         assert!(!dir.path().join("pc-port-settings.txt.tmp").exists());
         assert_eq!(load(&p).unwrap().scale, 4);
         std::fs::write(&p, "a = 1").unwrap();

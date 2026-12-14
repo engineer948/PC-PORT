@@ -164,7 +164,11 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
                 fmt: if indexed { cpsm } else { tpsm },
                 lin: None,
             };
-            tx.lin = const_linear(&tx);
+            tx.lin = if gs.force_bilinear {
+                Some(true)
+            } else {
+                const_linear(&tx)
+            };
             Some(tx)
         } else {
             gs.note_format(tpsm);

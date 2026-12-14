@@ -287,6 +287,11 @@ impl Session {
         self.hs.devices.gs.set_scale(n)
     }
 
+    /// Forces bilinear texture sampling in the GS (D81), shadows included.
+    pub fn set_texture_filter(&mut self, bilinear: bool) {
+        self.hs.devices.gs.set_texture_filter(bilinear);
+    }
+
     /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
     pub fn set_audio_capture(&mut self, on: bool) {
         self.hs.iop.audsrv.capture = on;

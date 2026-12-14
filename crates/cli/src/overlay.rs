@@ -2,7 +2,7 @@
 //! F1 settings overlay of `run --window` (D79): menu state machine and
 //! software drawing onto the RGBA frame (own 5×7 bitmap font).
 
-use crate::settings::Settings;
+use crate::settings::{Aspect, Settings, Sharpness, TextureFilter, Upscale, SHARPNESS};
 use pc_port_gpu_ps2::SCALES;
 
 /// Keys the overlay understands (decoupled from winit).
@@ -56,17 +56,86 @@ struct Item {
     text: fn(usize) -> String,
 }
 
-const ITEMS: &[Item] = &[Item {
-    label: "Internal resolution",
-    count: || SCALES.len(),
-    get: |s| SCALES.iter().position(|&v| v == s.scale).unwrap_or(0),
-    set: |s, i| s.scale = SCALES[i.min(SCALES.len() - 1)],
-    text: |i| match SCALES.get(i) {
-        Some(1) => "1x (native)".to_string(),
-        Some(n) => format!("{n}x"),
-        None => "?".to_string(),
+const ITEMS: &[Item] = &[
+    Item {
+        label: "Internal resolution",
+        count: || SCALES.len(),
+        get: |s| SCALES.iter().position(|&v| v == s.scale).unwrap_or(0),
+        set: |s, i| s.scale = SCALES[i.min(SCALES.len() - 1)],
+        text: |i| match SCALES.get(i) {
+            Some(1) => "1x (native)".to_string(),
+            Some(n) => format!("{n}x"),
+            None => "?".to_string(),
+        },
     },
-}];
+    Item {
+        label: "Upscaling",
+        count: || Upscale::ALL.len(),
+        get: |s| index_of(&Upscale::ALL, s.upscale),
+        set: |s, i| s.upscale = Upscale::ALL[i.min(Upscale::ALL.len() - 1)],
+        text: |i| {
+            match Upscale::ALL.get(i) {
+                Some(Upscale::Nearest) => "Nearest",
+                Some(Upscale::Linear) => "Bilinear",
+                Some(Upscale::Fsr) => "FSR 1",
+                None => "?",
+            }
+            .to_string()
+        },
+    },
+    Item {
+        label: "FSR sharpness",
+        count: || SHARPNESS.len(),
+        get: |s| index_of(&SHARPNESS, s.sharpness),
+        set: |s, i| s.sharpness = SHARPNESS[i.min(SHARPNESS.len() - 1)],
+        text: |i| match SHARPNESS.get(i) {
+            Some(Sharpness(0)) => "0 (sharpest)".to_string(),
+            Some(v) => v.as_str().to_string(),
+            None => "?".to_string(),
+        },
+    },
+    Item {
+        label: "Aspect ratio",
+        count: || Aspect::ALL.len(),
+        get: |s| index_of(&Aspect::ALL, s.aspect),
+        set: |s, i| s.aspect = Aspect::ALL[i.min(Aspect::ALL.len() - 1)],
+        text: |i| {
+            match Aspect::ALL.get(i) {
+                Some(Aspect::Tv4x3) => "4:3",
+                Some(Aspect::Wide16x9) => "16:9",
+                Some(Aspect::Stretch) => "Stretch",
+                Some(Aspect::Square) => "Square pixels",
+                None => "?",
+            }
+            .to_string()
+        },
+    },
+    Item {
+        label: "Texture filtering",
+        count: || TextureFilter::ALL.len(),
+        get: |s| index_of(&TextureFilter::ALL, s.texture_filter),
+        set: |s, i| s.texture_filter = TextureFilter::ALL[i.min(TextureFilter::ALL.len() - 1)],
+        text: |i| {
+            match TextureFilter::ALL.get(i) {
+                Some(TextureFilter::Original) => "Original",
+                Some(TextureFilter::Bilinear) => "Bilinear",
+                None => "?",
+            }
+            .to_string()
+        },
+    },
+    Item {
+        label: "Frame limiter",
+        count: || 2,
+        get: |s| usize::from(!s.frame_limiter),
+        set: |s, i| s.frame_limiter = i == 0,
+        text: |i| if i == 0 { "On" } else { "Off" }.to_string(),
+    },
+];
+
+fn index_of<T: PartialEq + Copy>(all: &[T], v: T) -> usize {
+    all.iter().position(|&x| x == v).unwrap_or(0)
+}
 
 const INFO_LINE: &str = "F1/Esc: close  Up/Down: select  Left/Right: change";
 
@@ -380,7 +449,10 @@ mod tests {
     }
 
     fn sc(scale: u32) -> Settings {
-        Settings { scale }
+        Settings {
+            scale,
+            ..Settings::default()
+        }
     }
 
     #[test]
@@ -425,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn up_down_wrap_single_item() {
+    fn up_down_wrap() {
         let mut o = opened();
         assert_eq!(o.selected, 0);
         assert_eq!(o.key(OverlayKey::Up), Action::None);
@@ -433,7 +505,109 @@ mod tests {
         assert_eq!(o.key(OverlayKey::Down), Action::None);
         assert_eq!(o.selected, 0);
         assert_eq!(o.key(OverlayKey::Down), Action::None);
-        assert_eq!(o.selected, ITEMS.len() % ITEMS.len());
+        assert_eq!(o.selected, 1);
+        assert!(ITEMS.len() >= 6);
+        o.selected = ITEMS.len() - 1;
+        o.key(OverlayKey::Down);
+        assert_eq!(o.selected, 0);
+    }
+
+    fn select(o: &mut Overlay, row: usize) {
+        while o.selected != row {
+            o.key(OverlayKey::Down);
+        }
+    }
+
+    #[test]
+    fn each_row_changes_only_its_field() {
+        let d = Settings::default();
+        let expect: [Settings; 6] = [
+            sc(2),
+            Settings {
+                upscale: Upscale::Linear,
+                ..d
+            },
+            Settings {
+                sharpness: SHARPNESS[2],
+                ..d
+            },
+            Settings {
+                aspect: Aspect::Wide16x9,
+                ..d
+            },
+            Settings {
+                texture_filter: TextureFilter::Bilinear,
+                ..d
+            },
+            Settings {
+                frame_limiter: false,
+                ..d
+            },
+        ];
+        assert_eq!(ITEMS.len(), expect.len());
+        for (row, want) in expect.iter().enumerate() {
+            let mut o = opened();
+            select(&mut o, row);
+            assert_eq!(
+                o.key(OverlayKey::Right),
+                Action::Applied(*want),
+                "row {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_row_cycles_all_values_and_back() {
+        for (row, item) in ITEMS.iter().enumerate() {
+            let mut o = opened();
+            select(&mut o, row);
+            let n = (item.count)();
+            let start = (item.get)(&o.settings());
+            let mut seen = vec![start];
+            for _ in 1..n {
+                assert!(matches!(o.key(OverlayKey::Enter), Action::Applied(_)));
+                seen.push((item.get)(&o.settings()));
+            }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), n, "row {row}");
+            // Enter wraps back to the start
+            assert!(matches!(o.key(OverlayKey::Enter), Action::Applied(_)));
+            assert_eq!((item.get)(&o.settings()), start, "row {row}");
+            assert_eq!(o.settings(), Settings::default(), "row {row}");
+        }
+    }
+
+    #[test]
+    fn sharpness_labels() {
+        let t = ITEMS[2].text;
+        assert_eq!(t(0), "0 (sharpest)");
+        assert_eq!(t(1), "0.25");
+        assert_eq!(t(4), "2");
+    }
+
+    #[test]
+    fn full_menu_fits_frames() {
+        for (w, h) in [(640u32, 448u32), (640, 224), (320, 240)] {
+            let mut buf = vec![50u8; (w * h * 4) as usize];
+            let mut o = opened();
+            for _ in 0..3 {
+                o.key(OverlayKey::Right);
+            }
+            o.set_message(Some("saved".into()));
+            o.draw(&mut buf, w, h);
+        }
+        // 640x448: s = 2, rows = 1 + 6 + 3 (scale hint) + 1 message = 11 -> box 2*(11*9+6) high
+        let (w, h) = (640u32, 448u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut o = opened();
+        o.key(OverlayKey::Right);
+        o.set_message(Some("m".into()));
+        o.draw(&mut buf, w, h);
+        let ph = (1 + ITEMS.len() + 3 + 1) as u32 * 9 + 6;
+        assert!(16 + ph * 2 < h, "box {ph} too tall");
+        // bottom border row of the box is drawn
+        assert_eq!(px(&buf, w, 16, 16 + (ph - 1) * 2), [200, 200, 200, 0]);
     }
 
     #[test]
