@@ -23,19 +23,33 @@ fn gpu() -> Option<Gpu> {
 #[test]
 fn spirv_is_current() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/");
-    let mut src = std::fs::read(format!("{dir}raster.comp")).unwrap();
-    // A CRLF checkout (Windows without .gitattributes) is the same source.
-    src.retain(|&b| b != b'\r');
-    let want = std::fs::read_to_string(format!("{dir}raster.comp.sha256")).unwrap();
-    let got: String = Sha256::digest(&src)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(
-        got,
-        want.trim(),
-        "raster.comp changed: run scripts/build-shaders.sh"
-    );
+    let mut checked = 0;
+    for ent in std::fs::read_dir(dir).unwrap() {
+        let path = ent.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("comp") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let mut src = std::fs::read(&path).unwrap();
+        // A CRLF checkout (Windows without .gitattributes) is the same source.
+        src.retain(|&b| b != b'\r');
+        let want = std::fs::read_to_string(format!("{dir}{name}.sha256")).unwrap();
+        let got: String = Sha256::digest(&src)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            got,
+            want.trim(),
+            "{name} changed: run scripts/build-shaders.sh"
+        );
+        assert!(
+            std::fs::metadata(format!("{dir}{name}.spv")).unwrap().len() > 0,
+            "{name}.spv missing"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 3, "only {checked} shaders found");
 }
 
 fn xy(x: u64, y: u64) -> u64 {

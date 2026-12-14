@@ -3,8 +3,9 @@
 //! Shows the RGBA8 frame of the GS software renderer (`gpu-ps2`, D39) in a
 //! window, or renders it offscreen and reads it back (tests, CI). Both paths
 //! record the same commands ([`record_frame`]): copy the frame from a staging
-//! buffer into a frame image, clear the target black, blit the frame into the
-//! aspect-preserving rectangle [`fit_rect`] with nearest filtering.
+//! buffer into a frame image, clear the target black, then scale the frame into
+//! [`target_rect`] as [`PresentOptions`] say (D81): nearest or linear blit, or
+//! FSR 1 (two compute shaders, `fsrpass`, checked against [`fsr`]).
 //!
 //! Hardware rasterisation of GS primitives (D70, SCHEDULE 10): a compute
 //! shader draws recorded draw calls ([`hwpack`]) into a mirror of GS local
@@ -15,6 +16,7 @@
 //! returns [`VkError::NoLoader`]. One frame in flight, Vulkan 1.0 only.
 
 pub mod fsr;
+mod fsrpass;
 pub mod hwpack;
 pub mod hwraster;
 
@@ -154,6 +156,7 @@ pub struct Gpu {
     pub(crate) fence: vk::Fence,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     upload: Option<Upload>,
+    fsr: Option<fsrpass::FsrPass>,
     device_name: String,
     has_int64: bool,
 }
@@ -167,6 +170,8 @@ struct Upload {
     ptr: *mut u8,
     image: vk::Image,
     image_mem: vk::DeviceMemory,
+    /// Storage view of `image` (FSR reads the frame through it).
+    view: vk::ImageView,
 }
 
 const FRAME_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
@@ -341,6 +346,7 @@ impl Gpu {
             fence: vk::Fence::null(),
             mem_props,
             upload: None,
+            fsr: None,
             device_name,
             has_int64,
         };
@@ -447,8 +453,13 @@ impl Gpu {
         }
     }
 
-    /// A device-local 2D RGBA8 image used as a transfer source and destination.
-    fn create_image(&self, w: u32, h: u32) -> Result<(vk::Image, vk::DeviceMemory)> {
+    /// A device-local 2D RGBA8 image with the given usage.
+    pub(crate) fn create_image(
+        &self,
+        w: u32,
+        h: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory)> {
         // SAFETY: as in `create_buffer`.
         unsafe {
             let image = vkr(
@@ -466,9 +477,7 @@ impl Gpu {
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(
-                            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
-                        )
+                        .usage(usage)
                         .sharing_mode(vk::SharingMode::EXCLUSIVE)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
@@ -566,7 +575,10 @@ impl Gpu {
                     });
                 }
             };
-            let (image, image_mem) = match self.create_image(w, h) {
+            let usage = vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::STORAGE;
+            let (image, image_mem) = match self.create_image(w, h, usage) {
                 Ok(x) => x,
                 Err(e) => {
                     // SAFETY: as above.
@@ -577,6 +589,33 @@ impl Gpu {
                     return Err(e);
                 }
             };
+            // SAFETY: `image` is live.
+            let view = unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(FRAME_FORMAT)
+                        .subresource_range(color_range()),
+                    None,
+                )
+            };
+            let view = match view {
+                Ok(v) => v,
+                Err(result) => {
+                    // SAFETY: nothing uses the fresh objects.
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(image_mem, None);
+                        self.device.destroy_buffer(buf, None);
+                        self.device.free_memory(buf_mem, None);
+                    }
+                    return Err(VkError::Vk {
+                        what: "vkCreateImageView",
+                        result,
+                    });
+                }
+            };
             self.upload = Some(Upload {
                 w,
                 h,
@@ -585,6 +624,7 @@ impl Gpu {
                 ptr,
                 image,
                 image_mem,
+                view,
             });
         }
         let u = self.upload.as_ref().expect("created above");
@@ -601,6 +641,7 @@ impl Gpu {
                 self.device.unmap_memory(u.buf_mem);
                 self.device.destroy_buffer(u.buf, None);
                 self.device.free_memory(u.buf_mem, None);
+                self.device.destroy_image_view(u.view, None);
                 self.device.destroy_image(u.image, None);
                 self.device.free_memory(u.image_mem, None);
             }
@@ -611,11 +652,34 @@ impl Gpu {
         // SAFETY: called once, after all GPU work finished; null handles are ignored by Vulkan.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.fsr = None;
             self.free_upload();
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
         }
+    }
+
+    /// For `Upscale::Fsr`: creates the FSR pipelines on first use and sizes
+    /// their intermediate images for the target rectangle. Needs the frame
+    /// staged and the previous submission finished.
+    fn prepare_fsr(&mut self, tw: u32, th: u32, opts: &PresentOptions) -> Result<()> {
+        if !matches!(opts.upscale, Upscale::Fsr { .. }) {
+            return Ok(());
+        }
+        let u = self.upload.as_ref().expect("staged");
+        let r = target_rect(u.w, u.h, tw, th, opts.aspect);
+        if r.w == 0 || r.h == 0 {
+            return Ok(());
+        }
+        let view = u.view;
+        let mut f = match self.fsr.take() {
+            Some(f) => f,
+            None => fsrpass::FsrPass::new(self)?,
+        };
+        let res = f.prepare(self, view, r);
+        self.fsr = Some(f);
+        res
     }
 
     /// Renders `rgba` (w×h) into an `out_w`×`out_h` target exactly as the
@@ -629,13 +693,30 @@ impl Gpu {
         out_w: u32,
         out_h: u32,
     ) -> Result<Vec<u8>> {
+        self.render_offscreen_with(rgba, w, h, out_w, out_h, PresentOptions::default())
+    }
+
+    /// [`Gpu::render_offscreen`] with explicit presentation options (D81):
+    /// the frame goes into [`target_rect`] of the target, scaled by
+    /// `opts.upscale`; the rest stays black.
+    pub fn render_offscreen_with(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        out_w: u32,
+        out_h: u32,
+        opts: PresentOptions,
+    ) -> Result<Vec<u8>> {
         if out_w == 0 || out_h == 0 || out_w > MAX_DIM || out_h > MAX_DIM {
             return Err(VkError::BadFrame(format!("target size {out_w}x{out_h}")));
         }
         self.wait_idle_frame()?;
         self.stage(rgba, w, h)?;
+        self.prepare_fsr(out_w, out_h, &opts)?;
         let size = out_w as u64 * out_h as u64 * 4;
-        let (target, target_mem) = self.create_image(out_w, out_h)?;
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let (target, target_mem) = self.create_image(out_w, out_h, usage)?;
         let rb = self.create_buffer(
             size,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -652,7 +733,7 @@ impl Gpu {
                 return Err(e);
             }
         };
-        let r = self.offscreen_inner(target, out_w, out_h, rb, rb_mem, size);
+        let r = self.offscreen_inner(target, out_w, out_h, rb, rb_mem, size, &opts);
         // SAFETY: `offscreen_inner` waited for the GPU (or nothing was submitted).
         unsafe {
             let _ = self.device.device_wait_idle();
@@ -664,6 +745,7 @@ impl Gpu {
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn offscreen_inner(
         &mut self,
         target: vk::Image,
@@ -672,6 +754,7 @@ impl Gpu {
         rb: vk::Buffer,
         rb_mem: vk::DeviceMemory,
         size: u64,
+        opts: &PresentOptions,
     ) -> Result<Vec<u8>> {
         let u = self.upload.as_ref().expect("staged");
         let dev = &self.device;
@@ -693,6 +776,8 @@ impl Gpu {
                 dev,
                 self.cmd,
                 u,
+                self.fsr.as_ref(),
+                opts,
                 target,
                 out_w,
                 out_h,
@@ -817,6 +902,8 @@ fn record_frame(
     dev: &ash::Device,
     cmd: vk::CommandBuffer,
     u: &Upload,
+    fsr_pass: Option<&fsrpass::FsrPass>,
+    opts: &PresentOptions,
     target: vk::Image,
     tw: u32,
     th: u32,
@@ -852,14 +939,34 @@ fn record_frame(
                 })],
         );
     }
-    barrier(
-        dev,
-        cmd,
-        u.image,
-        (L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL),
-        (A::TRANSFER_WRITE, A::TRANSFER_READ),
-        (S::TRANSFER, S::TRANSFER),
-    );
+    let r = target_rect(u.w, u.h, tw, th, opts.aspect);
+    let fsr_sharpness = match opts.upscale {
+        Upscale::Fsr { sharpness } if r.w > 0 && r.h > 0 => Some(sharpness),
+        _ => None,
+    };
+    // The image the blit reads, its size, and the filter.
+    let (src_image, src_size, filter) = match (fsr_sharpness, fsr_pass) {
+        (Some(sharpness), Some(f)) => {
+            f.record(cmd, u.image, (u.w, u.h), r, sharpness);
+            // EASU + RCAS produced a rect-sized image: 1:1 blit.
+            (f.output(), (r.w, r.h), vk::Filter::NEAREST)
+        }
+        _ => {
+            barrier(
+                dev,
+                cmd,
+                u.image,
+                (L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL),
+                (A::TRANSFER_WRITE, A::TRANSFER_READ),
+                (S::TRANSFER, S::TRANSFER),
+            );
+            let filter = match opts.upscale {
+                Upscale::Linear => vk::Filter::LINEAR,
+                _ => vk::Filter::NEAREST,
+            };
+            (u.image, (u.w, u.h), filter)
+        }
+    };
     // Target: discard, clear black (letterbox), then blit over the clear.
     barrier(
         dev,
@@ -889,15 +996,14 @@ fn record_frame(
         (A::TRANSFER_WRITE, A::TRANSFER_WRITE),
         (S::TRANSFER, S::TRANSFER),
     );
-    let r = fit_rect(u.w, u.h, tw, th);
     if r.w > 0 && r.h > 0 {
         let blit = vk::ImageBlit {
             src_subresource: color_layers(),
             src_offsets: [
                 vk::Offset3D { x: 0, y: 0, z: 0 },
                 vk::Offset3D {
-                    x: u.w as i32,
-                    y: u.h as i32,
+                    x: src_size.0 as i32,
+                    y: src_size.1 as i32,
                     z: 1,
                 },
             ],
@@ -918,12 +1024,12 @@ fn record_frame(
         unsafe {
             dev.cmd_blit_image(
                 cmd,
-                u.image,
+                src_image,
                 L::TRANSFER_SRC_OPTIMAL,
                 target,
                 L::TRANSFER_DST_OPTIMAL,
                 &[blit],
-                vk::Filter::NEAREST,
+                filter,
             );
         }
     }
@@ -951,6 +1057,7 @@ pub struct WindowPresenter {
     /// One per swapchain image: signalled by the submit, waited by present.
     rendered: Vec<vk::Semaphore>,
     window_size: (u32, u32),
+    options: PresentOptions,
     stale: bool,
     // Last: dropped after everything above was destroyed in `Drop`.
     gpu: Gpu,
@@ -1025,6 +1132,7 @@ impl WindowPresenter {
             acquired: vk::Semaphore::null(),
             rendered: Vec::new(),
             window_size: size,
+            options: PresentOptions::default(),
             stale: true,
             gpu,
         };
@@ -1040,6 +1148,11 @@ impl WindowPresenter {
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// Sets how frames are scaled and shaped from the next `present` on (D81).
+    pub fn set_options(&mut self, opts: PresentOptions) {
+        self.options = opts;
     }
 
     /// Tell the presenter the window's new inner size (pixels).
@@ -1200,6 +1313,8 @@ impl WindowPresenter {
         };
         // From here on a submit must happen (it consumes `acquired`).
         self.gpu.stage(rgba, w, h)?;
+        self.gpu
+            .prepare_fsr(self.extent.width, self.extent.height, &self.options)?;
         let target = self.images[idx as usize];
         let rendered = self.rendered[idx as usize];
         let g = &self.gpu;
@@ -1222,6 +1337,8 @@ impl WindowPresenter {
                 dev,
                 g.cmd,
                 g.upload.as_ref().expect("staged"),
+                g.fsr.as_ref(),
+                &self.options,
                 target,
                 self.extent.width,
                 self.extent.height,
