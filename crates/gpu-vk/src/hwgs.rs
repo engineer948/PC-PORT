@@ -30,6 +30,11 @@ pub struct HwGsStats {
     pub dropped: u64,
     /// GPU submissions waited for (`HwReport::submits`).
     pub submits: u64,
+    /// Records dispatched (`HwReport::dispatches`).
+    pub dispatches: u64,
+    /// Time in GPU submissions/copies incl. waiting, and in `draw` overall (ns).
+    pub gpu_ns: u64,
+    pub draw_ns: u64,
 }
 
 /// Replays a `Gs` in hardware replay mode on the GPU (see the module doc).
@@ -96,6 +101,9 @@ impl HwGs {
         self.stats.drawn += r.drawn as u64;
         self.stats.skipped += r.skipped_count as u64;
         self.stats.submits += r.submits as u64;
+        self.stats.dispatches += r.dispatches as u64;
+        self.stats.gpu_ns += r.gpu_ns;
+        self.stats.draw_ns += r.total_ns;
         gs.vram.copy_from_slice(&self.vram);
         gs.clut.copy_from_slice(&self.clut);
         Ok(())

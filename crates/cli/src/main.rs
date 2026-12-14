@@ -717,8 +717,17 @@ fn vulkan_renderer(
 fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
     let s = hw.stats;
     format!(
-        "renderer vulkan: {} primitives drawn on the GPU, {} skipped, {} ops dropped, {} flushes, {} GPU submissions",
-        s.drawn, s.skipped, s.dropped, s.flushes, s.submits
+        "renderer vulkan: {} primitives drawn on the GPU, {} skipped, {} ops dropped, {} flushes, \
+         {} GPU submissions, {} dispatches; replay {:.0} ms = GPU (submit + wait) {:.0} ms + CPU {:.0} ms",
+        s.drawn,
+        s.skipped,
+        s.dropped,
+        s.flushes,
+        s.submits,
+        s.dispatches,
+        s.draw_ns as f64 / 1e6,
+        s.gpu_ns as f64 / 1e6,
+        s.draw_ns.saturating_sub(s.gpu_ns) as f64 / 1e6
     )
 }
 

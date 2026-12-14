@@ -119,6 +119,63 @@ pub fn patch(offset: u32, count: u32) -> Packed {
     }
 }
 
+/// Flag of a host→local image record (D82; must match `raster.comp`).
+const F_IMAGE: u32 = 1 << 30;
+
+/// Records that write host→local image pixels on the GPU: `px` (already
+/// stored at `offset` of the side-data buffer) go to pixels `first..` of the
+/// TRXREG rectangle. `None` when the rectangle crosses the 2048 edge (pixels
+/// may then alias; use [`image_patch`]). Returns the records and the number
+/// of pixels used (the rest lies past the rectangle).
+pub fn image_records(
+    blt: u64,
+    pos: u64,
+    rr: u64,
+    first: u64,
+    offset: u32,
+    px: usize,
+) -> Option<(Vec<Packed>, usize)> {
+    let b = |v: u64, lo: u32, n: u32| (v >> lo) & ((1u64 << n) - 1);
+    let (dbp, dbw, dpsm) = (
+        b(blt, 32, 14) as u32,
+        b(blt, 48, 6) as u32,
+        b(blt, 56, 6) as u8,
+    );
+    let (dx, dy) = (b(pos, 32, 11) as u32, b(pos, 48, 11) as u32);
+    let (w, h) = (b(rr, 0, 12).max(1), b(rr, 32, 12));
+    if dx as u64 + w > 2048 || dy as u64 + h > 2048 || mem::bpp(dpsm).is_none() {
+        return None;
+    }
+    let n = (px as u64).min((w * h).saturating_sub(first)) as usize;
+    let mut recs = Vec::new();
+    let mut k = 0;
+    while k < n {
+        let c = (n - k).min(MAX_PATCH);
+        let mut words = [0u32; PRIM_WORDS];
+        words[W_FLAGS] = F_IMAGE;
+        words[1] = offset + k as u32;
+        words[2] = c as u32;
+        words[3] = dpsm as u32;
+        words[4] = dbp * 64;
+        words[5] = dbw;
+        words[6] = dx;
+        words[7] = dy;
+        words[8] = w as u32;
+        words[9] = (first + k as u64) as u32;
+        let width = (c as u32).clamp(1, 4096);
+        let height = (c as u32).div_ceil(4096).max(1);
+        words[W_EXTENT] = width;
+        words[W_EXTENT + 1] = height;
+        recs.push(Packed {
+            words,
+            width,
+            height,
+        });
+        k += c;
+    }
+    Some((recs, n))
+}
+
 /// The patch triples of host→local image pixels (`xfer::image_pixels`
 /// semantics: pixel `first + k` of the TRXREG rectangle gets `px[k]`), one
 /// per touched word, later pixels winning. Appended to `out`; returns the

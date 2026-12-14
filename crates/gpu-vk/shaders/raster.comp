@@ -68,6 +68,10 @@ const uint F_ZWRITE = 1u << 13; // ZBUF.ZMSK == 0
 // value) triples in `cluts`, word 2 = triple count; invocation (x, y) applies
 // triple y * 4096 + x. Words are unique within one patch.
 const uint F_PATCH = 1u << 31;
+// A host->local image (D82): word 1 = offset of the pixels in `cluts`, 2 =
+// pixel count, 3 = DPSM, 4 = base (words), 5 = DBW, 6/7 = DSAX/DSAY,
+// 8 = RRW, 9 = index of the first pixel. Pixels are distinct (no wrap).
+const uint F_IMAGE = 1u << 30;
 
 const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
 const uint PSMT8 = 0x13u, PSMT4 = 0x14u, PSMT8H = 0x1Bu, PSMT4HL = 0x24u, PSMT4HH = 0x2Cu;
@@ -471,6 +475,15 @@ void line(uint i) {
 void main() {
     uvec2 g = gl_GlobalInvocationID.xy;
     if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
+    if ((P(W_FLAGS) & F_IMAGE) != 0u) {
+        uint i = g.y * 4096u + g.x;
+        if (i >= P(2u)) return;
+        uint idx = P(9u) + i, w = P(8u);
+        uvec3 l = locate(P(3u), P(4u), P(5u), P(6u) + idx % w, P(7u) + idx / w);
+        if (l.z == 0u) return;
+        write_px(l, cluts[P(1u) + i], 0xFFFFFFFFu);
+        return;
+    }
     if ((P(W_FLAGS) & F_PATCH) != 0u) {
         uint i = g.y * 4096u + g.x;
         if (i >= P(2u)) return;
