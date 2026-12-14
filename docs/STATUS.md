@@ -107,7 +107,7 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (see the end of this session's run in NEXT, 2026-12-14 D81; 830 on 2026-12-13; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (855 passed with lavapipe, 2026-12-14 D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.

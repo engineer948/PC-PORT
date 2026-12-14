@@ -5,6 +5,9 @@
 
 use pc_port_gpu_vk::{fsr, target_rect, Aspect, Gpu, PresentOptions, Upscale, VkError};
 
+/// (frame size, target size, aspect) of one differential case.
+type Case = ((u32, u32), (u32, u32), Aspect);
+
 fn gpu() -> Option<Gpu> {
     match Gpu::headless() {
         Ok(g) => Some(g),
@@ -169,7 +172,7 @@ fn check_fsr(
 #[test]
 fn fsr_matches_cpu_reference() {
     let Some(mut g) = gpu() else { return };
-    let cases: [((u32, u32), (u32, u32), Aspect); 4] = [
+    let cases: [Case; 4] = [
         ((64, 48), (160, 120), Aspect::Square),
         ((320, 224), (640, 480), Aspect::Ratio(4, 3)),
         ((48, 40), (48, 40), Aspect::Square),
