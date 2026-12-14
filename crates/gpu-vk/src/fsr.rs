@@ -435,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn easu_output_stays_inside_the_inner_quad() {
         // Deringing: every output channel lies between min and max of the
         // 2×2 texels around its sample point (computed independently here).
