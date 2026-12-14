@@ -35,9 +35,17 @@ pub struct HwReport {
     pub skipped: Vec<(usize, Skip)>,
     /// Exact number of skipped calls (may exceed `skipped.len()`).
     pub skipped_count: usize,
-    /// GPU submissions (each waited for): one per run of draws between
-    /// transfer/CLUT ops, plus the read-back (D82 speed notes).
+    /// GPU submissions (each waited for): one per run of draws/patches between
+    /// local copies and CLUT loads, plus copies back to the host (D82).
     pub submits: usize,
+    /// Host→local image ops applied on the GPU as patches.
+    pub patches: usize,
+    /// Records dispatched (primitives, image uploads, patches).
+    pub dispatches: usize,
+    /// Wall time in GPU submissions and copies, waiting included (ns).
+    pub gpu_ns: u64,
+    /// Wall time of the whole `draw` call (ns); minus `gpu_ns` = CPU work.
+    pub total_ns: u64,
 }
 
 pub struct HwRaster<'g> {
@@ -70,6 +78,9 @@ pub struct HwRaster<'g> {
     clut_cap: usize, // snapshots
     /// Submissions in the current `draw` call.
     submits: usize,
+    /// Records dispatched and GPU wall time in the current `draw` call.
+    dispatches: usize,
+    gpu_ns: u64,
 }
 
 impl<'g> HwRaster<'g> {
@@ -101,6 +112,8 @@ impl<'g> HwRaster<'g> {
             clut_ptr: std::ptr::null_mut(),
             clut_cap: 0,
             submits: 0,
+            dispatches: 0,
+            gpu_ns: 0,
         };
         // On error `Drop` destroys whatever was created (null handles are skipped).
         s.init()?;
@@ -336,6 +349,7 @@ impl<'g> HwRaster<'g> {
                 clut.len()
             )));
         }
+        let t_draw = std::time::Instant::now();
         let mut report = HwReport::default();
         // The previous submission (if any) must be done before touching buffers.
         self.gpu.wait_idle_frame()?;
@@ -348,6 +362,36 @@ impl<'g> HwRaster<'g> {
         // Snapshot index of the current CLUT in `snaps`, if taken.
         let mut slot: Option<u32> = None;
         for (i, op) in ops.iter().enumerate() {
+            // Host→local images become VRAM patches on the GPU (D82): no
+            // submission, no copy back for the most frequent op.
+            if let GsOp::Image {
+                blt,
+                pos,
+                rr,
+                first,
+                px,
+            } = op
+            {
+                let off = snaps.len();
+                report.patches += 1;
+                // Usual case: raw pixels, placed by the shader.
+                if let Some((recs, n)) =
+                    hwpack::image_records(*blt, *pos, *rr, *first, off as u32, px.len())
+                {
+                    snaps.extend_from_slice(&px[..n]);
+                    batch.extend(recs);
+                    continue;
+                }
+                // Rectangle crossing the 2048 edge: unique-word triples.
+                let (n, _) = hwpack::image_patch(*blt, *pos, *rr, *first, px, &mut snaps);
+                let mut k = 0;
+                while k < n {
+                    let c = (n - k).min(hwpack::MAX_PATCH);
+                    batch.push(hwpack::patch((off + 3 * k) as u32, c as u32));
+                    k += c;
+                }
+                continue;
+            }
             let GsOp::Draw(call) = op else {
                 self.submit(&batch, &snaps)?;
                 self.sync_to_host()?;
@@ -359,15 +403,7 @@ impl<'g> HwRaster<'g> {
                 // current; nothing else aliases the mapping.
                 let mirror = unsafe { std::slice::from_raw_parts_mut(self.vram_ptr, VRAM_WORDS) };
                 match op {
-                    GsOp::Image {
-                        blt,
-                        pos,
-                        rr,
-                        first,
-                        px,
-                    } => {
-                        xfer::image_pixels(mirror, *blt, *pos, *rr, *first, px);
-                    }
+                    GsOp::Image { .. } => unreachable!("image ops are patches"),
                     GsOp::Copy { blt, pos, rr } => {
                         xfer::local_copy(mirror, *blt, *pos, *rr);
                     }
@@ -382,8 +418,12 @@ impl<'g> HwRaster<'g> {
                 Ok(mut p) => {
                     if hwpack::uses_clut(&p.words) {
                         let s = *slot.get_or_insert_with(|| {
+                            // Snapshots sit at multiples of CLUT_WORDS
+                            // (patch data may come before them).
+                            let at = snaps.len().next_multiple_of(CLUT_WORDS);
+                            snaps.resize(at, 0);
                             snaps.extend_from_slice(clut);
-                            (snaps.len() / CLUT_WORDS - 1) as u32
+                            (at / CLUT_WORDS) as u32
                         });
                         hwpack::set_clut(&mut p.words, s);
                     }
@@ -401,6 +441,9 @@ impl<'g> HwRaster<'g> {
         self.submit(&batch, &snaps)?;
         self.sync_to_host()?;
         report.submits = std::mem::take(&mut self.submits);
+        report.dispatches = std::mem::take(&mut self.dispatches);
+        report.gpu_ns = std::mem::take(&mut self.gpu_ns);
+        report.total_ns = t_draw.elapsed().as_nanos() as u64;
         // SAFETY: the GPU is idle and the staging copy is current.
         unsafe { std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS) };
         Ok(report)
@@ -412,6 +455,13 @@ impl<'g> HwRaster<'g> {
         if !self.dev_dirty {
             return Ok(());
         }
+        let t = std::time::Instant::now();
+        let r = self.sync_to_host_inner();
+        self.gpu_ns += t.elapsed().as_nanos() as u64;
+        r
+    }
+
+    fn sync_to_host_inner(&mut self) -> Result<()> {
         self.submits += 1;
         let gpu = self.gpu;
         let dev = &gpu.device;
@@ -477,10 +527,18 @@ impl<'g> HwRaster<'g> {
         if packed.is_empty() {
             return Ok(());
         }
+        self.dispatches += packed.len();
+        let t = std::time::Instant::now();
+        let r = self.submit_inner(packed, snaps);
+        self.gpu_ns += t.elapsed().as_nanos() as u64;
+        r
+    }
+
+    fn submit_inner(&mut self, packed: &[Packed], snaps: &[u32]) -> Result<()> {
         self.submits += 1;
         let gpu = self.gpu;
         gpu.wait_idle_frame()?;
-        self.grow(packed.len(), snaps.len() / CLUT_WORDS)?;
+        self.grow(packed.len(), snaps.len().div_ceil(CLUT_WORDS))?;
         // SAFETY: both mappings are live, coherent and large enough
         // (prims_cap records, clut_cap snapshots); the GPU is idle.
         unsafe {
