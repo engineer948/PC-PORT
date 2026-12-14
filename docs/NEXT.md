@@ -6,23 +6,27 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
 
-## Where we are (2026-12-14, after D83)
+## Where we are (2026-12-14, after D84)
 - **North star TyraCraft** (D28/D29): ELF + assets come from the owner per session (ELF sha256 f4f62a54…7b1eb;
   github.com/Wellinator/tyracraft release v0.86.140, `ASSETS.7z` sha256 2505a87b…a661; extract with py7zr, LESSONS)
   into `.quarantine/tyracraft-assets/`. Not uploaded this session.
 - **D80:** after Cross at VSync 4520 the world is drawn, ~20 updates/s of guest time, sticks change the view. Debug
   flags: `--pc-histogram-from N`, `--peek a,b`, `--fpu-watch-from N`, `--frame-at`, `--profile` (D77/D80).
-- **Settings (D79 + D81, SCHEDULE 16/17 done):** `crates/cli/src/settings.rs` (scale, upscale, sharpness, aspect,
-  texture_filter, frame_limiter), F1 overlay `overlay.rs` (`ITEMS`), window wiring `window.rs::present_options`.
-  FSR 1: CPU oracle `gpu-vk/src/fsr.rs`, GPU pass `gpu-vk/src/fsrpass.rs` + `shaders/fsr_{easu,rcas}.comp`
-  (rebuild with `scripts/build-shaders.sh`), tests `gpu-vk/tests/present.rs` (lavapipe: `PCPORT_REQUIRE_VULKAN=1`).
+- **Settings (D79/D81):** `cli/src/settings.rs`, F1 overlay `overlay.rs`, FSR `gpu-vk/src/fsr{,pass}.rs` (ARCHITECTURE).
 - **Speed (D77/D78):** GS software drawing ≈ 71 % of wall time; EE interpreter ~28M insns/s.
 - **Native ports 1 (D83, SCHEDULE 18 done):** `clk`/`clk_limit` CPU pseudo-registers (RegId 225/226), loop exits in
   `arch-mips/src/lift.rs` (`edge`, `flush_clk`), codegen bus mode, `PortRt::{service, bus_read, bus_write}`,
   `pcp_rt_service`; tests `arch-mips/tests/clock.rs`, `port-rt/tests/{native,native_reports}.rs`
   (`PCPORT_REPORT=<file>` → `report_lines`). Open ends: a native non-SYSCALL trap stops in C without writing the
   report; COP0 Count in native code only updates when the runtime runs; no C-layer test of a *firing* loop check
-  (IR-level prefix property + end-to-end port tests only); bus clock off-by-one (`clk + 1`) is not caught by any test.
+  (IR-level prefix property + end-to-end port tests only); bus clock off-by-one (`clk + 1`, in `port.rs` and
+  `native_run.rs::Host::at`) is not caught by any test — needs a read exactly at a VSync/timer boundary.
+- **`run --native` (D84):** `native_run.rs` (Session loop), `nativelib.rs` (load/build/cache), `native.rs`
+  (`emit_native_library_parts`, split > 2000 functions), CLI `--native/--native-dir/--native-rebuild/--cc`; tests
+  `runtime-ps2/tests/native_lib.rs`, `cli/tests/run_ps2.rs`. **First thing with the ELF (or ask the owner):**
+  `run tyracraft.elf --native --stop-at-vsync 4700 --pad-script … --frame-at …` vs the interpreter (same frames?),
+  `--profile` speed, build time of the library. Open: fallback-log entries not used by `--native`; Windows/macOS
+  library builds only checked by CI tests; a DLL rename failure keeps the temp build folder.
 
 ## ORDER
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
@@ -43,16 +47,13 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
    **19 Native ports 2** (`pc-port diverge` + MCP `diverge`: run port and interpreter side by side, report the first
    differing state; untrusted fields, injection suite, Opus security review) together with **19b** (MCP `run_probe`
-   + `disasm` + "why does my port freeze?" prompt). DECISIONS first. Then: **TyraCraft as a native port** (needs
-   the ELF): `pc-port build` it, compare `PCPORT_REPORT` with `run` at a fixed `--max-steps`; native ports still lack
-   the host root (FILEIO assets), window, pad input, audio and the Vulkan renderer — wire the port onto `Session`
-   (DECISIONS first) before it can be played.
+   + `disasm` + "why does my port freeze?" prompt). DECISIONS first. `diverge` should compare `run --native`
+   against the interpreter (D84 session), not only the standalone port.
    Open ends of D79/D81: overlay saves `--scale`/`--unthrottled` overrides; FSR/aspect/limiter unchecked on a real
    display (ask the owner); forced bilinear ignored by the Vulkan GS rasterizer.
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
-5. VIF/VU leftovers (VIF0, VU0 microprograms, ESIN/EATAN*/EEXP), timer leftovers (D64), GS leftovers (mipmaps, CSM2,
-   DATE/DATM, dithering, fog, local→host), FPU flags; hardware checks of D49/D54/D63/D66/D70; D72 limit.
+5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
 
 ## Accelerators (owner 2026-12-01) — weave in where they fit
 A Ghidra EE spec · B `diverge` · C syscall name table · D incremental rebuild cache · E ps2sdk samples in CI ("N of
@@ -60,11 +61,10 @@ M samples work") · G `missing_report` · H MCP fix workflow (D20).
 
 ## Smaller open items
 - SPU2 leftovers (D76): ADSR, Gaussian interpolation, reverb, sweep volumes, libsd/freesd direct users, CD audio.
-- Second gamepad → port 1; gamepad bindings in the file; pressure-sensitive buttons.
 - FILEIO D69 leftovers (dread result UNVERIFIED, no chstat/rename, fileXio not served); file-open log caps at 64.
 - `--frame-at` paths cannot contain `,`; `--profile` with `--trace-pc` is rejected. `chrono` unmaintained warning (via rmcp/schemars) in `cargo audit`; re-run `cargo audit` each release.
 - IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `disasm`, `run` (with frame), `list_failing`, `missing_hle`.
-- Packaging: AppImage not produced; deb/rpm do not declare libvulkan1/libxkbcommon-x11.
+- Packaging: no AppImage; deb/rpm lack libvulkan1/libxkbcommon-x11 deps. Second gamepad, pressure buttons.
 - Licenses to re-check before use: parallel-GS, nxdk, libxenon, FidelityFX-SDK. TyraCraft CI build blocked (D29).
 
 ## Commands

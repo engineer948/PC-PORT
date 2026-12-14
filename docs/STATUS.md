@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-14 (D83 **native ports 1**: device bus, instruction clock + interrupts in lifted code; D82 `run --renderer vulkan`)._
+_Last updated: 2026-12-14 (D84 **`run --native`**: lifted code as a shared library in the normal run; D83 native ports 1)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -14,17 +14,11 @@ frame into a winit window (FIFO swapchain, letterbox, NEAREST) — `pc-port run 
 per chunk through the resumable `runtime-ps2::Session` (chunks ≡ one run, tested). Same commands offscreen with
 readback → 13 tests on Mesa lavapipe in CI (Linux, `PCPORT_REQUIRE_VULKAN=1`); skipped on Windows/macOS runners.
 
-**Vulkan compute rasterizer DONE (D70, SCHEDULE 10):** `gpu-ps2` records kicked primitives (`Gs::record`, `DrawCall`);
-`gpu-vk::hwpack` packs them (or names the `Skip` reason: blending, depth/alpha test, indexed formats, lines),
-`hwraster::HwRaster` draws them with `shaders/raster.comp` into a 4 MiB VRAM mirror; random scenes match the
-software renderer word for word (STQ within 0.001 %). **Used in runs since D82** (`--renderer vulkan`).
-
-**Vulkan 3 DONE (D72, SCHEDULE 11):** the shader now does alpha blending, alpha test (AFAIL), depth test + Z write
-(Z32/24/16/16S; exact triangle Z via split 16-bit halves instead of i128), every memory layout (frames/Z/textures in
-any known format), indexed textures through per-draw CLUT snapshots, and lines. `Gs::record` is a `GsOp` stream
-(draws, uploads, local copies, CLUT loads); transfers/CLUT loads live in `gpu-ps2::xfer`, shared by the software
-renderer and `HwRaster::draw(vram, clut, ops)`, which applies them between GPU batches. Used by `run --renderer vulkan` since D82
-(record-only GS + per-chunk GPU replay on its own device; no 2×/4× or forced bilinear there yet).
+**Vulkan rasterizer DONE (D70, D72, SCHEDULE 10/11):** `gpu-ps2` records a `GsOp` stream (draws, uploads, copies,
+CLUT loads; `xfer` shared with the software renderer); `gpu-vk` `hwpack` + `hwraster` (`shaders/raster.comp`) draw it
+on a 4 MiB VRAM mirror: flat/Gouraud/textured, blending, alpha/depth test (all Z formats), every memory layout, CLUT
+snapshots, lines — random scenes match the software renderer word for word (STQ within 0.001 %). Used by
+`run --renderer vulkan` since D82 (record-only GS + per-chunk GPU replay; no 2×/4× or forced bilinear there yet).
 
 **Playable window part 1 DONE (D71, NEXT 1):** keyboard → pad port 0 in `run --window` (arrows, X/Z/S/A, Enter,
 Backspace, Q/E, 1/3; focus loss releases all), deterministic `run --pad-script "600:cross,606:none"` (guest VSyncs;
@@ -75,6 +69,11 @@ lifter flushes counts before terminators and memory ops → checked by every dif
 `clk >= clk_limit`, an exit = an oracle prefix, property-tested); lifted loads/stores go through the `Devices` bus
 (`PCP_BUS_LOAD/STORE`, Rust decides), the C dispatcher calls `pcp_rt_service` (interrupts, DMA-end, threads, idle)
 when due; `PCPORT_REPORT` → `report_lines` equal to `pc-port run` on 5 device/interrupt programs. TyraCraft not built natively yet.
+**`run --native` (D84, owner request):** the ELF's lifted code is built once into a shared library
+(`pcport-native/` next to the ELF, keyed by ELF + patched image + generated C) and the `Session` runs it
+(`native_run.rs`: events before entry, chunk-limited `clk_limit`, SYSCALL/interp/handlers as in `interp_loop`) →
+window, pads, audio, assets/saves, `--renderer vulkan`, `--frame-at` all work with native code. Tested on guest
+programs (reports equal in one run and in chunks); **never run on TyraCraft** (no ELF here).
 **Hybrid runtime DONE (parts 1–3, D26):** `runtime-ps2` runs ELFs on the interpreter with syscall HLE (`pc-port
 run`); `pc-port build <elf>` lifts every function (+ resume points) into one C file with a dispatcher `main`,
 compiled with clang, linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged to
@@ -144,6 +143,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+32. 2026-12-14 (owner: native with window etc.) — D84: Opus: design + Session native loop + cache-key fix; Sonnet ×2:
+    library emit/split/build/load + tests, CLI flags + tests.
 31. 2026-12-14 (SCHEDULE 18 native ports 1, no ELF) — D83: Opus: design, clock + loop exits in the lifter, report tests;
     Sonnet ×1: codegen bus mode, PortRt service/bus, C ABI, dispatcher. Tests re-run, mutations checked.
-30. 2026-12-14 (owner: speed first, SCHEDULE 17b) — D82: `--renderer vulkan` (Opus alone: small core + tests).

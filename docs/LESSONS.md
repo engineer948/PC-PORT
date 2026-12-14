@@ -100,15 +100,15 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **A new opcode space breaks "reserved word" fixtures:** the fuzz generator drew reserved words from COP2, which
   became decodable with VU0 macro ops → moved to opcode 0x13 (COP3, absent on the EE). Also move decode.rs
   `reserved_words` examples when implementing an encoding space.
-
 - **PS2 float max is 0x7FFFFFFF, not 0x7F7FFFFF** (D49: exponent 255 is an ordinary exponent). 0x7F7FFFFF × 2 does
   NOT overflow; use 0x7FFFFFFF inputs to provoke O flags/saturation. (Own test expectation was wrong, 2026-12-06.)
-
 - **`vi(0)` aliases `VU0_Q`** (`vi(i) = RegId(204 + i)`, and vi0 has no storage): every vi read/write must special-case
   vi0 first, or a read leaks Q / a write clobbers it. Guarded by semantics + `vi0_is_hard_wired_all_layers`.
 - **`every_opcode_all_layers` holds all cases in memory:** at 271 kinds one run grew to ~9 GB and was SIGKILLed with no
   output → it runs in chunks of 70 kinds. A silent SIGKILL in tests = memory, check `dmesg`/chunk sizes first.
 - Worktree-isolated subagent shells refuse compound commands that mention git: brief them to use single git commands.
+  Mutations that remove a loop exit make tests hang, not fail: run them under `timeout`, commit before mutating
+  (a `git checkout <file>` restore is blocked/destructive), restore in a separate command (D84 agent reports).
 
 - **Tables encoded and decoded by the same code hide table bugs** (2026-12-08): swapping two opcodes in `arch-vu`'s
   `arith_code` passed every round-trip and known-value test built with `encode_upper`; only the cross-check against

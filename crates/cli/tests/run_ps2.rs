@@ -681,3 +681,53 @@ fn vulkan_renderer_flag_checks() {
     );
     assert!(!ok && err.contains("--trace-pc"), "{err}");
 }
+
+#[test]
+fn native_flag_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, needle) in [
+        (&["--native-rebuild"][..], "--native"),
+        (&["--native-dir", "x"], "--native"),
+        (&["--cc", "clang"], "--native"),
+        (&["--native", "--trace-pc", "0x100000"], "--trace-pc"),
+    ] {
+        let (ok, _, err) = run_json(&elf(0), dir.path(), args);
+        assert!(!ok, "{args:?}");
+        assert!(err.contains(needle), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn native_run_matches_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ndir = dir.path().join("nat");
+    let (ok0, v0, e0) = run_json(&elf(3), dir.path(), &[]);
+    assert!(!v0.is_null(), "{e0}");
+    assert_eq!(v0["native"], false);
+    let (ok1, v1, e1) = run_json(
+        &elf(3),
+        dir.path(),
+        &["--native", "--native-dir", ndir.to_str().unwrap()],
+    );
+    assert!(!v1.is_null(), "{e1}");
+    assert!(v1["native"].is_boolean(), "{e1}");
+    if v1["native"] == false {
+        assert!(e1.contains("native: off"), "{e1}");
+    }
+    assert_eq!(ok0, ok1);
+    assert_eq!(v0["outcome"], v1["outcome"]);
+    assert_eq!(v0["stdout"], v1["stdout"]);
+}
+
+#[test]
+fn native_run_uses_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let ndir = dir.path().join("nat");
+    let (_, v, e) = run_json(
+        &elf(3),
+        dir.path(),
+        &["--native", "--native-dir", ndir.to_str().unwrap()],
+    );
+    assert_eq!(v["native"], true, "{e}");
+    assert_eq!(v["outcome"], "exited with status 3");
+}
