@@ -1315,9 +1315,12 @@ All register/cause/format details below are from memory of public PS2 hardware d
   on the game in this session (no ELF): `--profile --renderer vulkan` on the owner's machine is the check.
 - **Speed fix (same day, owner's first measurement):** on an RTX 5060 `--profile` showed `gs_vulkan` 76 s for 200
   flushes (380 ms each, 70 % of the run): the VRAM mirror was allocated as just HOST_VISIBLE|HOST_COHERENT, which on
-  discrete cards is system RAM — every shader atomic crossed PCIe (lavapipe hid it: one memory for all). Now the
-  mirror (and the primitive/CLUT buffers) prefer DEVICE_LOCAL|HOST_VISIBLE (the BAR window), and the result is read
-  back with a GPU copy into a HOST_CACHED buffer instead of uncached reads. The summary line counts GPU submissions
+  discrete cards is system RAM — every shader atomic crossed PCIe (lavapipe hid it: one memory for all). A first fix
+  mapped the mirror in DEVICE_LOCAL|HOST_VISIBLE (BAR) memory; the NVIDIA driver then killed the process (SIGABRT,
+  no Rust panic) while the CPU applied a transfer into that mapping. Final design: the mirror is a plain
+  DEVICE_LOCAL buffer the CPU never maps; the CPU works on a HOST_CACHED staging copy, and GPU buffer copies move it
+  in (before the first draw after a CPU change) and out (before a transfer/CLUT op and at the end), tracked by two
+  dirty flags. Checked with the Khronos validation layer incl. synchronization validation on lavapipe: no messages. The summary line counts GPU submissions
   (one per run of draws between transfer/CLUT ops, each waited for) — the next lever if it is still slow: GPU-side
   transfers/CLUT loads so a whole chunk is one submission.
 
