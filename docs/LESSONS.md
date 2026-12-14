@@ -105,8 +105,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   vi0 first, or a read leaks Q / a write clobbers it. Guarded by semantics + `vi0_is_hard_wired_all_layers`.
 - **`every_opcode_all_layers` holds all cases in memory:** at 271 kinds one run grew to ~9 GB and was SIGKILLed with no
   output → it runs in chunks of 70 kinds. A silent SIGKILL in tests = memory, check `dmesg`/chunk sizes first.
-- Special2 ACC codes 0x00–0x3F decode as ACC upper ops (e.g. 0x4A00003F = VADDAw): check them before using a special2
-  word as a "reserved" fixture. Expected disassembly strings use ABI register names (rt = 1 prints `at`).
 - Worktree-isolated subagent shells refuse compound commands that mention git: brief them to use single git commands.
 
 - **Tables encoded and decoded by the same code hide table bugs** (2026-12-08): swapping two opcodes in `arch-vu`'s
@@ -296,5 +294,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Symmetry tests miss orientation bugs:** a sign flip in EASU's rotation (`off·(-dy, dx)` → `off·(dy, dx)`) passed
   mirror/transpose tests (a reflected frame is also symmetric); only a pinned diagonal-edge row caught it.
 - FSR's `APrxMedRcpF1(1)` ≈ 0.9969 → RCAS turns white 255 into 254 even with lobe 0 (the original does too).
+- **Replaying recorded GS ops needs the VRAM from before the ops** (D82): the record-only GS already applied the
+  chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
 - `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes
   ~50 min in the container — iterate with `--bin pc-port -- settings::` / `--test <name>`.

@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-14 (D81 settings overlay 2: FSR 1, aspect ratio, texture filtering, frame limiter; D80 earlier: **TyraCraft plays past the welcome popup**)._
+_Last updated: 2026-12-14 (D82 **`run --renderer vulkan`**: GS drawing on the GPU in runs; D81 settings overlay 2: FSR 1, aspect, filtering, limiter)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -17,14 +17,14 @@ readback → 13 tests on Mesa lavapipe in CI (Linux, `PCPORT_REQUIRE_VULKAN=1`);
 **Vulkan compute rasterizer DONE (D70, SCHEDULE 10):** `gpu-ps2` records kicked primitives (`Gs::record`, `DrawCall`);
 `gpu-vk::hwpack` packs them (or names the `Skip` reason: blending, depth/alpha test, indexed formats, lines),
 `hwraster::HwRaster` draws them with `shaders/raster.comp` into a 4 MiB VRAM mirror; random scenes match the
-software renderer word for word (STQ within 0.001 %).
+software renderer word for word (STQ within 0.001 %). **Used in runs since D82** (`--renderer vulkan`).
 
 **Vulkan 3 DONE (D72, SCHEDULE 11):** the shader now does alpha blending, alpha test (AFAIL), depth test + Z write
 (Z32/24/16/16S; exact triangle Z via split 16-bit halves instead of i128), every memory layout (frames/Z/textures in
 any known format), indexed textures through per-draw CLUT snapshots, and lines. `Gs::record` is a `GsOp` stream
 (draws, uploads, local copies, CLUT loads); transfers/CLUT loads live in `gpu-ps2::xfer`, shared by the software
-renderer and `HwRaster::draw(vram, clut, ops)`, which applies them between GPU batches. Still not used by
-`run --window` (NEXT 2).
+renderer and `HwRaster::draw(vram, clut, ops)`, which applies them between GPU batches. Used by `run --renderer vulkan` since D82
+(record-only GS + per-chunk GPU replay on its own device; no 2×/4× or forced bilinear there yet).
 
 **Playable window part 1 DONE (D71, NEXT 1):** keyboard → pad port 0 in `run --window` (arrows, X/Z/S/A, Enter,
 Backspace, Q/E, 1/3; focus loss releases all), deterministic `run --pad-script "600:cross,606:none"` (guest VSyncs;
@@ -130,7 +130,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
   → CSR/SIGLBLID + GS interrupt (D48); no CSM2, mipmaps, DATE, dithering, local→host. PATH1/2/3 all feed the GIF
   (D63); packets are atomic only because the model is instant (no real arbitration).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
-  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) is tested but not wired into runs.
+  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) runs with `--renderer vulkan` (D82); speed on a real game unmeasured.
 - MCP tools missing: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`. Audio:
   SPU2 minimal (D76: no ADSR/interpolation/reverb, no libsd users), CD audio not served, fill-buffer callback unverified on a real EE library (D75).
 ## Test counts
@@ -145,6 +145,6 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 2 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+30. 2026-12-14 (owner: speed first, SCHEDULE 17b) — D82: `--renderer vulkan` (Opus alone: small core + tests).
 29. 2026-12-14 (SCHEDULE 17 settings overlay 2, no ELF) — D81: Opus: design, FSR CPU oracle + tests, window wiring;
     Sonnet ×2: GPU FSR/linear/aspect pass, settings keys + overlay rows + forced bilinear. Tests re-run, mutations checked.
-28. 2026-12-13 (owner uploaded the ELF) — D80: post-popup freeze diagnosed, Timer 3 from boot; TyraCraft renders.

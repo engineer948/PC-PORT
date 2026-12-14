@@ -28,12 +28,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       (SCHEDULE 18/19), a save-state (Machine + Session snapshot; DECISIONS first) to skip the 20-min approach.
    c. Other clocks the real kernel runs that our HLE does not (D80 lesson): check `Count` (COP0 9) advance vs. T3
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
-2. **Wire the GPU renderer into runs:** `run --window --renderer vulkan` — keep `Gs::record` on, replay ops per
-   VSync chunk with `HwRaster::draw` over a persistent VRAM/CLUT mirror; the software renderer skips rasterization
-   (a `Gs` flag) but still applies transfers/CLUT loads. DECISIONS first (VRAM ownership, present from the mirror,
-   batching). Test: headless `Session` run with both renderers gives the same frames.
+2. **Vulkan renderer (D82, done):** `run --renderer vulkan`. Next: owner measures TyraCraft with `--profile`
+   (`gs_vulkan` vs the old `gs_draw`); then speed it up if needed (present from the GPU mirror instead of reading
+   4 MiB back, fewer barriers, batching), 2×/4× scaling (N² dispatches with sub-pixel offsets, D79) and forced
+   bilinear on the GPU, a `renderer` settings key + F1 row (attach/detach live is safe after a flush).
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **17b = item 2 above (owner 2026-12-14: speed first)**, then **18 Native ports 1** (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
+   **18 Native ports 1** (17b done the same day, D82) (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
    native == interpreter reports; DECISIONS first; `runtime-ps2/src/native.rs`, `crates/port-rt`).
    Open ends of D79/D81: the overlay also saves `--scale`/`--unthrottled` overrides when the user changes any value;
    overlay text has no inner padding; FSR/aspect/limiter in a real window are unchecked (ask the owner to try

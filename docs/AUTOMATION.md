@@ -77,4 +77,5 @@ session's permission system, push the branch, do not work around it, and say so 
   cargo build --release --locked -p pc-port --features gamepad,audio
   ./target/release/pc-port run ~/pcport/tyracraft/tyracraft.elf --window --max-steps 100000000000
   ```
-  Shortcut (does all three): `bash ~/pcport/PC-PORT/scripts/tyracraft-fedora.sh [extra run flags]`.
+  Shortcut (does all three; lead with it): `bash ~/pcport/PC-PORT/scripts/tyracraft-fedora.sh [extra run flags]`.
+  Before the PR is merged: `PCPORT_BRANCH=ccr-53e56fba-4px09l bash ~/pcport/PC-PORT/scripts/tyracraft-fedora.sh …`.

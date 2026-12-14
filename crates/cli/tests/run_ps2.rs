@@ -547,3 +547,137 @@ fn capture_flag_errors() {
         );
     }
 }
+
+/// Guest that draws through GIF DMA (flat sprite, Gouraud triangle, blended
+/// sprite), shows the 64x32 PSMCT32 frame on display circuit 1 and loops.
+fn gif_scene_elf() -> Vec<u8> {
+    use pc_port_arch_mips::isa::Mem;
+    const CODE: u32 = 0x0010_0000;
+    const DATA: u32 = 0x0020_0000;
+    let mut ops: Vec<Op> = Vec::new();
+    let li = |ops: &mut Vec<Op>, rt: u8, v: u32| {
+        ops.push(Op::Lui {
+            rt,
+            imm: (v >> 16) as u16,
+        });
+        ops.push(Op::AluImm {
+            op: AluImm::Ori,
+            rt,
+            rs: rt,
+            imm: v as u16,
+        });
+    };
+    let store = |ops: &mut Vec<Op>, addr: u32, v: u32| {
+        li(ops, 9, addr);
+        li(ops, 10, v);
+        ops.push(Op::Mem {
+            op: Mem::Sw,
+            rt: 10,
+            base: 9,
+            imm: 0,
+        });
+    };
+    store(&mut ops, 0x1000_A010, DATA); // GIF DMA MADR
+    store(&mut ops, 0x1000_A020, 14); // QWC
+    store(&mut ops, 0x1000_A000, 0x101); // CHCR: STR | DIR
+    store(&mut ops, 0x1200_0000, 1); // PMODE: EN1
+    store(&mut ops, 0x1200_0084, 0x1F << 12 | 0x3F); // DISPLAY1 high: DW 63, DH 31
+    let mut words: Vec<u32> = ops.iter().map(encode).collect();
+    words.push(0x1000_ffff); // b .
+    words.push(0);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut data = vec![0u8; 0x1000];
+    let mut at = 0;
+    let mut q = |lo: u64, hi: u64| {
+        data[at..at + 8].copy_from_slice(&lo.to_le_bytes());
+        data[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+        at += 16;
+    };
+    let xy = |x: u64, y: u64| (x << 4) | (y << 4) << 16;
+    q(13 | 1 << 15 | 1 << 60, 0xE); // GIFtag: 13 loops of A+D
+    q(1 << 16, 0x4C); // FRAME_1: FBW 1 (64 px), PSMCT32
+    q(63 << 16 | 31 << 48, 0x40); // SCISSOR_1
+    q(6, 0x00); // PRIM sprite
+    q(0x8000_40C0, 0x01); // RGBAQ
+    q(xy(2, 2), 0x05);
+    q(xy(40, 20), 0x05);
+    q(4 | 1 << 3, 0x00); // PRIM triangle, Gouraud
+    q(0x80FF_0000, 0x01);
+    q(xy(10, 30), 0x05);
+    q(0x8000_FF00, 0x01);
+    q(xy(60, 4), 0x05);
+    q(0x8000_00FF, 0x01);
+    q(xy(30, 31), 0x05);
+    // (13 loops: FRAME, SCISSOR, PRIM, RGBAQ, XYZ2 ×2, PRIM, RGBAQ/XYZ2 ×3)
+    build_elf32(
+        CODE,
+        &[(CODE, &code, PF_R | PF_X), (DATA, &data, PF_R | PF_W)],
+        &[],
+    )
+}
+
+#[test]
+fn vulkan_renderer_draws_the_same_frame_as_software() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sw, hw) = (dir.path().join("sw.png"), dir.path().join("hw.png"));
+    let elf = gif_scene_elf();
+    // A step-limit stop exits with a failure code; the frame is written.
+    let (_, v, err) = run_json(
+        &elf,
+        dir.path(),
+        &["--max-steps", "6000000", "--frame", sw.to_str().unwrap()],
+    );
+    assert_eq!(v["gs"]["prims_drawn"], 2, "{v} {err}");
+    let (_, v, err) = run_json(
+        &elf,
+        dir.path(),
+        &[
+            "--max-steps",
+            "6000000",
+            "--renderer",
+            "vulkan",
+            "--frame",
+            hw.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(v["gs"]["prims_drawn"], 2, "{v} {err}");
+    if err.contains("renderer vulkan: unavailable") {
+        assert_ne!(
+            std::env::var("PCPORT_REQUIRE_VULKAN").as_deref(),
+            Ok("1"),
+            "Vulkan required: {err}"
+        );
+        eprintln!("skipped: {err}");
+        return;
+    }
+    assert!(err.contains("renderer: vulkan on"), "{err}");
+    assert!(err.contains("2 primitives drawn on the GPU"), "{err}");
+    let (a, b) = (std::fs::read(&sw).unwrap(), std::fs::read(&hw).unwrap());
+    assert_eq!(a, b, "frames differ");
+    // The scene is not empty (the sprite colour is in the PNG data).
+    assert!(a.len() > 200, "{}", a.len());
+}
+
+#[test]
+fn vulkan_renderer_flag_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, _, err) = run_json(
+        &loop_elf(),
+        dir.path(),
+        &["--max-steps", "1000", "--renderer", "gpu"],
+    );
+    assert!(!ok && err.contains("software"), "{err}");
+    let (ok, _, err) = run_json(
+        &loop_elf(),
+        dir.path(),
+        &[
+            "--max-steps",
+            "1000",
+            "--renderer",
+            "vulkan",
+            "--trace-pc",
+            "0x100000",
+        ],
+    );
+    assert!(!ok && err.contains("--trace-pc"), "{err}");
+}

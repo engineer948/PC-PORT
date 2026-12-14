@@ -1287,3 +1287,29 @@ All register/cause/format details below are from memory of public PS2 hardware d
   2` (stops; 0.25 default, close to AMD's 0.2), `aspect = 4:3 | 16:9 | stretch | square`, `texture_filter`,
   `frame_limiter`. Overlay rows follow the file order. Alternatives rejected: CAS alone (no upscaler), a CPU FSR in
   the present path (~25 ms per 1080p frame single-threaded), FSR 2 (needs depth + motion vectors we do not have).
+
+## D82 — 2026-12-14 — Vulkan GS renderer in runs: record-only GS + per-chunk GPU replay (SCHEDULE 17b, owner: speed first)
+- **`run --renderer vulkan`** (window and headless; `software` stays the default). The software `Gs` goes into
+  **hardware replay mode** (`Gs::set_hw_replay`): every kicked primitive is recorded as a `GsOp` but not rasterized;
+  register state, GIF parsing, transfers, CLUT loads, SIGNAL/FINISH events and prim counts stay exactly as before,
+  so the guest sees no difference. `Session::set_gs_flush` runs a hook at the end of every run chunk; there
+  `gpu-vk::hwgs::HwGs::flush` replays the chunk's ops with `HwRaster::draw` (D70/D72) and writes VRAM + CLUT back.
+- **The replay base is the VRAM the chunk started from**, kept by `HwGs` (= the `Gs` VRAM after the previous flush),
+  not the `Gs`'s current VRAM: transfers were already applied there during the chunk, and a draw that reads a texture
+  uploaded later in the same chunk would otherwise see the newer data. A mutation using the current VRAM as base
+  fails the chunked differential test (1723 words differ). Costs two 4 MiB copies per chunk.
+- **Own headless device** for the rasterizer (`Gpu::headless`, leaked once per run so `HwRaster` can borrow it for
+  `'static`), separate from the window's presenter: no borrow coupling, the frame is still presented by the D68/D81
+  path from `Gs` VRAM (FSR/aspect keep working). Alternative (later, for speed): present straight from the GPU
+  mirror and skip the read-back.
+- **Chunking:** window runs already chunk per VSync; headless runs with the Vulkan renderer use `CAPTURE_CHUNK`
+  (¼ VSync) so the record stays far below `MAX_RECORD` (ops beyond it are counted in `Gs::hw_dropped`).
+- **Fallbacks:** no Vulkan / no `shaderInt64` → message + software renderer; a flush error → message, the GS
+  switches back to software (that chunk's draws are lost once). Not combined yet: internal resolution > 1 (refused
+  by `set_hw_replay`/`set_scale`; the CLI uses 1× with a message), forced bilinear (ignored on the GPU, message),
+  `--trace-pc` (no session). `--profile` shows the replay as `gs_vulkan` (includes waiting for the GPU).
+- **Tests:** `hwdiff::hw_replay_mode_matches_software_across_chunks` (random blended/indexed scenes with uploads,
+  copies and render-to-texture, flushed at random chunk boundaries: VRAM + CLUT + prim count identical);
+  `run_ps2::vulkan_renderer_draws_the_same_frame_as_software` (guest ELF drawing through GIF DMA: identical PNG);
+  flag checks; scaling refused. Expected effect: GS drawing was 71 % of TyraCraft's run time (D78) — not measured
+  on the game in this session (no ELF): `--profile --renderer vulkan` on the owner's machine is the check.

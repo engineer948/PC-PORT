@@ -667,3 +667,81 @@ fn every_frame_format_matches_bit_for_bit() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// D82: the GS in hardware replay mode, flushed by `HwGs` at random chunk
+// boundaries, must end with exactly the software renderer's VRAM and CLUT.
+
+/// One Vulkan device for the whole test binary's `HwGs` users.
+fn static_gpu() -> Option<&'static Gpu> {
+    static GPU: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let addr = GPU.get_or_init(|| gpu().map(|g| Box::leak(Box::new(g)) as *const Gpu as usize));
+    // SAFETY: the pointer comes from a leaked Box that is never freed.
+    addr.map(|a| unsafe { &*(a as *const Gpu) })
+}
+
+fn hw_replay_run(seed: u64, cfg: Cfg, steps: usize, flush_pct: u64) -> Option<u64> {
+    let gpu = static_gpu()?;
+    let (mut a, mut b) = (Gs::default(), Gs::default());
+    let (mut ra, mut rb, mut rc) = (Rng(seed), Rng(seed), Rng(seed ^ 0x5EED));
+    let sca = setup2(&mut ra, &mut a, cfg);
+    let scb = setup2(&mut rb, &mut b, cfg);
+    let mut hw = pc_port_gpu_vk::hwgs::HwGs::with_gpu(gpu).unwrap();
+    hw.attach(&mut b).unwrap();
+    assert!(b.hw_replay());
+    let mut flushes = 0;
+    for _ in 0..steps {
+        scene2(&mut ra, &mut a, &sca, cfg, 1, true);
+        scene2(&mut rb, &mut b, &scb, cfg, 1, true);
+        if rc.chance(flush_pct) {
+            hw.flush(&mut b).unwrap();
+            flushes += 1;
+        }
+    }
+    hw.flush(&mut b).unwrap();
+    assert_eq!(a.prims_drawn, b.prims_drawn);
+    let diff = a.vram.iter().zip(&b.vram).filter(|(x, y)| x != y).count();
+    assert_eq!(diff, 0, "seed {seed:#x}: {diff} VRAM words differ");
+    assert_eq!(a.clut, b.clut, "seed {seed:#x}: CLUT differs");
+    assert!(hw.stats.drawn > 0 && hw.stats.dropped == 0);
+    Some(flushes)
+}
+
+#[test]
+fn hw_replay_mode_matches_software_across_chunks() {
+    let cfg = Cfg {
+        blend: true,
+        any_frame: false,
+        indexed: true,
+        tex_pct: 70,
+    };
+    for k in 0..6u64 {
+        // Long chunks (uploads after draws in one chunk) and short ones.
+        let pct = [5, 30, 90][k as usize % 3];
+        if hw_replay_run(0xD82_0000 + k, cfg, 40, pct).is_none() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn hw_replay_mode_refuses_scaling() {
+    let mut gs = Gs::default();
+    gs.set_scale(2).unwrap();
+    assert!(gs.set_hw_replay(true).is_err());
+    let mut gs = Gs::default();
+    gs.set_hw_replay(true).unwrap();
+    assert!(gs.set_scale(2).is_err());
+    assert!(gs.set_scale(1).is_ok());
+    // Kicks are recorded, not drawn.
+    gs.write_reg(reg::FRAME_1, 10 << 16);
+    gs.write_reg(reg::SCISSOR_1, 639 << 16 | 447 << 48);
+    gs.write_reg(reg::PRIM, 6);
+    gs.write_reg(reg::RGBAQ, 0xFF);
+    gs.write_reg(reg::XYZ2, 0);
+    gs.write_reg(reg::XYZ2, (64 << 4) | (64 << 4) << 16);
+    assert!(gs.vram.iter().all(|&w| w == 0));
+    assert_eq!(gs.record.as_ref().map(Vec::len), Some(1));
+    gs.set_hw_replay(false).unwrap();
+    assert!(gs.record.is_none());
+}

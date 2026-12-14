@@ -19,6 +19,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 2026-12-13: owner added item 19b (MCP debug tools) after item 19.
 2026-12-13 (PR #54, ELF uploaded → north star first, D80): T3 from boot, TyraCraft draws the world after the popup. Item 17 next.
 2026-12-14 (PR #56): item 17 done (D81). Owner 2026-12-14: speed first → item 17b (Vulkan GS renderer in runs) before item 18.
+2026-12-14 (PR #59, same day on owner request): item 17b done (D82); next: item 18.
 
 | # | planned | item | status |
 |---|---|---|---|
@@ -39,7 +40,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 | 15 | 12-18 | Audio 2: minimal SPU2 (voices, ADPCM decode, volume) for libsd/freesd users | done (PR #51, D76: SPU2 voice model + audsrv ADPCM; libsd/freesd direct users need IOP LLE → item 26) |
 | 16 | 12-19 | Settings overlay 1: F1 overlay, config file next to the port, internal resolution scaling | done (PR #53, D79: N² sub-pixel shadow renders, `pc-port-settings.txt`, F1 overlay; Vulkan path later) |
 | 17 | 12-20 | Settings overlay 2: FSR 1 (MIT, license check + CREDITS), texture filtering, aspect ratio, frame limiter | done (PR #56, D81: FSR in the window path only; Vulkan GS renderer still NEXT 2) |
-| 17b | 12-15 | **Speed (owner 2026-12-14):** Vulkan GS renderer in runs (NEXT 2): `run --window --renderer vulkan` — `Gs::record` replay per VSync chunk with `HwRaster::draw` on a persistent VRAM/CLUT mirror, software rasterization skipped (transfers/CLUT still applied), present from the mirror; DECISIONS first; headless test: both renderers give the same frames; `--profile` before/after on a GS-heavy test scene | open |
+| 17b | 12-15 | **Speed (owner 2026-12-14):** Vulkan GS renderer in runs (NEXT 2): `run --window --renderer vulkan` — `Gs::record` replay per VSync chunk with `HwRaster::draw` on a persistent VRAM/CLUT mirror, software rasterization skipped (transfers/CLUT still applied), present from the mirror; DECISIONS first; headless test: both renderers give the same frames; `--profile` before/after on a GS-heavy test scene | done (PR #59, D82: record-only GS + per-chunk GPU replay; speed on TyraCraft still to be measured by the owner) |
 | 18 | 12-21 | Native ports 1: lifted loads/stores through the MMIO device bus, interrupts + VSync in native code, native == interpreter reports | open |
 | 19 | 12-22 | Native ports 2: `pc-port diverge` + MCP `diverge` (untrusted fields, injection suite, Opus security review) | open |
 | 19b | 12-22 | MCP debug tools (owner 2026-12-13): `run_probe` tool = headless run with `pc_histogram_from`, `peek`, `fpu_watch_from`, `frame_at`, `stop_at_vsync`, `pad_script`, `profile` (D77/D80 flags), plus `disasm`; results as structured JSON, guest-derived text in `UntrustedText`, CPU/time/output limits, workspace confinement, injection-suite cases; MCP prompt "why does my port freeze?" that drives histogram → peek → fpu watch; shared with item 19's security review | open |

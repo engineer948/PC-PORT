@@ -218,6 +218,13 @@ pub struct Gs {
     sub: (i32, i32),
     /// Forced bilinear texture sampling (D81), shadows included.
     force_bilinear: bool,
+    /// Hardware replay mode (D82): kicked primitives are only recorded, not
+    /// rasterized; an external renderer replays [`Gs::record`] and writes the
+    /// result back into `vram`/`clut`. See [`Gs::set_hw_replay`].
+    hw_replay: bool,
+    /// Ops dropped because the record was full while in hardware replay
+    /// mode (their pixels are missing from the frame).
+    pub hw_dropped: u64,
 }
 
 /// Internal resolution factors [`Gs::set_scale`] accepts (D79).
@@ -257,6 +264,8 @@ impl Default for Gs {
             upscale: None,
             sub: (0, 0),
             force_bilinear: false,
+            hw_replay: false,
+            hw_dropped: 0,
         }
     }
 }
@@ -277,9 +286,35 @@ impl Gs {
 
     /// Appends `op` to [`Gs::record`] (when recording and below the cap).
     fn push_op(&mut self, op: GsOp) {
-        if let Some(rec) = self.record.as_mut().filter(|r| r.len() < MAX_RECORD) {
-            rec.push(op);
+        if let Some(rec) = self.record.as_mut() {
+            if rec.len() < MAX_RECORD {
+                rec.push(op);
+            } else if self.hw_replay {
+                self.hw_dropped += 1;
+            }
         }
+    }
+
+    /// Hardware replay mode (D82). On: every kicked primitive is recorded
+    /// (recording starts if it was off) but not rasterized; transfers and
+    /// CLUT loads still update `vram`/`clut` as usual. The owner of the
+    /// replay must, after each run chunk, take [`Gs::record`], replay it on
+    /// top of the VRAM/CLUT the chunk started from and write the result back
+    /// (`gpu-vk::hwgs::HwGs`). Not available with internal resolution
+    /// scaling (the shadows would still rasterize in software). Off: back to
+    /// the software rasterizer, recording stops.
+    pub fn set_hw_replay(&mut self, on: bool) -> Result<(), String> {
+        if on && self.scale() != 1 {
+            return Err("the Vulkan renderer does not support internal resolution > 1 yet".into());
+        }
+        self.hw_replay = on;
+        self.record = on.then(Vec::new);
+        Ok(())
+    }
+
+    /// Whether hardware replay mode is on (D82).
+    pub fn hw_replay(&self) -> bool {
+        self.hw_replay
     }
 
     pub(crate) fn note_format(&mut self, psm: u8) {
@@ -305,6 +340,11 @@ impl Gs {
         }
         if n == self.scale() {
             return Ok(());
+        }
+        if self.hw_replay {
+            return Err(format!(
+                "scale {n}: the Vulkan renderer does not support internal resolution > 1 yet"
+            ));
         }
         self.upscale = None;
         if n == 1 {
@@ -497,6 +537,11 @@ impl Gs {
                 };
                 self.push_op(GsOp::Draw(call));
             }
+            if self.hw_replay {
+                self.prims_drawn += 1;
+                self.keep_queue(prim, need);
+                return;
+            }
             let t = self.tick();
             match prim {
                 0 => raster::point(self, ctxt, vs[0]),
@@ -509,7 +554,11 @@ impl Gs {
             self.tock(t, true);
             self.prims_drawn += 1;
         }
-        // Keep what the next kick needs.
+        self.keep_queue(prim, need);
+    }
+
+    /// Drops the queued vertices the next kick does not need.
+    fn keep_queue(&mut self, prim: u64, need: usize) {
         match prim {
             0 | 1 | 3 | 6 => self.queue.clear(),
             5 => {

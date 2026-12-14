@@ -17,6 +17,7 @@
 
 pub mod fsr;
 mod fsrpass;
+pub mod hwgs;
 pub mod hwpack;
 pub mod hwraster;
 
