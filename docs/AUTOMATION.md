@@ -68,3 +68,13 @@ session's permission system, push the branch, do not work around it, and say so 
   (`https://github.com/engineer948/pc-port/releases/new?tag=vX.Y.Z&target=main&prerelease=1` — "Publish release'e bas"),
   a PR that could not be merged (with the reason), anything suspicious or legally unclear that was not done.
   Then: what was done (incl. reused code + license), test results, whether it was merged, what is next.
+- **End the summary with "Fedora'da nasıl denerim"** (owner, 2026-12-14): the owner plays on Fedora with
+  `scripts/tyracraft-fedora.sh` (installs into `~/pcport`). Always give the update + build + run commands below, and
+  add any new flag/setting of this run (e.g. `--renderer vulkan`, a `pc-port-settings.txt` line) to the run line or
+  as a separate line. If a run needs a new Fedora package, add it to the script's `dnf install` line too.
+  ```
+  cd ~/pcport/PC-PORT && git checkout main && git pull origin main
+  cargo build --release --locked -p pc-port --features gamepad,audio
+  ./target/release/pc-port run ~/pcport/tyracraft/tyracraft.elf --window --max-steps 100000000000
+  ```
+  Shortcut (does all three): `bash ~/pcport/PC-PORT/scripts/tyracraft-fedora.sh [extra run flags]`.
