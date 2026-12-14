@@ -1392,3 +1392,10 @@ All register/cause/format details below are from memory of public PS2 hardware d
   rebuild. The library is loaded with `libloading` (=0.8.9, ISC; already in the lockfile through `ash`). A library
   we built ourselves from the user's ELF is trusted like the ELF; a file someone else put in the cache folder is
   not checked (documented; same trust as the ELF next to it). Build failure or missing clang → message + interpreter.
+- **As built (same day):** `native.rs::emit_native_library_parts` (shared lifting/prelude with the executable,
+  exports with hidden default visibility), split over several C files compiled in parallel above 2000 functions
+  (`SPLIT_THRESHOLD`) + one table file, linked once; `cc::compile_shared_library` (30 min timeout). Cache key =
+  SHA-256 over the ELF file, the patched image (D40 patches), the entry list **and the generated C** (so a newer
+  lifter never reuses an old library; costs one lifting pass per start, seconds); name `pcport-<32 hex>-abi1.<ext>`;
+  builds in a temp folder inside the cache, renamed into place. `sha2` (=0.11.3, already in the lockfile) for the
+  key. CLI: `run --native [--native-dir D] [--native-rebuild] [--cc C]`, JSON field `native`; failure → interpreter.

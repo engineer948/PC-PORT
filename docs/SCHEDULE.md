@@ -21,6 +21,7 @@ without the ELF; NEXT 1 stays first until TyraCraft is checked past its language
 2026-12-14 (PR #56): item 17 done (D81). Owner 2026-12-14: speed first → item 17b (Vulkan GS renderer in runs) before item 18.
 2026-12-14 (PR #59, same day on owner request): item 17b done (D82); next: item 18.
 2026-12-14 (PR #63): item 18 done (D83); next: item 19 (+ 19b).
+2026-12-14 (owner, same day): `run --native` = lifted code as a shared library inside the normal run, with window, pads, audio, assets and the Vulkan renderer (D84). Item 19 still next.
 
 | # | planned | item | status |
 |---|---|---|---|
