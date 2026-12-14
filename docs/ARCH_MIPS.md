@@ -28,6 +28,8 @@ GPL-3.0-or-later → compatible, but we still reimplement; RPCS3 GPL-2.0-only �
 | 34 | `pc` | i32 | address of the next instruction to execute |
 | 35 | `npc` | i32 | address of the instruction after it (delay-slot model) |
 | 36 | `ds` | i1 | 1 = the instruction at `pc` is in a branch delay slot |
+| 37–224 | 128-bit halves, COP0, FPU, VU0, HI1/LO1, flags, `sa` | | see the `arch-mips` crate doc (D30–D66) |
+| 225, 226 | `clk`, `clk_limit` | i64 | D83: `clk` += 1 per completed step (traps do not count); lifted code exits at loop back edges / dynamic jumps when `clk >= clk_limit` (`sanitize_state` sets it to MAX) |
 `sanitize_state`: `npc = pc + 4`, `ds = 0`. Disassembly uses ABI names (`zero, at, v0, v1, a0-a3, t0-t7, s0-s7, t8, t9, k0, k1, gp, sp, fp, ra`).
 
 ## 3. Execution model (interpreter = oracle)

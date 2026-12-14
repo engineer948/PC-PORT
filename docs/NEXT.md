@@ -6,7 +6,7 @@ source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Befor
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
 
-## Where we are (2026-12-14, after D81)
+## Where we are (2026-12-14, after D83)
 - **North star TyraCraft** (D28/D29): ELF + assets come from the owner per session (ELF sha256 f4f62a54…7b1eb;
   github.com/Wellinator/tyracraft release v0.86.140, `ASSETS.7z` sha256 2505a87b…a661; extract with py7zr, LESSONS)
   into `.quarantine/tyracraft-assets/`. Not uploaded this session.
@@ -17,6 +17,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   FSR 1: CPU oracle `gpu-vk/src/fsr.rs`, GPU pass `gpu-vk/src/fsrpass.rs` + `shaders/fsr_{easu,rcas}.comp`
   (rebuild with `scripts/build-shaders.sh`), tests `gpu-vk/tests/present.rs` (lavapipe: `PCPORT_REQUIRE_VULKAN=1`).
 - **Speed (D77/D78):** GS software drawing ≈ 71 % of wall time; EE interpreter ~28M insns/s.
+- **Native ports 1 (D83, SCHEDULE 18 done):** `clk`/`clk_limit` CPU pseudo-registers (RegId 225/226), loop exits in
+  `arch-mips/src/lift.rs` (`edge`, `flush_clk`), codegen bus mode, `PortRt::{service, bus_read, bus_write}`,
+  `pcp_rt_service`; tests `arch-mips/tests/clock.rs`, `port-rt/tests/{native,native_reports}.rs`
+  (`PCPORT_REPORT=<file>` → `report_lines`). Open ends: a native non-SYSCALL trap stops in C without writing the
+  report; COP0 Count in native code only updates when the runtime runs; no C-layer test of a *firing* loop check
+  (IR-level prefix property + end-to-end port tests only); bus clock off-by-one (`clk + 1`) is not caught by any test.
 
 ## ORDER
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
@@ -30,25 +36,23 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Vulkan renderer (D82, done; owner's RTX 5060 measurements):** `gs_vulkan` per VSync 380 ms (system-RAM
    mirror) → 83 ms (device-local + staging) → 35 ms (uploads as GPU pixels, PR #61). A frame now costs ~185 ms:
-   EE interpreter ~130 ms (70 %), GS replay ~35 ms, VIF/VU1 + transfers ~20 ms → native ports (item 18) first.
+   EE interpreter ~130 ms (70 %), GS replay ~35 ms, VIF/VU1 + transfers ~20 ms → native ports (D83 = step 1).
    GS levers left: batch primitives (one dispatch per run of non-overlapping prims instead of dispatch + barrier
    each), keep VRAM on the GPU and present from it (no 4 MiB copy back per chunk), GPU-side CLUT loads/copies.
    Ask the owner for the `renderer vulkan:` summary line (GPU vs CPU split) before choosing.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **18 Native ports 1** (17b done the same day, D82) (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
-   native == interpreter reports; DECISIONS first; `runtime-ps2/src/native.rs`, `crates/port-rt`).
-   Open ends of D79/D81: the overlay also saves `--scale`/`--unthrottled` overrides when the user changes any value;
-   overlay text has no inner padding; FSR/aspect/limiter in a real window are unchecked (ask the owner to try
-   `upscale = fsr`, `aspect = 16:9` and F1 on Fedora); forced bilinear is ignored by the Vulkan GS rasterizer
-   (only matters once NEXT 2 is wired); FSR samples the frame at its own size (scale 2/4 frames are bigger → less
-   upscaling work, fine).
+   **19 Native ports 2** (`pc-port diverge` + MCP `diverge`: run port and interpreter side by side, report the first
+   differing state; untrusted fields, injection suite, Opus security review) together with **19b** (MCP `run_probe`
+   + `disasm` + "why does my port freeze?" prompt). DECISIONS first. Then: **TyraCraft as a native port** (needs
+   the ELF): `pc-port build` it, compare `PCPORT_REPORT` with `run` at a fixed `--max-steps`; native ports still lack
+   the host root (FILEIO assets), window, pad input, audio and the Vulkan renderer — wire the port onto `Session`
+   (DECISIONS first) before it can be played.
+   Open ends of D79/D81: overlay saves `--scale`/`--unthrottled` overrides; FSR/aspect/limiter unchecked on a real
+   display (ask the owner); forced bilinear ignored by the Vulkan GS rasterizer.
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. VIF/VU leftovers (VIF0, VU0 microprograms, ESIN/EATAN*/EEXP), timer leftovers (D64), GS leftovers (mipmaps, CSM2,
    DATE/DATM, dithering, fog, local→host), FPU flags; hardware checks of D49/D54/D63/D66/D70; D72 limit.
-
-- **Owner 2026-12-13:** SCHEDULE 19b = expose the D77/D80 debug flags as MCP tools (`run_probe`, `disasm`) +
-  a "why does my port freeze?" MCP prompt; ship together with item 19's Opus security review.
 
 ## Accelerators (owner 2026-12-01) — weave in where they fit
 A Ghidra EE spec · B `diverge` · C syscall name table · D incremental rebuild cache · E ps2sdk samples in CI ("N of
@@ -56,11 +60,9 @@ M samples work") · G `missing_report` · H MCP fix workflow (D20).
 
 ## Smaller open items
 - SPU2 leftovers (D76): ADSR, Gaussian interpolation, reverb, sweep volumes, libsd/freesd direct users, CD audio.
-- Audio against the real game: `runA.wav` (83 s) was written this session but not listened to (no device).
 - Second gamepad → port 1; gamepad bindings in the file; pressure-sensitive buttons.
 - FILEIO D69 leftovers (dread result UNVERIFIED, no chstat/rename, fileXio not served); file-open log caps at 64.
-- `--frame-at` paths cannot contain `,`; `--profile` with `--trace-pc` is rejected.
-- `chrono` unmaintained warning (via rmcp/schemars) in `cargo audit`; re-run `cargo audit` each release.
+- `--frame-at` paths cannot contain `,`; `--profile` with `--trace-pc` is rejected. `chrono` unmaintained warning (via rmcp/schemars) in `cargo audit`; re-run `cargo audit` each release.
 - IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `disasm`, `run` (with frame), `list_failing`, `missing_hle`.
 - Packaging: AppImage not produced; deb/rpm do not declare libvulkan1/libxkbcommon-x11.
 - Licenses to re-check before use: parallel-GS, nxdk, libxenon, FidelityFX-SDK. TyraCraft CI build blocked (D29).
@@ -70,7 +72,7 @@ M samples work") · G `missing_report` · H MCP fix workflow (D20).
 cargo run --release -p pc-port -- --json run .quarantine/tyracraft-assets/tyracraft.elf --max-steps 20000000000 \
   --stop-at-vsync 4700 --pad-script "<base script above>" --frame-at "4500:a.png,4600:b.png" --profile
 cargo run --release -p pc-port -- disasm <elf> <addr> --count 40      # + jal-word search for callers (LESSONS)
-cargo test --release -p pc-port-gpu-ps2 -- --ignored --nocapture bench_raster_old_vs_new
+cargo test --release -p pc-port-port-rt --test native_reports   # native == interpreter reports (D83)
 ```
 
 ## Open questions for the owner
