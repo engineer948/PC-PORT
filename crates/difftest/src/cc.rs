@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 /// Wall-clock limit for one C compilation.
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall-clock limit for one compiler command of a shared library build (big
+/// programs make huge C files).
+pub const LIBRARY_COMPILE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Wall-clock limit for one harness run.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -107,6 +110,95 @@ pub fn compile_executable_with(
         return Err(format!("C compilation failed: {}", truncate(&msg, 4000)));
     }
     Ok(exe)
+}
+
+/// File name of a shared library `stem` for this OS.
+pub fn shared_library_file_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("lib{stem}.dylib")
+    } else {
+        format!("lib{stem}.so")
+    }
+}
+
+fn library_flags(cmd: &mut Command) {
+    cmd.arg("-std=c11").arg("-O1");
+    if !cfg!(windows) {
+        // Everything but the exported entry points stays private to the library.
+        cmd.arg("-fPIC").arg("-fvisibility=hidden");
+    }
+}
+
+fn run_checked(cmd: Command, dir: &Path, what: &str) -> Result<(), String> {
+    let out = output_with_timeout(cmd, LIBRARY_COMPILE_TIMEOUT, what)?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).replace(&*dir.to_string_lossy(), "<tmp>");
+        return Err(format!("{what} failed: {}", truncate(&msg, 4000)));
+    }
+    Ok(())
+}
+
+/// Compiles C11 translation units into one shared library inside `dir`
+/// (`lib<stem>.so`, `lib<stem>.dylib` or `<stem>.dll`). A single source is
+/// compiled and linked in one command; several are compiled to objects in
+/// parallel (at most `available_parallelism` compiler processes) and linked.
+pub fn compile_shared_library(
+    cc: &str,
+    sources: &[String],
+    dir: &Path,
+    stem: &str,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let lib = dir.join(shared_library_file_name(stem));
+    let mut c_paths = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        let p = dir.join(format!("{stem}_{i}.c"));
+        std::fs::write(&p, src).map_err(|e| format!("write C source: {e}"))?;
+        c_paths.push(p);
+    }
+    if c_paths.len() == 1 {
+        let mut cmd = Command::new(cc);
+        library_flags(&mut cmd);
+        cmd.arg("-shared").arg("-o").arg(&lib).arg(&c_paths[0]);
+        run_checked(cmd, dir, "C compiler")?;
+        return Ok(lib);
+    }
+    let objs: Vec<PathBuf> = (0..c_paths.len())
+        .map(|i| dir.join(format!("{stem}_{i}.o")))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let jobs = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(c_paths.len());
+    let errors = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..jobs {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= c_paths.len() {
+                    break;
+                }
+                let mut cmd = Command::new(cc);
+                library_flags(&mut cmd);
+                cmd.arg("-c").arg("-o").arg(&objs[i]).arg(&c_paths[i]);
+                if let Err(e) = run_checked(cmd, dir, "C compiler") {
+                    errors.lock().unwrap().push(e);
+                    // Stop handing out work.
+                    next.store(c_paths.len(), Ordering::SeqCst);
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(e) = errors.into_inner().unwrap().into_iter().next() {
+        return Err(e);
+    }
+    let mut cmd = Command::new(cc);
+    cmd.arg("-shared").arg("-o").arg(&lib).args(&objs);
+    run_checked(cmd, dir, "linker")?;
+    Ok(lib)
 }
 
 pub fn truncate(s: &str, max: usize) -> String {

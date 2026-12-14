@@ -1700,6 +1700,7 @@ version = "0.1.0"
 name = "pc-port-runtime-ps2"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "pc-port-arch-mips",
  "pc-port-arch-vu",
  "pc-port-codegen-c",
@@ -1708,6 +1709,7 @@ dependencies = [
  "pc-port-gpu-ps2",
  "pc-port-ir",
  "pc-port-platform-ps2",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
 ]

@@ -720,7 +720,6 @@ fn native_run_matches_interpreter() {
 }
 
 #[test]
-#[ignore = "needs the real nativelib (un-ignore after merging the library)"]
 fn native_run_uses_library() {
     let dir = tempfile::tempdir().unwrap();
     let ndir = dir.path().join("nat");

@@ -134,17 +134,13 @@ pub fn discover_native(image: &CodeImage, known: &BTreeSet<u64>) -> Vec<Function
     funcs
 }
 
-/// Lifts everything and emits the complete C program.
-pub fn emit_native_program(
-    image: &CodeImage,
-    known: &BTreeSet<u64>,
-) -> Result<NativeProgram, BuildError> {
+type Lifted = (Vec<Function>, Vec<u64>, pc_port_ir::RegFile, MemModel);
+
+/// Discovers and lifts every function (sorted by entry); the second value
+/// lists entries that failed to lift.
+fn lift_all(image: &CodeImage, known: &BTreeSet<u64>) -> Result<Lifted, BuildError> {
     if image.arch != pc_port_arch_mips::ARCH_NAME {
         return Err(BuildError::WrongArch(image.arch.clone()));
-    }
-    let embedded: usize = image.segments.iter().map(|s| s.bytes.len()).sum();
-    if embedded > MAX_EMBEDDED_BYTES {
-        return Err(BuildError::TooLarge(embedded));
     }
     let rf = MipsArch::new().reg_file().clone();
     let mm = MemModel::new(RAM_SIZE, Endian::Little);
@@ -157,13 +153,47 @@ pub fn emit_native_program(
         }
     }
     lifted.sort_by_key(|f| f.entry_addr);
+    Ok((lifted, lift_failures, rf, mm))
+}
+
+/// `pcp_save` / `pcp_load`: register exchange with the Rust side, in
+/// register-file order.
+fn reg_exchange_c(rf: &pc_port_ir::RegFile) -> String {
+    let mut s = String::from("static void pcp_save(const pcp_ctx *c, uint64_t *r) {\n");
+    for (i, r) in rf.regs.iter().enumerate() {
+        let _ = writeln!(s, "    r[{i}] = (uint64_t)c->r_{};", r.name);
+    }
+    s.push_str("}\nstatic void pcp_load(pcp_ctx *c, const uint64_t *r) {\n");
+    for (i, r) in rf.regs.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "    c->r_{} = ({})r[{i}];",
+            r.name,
+            pc_port_codegen_c::c_type(r.ty)
+        );
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// Lifts everything and emits the complete C program.
+pub fn emit_native_program(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> Result<NativeProgram, BuildError> {
+    let embedded: usize = image.segments.iter().map(|s| s.bytes.len()).sum();
+    if embedded > MAX_EMBEDDED_BYTES {
+        return Err(BuildError::TooLarge(embedded));
+    }
+    let (lifted, lift_failures, rf, mm) = lift_all(image, known)?;
     let cg = |e: pc_port_codegen_c::CodegenError| BuildError::Codegen(e.to_string());
 
     let mut s = String::from(
         "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
          #include <stdint.h>\n#ifdef _WIN32\n#include <io.h>\n#include <fcntl.h>\n#endif\n",
     );
-    s.push_str(BUS_PRELUDE_C);
+    s.push_str(BUS_EXE_PRELUDE_C);
+    s.push_str(BUS_MACROS_C);
     s.push_str(&emit_module_with(&lifted, &rf, &mm, &EmitOptions { bus: true }).map_err(cg)?);
     s.push_str(BUS_HELPERS_C);
     s.push_str(
@@ -219,21 +249,7 @@ pub fn emit_native_program(
     let _ = writeln!(s, "#define PCP_TRAP_SYSCALL {TRAP_SYSCALL}u");
     let _ = writeln!(s, "#define PCP_EXIT_TRAP {EXIT_TRAP}");
     let _ = writeln!(s, "#define PCP_NREGS {}u", rf.len());
-    // Register exchange with the Rust runtime, in register-file order.
-    s.push_str("static void pcp_save(const pcp_ctx *c, uint64_t *r) {\n");
-    for (i, r) in rf.regs.iter().enumerate() {
-        let _ = writeln!(s, "    r[{i}] = (uint64_t)c->r_{};", r.name);
-    }
-    s.push_str("}\nstatic void pcp_load(pcp_ctx *c, const uint64_t *r) {\n");
-    for (i, r) in rf.regs.iter().enumerate() {
-        let _ = writeln!(
-            s,
-            "    c->r_{} = ({})r[{i}];",
-            r.name,
-            pc_port_codegen_c::c_type(r.ty)
-        );
-    }
-    s.push_str("}\n");
+    s.push_str(&reg_exchange_c(&rf));
     s.push_str(MAIN_C);
     Ok(NativeProgram {
         c_source: s,
@@ -248,13 +264,18 @@ pub fn emit_native_program(
 /// side-effect-free `(uint64_t)vN` as `a`, so evaluating it twice is fine.
 /// `PCP_IS_DEV` is a superset of what the Rust `Devices` claim (top nibble
 /// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM.
-const BUS_PRELUDE_C: &str = r#"
+const BUS_EXE_PRELUDE_C: &str = r#"
 typedef struct pcp_rt pcp_rt;
 static pcp_rt *pcp_g_rt;
 extern uint32_t pcp_rt_bus_read(pcp_rt *rt, uint32_t addr, uint32_t n, uint64_t clk,
                                 uint64_t *out, uint64_t *limit);
 extern uint32_t pcp_rt_bus_write(pcp_rt *rt, uint32_t addr, uint32_t n, uint64_t v,
                                  uint64_t clk, uint64_t *limit);
+"#;
+
+/// The device-bus helper declarations and macros shared by the executable
+/// and the library variant (see [`BUS_EXE_PRELUDE_C`]).
+const BUS_MACROS_C: &str = r#"
 static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
                              uint64_t a, unsigned n);
 static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
@@ -361,6 +382,249 @@ int main(void) {
     }
 }
 "#;
+
+/// Header of every C file of the library variant: includes, the host
+/// callback table, the shared device-bus macros and helpers. `pcp_g_host` is
+/// defined once, in the table file.
+const LIB_PRELUDE_C: &str = r#"
+#include <stdint.h>
+#include <string.h>
+#ifdef _WIN32
+#define PCP_EXPORT __declspec(dllexport)
+#else
+#define PCP_EXPORT __attribute__((visibility("default")))
+#endif
+typedef struct pcp_host {
+    void *ctx;
+    uint32_t (*bus_read)(void *ctx, uint32_t a, uint32_t n, uint64_t clk, uint64_t *out,
+                         uint64_t *limit);
+    uint32_t (*bus_write)(void *ctx, uint32_t a, uint32_t n, uint64_t v, uint64_t clk,
+                          uint64_t *limit);
+} pcp_host;
+extern const pcp_host *pcp_g_host;
+"#;
+
+/// Library variant of the bus helpers: the host callbacks decide.
+const LIB_HELPERS_C: &str = r#"
+static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                             uint64_t a, unsigned n) {
+    uint64_t v = 0;
+    if (pcp_g_host->bus_read(pcp_g_host->ctx, (uint32_t)a, n, clk, &v, limit)) return v;
+    return pcp_load_le(mem, mask, a, n);
+}
+static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                          uint64_t a, uint64_t v, unsigned n) {
+    if (!pcp_g_host->bus_write(pcp_g_host->ctx, (uint32_t)a, n, v, clk, limit))
+        pcp_store_le(mem, mask, a, v, n);
+}
+"#;
+
+/// Exported entry points of the library (D84). Stop codes match
+/// `NativeStop`: 0 service, 1 syscall, 2 need interpreter, 3 trap.
+const LIB_EXPORTS_C: &str = r#"
+const pcp_host *pcp_g_host;
+PCP_EXPORT uint32_t pcp_native_abi(void) { return PCP_NATIVE_ABI; }
+PCP_EXPORT const uint32_t *pcp_native_entries(uint32_t *n) {
+    *n = PCP_NENTRIES;
+    return pcp_entry_pcs;
+}
+static pcp_fn pcp_lookup(uint32_t pc) {
+    uint32_t lo = 0, hi = PCP_NENTRIES;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (pcp_table[mid].pc == pc) return pcp_table[mid].fn;
+        if (pcp_table[mid].pc < pc) lo = mid + 1u; else hi = mid;
+    }
+    return 0;
+}
+PCP_EXPORT uint32_t pcp_native_run(const pcp_host *h, uint8_t *mem, uint64_t mem_mask,
+                                   uint64_t *regs, uint32_t nregs, uint32_t *trap_code) {
+    pcp_ctx ctx;
+    *trap_code = 0;
+    if (nregs != PCP_NREGS) {
+        *trap_code = 0xfffffffeu;
+        return 3u;
+    }
+    pcp_g_host = h;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.mem = mem;
+    ctx.mem_mask = mem_mask;
+    pcp_load(&ctx, regs);
+    for (;;) {
+        pcp_fn fn = ctx.r_ds ? 0 : pcp_lookup((uint32_t)ctx.r_pc);
+        uint32_t st;
+        if (!fn) {
+            pcp_save(&ctx, regs);
+            return 2u;
+        }
+        st = fn(&ctx);
+        if (st == PCP_STATUS_EXIT) {
+            if (ctx.r_clk < ctx.r_clk_limit) continue;
+            pcp_save(&ctx, regs);
+            return 0u;
+        }
+        pcp_save(&ctx, regs);
+        if (st == PCP_STATUS_TRAP && ctx.trap_code == PCP_TRAP_SYSCALL) return 1u;
+        *trap_code = st == PCP_STATUS_TRAP ? ctx.trap_code : 0xffffffffu;
+        return 3u;
+    }
+}
+"#;
+
+/// The C sources of a native library, before they are split into files.
+#[derive(Debug, Clone)]
+pub struct LibraryParts {
+    /// Shared by every file: includes, runtime header, ctx struct, helpers.
+    pub(crate) header: String,
+    /// One definition per lifted function: (symbol, C text).
+    pub(crate) funcs: Vec<(String, String)>,
+    /// Entry table and exported functions.
+    pub(crate) tail: String,
+    pub functions: usize,
+    pub lift_failures: Vec<u64>,
+}
+
+/// More functions than this are split over several C files compiled in
+/// parallel (see [`LibraryParts::sources`]).
+pub const SPLIT_THRESHOLD: usize = 2000;
+
+impl LibraryParts {
+    /// One C file with everything (the single-file form of the library).
+    pub fn single_source(&self) -> String {
+        let mut s = self.header.clone();
+        for (_, f) in &self.funcs {
+            s.push_str(f);
+            s.push('\n');
+        }
+        s.push_str(&self.tail);
+        s
+    }
+
+    /// C files for the build: one file up to `threshold` functions, else the
+    /// functions are spread over several files of about `threshold / 2`
+    /// functions each, plus a file with the table (which declares them).
+    pub fn sources(&self, threshold: usize) -> Vec<String> {
+        if self.funcs.len() <= threshold.max(1) {
+            return vec![self.single_source()];
+        }
+        let per_file = (threshold / 2).max(1);
+        let nfiles = self.funcs.len().div_ceil(per_file);
+        let size = self.funcs.len().div_ceil(nfiles);
+        let mut out: Vec<String> = self
+            .funcs
+            .chunks(size)
+            .map(|chunk| {
+                let mut s = self.header.clone();
+                for (_, f) in chunk {
+                    s.push_str(f);
+                    s.push('\n');
+                }
+                s
+            })
+            .collect();
+        let mut t = self.header.clone();
+        for (sym, _) in &self.funcs {
+            let _ = writeln!(t, "uint32_t {sym}(pcp_ctx *ctx);");
+        }
+        t.push_str(&self.tail);
+        out.push(t);
+        out
+    }
+}
+
+/// Lifts everything like [`emit_native_program`] and emits the library
+/// variant (D84) in pieces: no embedded segments, no `main`, no `pcp_rt_*`.
+/// Exports `pcp_native_abi`, `pcp_native_entries` and `pcp_native_run`.
+pub fn emit_native_library_parts(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> Result<LibraryParts, BuildError> {
+    let (lifted, lift_failures, rf, mm) = lift_all(image, known)?;
+    let cg = |e: pc_port_codegen_c::CodegenError| BuildError::Codegen(e.to_string());
+    let mut header = String::from(LIB_PRELUDE_C);
+    header.push_str(BUS_MACROS_C);
+    header.push_str(&emit_module_with(&[], &rf, &mm, &EmitOptions { bus: true }).map_err(cg)?);
+    header.push_str(LIB_HELPERS_C);
+    let opts = EmitOptions { bus: true };
+    let mut funcs = Vec::new();
+    for f in &lifted {
+        let text = pc_port_codegen_c::emit_function_with(f, &rf, &mm, &opts).map_err(cg)?;
+        funcs.push((fn_symbol(f).map_err(cg)?, text));
+    }
+    let mut tail = String::from(
+        "typedef uint32_t (*pcp_fn)(pcp_ctx *);\n\
+         typedef struct { uint32_t pc; pcp_fn fn; } pcp_entry;\n\
+         static const pcp_entry pcp_table[] = {\n",
+    );
+    for ((sym, _), f) in funcs.iter().zip(&lifted) {
+        let _ = writeln!(tail, "    {{ {:#x}u, {sym} }},", f.entry_addr);
+    }
+    if lifted.is_empty() {
+        tail.push_str("    { 0u, 0 }\n");
+    }
+    tail.push_str("};\nstatic const uint32_t pcp_entry_pcs[] = {\n");
+    for f in &lifted {
+        let _ = writeln!(tail, "    {:#x}u,", f.entry_addr);
+    }
+    if lifted.is_empty() {
+        tail.push_str("    0u\n");
+    }
+    let _ = writeln!(tail, "}};\n#define PCP_NENTRIES {}u", lifted.len());
+    let _ = writeln!(tail, "#define PCP_TRAP_SYSCALL {TRAP_SYSCALL}u");
+    let _ = writeln!(tail, "#define PCP_NREGS {}u", rf.len());
+    let _ = writeln!(
+        tail,
+        "#define PCP_NATIVE_ABI {}u",
+        crate::nativelib::NATIVE_ABI
+    );
+    tail.push_str(&reg_exchange_c(&rf));
+    tail.push_str(LIB_EXPORTS_C);
+    Ok(LibraryParts {
+        header,
+        funcs,
+        tail,
+        functions: lifted.len(),
+        lift_failures,
+    })
+}
+
+/// [`emit_native_library_parts`] as one C file.
+pub fn emit_native_library(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> Result<NativeProgram, BuildError> {
+    let parts = emit_native_library_parts(image, known)?;
+    Ok(NativeProgram {
+        c_source: parts.single_source(),
+        functions: parts.functions,
+        lift_failures: parts.lift_failures,
+    })
+}
+
+/// Compiles already emitted parts into `dir/<library file for stem>`.
+pub fn compile_library_parts(
+    parts: &LibraryParts,
+    dir: &std::path::Path,
+    stem: &str,
+    cc: Option<&str>,
+    split_threshold: usize,
+) -> Result<std::path::PathBuf, String> {
+    let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
+    pc_port_difftest::cc::compile_shared_library(&cc, &parts.sources(split_threshold), dir, stem)
+}
+
+/// Emits and compiles the shared library of `image` (D84); big programs are
+/// split over several C files ([`SPLIT_THRESHOLD`]).
+pub fn build_native_library(
+    image: &CodeImage,
+    dir: &std::path::Path,
+    stem: &str,
+    cc: Option<&str>,
+    known: &BTreeSet<u64>,
+) -> Result<std::path::PathBuf, String> {
+    let parts = emit_native_library_parts(image, known).map_err(|e| e.to_string())?;
+    compile_library_parts(&parts, dir, stem, cc, SPLIT_THRESHOLD)
+}
 
 /// Native libraries the Rust staticlib needs, per target OS (from
 /// `rustc --print native-static-libs`; verified in CI on every OS).
