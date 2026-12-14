@@ -334,27 +334,36 @@ impl Session {
 
     /// Report of the run so far; a run that has not ended reports `StepLimit`.
     pub fn report(&self) -> RunReport {
-        let hs = &self.hs;
-        RunReport {
-            outcome: self.end.unwrap_or(Outcome::StepLimit),
-            steps: self.steps,
-            stdout: self.stdout.clone(),
-            unimplemented: hs.unimplemented.clone(),
-            rpc_calls: hs.iop.rpc_calls.clone(),
-            iop_modules: hs.iop.modules.clone(),
-            file_opens: hs.iop.files.opens.clone(),
-            thread_switches: hs.threads.switches,
-            threads: hs.threads.snapshot(),
-            semas: hs.threads.sema_snapshot(),
-            vblanks: hs.intc.vblanks,
-            unknown_iop_commands: hs.iop.unknown.clone(),
-            dma_qwords: hs.devices.dma_qwords,
-            dma_transfers: hs.devices.dma_transfers,
-            gs_prims: hs.devices.gs.prims_drawn,
-            frame: hs.devices.frame(),
-            gs_unsupported: hs.devices.gs.unsupported.clone(),
-            profile: hs.devices.profile.clone(),
-        }
+        make_report(&self.hs, self.end, self.steps, self.stdout.clone())
+    }
+}
+
+/// Builds a [`RunReport`] from the runtime state of a run.
+pub(crate) fn make_report(
+    hs: &hle::HleState,
+    end: Option<Outcome>,
+    steps: u64,
+    stdout: Vec<u8>,
+) -> RunReport {
+    RunReport {
+        outcome: end.unwrap_or(Outcome::StepLimit),
+        steps,
+        stdout,
+        unimplemented: hs.unimplemented.clone(),
+        rpc_calls: hs.iop.rpc_calls.clone(),
+        iop_modules: hs.iop.modules.clone(),
+        file_opens: hs.iop.files.opens.clone(),
+        thread_switches: hs.threads.switches,
+        threads: hs.threads.snapshot(),
+        semas: hs.threads.sema_snapshot(),
+        vblanks: hs.intc.vblanks,
+        unknown_iop_commands: hs.iop.unknown.clone(),
+        dma_qwords: hs.devices.dma_qwords,
+        dma_transfers: hs.devices.dma_transfers,
+        gs_prims: hs.devices.gs.prims_drawn,
+        frame: hs.devices.frame(),
+        gs_unsupported: hs.devices.gs.unsupported.clone(),
+        profile: hs.devices.profile.clone(),
     }
 }
 
@@ -692,3 +701,27 @@ pub const TRAP_HANDLER_HANG: u32 = 0x200;
 /// Outcome trap code: every EE thread waits or is dormant and nothing can
 /// wake them (no interrupts/alarms yet, D43). `pc` = the last live thread's.
 pub const TRAP_DEADLOCK: u32 = 0x201;
+
+/// The parts of a run report that a native port and the interpreter must
+/// agree on for programs that synchronize properly (D83), one `key=value`
+/// per line. Instruction counts are left out: native code takes interrupts
+/// a few instructions later than the interpreter (polling loops may spin a
+/// different number of times). Written by ports to `$PCPORT_REPORT`.
+pub fn report_lines(r: &RunReport) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let outcome = match r.outcome {
+        Outcome::Exited(c) => format!("exit {c}"),
+        Outcome::Trap { code, pc } => format!("trap {code:#x} at {pc:#010x}"),
+        Outcome::StepLimit => "step limit".into(),
+    };
+    let _ = writeln!(s, "outcome={outcome}");
+    let _ = writeln!(s, "vblanks={}", r.vblanks);
+    let _ = writeln!(s, "gs_prims={}", r.gs_prims);
+    let _ = writeln!(s, "dma_qwords={:?}", r.dma_qwords);
+    let _ = writeln!(s, "dma_transfers={:?}", r.dma_transfers);
+    let _ = writeln!(s, "thread_switches={}", r.thread_switches);
+    let nums: Vec<String> = r.unimplemented.iter().map(|u| u.num.to_string()).collect();
+    let _ = writeln!(s, "unimplemented={}", nums.join(","));
+    s
+}

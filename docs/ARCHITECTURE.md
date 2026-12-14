@@ -43,7 +43,7 @@ crates/
                vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                profile (opt-in wall time per subsystem, `Devices.profile`, gpu-ps2 `GsTiming`; `run --profile`, D77),
-               native (lift all → one C file + dispatcher main → clang + pcport_rt), port (PortRt: RAM, HLE, fallback)
+               native (lift all → one C file + dispatcher main → clang + pcport_rt; codegen bus mode: device addresses → `pcp_rt_bus_read/write`, D83), port (PortRt: RAM, HLE, fallback, device bus, `service` = interrupts/DMA-end/thread switch when `clk >= clk_limit`, `$PCPORT_REPORT`, D83)
   gpu-ps2/     GS software renderer (D39): GIF parser, 4 MiB local memory, rasteriser (exact spans + `mem::Locator`
                page tables, D78; `raster/reference.rs` = frozen pre-D78 oracle for tests), frame snapshot, PNG,
                opt-in `Gs::record` of a `GsOp` stream (draws, uploads, copies, CLUT loads; D70, D72); `Gs::set_scale`
@@ -90,7 +90,7 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   - `ps2float` = the PS2 float reference for `Inst::Fp` (D49); `ps2vu` = shared VU upper-op lane semantics (operand
     select, outer product, dest mask; D51; MAC/status/clip flags, divide unit, ITOF/FTOI, D54) used by the MIPS
     oracle (VU0 macro mode) and the VU interpreter (`arch-vu`, D59). `fp.addou`/`fp.mulou` give the O/U flags of add/mul.
-- `pc_port_codegen_c` — `emit_function`, `emit_module`, `harness::{emit_harness, encode_cases, decode_results}`.
+- `pc_port_codegen_c` — `emit_function`, `emit_module` (`emit_module_with(.., &EmitOptions { bus })`: loads/stores via `PCP_BUS_LOAD/STORE` macros, D83), `harness::{emit_harness, encode_cases, decode_results}`.
   Generated function: `uint32_t pcp_fn_<name>(pcp_ctx *ctx)` returning `PCP_STATUS_{EXIT,HALT,TRAP}`;
   `pcp_ctx` = `{mem, mem_mask, trap_code, r_<reg>...}`.
 - `pc_port_difftest::run(arch, image, funcs, DiffConfig) -> DiffReport` — per function `FnStatus`
@@ -101,7 +101,7 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
 - `pc_port_runtime_ps2::native` — `discover_native` (entries + resume points), `emit_native_program(image) -> NativeProgram
   {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc, rt_lib)`. CLI: `pc-port build <elf> [-o out] [--rt-lib path]`.
 - `pcport_rt` C ABI: `pcp_rt_new(segs, n, entry)`, `pcp_rt_ram`, `pcp_rt_syscall`, `pcp_rt_interp(.., is_entry, ..)`,
-  `pcp_rt_flush`; return codes NATIVE=0, EXIT=1, TRAP=2.
+  `pcp_rt_service`, `pcp_rt_bus_read/write(.., clk, .., *limit)` (D83), `pcp_rt_flush`; return codes NATIVE=0, EXIT=1, TRAP=2.
 - `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
 
 ## 4. MCP layer (crates/mcp)

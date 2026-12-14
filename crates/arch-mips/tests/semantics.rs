@@ -1962,7 +1962,10 @@ mod vu_sem {
             let before = c.st.clone();
             c.ok();
             for r in 0..c.st.regs.len() {
-                if r == pc_port_arch_mips::PC.0 as usize || r == pc_port_arch_mips::NPC.0 as usize {
+                if r == pc_port_arch_mips::PC.0 as usize
+                    || r == pc_port_arch_mips::NPC.0 as usize
+                    || r == pc_port_arch_mips::CLK.0 as usize
+                {
                     continue;
                 }
                 assert_eq!(c.st.regs[r], before.regs[r], "reg {r}");
@@ -2406,7 +2409,10 @@ mod vu_sem {
             }]);
             fresh.set(A0, 0xFFFF_FFFF);
             for r in 0..c.st.regs.len() {
-                if r == pc_port_arch_mips::PC.0 as usize || r == pc_port_arch_mips::NPC.0 as usize {
+                if r == pc_port_arch_mips::PC.0 as usize
+                    || r == pc_port_arch_mips::NPC.0 as usize
+                    || r == pc_port_arch_mips::CLK.0 as usize
+                {
                     continue;
                 }
                 assert_eq!(c.st.regs[r], fresh.st.regs[r], "rd {rd} reg {r}");

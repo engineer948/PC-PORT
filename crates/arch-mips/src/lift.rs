@@ -31,8 +31,8 @@ use crate::isa::{
     VuArith, VuSrc,
 };
 use crate::{
-    DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI, TRAP_SYSCALL, TRAP_TR,
-    TRAP_UNPREDICTABLE,
+    CLK, CLK_LIMIT, DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI,
+    TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
 };
 use pc_port_core::{CodeImage, FunctionInfo, LiftError};
 use pc_port_ir::{
@@ -54,6 +54,10 @@ pub enum Mutation {
     VuMacSwapZs,
     /// Do not OR the sticky bits (6..9) into the VU0 status flag.
     VuDropSticky,
+    /// Count one instruction too many at every clock flush (D83).
+    ClkOffByOne,
+    /// No clock check on loop back edges (D83).
+    NoLoopCheck,
 }
 
 /// Lifts one discovered function.
@@ -90,6 +94,8 @@ pub fn lift_mutated(
         deferred: Vec::new(),
         dispatch: None,
         mutation,
+        pending: 0,
+        loop_checks: BTreeMap::new(),
     };
     // Entry block must be block 0.
     let order: Vec<u32> = std::iter::once(entry)
@@ -107,13 +113,14 @@ pub fn lift_mutated(
             if !lf.lift_op(&op, At { pc, slot: None })? {
                 break;
             }
+            lf.pending += 1;
             let next = pc.wrapping_add(4);
             if lf.ops.contains_key(&next) && !lf.leaders.contains(&next) {
                 pc = next;
                 continue;
             }
             let t = lf.goto(next)?;
-            lf.b.terminate(Terminator::Jump(t));
+            lf.term(Terminator::Jump(t));
             break;
         }
     }
@@ -209,6 +216,12 @@ enum Deferred {
     },
     /// Set `pc`, `npc` (unless `Npc::Reg`) and `ds`, then trap.
     Trap { bb: BlockId, at: At, code: u32 },
+    /// `if clk >= clk_limit { exit } else { body }` (loop back edge, D83).
+    LoopCheck {
+        bb: BlockId,
+        body: BlockId,
+        exit: BlockId,
+    },
 }
 
 struct Lifter {
@@ -221,6 +234,12 @@ struct Lifter {
     deferred: Vec<Deferred>,
     dispatch: Option<BlockId>,
     mutation: Mutation,
+    /// Completed instructions of the current block not yet added to `clk`
+    /// (D83). Flushed before every terminator and memory access, so a trap
+    /// path counts exactly the steps before the trapping one.
+    pending: u64,
+    /// Loop-exit checks by back-edge target (D83).
+    loop_checks: BTreeMap<u32, BlockId>,
 }
 
 impl Lifter {
@@ -269,6 +288,63 @@ impl Lifter {
         self.zx64(c)
     }
 
+    // ---- clock (D83) --------------------------------------------------
+
+    /// Adds the pending instruction count to `clk`.
+    fn flush_clk(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        let n = if self.mutation == Mutation::ClkOffByOne {
+            self.pending + 1
+        } else {
+            self.pending
+        };
+        self.pending = 0;
+        let c = self.b.get_reg(CLK, Ty::I64);
+        let k = self.k64(n);
+        let v = self.b.bin(BinOp::Add, c, k);
+        self.b.set_reg(CLK, v);
+    }
+    /// Ends the current block (after flushing the clock).
+    fn term(&mut self, t: Terminator) {
+        self.flush_clk();
+        self.b.terminate(t);
+    }
+    /// Memory accesses see the exact clock (device reads, D83).
+    fn load(&mut self, ty: Ty, a: Value) -> Value {
+        self.flush_clk();
+        self.b.load(ty, a)
+    }
+    fn store(&mut self, a: Value, v: Value) {
+        self.flush_clk();
+        self.b.store(a, v)
+    }
+    /// `clk >= clk_limit` (unsigned).
+    fn clk_due(&mut self) -> Value {
+        let c = self.b.get_reg(CLK, Ty::I64);
+        let l = self.b.get_reg(CLK_LIMIT, Ty::I64);
+        self.b.cmp(Cond::Uge, c, l)
+    }
+    /// Successor block for a taken static branch at `from` to `t`: a back edge
+    /// inside the function (`t <= from`) goes through a clock check that exits
+    /// to `t` when `clk >= clk_limit` (every loop has such an edge or a
+    /// dynamic jump), so long-running native loops reach the runtime.
+    fn edge(&mut self, t: u32, from: u32) -> Result<BlockId, LiftError> {
+        if t > from || !self.ops.contains_key(&t) || self.mutation == Mutation::NoLoopCheck {
+            return self.goto(t);
+        }
+        if let Some(&b) = self.loop_checks.get(&t) {
+            return Ok(b);
+        }
+        let body = self.goto(t)?;
+        let exit = self.special_exit(t, Npc::Const(t.wrapping_add(4)), false);
+        let bb = self.b.new_block(None);
+        self.loop_checks.insert(t, bb);
+        self.deferred.push(Deferred::LoopCheck { bb, body, exit });
+        Ok(bb)
+    }
+
     // ---- control flow helpers ----------------------------------------
 
     /// Block that continues normally at `addr` (`npc = addr + 4`, `ds = 0`).
@@ -314,7 +390,7 @@ impl Lifter {
     fn trap_if(&mut self, cond: Value, code: u32, at: At) {
         let tb = self.b.new_block(Some(at.pc as u64));
         let cont = self.b.new_block(Some(at.pc as u64));
-        self.b.terminate(Terminator::Branch {
+        self.term(Terminator::Branch {
             cond,
             then_bb: tb,
             else_bb: cont,
@@ -326,7 +402,7 @@ impl Lifter {
     /// Unconditional trap: ends the current block.
     fn trap_now(&mut self, code: u32, at: At) {
         self.emit_state(at.pc, at_npc(at), at.slot.is_some());
-        self.b.terminate(Terminator::Trap { code });
+        self.term(Terminator::Trap { code });
     }
 
     fn emit_state(&mut self, pc: u32, npc: Npc, ds: bool) -> Value {
@@ -347,18 +423,36 @@ impl Lifter {
                 Deferred::Exit { bb, pc, npc, ds } => {
                     self.b.switch_to(bb);
                     let p = self.emit_state(pc, npc, ds);
-                    self.b.terminate(Terminator::Exit { next_pc: p });
+                    self.term(Terminator::Exit { next_pc: p });
                 }
                 Deferred::Trap { bb, at, code } => {
                     self.b.switch_to(bb);
                     self.trap_now(code, at);
+                }
+                Deferred::LoopCheck { bb, body, exit } => {
+                    self.b.switch_to(bb);
+                    let due = self.clk_due();
+                    self.term(Terminator::Branch {
+                        cond: due,
+                        then_bb: exit,
+                        else_bb: body,
+                    });
                 }
             }
         }
         if let Some(root) = self.dispatch {
             let addrs: Vec<u32> = self.ops.keys().copied().collect();
             let dyn_exit = self.b.new_block(None);
-            self.build_dispatch(root, &addrs, dyn_exit);
+            // A dynamic jump may close a loop too (D83): leave when due.
+            let search = self.b.new_block(None);
+            self.b.switch_to(root);
+            let due = self.clk_due();
+            self.term(Terminator::Branch {
+                cond: due,
+                then_bb: dyn_exit,
+                else_bb: search,
+            });
+            self.build_dispatch(search, &addrs, dyn_exit);
             // Dynamic exit: pc = npc (the target), npc = pc + 4, ds = 0.
             self.b.switch_to(dyn_exit);
             let t = self.b.get_reg(NPC, Ty::I32);
@@ -368,7 +462,7 @@ impl Lifter {
             self.b.set_reg(NPC, n);
             let d = self.b.konst(Ty::I1, 0);
             self.b.set_reg(DS, d);
-            self.b.terminate(Terminator::Exit { next_pc: t });
+            self.term(Terminator::Exit { next_pc: t });
         }
     }
 
@@ -381,7 +475,7 @@ impl Lifter {
             let c = self.k32(*a);
             let eq = self.b.cmp(Cond::Eq, t, c);
             let hit = self.blocks[a];
-            self.b.terminate(Terminator::Branch {
+            self.term(Terminator::Branch {
                 cond: eq,
                 then_bb: hit,
                 else_bb: miss,
@@ -393,7 +487,7 @@ impl Lifter {
         let lt = self.b.cmp(Cond::Ult, t, c);
         let l = self.b.new_block(None);
         let r = self.b.new_block(None);
-        self.b.terminate(Terminator::Branch {
+        self.term(Terminator::Branch {
             cond: lt,
             then_bb: l,
             else_bb: r,
@@ -1012,7 +1106,7 @@ impl Lifter {
         let aligned = self.b.bin(BinOp::And, ea, not3);
         let three = self.k32(3);
         let b = self.b.bin(BinOp::And, ea, three);
-        let w = self.b.load(Ty::I32, aligned);
+        let w = self.load(Ty::I32, aligned);
         let r32 = self.gpr32(rt);
         let three_s = self.k32(3);
         let inv = self.b.bin(BinOp::Xor, b, three_s); // 3 - b
@@ -1041,7 +1135,7 @@ impl Lifter {
                     let kept = self.b.bin(BinOp::And, w, keep);
                     let moved = self.b.bin(BinOp::Shl, r32, sh);
                     let merged = self.b.bin(BinOp::Or, kept, moved);
-                    self.b.store(aligned, merged);
+                    self.store(aligned, merged);
                 }
             }
             _ => {
@@ -1070,7 +1164,7 @@ impl Lifter {
                     let kept = self.b.bin(BinOp::And, w, keep);
                     let moved = self.b.bin(BinOp::LShr, r32, sh);
                     let merged = self.b.bin(BinOp::Or, kept, moved);
-                    self.b.store(aligned, merged);
+                    self.store(aligned, merged);
                 }
             }
         }
@@ -1084,7 +1178,7 @@ impl Lifter {
         let seven = self.k32(7);
         let b32 = self.b.bin(BinOp::And, ea, seven);
         let b = self.zx64(b32);
-        let d = self.b.load(Ty::I64, aligned);
+        let d = self.load(Ty::I64, aligned);
         let r = self.gpr(rt);
         let k7 = self.k64(7);
         let inv = self.b.bin(BinOp::Xor, b, k7); // 7 - b
@@ -1130,7 +1224,7 @@ impl Lifter {
                     self.b.bin(BinOp::LShr, r, sh)
                 };
                 let v = self.b.bin(BinOp::Or, kept, moved);
-                self.b.store(aligned, v);
+                self.store(aligned, v);
             }
         }
     }
@@ -1150,11 +1244,11 @@ impl Lifter {
             } else {
                 self.b.get_reg(crate::gpr_hi(rt), Ty::I64)
             };
-            self.b.store(a, lo);
-            self.b.store(a_hi, hi);
+            self.store(a, lo);
+            self.store(a_hi, hi);
         } else if rt != 0 {
-            let lo = self.b.load(Ty::I64, a);
-            let hi = self.b.load(Ty::I64, a_hi);
+            let lo = self.load(Ty::I64, a);
+            let hi = self.load(Ty::I64, a_hi);
             self.set_gpr(rt, lo);
             self.b.set_reg(crate::gpr_hi(rt), hi);
         }
@@ -2156,11 +2250,11 @@ impl Lifter {
         let a_hi = self.b.bin(BinOp::Add, a, eight);
         if op == Mem::Sqc2 {
             let (lo, hi) = self.vf(ft);
-            self.b.store(a, lo);
-            self.b.store(a_hi, hi);
+            self.store(a, lo);
+            self.store(a_hi, hi);
         } else if ft != 0 {
-            let lo = self.b.load(Ty::I64, a);
-            let hi = self.b.load(Ty::I64, a_hi);
+            let lo = self.load(Ty::I64, a);
+            let hi = self.load(Ty::I64, a_hi);
             self.set_vf(ft, lo, hi);
         }
     }
@@ -2216,9 +2310,9 @@ impl Lifter {
         let ea = self.ea(base, imm);
         if op == Mem::Swc1 {
             let v = self.b.get_reg(crate::fpr(rt), Ty::I32);
-            self.b.store(ea, v);
+            self.store(ea, v);
         } else if op == Mem::Lwc1 {
-            let v = self.b.load(Ty::I32, ea);
+            let v = self.load(Ty::I32, ea);
             self.b.set_reg(crate::fpr(rt), v);
         } else if store {
             let v = self.gpr(rt);
@@ -2227,12 +2321,12 @@ impl Lifter {
             } else {
                 self.b.cast(CastOp::Trunc, v, ty)
             };
-            self.b.store(ea, v);
+            self.store(ea, v);
         } else {
             if rt == 0 {
                 return; // the load has no other effect in this memory model
             }
-            let raw = self.b.load(ty, ea);
+            let raw = self.load(ty, ea);
             let v = match op {
                 Mem::Lb | Mem::Lh | Mem::Lw => self.sx64(raw),
                 Mem::Ld => raw,
@@ -2437,6 +2531,8 @@ impl Lifter {
             let v = self.k64(crate::interp::sx32(after as u64));
             self.set_gpr(r, v);
         }
+        // The branch step is complete (a trapping slot does not undo it).
+        self.pending += 1;
         let taken_npc = match target {
             Target::Static(t) => Npc::Const(t),
             Target::Dynamic => Npc::Reg,
@@ -2451,7 +2547,7 @@ impl Lifter {
                 } else {
                     self.b.new_block(Some(slot as u64))
                 };
-                self.b.terminate(Terminator::Branch {
+                self.term(Terminator::Branch {
                     cond,
                     then_bb: tb,
                     else_bb: fb,
@@ -2468,13 +2564,14 @@ impl Lifter {
     }
 
     fn taken_path(&mut self, slot: u32, npc: Npc, target: Target) -> Result<(), LiftError> {
+        let from = slot.wrapping_sub(4);
         let cont = |lf: &mut Lifter| match target {
-            Target::Static(t) => lf.goto(t),
+            Target::Static(t) => lf.edge(t, from),
             Target::Dynamic => Ok(lf.dispatch()),
         };
         if self.mutation == Mutation::DropTakenSlot {
             let t = cont(self)?;
-            self.b.terminate(Terminator::Jump(t));
+            self.term(Terminator::Jump(t));
             return Ok(());
         }
         self.slot_then(slot, npc, cont)
@@ -2491,7 +2588,7 @@ impl Lifter {
     ) -> Result<(), LiftError> {
         let Some(&op) = self.ops.get(&slot) else {
             let e = self.special_exit(slot, npc, true);
-            self.b.terminate(Terminator::Jump(e));
+            self.term(Terminator::Jump(e));
             return Ok(());
         };
         let at = At {
@@ -2499,8 +2596,9 @@ impl Lifter {
             slot: Some(npc),
         };
         if self.lift_op(&op, at)? {
+            self.pending += 1;
             let t = cont(self)?;
-            self.b.terminate(Terminator::Jump(t));
+            self.term(Terminator::Jump(t));
         }
         Ok(())
     }
@@ -2515,6 +2613,7 @@ impl Lifter {
         let slot = pc.wrapping_add(4);
         let after = pc.wrapping_add(8);
         let target = static_target(op, pc).expect("static");
+        self.pending += 1;
         if let Some(r) = link {
             let v = self.k64(crate::interp::sx32(after as u64));
             self.set_gpr(r, v);
@@ -2525,7 +2624,7 @@ impl Lifter {
         let cond = self.branch_cond(op).expect("conditional");
         let t = self.goto(target)?;
         let f = self.goto(after)?;
-        self.b.terminate(Terminator::Branch {
+        self.term(Terminator::Branch {
             cond,
             then_bb: t,
             else_bb: f,

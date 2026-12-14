@@ -13,6 +13,7 @@
 //! fallback starts is logged once on stderr, as input for recompilation.
 
 use crate::{hle, interp_loop, LoopEnd, Machine, Outcome};
+use pc_port_arch_mips::interp::Bus;
 use pc_port_core::{CodeImage, Segment};
 use pc_port_ir::GuestState;
 use std::collections::BTreeSet;
@@ -38,6 +39,8 @@ pub struct PortRt {
     fallback_seen: BTreeSet<u32>,
     /// `<exe stem>.fallback.txt` next to the port (input for the next build).
     fallback_log: Option<std::path::PathBuf>,
+    /// How the run ended, once it has.
+    end: Option<Outcome>,
 }
 
 fn write_stdout(b: &[u8]) {
@@ -61,6 +64,7 @@ impl PortRt {
         PortRt {
             m,
             hs: hle::HleState::default(),
+            end: None,
             fallback_seen: BTreeSet::new(),
             fallback_log: std::env::current_exe().ok().and_then(|e| {
                 let stem = e.file_stem()?.to_string_lossy().into_owned();
@@ -78,13 +82,124 @@ impl PortRt {
         &self.m.state
     }
 
-    /// Copies registers in register-file order (values are masked to their type).
+    /// Copies registers in register-file order (values are masked to their
+    /// type) and takes over the native code's instruction clock (D83).
     pub fn set_regs(&mut self, regs: &[u64]) {
         for (i, &v) in regs.iter().enumerate().take(self.m.rf.len()) {
             self.m
                 .state
                 .set_reg(&self.m.rf, pc_port_ir::RegId(i as u32), v);
         }
+        let clk = self.m.state.reg(pc_port_arch_mips::CLK);
+        self.hs.intc.clock = self.hs.intc.clock.max(clk);
+    }
+
+    /// Instruction count at which native code must call the runtime again:
+    /// 0 while a DMA-end interrupt is pending, else the next event.
+    pub fn clk_limit(&self) -> u64 {
+        if self.hs.devices.dma_irq != 0 {
+            0
+        } else {
+            crate::next_event(&self.hs)
+        }
+    }
+
+    /// Writes the authoritative clock and limit into the register file.
+    fn sync_out(&mut self) {
+        let (clk, limit) = (self.hs.intc.clock, self.clk_limit());
+        let rf = &self.m.rf;
+        self.m.state.set_reg(rf, pc_port_arch_mips::CLK, clk);
+        self.m
+            .state
+            .set_reg(rf, pc_port_arch_mips::CLK_LIMIT, limit);
+    }
+
+    /// Records the end of the run, writes `$PCPORT_REPORT` and syncs the clock.
+    fn conclude(&mut self, a: PortAction) -> PortAction {
+        self.sync_out();
+        let end = match a {
+            PortAction::Native => return a,
+            PortAction::Exit(s) => Outcome::Exited(s),
+            PortAction::Trap { code, pc } => Outcome::Trap { code, pc },
+        };
+        self.end = Some(end);
+        if let Some(path) = std::env::var_os("PCPORT_REPORT") {
+            let _ = std::fs::write(path, crate::report_lines(&self.report()));
+        }
+        a
+    }
+
+    /// Report of the run so far (guest output went straight to stdout, so
+    /// `stdout` is empty); `steps` = the instruction clock.
+    pub fn report(&self) -> crate::RunReport {
+        crate::make_report(&self.hs, self.end, self.hs.intc.clock, Vec::new())
+    }
+
+    fn map_outcome(&self, r: Result<u64, Outcome>) -> PortAction {
+        match r {
+            Ok(_) => PortAction::Native,
+            Err(Outcome::Exited(s)) => PortAction::Exit(s),
+            Err(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
+            Err(Outcome::StepLimit) => unreachable!("handlers have their own budget"),
+        }
+    }
+
+    /// Moves interrupt causes raised by a device access into the INTC (the
+    /// handlers run later, in [`PortRt::service`]: registers live in C).
+    fn collect_device_irqs(&mut self) {
+        let ev = std::mem::take(&mut self.hs.devices.gs_irq);
+        if ev != 0 {
+            self.hs.intc.gs_event(ev);
+        }
+        let causes = std::mem::take(&mut self.hs.devices.irq_causes);
+        for c in (0..32).filter(|c| causes & 1 << c != 0) {
+            self.hs.intc.raise(c);
+        }
+    }
+
+    /// Device read of native code at instruction count `clk` (steps completed
+    /// before the access). `None` = not a device address, use RAM.
+    pub fn bus_read(&mut self, addr: u32, n: u32, clk: u64) -> Option<u64> {
+        // interp_loop counts the current instruction before the step.
+        self.hs.intc.clock = self.hs.intc.clock.max(clk + 1);
+        self.hs.devices.clock = self.hs.intc.clock;
+        let v = Bus::read(&mut self.hs.devices, &mut self.m.state.mem, addr, n);
+        self.collect_device_irqs();
+        v
+    }
+
+    /// Device write; `false` = not a device address, use RAM. See [`PortRt::bus_read`].
+    pub fn bus_write(&mut self, addr: u32, n: u32, v: u64, clk: u64) -> bool {
+        self.hs.intc.clock = self.hs.intc.clock.max(clk + 1);
+        self.hs.devices.clock = self.hs.intc.clock;
+        let claimed = Bus::write(&mut self.hs.devices, &mut self.m.state.mem, addr, n, v);
+        self.collect_device_irqs();
+        claimed
+    }
+
+    /// Runtime service call (D83): interrupts, DMA-end handlers and thread
+    /// switches that became due while native code ran.
+    pub fn service(&mut self) -> PortAction {
+        self.hs.devices.clock = self.hs.intc.clock;
+        let mut stdout = write_stdout;
+        let image = &self.m.image;
+        let (mm, rf) = (&self.m.mm, &self.m.rf);
+        let (st, hs) = (&mut self.m.state, &mut self.hs);
+        let mut r = Ok(0);
+        if hs.devices.dma_irq != 0 {
+            r = crate::dma_end_interrupts(image, mm, rf, st, hs, &mut stdout)
+                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
+        }
+        if r.is_ok() && hs.intc.clock >= crate::next_event(hs) {
+            r = crate::service_interrupts(image, mm, rf, st, hs, &mut stdout)
+                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
+        }
+        if r.is_ok() && !hs.iop.pending.is_empty() {
+            r = crate::deliver_iop_packets(image, mm, rf, st, hs, &mut stdout)
+                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
+        }
+        let a = self.map_outcome(r);
+        self.conclude(a)
     }
 
     pub fn regs(&self) -> &[u64] {
@@ -93,8 +208,11 @@ impl PortRt {
 
     /// Handles a `SYSCALL` trap returned by lifted code.
     pub fn syscall(&mut self) -> PortAction {
+        // Lifted code does not count the trapping SYSCALL; interp_loop does.
+        self.hs.intc.clock += 1;
+        self.hs.devices.clock = self.hs.intc.clock;
         let mask = self.m.mm.mask();
-        match hle::syscall(
+        let a = match hle::syscall(
             &mut self.m.state,
             &self.m.rf,
             mask,
@@ -107,29 +225,18 @@ impl PortRt {
                     let pc = self.hs.unimplemented.last().map_or(0, |u| u.first_pc);
                     eprintln!("[pc-port] unimplemented syscall {num} at pc {pc:#010x}");
                 }
-                match crate::deliver_iop_packets(
-                    &self.m.image,
-                    &self.m.mm,
-                    &self.m.rf,
-                    &mut self.m.state,
-                    &mut self.hs,
-                    &mut write_stdout,
-                ) {
-                    // Thread switch (D43): the C dispatcher reloads all
-                    // registers and looks the new pc up.
-                    Ok(_) => match self.hs.threads.dispatch(&mut self.m.state) {
-                        Ok(()) => PortAction::Native,
-                        Err(_) => PortAction::Trap {
-                            code: crate::TRAP_DEADLOCK,
-                            pc: self.m.state.reg(pc_port_arch_mips::PC) as u32,
-                        },
-                    },
-                    Err(Outcome::Exited(s)) => PortAction::Exit(s),
-                    Err(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
-                    Err(Outcome::StepLimit) => unreachable!("handlers have their own budget"),
-                }
+                let mut out = write_stdout;
+                let (image, mm, rf) = (&self.m.image, &self.m.mm, &self.m.rf);
+                let (st, hs) = (&mut self.m.state, &mut self.hs);
+                // Thread switch (D43; idles to the next event while every
+                // thread waits, D44): the C dispatcher reloads all registers
+                // and looks the new pc up.
+                let r = crate::deliver_iop_packets(image, mm, rf, st, hs, &mut out)
+                    .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut out)?));
+                self.map_outcome(r)
             }
-        }
+        };
+        self.conclude(a)
     }
 
     /// Interpreter fallback: runs until the pc is a lifted entry (`ds = 0`),
@@ -159,12 +266,13 @@ impl PortRt {
                 u.num, u.first_pc
             );
         }
-        match end {
+        let a = match end {
             LoopEnd::Stopped => PortAction::Native,
             LoopEnd::Done(Outcome::Exited(s)) => PortAction::Exit(s),
             LoopEnd::Done(Outcome::Trap { code, pc }) => PortAction::Trap { code, pc },
             LoopEnd::Done(Outcome::StepLimit) => unreachable!("u64::MAX steps"),
-        }
+        };
+        self.conclude(a)
     }
 
     /// Appends `pc` to the fallback log unless it is already listed (the

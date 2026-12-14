@@ -25,6 +25,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   The same lint then failed CI again in new code: **lint with CI's toolchain** — `rustup toolchain install stable`
   works in the session; run `cargo +stable clippy --workspace --all-targets -- -D warnings` before pushing.
 
+- **`arch-mips::fuzz` only branches forward** (2026-12-14, D83): random programs never loop, so back edges were only
+  covered by hand-written tests. Loop-specific code (clock checks) needs its own generator (`tests/clock.rs`).
+- **A test that compares whole register files breaks when the register file grows:** new pseudo-registers (`clk`)
+  must be added to the "only pc/npc differ" exemption lists in `tests/mmi.rs` / `tests/semantics.rs`.
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
 
@@ -77,9 +81,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **FILEIO read is two-part on real hardware:** the IOP DMAs the 16-byte-aligned middle and passes unaligned head/tail
   bytes in `_fio_read_data` for the EE handler to memcpy. With instant HLE DMA write everything directly and zero
   size1/size2 — otherwise the handler copies stale bytes over good data.
-- **Equivalent mutants exist:** in the thread scheduler "prefer the live thread among equal priorities" vs. "lowest
-  ready-queue number" only differ after a yield, because the live thread always holds its queue's lowest number.
-  When a mutation survives, first check whether it can change behaviour at all before adding tests.
+- **Equivalent mutants exist** (thread scheduler tie-break, swapped C.EQ operands, clamp Sgt→Sge): when a mutation
+  survives, first check whether it can change behaviour at all before adding tests.
 
 - **A "spin" can be a delay loop:** TyraCraft's stop at 0x00210c94 for two runs was `lui v0,0x100; nop×4; addiu;
   bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
@@ -87,7 +90,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 
 - **Parallel Sonnet agents** (D49, D79): disjoint files, worktrees from an explicit pushed commit (stub modules +
   `mod` lines in the base so both compile), ~5–9 min each. Watch: lints in the base, `cargo fmt --all` outside scope,
-  heredocs refused in their shells. Swapping C.EQ operands is an *equivalent* mutant — pick a non-symmetric op.
+  heredocs refused in their shells.
 - **OOM with full parallelism (2026-12-05):** two worktree agents + the orchestrator each running `cargo test
   --workspace` got processes OOM-killed. Use `cargo test -j2 --workspace -- --test-threads=2` while agents build.
 - **Float rounding tests need a case where IEEE nearest-even and truncation differ**, e.g. 1.5 × (1 + 2^-23) →
@@ -134,9 +137,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   TyraCraft's exact libpad sequence (OPEN, INFO_MODE table -1/0/1, then CUREXID) in one run; remove it before commit.
 - PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66).
 - `Cpu::set_hilo` in the arch-mips test helpers covers HI/LO only; set HI1/LO1 registers directly.
-
-## Past bugs
-- 2026-12-01: security-review PoCs and the unmasked `SplitMix64::interesting` i1 bug — fixed, regression tests in `crates/mcp/tests/resource_limits.rs` and the codegen fuzz test.
 
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).

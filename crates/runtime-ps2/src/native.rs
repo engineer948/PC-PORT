@@ -21,7 +21,7 @@
 use crate::{INITIAL_SP, RAM_SIZE};
 use pc_port_arch_mips::isa::{self, Br1, Op};
 use pc_port_arch_mips::{discover, lift, MipsArch, TRAP_SYSCALL};
-use pc_port_codegen_c::{emit_module, fn_symbol};
+use pc_port_codegen_c::{emit_module_with, fn_symbol, EmitOptions};
 use pc_port_core::{Arch, CodeImage, FunctionInfo};
 use pc_port_ir::{Endian, Function, MemModel};
 use std::collections::BTreeSet;
@@ -81,6 +81,19 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
                 }
                 Op::Syscall { .. } => {
                     out.insert(pc.wrapping_add(4) as u64);
+                }
+                _ => {}
+            }
+            // Loop back edges: after the loop's exit (`clk >= clk_limit`) the
+            // dispatcher resumes natively at the loop header (D83).
+            match isa::decode(w) {
+                Op::Br1 { off, .. } | Op::Br2 { off, .. } | Op::Bc1 { off, .. }
+                    if isa::branch_target(pc, off) <= pc =>
+                {
+                    out.insert(isa::branch_target(pc, off) as u64);
+                }
+                Op::J { index, .. } if isa::jump_target(pc, index) <= pc => {
+                    out.insert(isa::jump_target(pc, index) as u64);
                 }
                 _ => {}
             }
@@ -148,9 +161,11 @@ pub fn emit_native_program(
 
     let mut s = String::from(
         "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
-         #ifdef _WIN32\n#include <io.h>\n#include <fcntl.h>\n#endif\n",
+         #include <stdint.h>\n#ifdef _WIN32\n#include <io.h>\n#include <fcntl.h>\n#endif\n",
     );
-    s.push_str(&emit_module(&lifted, &rf, &mm).map_err(cg)?);
+    s.push_str(BUS_PRELUDE_C);
+    s.push_str(&emit_module_with(&lifted, &rf, &mm, &EmitOptions { bus: true }).map_err(cg)?);
+    s.push_str(BUS_HELPERS_C);
     s.push_str(
         "typedef uint32_t (*pcp_fn)(pcp_ctx *);\n\
          typedef struct { uint32_t pc; pcp_fn fn; } pcp_entry;\n\
@@ -227,15 +242,62 @@ pub fn emit_native_program(
     })
 }
 
+/// Runtime declarations and the device-bus macros used by the lifted code
+/// (codegen bus mode, D83). Macros expand at their use, so they may name
+/// `ctx->r_clk` before `pcp_ctx` exists. The generated code only passes
+/// side-effect-free `(uint64_t)vN` as `a`, so evaluating it twice is fine.
+/// `PCP_IS_DEV` is a superset of what the Rust `Devices` claim (top nibble
+/// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM.
+const BUS_PRELUDE_C: &str = r#"
+typedef struct pcp_rt pcp_rt;
+static pcp_rt *pcp_g_rt;
+extern uint32_t pcp_rt_bus_read(pcp_rt *rt, uint32_t addr, uint32_t n, uint64_t clk,
+                                uint64_t *out, uint64_t *limit);
+extern uint32_t pcp_rt_bus_write(pcp_rt *rt, uint32_t addr, uint32_t n, uint64_t v,
+                                 uint64_t clk, uint64_t *limit);
+static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                             uint64_t a, unsigned n);
+static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                          uint64_t a, uint64_t v, unsigned n);
+#define PCP_IS_DEV(a) ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u)
+#define PCP_BUS_LOAD(ctx, a, n) \
+    (PCP_IS_DEV(a) ? pcp_dev_load((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
+                                  &(ctx)->r_clk_limit, (a), (n)) \
+                   : pcp_load_le((ctx)->mem, (ctx)->mem_mask, (a), (n)))
+#define PCP_BUS_STORE(ctx, a, v, n) \
+    do { \
+        if (PCP_IS_DEV(a)) \
+            pcp_dev_store((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
+                          &(ctx)->r_clk_limit, (a), (v), (n)); \
+        else \
+            pcp_store_le((ctx)->mem, (ctx)->mem_mask, (a), (v), (n)); \
+    } while (0)
+"#;
+
+/// Bus helpers (need the runtime header's `pcp_load_le`, so they follow it).
+const BUS_HELPERS_C: &str = r#"
+static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                             uint64_t a, unsigned n) {
+    uint64_t v = 0;
+    if (pcp_rt_bus_read(pcp_g_rt, (uint32_t)a, n, clk, &v, limit)) return v;
+    return pcp_load_le(mem, mask, a, n);
+}
+static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
+                          uint64_t a, uint64_t v, unsigned n) {
+    if (!pcp_rt_bus_write(pcp_g_rt, (uint32_t)a, n, v, clk, limit))
+        pcp_store_le(mem, mask, a, v, n);
+}
+"#;
+
 /// Dispatcher with interpreter fallback; RAM, HLE and the interpreter live in
 /// the `pcport_rt` library (`crates/port-rt`).
 const MAIN_C: &str = r#"
-typedef struct pcp_rt pcp_rt;
 extern pcp_rt *pcp_rt_new(const pcp_seg *segs, uint32_t nsegs, uint32_t entry);
 extern uint8_t *pcp_rt_ram(pcp_rt *rt);
 extern uint32_t pcp_rt_syscall(pcp_rt *rt, uint64_t *regs, uint32_t nregs, uint32_t *a, uint32_t *b);
 extern uint32_t pcp_rt_interp(pcp_rt *rt, uint64_t *regs, uint32_t nregs,
                               uint32_t (*is_entry)(uint32_t), uint32_t *a, uint32_t *b);
+extern uint32_t pcp_rt_service(pcp_rt *rt, uint64_t *regs, uint32_t nregs, uint32_t *a, uint32_t *b);
 extern void pcp_rt_flush(void);
 #define PCP_RT_NATIVE 0u
 #define PCP_RT_EXIT 1u
@@ -256,12 +318,15 @@ int main(void) {
     uint64_t regs[PCP_NREGS];
     uint32_t a = 0, b = 0, r;
     pcp_rt *rt = pcp_rt_new(pcp_segs, PCP_NSEGS, PCP_ENTRY);
+    pcp_g_rt = rt;
     memset(&ctx, 0, sizeof ctx);
     ctx.mem = pcp_rt_ram(rt);
     ctx.mem_mask = PCP_RAM_SIZE - 1u;
     ctx.r_pc = PCP_ENTRY;
     ctx.r_npc = PCP_ENTRY + 4u;
     ctx.r_ds = 0;
+    ctx.r_clk = 0;
+    ctx.r_clk_limit = 0; /* the first service call sets the real limit */
     ctx.r_r29 = PCP_INITIAL_SP;
     for (;;) {
         pcp_fn fn = ctx.r_ds ? 0 : pcp_lookup(ctx.r_pc);
@@ -272,8 +337,12 @@ int main(void) {
             pcp_load(&ctx, regs);
         } else {
             st = fn(&ctx);
-            if (st == PCP_STATUS_EXIT) continue;
-            if (st == PCP_STATUS_TRAP && ctx.trap_code == PCP_TRAP_SYSCALL) {
+            if (st == PCP_STATUS_EXIT) {
+                if (ctx.r_clk < ctx.r_clk_limit) continue;
+                pcp_save(&ctx, regs);
+                r = pcp_rt_service(rt, regs, PCP_NREGS, &a, &b);
+                pcp_load(&ctx, regs);
+            } else if (st == PCP_STATUS_TRAP && ctx.trap_code == PCP_TRAP_SYSCALL) {
                 pcp_save(&ctx, regs);
                 r = pcp_rt_syscall(rt, regs, PCP_NREGS, &a, &b);
                 pcp_load(&ctx, regs);
