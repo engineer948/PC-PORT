@@ -130,7 +130,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
   → CSR/SIGLBLID + GS interrupt (D48); no CSM2, mipmaps, DATE, dithering, local→host. PATH1/2/3 all feed the GIF
   (D63); packets are atomic only because the model is instant (no real arbitration).
 - Native ports ignore MMIO devices (D38) and are not used for the north star. Runtime: guest data embedded in the C
-  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) runs with `--renderer vulkan` (D82); speed on a real game unmeasured.
+  file; ~55 syscalls (crt0, SIF, DMAC handler, threads + semaphores); COP0 Count advances in the interpreter only (D44); Vulkan presents the software frame (D68); the compute rasterizer (D70, D72) runs with `--renderer vulkan` (D82): TyraCraft on an RTX 5060 ~35 ms GS replay per VSync, EE interpreter ~130 ms.
 - MCP tools missing: HLE skeleton + test-template generator, failing-function listing beyond `run_tests`. Audio:
   SPU2 minimal (D76: no ADSR/interpolation/reverb, no libsd users), CD audio not served, fill-buffer callback unverified on a real EE library (D75).
 ## Test counts
