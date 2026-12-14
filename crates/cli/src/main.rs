@@ -35,6 +35,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// `Run` has many flags; the enum is built once per process.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Start the MCP server on stdio.
@@ -170,6 +172,22 @@ enum Cmd {
         /// `--trace-pc`.
         #[arg(long, value_enum, default_value_t = Renderer::Software)]
         renderer: Renderer,
+        /// Run the program's lifted code from a shared library built from
+        /// the ELF (D84); falls back to the interpreter when the build
+        /// fails. Not with `--trace-pc`.
+        #[arg(long)]
+        native: bool,
+        /// With `--native`: folder for the built library (default:
+        /// `pcport-native/` next to the ELF).
+        #[arg(long, requires = "native")]
+        native_dir: Option<PathBuf>,
+        /// With `--native`: rebuild the library even if one is cached.
+        #[arg(long, requires = "native")]
+        native_rebuild: bool,
+        /// With `--native`: C compiler to use (default: $PCPORT_CC, clang,
+        /// cc, gcc).
+        #[arg(long, requires = "native")]
+        cc: Option<String>,
     },
     /// Print the default settings file for `run` (save it as
     /// `pc-port-settings.txt` next to the ELF and edit it).
@@ -429,7 +447,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             settings,
             scale,
             renderer,
+            native,
+            native_dir,
+            native_rebuild,
+            cc,
         } => {
+            anyhow::ensure!(
+                !(native && trace_pc.is_some()),
+                "--native cannot be combined with --trace-pc"
+            );
             anyhow::ensure!(
                 !(profile && trace_pc.is_some()),
                 "--profile cannot be combined with --trace-pc"
@@ -500,6 +526,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .transpose()?
                     .unwrap_or_default(),
                 json: cli.json,
+                native: native.then_some(NativeOpts {
+                    dir: native_dir,
+                    rebuild: native_rebuild,
+                    cc,
+                }),
                 profile,
                 keys,
                 settings_flag: settings,
@@ -662,6 +693,8 @@ struct RunOpts {
     peek: Vec<u32>,
     fpu_watch_from: Option<u64>,
     json: bool,
+    /// `--native` and its sub-options (D84); `None` = interpreter.
+    native: Option<NativeOpts>,
     profile: bool,
     keys: Option<PathBuf>,
     settings_flag: Option<PathBuf>,
@@ -669,6 +702,46 @@ struct RunOpts {
     /// `--renderer vulkan` (D82).
     vulkan: bool,
     save_dir: SaveDir,
+}
+
+/// `run --native` options (D84).
+struct NativeOpts {
+    dir: Option<PathBuf>,
+    rebuild: bool,
+    cc: Option<String>,
+}
+
+/// Loads (building if needed) the native library for `m` and installs it in
+/// `session`. Never fails the run: on error prints why and keeps the
+/// interpreter. Returns whether native code is active.
+fn attach_native(
+    session: &mut pc_port_runtime_ps2::Session,
+    m: &pc_port_runtime_ps2::Machine,
+    elf: Option<&std::path::Path>,
+    opts: &NativeOpts,
+) -> bool {
+    let Some(elf) = elf else {
+        eprintln!("native: off (cannot locate the ELF file); using the interpreter");
+        return false;
+    };
+    match pc_port_runtime_ps2::nativelib::load_or_build(
+        m.image(),
+        elf,
+        opts.dir.as_deref(),
+        opts.cc.as_deref(),
+        opts.rebuild,
+        &mut |s| eprintln!("{s}"),
+    ) {
+        Ok(code) => {
+            session.set_native(Some(code));
+            eprintln!("native: on");
+            true
+        }
+        Err(e) => {
+            eprintln!("native: off ({e}); using the interpreter");
+            false
+        }
+    }
 }
 
 /// `run --renderer` (D82).
@@ -828,6 +901,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         peek,
         fpu_watch_from,
         json,
+        native,
         profile,
         keys,
         settings_flag,
@@ -835,6 +909,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         vulkan,
         save_dir,
     } = opts;
+    let mut native_on = false;
     let mut audio_info: Option<String> = None;
     let mut cap_report = capture::CaptureReport::default();
     let bytes = ws.read(file)?;
@@ -874,6 +949,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        if let Some(n) = &native {
+            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+        }
         if vulkan && settings.scale != 1 {
             eprintln!(
                 "renderer vulkan: internal resolution {}x is not supported yet, using 1x",
@@ -938,6 +1016,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        if let Some(n) = &native {
+            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+        }
         if vulkan && settings.scale != 1 {
             eprintln!(
                 "renderer vulkan: internal resolution {}x is not supported yet, using 1x",
@@ -1022,6 +1103,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     if json {
         print_json(&serde_json::json!({
             "outcome": outcome,
+            "native": native_on,
             "steps": r.steps,
             "pc": format!("{:#010x}", m.state.reg(pc_port_arch_mips::PC) as u32),
             "stdout": {"untrusted": true, "text": escape_guest_output(&r.stdout)},
@@ -1067,6 +1149,12 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     } else {
         print!("{}", escape_guest_output(&r.stdout));
         eprintln!("[pc-port] {outcome} after {} instructions", r.steps);
+        if native.is_some() {
+            eprintln!(
+                "[pc-port] native code: {}",
+                if native_on { "on" } else { "off" }
+            );
+        }
         if let Some(a) = &audio_info {
             eprintln!("[pc-port] audio: {a}");
         }
