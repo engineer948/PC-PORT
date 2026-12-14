@@ -23,6 +23,7 @@ const A0: u8 = 4;
 const A1: u8 = 5;
 const T0: u8 = 8;
 const T1: u8 = 9;
+const T2: u8 = 10;
 const T9: u8 = 25;
 const RA: u8 = 31;
 
@@ -140,15 +141,43 @@ fn rt_lib() -> &'static PathBuf {
 }
 
 fn run_native(img: &CodeImage) -> Native {
+    run_native_report(img).0
+}
+
+/// Runs the port with `PCPORT_REPORT` set; returns the written report too.
+fn run_native_report(img: &CodeImage) -> (Native, String) {
     let dir = tempfile::tempdir().unwrap();
     let (exe, _) = build_executable(img, dir.path(), "port", None, rt_lib(), &Default::default())
         .expect("build");
-    let o = Command::new(&exe).output().expect("run native");
-    Native {
-        code: o.status.code().expect("exit code"),
-        stdout: o.stdout,
-        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    let report = dir.path().join("report.txt");
+    // A broken port may spin forever: kill it after a timeout.
+    let mut child = Command::new(&exe)
+        .env("PCPORT_REPORT", &report)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run native");
+    let t0 = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let o = child.wait_with_output().expect("collect output");
+    let text = std::fs::read_to_string(&report).unwrap_or_default();
+    (
+        Native {
+            code: o
+                .status
+                .code()
+                .expect("exit code (killed after a timeout?)"),
+            stdout: o.stdout,
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        text,
+    )
 }
 
 /// Native and interpreter agree on output and exit status.
@@ -293,4 +322,181 @@ fn self_test_program_matches_natively() {
     let n = assert_same(self_test_image(), SELF_TEST_STATUS);
     assert_eq!(n.stdout, SELF_TEST_OUTPUT);
     assert!(n.stderr.contains("interpreter fallback"), "{}", n.stderr);
+}
+
+fn li32(rt: u8, v: u32) -> [Op; 2] {
+    [
+        Op::Lui {
+            rt,
+            imm: (v >> 16) as u16,
+        },
+        imm(AluImm::Ori, rt, rt, v as u16 as i16),
+    ]
+}
+fn mem(op: Mem, rt: u8, base: u8, off: i16) -> Op {
+    Op::Mem {
+        op,
+        rt,
+        base,
+        imm: off,
+    }
+}
+
+/// Native loads and stores reach the devices: scratchpad (0x7000_0000), the
+/// GS CSR (write-1-to-clear) and INTC I_MASK (write toggles). In plain RAM
+/// semantics the scratchpad store would land at RAM address 0 and CSR/I_MASK
+/// would read back what was written, so the exit status (sum of the values
+/// read back) is only 0x5a if the devices saw the accesses.
+#[test]
+fn native_code_reaches_scratchpad_and_gs_devices() {
+    let (s0, s1, s2, s3) = (16, 17, 18, 19);
+    let mut ops = Vec::new();
+    ops.extend(li32(T0, 0x7000_0000)); // scratchpad
+    ops.extend([
+        li(T1, 0x5a),
+        mem(Mem::Sw, T1, T0, 0),
+        mem(Mem::Lw, s0, T0, 0),
+    ]);
+    ops.push(mem(Mem::Lw, s1, ZERO, 0)); // RAM address 0 must stay 0
+    ops.extend(li32(T0, 0x1200_1000)); // GS CSR
+    ops.extend([
+        li(T1, 0x1f),
+        mem(Mem::Sw, T1, T0, 0),
+        mem(Mem::Lw, s2, T0, 0),
+    ]);
+    ops.extend(li32(T0, 0x1000_f010)); // I_MASK toggles
+    ops.extend([li(T1, 4), mem(Mem::Sw, T1, T0, 0), mem(Mem::Sw, T1, T0, 0)]);
+    ops.push(mem(Mem::Lw, s3, T0, 0));
+    ops.extend([addu(T2, s0, s1), addu(T2, T2, s2), addu(T2, T2, s3)]);
+    ops.extend(exit_with(T2));
+    assert_same(image(&ops, &[]), 0x5a);
+}
+
+/// A polling loop on EE timer 0 COUNT terminates natively with exactly the
+/// interpreter's result: COUNT follows the instruction clock (one tick per
+/// two instructions), so the final value and the iteration count prove that
+/// the clock seen by the device is exact. The loop body has an odd length so
+/// an off-by-one clock changes the result.
+#[test]
+fn timer_polling_loop_terminates_with_interpreter_result() {
+    let (s0, s1) = (16, 17);
+    let mut ops = Vec::new();
+    ops.extend(li32(T0, 0x1000_0000)); // T0_COUNT; MODE at +0x10
+    ops.extend([li(T1, 0x80), mem(Mem::Sw, T1, T0, 0x10)]); // CUE, BUSCLK
+    ops.push(li(s1, 0));
+    let top = ops.len() as i16;
+    ops.extend([
+        mem(Mem::Lw, s0, T0, 0),
+        imm(AluImm::Sltiu, T2, s0, 101),
+        imm(AluImm::Addiu, s1, s1, 1),
+    ]);
+    let here = ops.len() as i16;
+    ops.push(Op::Br2 {
+        op: Br2::Bne,
+        rs: T2,
+        rt: ZERO,
+        off: top - here - 1,
+    });
+    ops.push(NOP);
+    ops.extend([addu(T2, s0, s1), imm(AluImm::Andi, T2, T2, 0xff)]);
+    ops.extend(exit_with(T2));
+    let r = Machine::new(image(&ops, &[]))
+        .unwrap()
+        .run_interp(1_000_000);
+    let Outcome::Exited(want) = r.outcome else {
+        panic!("{r:?}")
+    };
+    assert!(r.steps > 200, "loop must really spin: {}", r.steps);
+    let n = run_native(&image(&ops, &[]));
+    assert_eq!(n.code, want & 0xff, "stderr: {}", n.stderr);
+}
+
+/// Native code waits for the VSync interrupt with `WaitSema` while an INTC
+/// handler signals the semaphore: the runtime idles to the next VSync (no
+/// deadlock), runs the handler and the report equals the interpreter's.
+#[test]
+fn vsync_wait_sema_report_matches_interpreter() {
+    use pc_port_runtime_ps2::report_lines;
+    const WORKER: u32 = CODE + 0x400;
+    let sys = |ops: &mut Vec<Op>, num: i32| {
+        ops.extend(li32(V1, num as u32));
+        ops.push(SYSCALL);
+    };
+    let mut main = Vec::new();
+    main.extend(li32(A0, DATA));
+    sys(&mut main, 0x40); // CreateSema
+    main.extend(li32(T0, DATA));
+    main.push(mem(Mem::Sw, V0, T0, 0x100));
+    main.extend(li32(A0, 2)); // INTC_VBLANK_S
+    main.extend(li32(A1, WORKER));
+    main.extend([li(6, 0), li(7, 0)]);
+    sys(&mut main, 0x10); // AddIntcHandler
+    main.extend(li32(A0, 2));
+    sys(&mut main, 0x14); // EnableIntc
+    for _ in 0..3 {
+        main.extend(li32(T0, DATA));
+        main.push(mem(Mem::Lw, A0, T0, 0x100));
+        sys(&mut main, 0x44); // WaitSema
+    }
+    main.extend(li32(T0, DATA));
+    main.push(mem(Mem::Lw, A0, T0, 0x108));
+    sys(&mut main, SYS_EXIT);
+    // Handler: counter (DATA+0x108) += 1; iSignalSema(sema).
+    let mut handler = Vec::new();
+    handler.extend(li32(T0, DATA));
+    handler.extend([
+        mem(Mem::Lw, T1, T0, 0x108),
+        imm(AluImm::Addiu, T1, T1, 1),
+        mem(Mem::Sw, T1, T0, 0x108),
+        mem(Mem::Lw, A0, T0, 0x100),
+    ]);
+    sys(&mut handler, -0x43);
+    handler.extend([Op::Jr { rs: RA }, NOP]);
+    assert!(main.len() * 4 <= (WORKER - CODE) as usize);
+    main.resize(((WORKER - CODE) / 4) as usize, NOP);
+    main.extend(handler);
+    let mut data = vec![0u8; 0x200];
+    data[4] = 1; // sema max_count
+    let img = image(&main, &data);
+    let want = report_lines(&Machine::new(img.clone()).unwrap().run_interp(100_000));
+    assert!(
+        want.contains("outcome=exit 3") && want.contains("vblanks=3"),
+        "{want}"
+    );
+    let (n, got) = run_native_report(&img);
+    assert_eq!(n.code, 3, "stderr: {}", n.stderr);
+    assert_eq!(got, want);
+}
+
+/// A long loop without any device access or syscall: only the instruction
+/// clock carried between native code and the runtime makes the VSync due
+/// (4.92M instructions per frame). 6M instructions must show exactly one
+/// VBLANK in the report, like the interpreter.
+#[test]
+fn long_native_loop_takes_vsync_from_instruction_clock() {
+    use pc_port_runtime_ps2::report_lines;
+    let (s0, s1) = (16, 17);
+    let mut ops = Vec::new();
+    ops.extend(li32(s1, 2_000_000));
+    ops.push(li(s0, 0));
+    ops.extend([
+        imm(AluImm::Addiu, s0, s0, 1),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: s0,
+            rt: s1,
+            off: -2,
+        },
+        NOP,
+    ]);
+    ops.extend(exit_with(ZERO));
+    let img = image(&ops, &[]);
+    let want = report_lines(&Machine::new(img.clone()).unwrap().run_interp(10_000_000));
+    assert!(
+        want.contains("vblanks=1") && want.contains("outcome=exit 0"),
+        "{want}"
+    );
+    let (n, got) = run_native_report(&img);
+    assert_eq!(n.code, 0, "stderr: {}", n.stderr);
+    assert_eq!(got, want);
 }

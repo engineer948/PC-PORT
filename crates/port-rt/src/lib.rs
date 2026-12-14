@@ -116,6 +116,75 @@ pub unsafe extern "C" fn pcp_rt_syscall(
     unsafe { run(rt, regs, nregs, a, b, |rt| rt.syscall()) }
 }
 
+/// Runs interrupts, DMA-end handlers and thread switches that became due
+/// while native code ran (`clk >= clk_limit`, D83). Returns like
+/// [`pcp_rt_syscall`]; the new clock and limit are in `regs`.
+///
+/// # Safety
+/// As [`pcp_rt_syscall`].
+#[no_mangle]
+pub unsafe extern "C" fn pcp_rt_service(
+    rt: *mut PortRt,
+    regs: *mut u64,
+    nregs: u32,
+    a: *mut u32,
+    b: *mut u32,
+) -> u32 {
+    // SAFETY: forwarded caller guarantees.
+    unsafe { run(rt, regs, nregs, a, b, |rt| rt.service()) }
+}
+
+/// Device read from native code at instruction count `clk`. Returns 1 and
+/// stores the value in `*out` if a device claims `addr`, else 0. Always
+/// stores the new `clk_limit` in `*limit` (an interrupt raised by the access
+/// lowers it).
+///
+/// # Safety
+/// `rt` from [`pcp_rt_new`]; `out` and `limit` valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn pcp_rt_bus_read(
+    rt: *mut PortRt,
+    addr: u32,
+    n: u32,
+    clk: u64,
+    out: *mut u64,
+    limit: *mut u64,
+) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let rt = unsafe { &mut *rt };
+    let v = rt.bus_read(addr, n, clk);
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        *limit = rt.clk_limit();
+        if let Some(v) = v {
+            *out = v;
+        }
+    }
+    v.is_some() as u32
+}
+
+/// Device write from native code; returns 1 if a device claimed `addr`, else 0
+/// (then the caller writes RAM). Stores the new `clk_limit` in `*limit`.
+///
+/// # Safety
+/// `rt` from [`pcp_rt_new`]; `limit` valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn pcp_rt_bus_write(
+    rt: *mut PortRt,
+    addr: u32,
+    n: u32,
+    v: u64,
+    clk: u64,
+    limit: *mut u64,
+) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let rt = unsafe { &mut *rt };
+    let claimed = rt.bus_write(addr, n, v, clk);
+    // SAFETY: guaranteed by the caller.
+    unsafe { *limit = rt.clk_limit() };
+    claimed as u32
+}
+
 /// Interpreter fallback until the pc is a lifted entry (`is_entry(pc) != 0`).
 /// Returns `PCP_RT_NATIVE`, `PCP_RT_EXIT` (`*a` = status) or `PCP_RT_TRAP`
 /// (`*a` = trap code, `*b` = pc).

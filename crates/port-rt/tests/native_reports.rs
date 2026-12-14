@@ -149,8 +149,15 @@ fn rt_lib() -> &'static PathBuf {
 /// agree and returns the interpreter's.
 fn assert_same_report(img: CodeImage) -> RunReport {
     let dir = tempfile::tempdir().unwrap();
-    let (exe, _) = build_executable(&img, dir.path(), "port", None, rt_lib(), &Default::default())
-        .expect("build");
+    let (exe, _) = build_executable(
+        &img,
+        dir.path(),
+        "port",
+        None,
+        rt_lib(),
+        &Default::default(),
+    )
+    .expect("build");
     let report = dir.path().join("report.txt");
     let o = Command::new(&exe)
         .env("PCPORT_REPORT", &report)

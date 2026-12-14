@@ -334,27 +334,36 @@ impl Session {
 
     /// Report of the run so far; a run that has not ended reports `StepLimit`.
     pub fn report(&self) -> RunReport {
-        let hs = &self.hs;
-        RunReport {
-            outcome: self.end.unwrap_or(Outcome::StepLimit),
-            steps: self.steps,
-            stdout: self.stdout.clone(),
-            unimplemented: hs.unimplemented.clone(),
-            rpc_calls: hs.iop.rpc_calls.clone(),
-            iop_modules: hs.iop.modules.clone(),
-            file_opens: hs.iop.files.opens.clone(),
-            thread_switches: hs.threads.switches,
-            threads: hs.threads.snapshot(),
-            semas: hs.threads.sema_snapshot(),
-            vblanks: hs.intc.vblanks,
-            unknown_iop_commands: hs.iop.unknown.clone(),
-            dma_qwords: hs.devices.dma_qwords,
-            dma_transfers: hs.devices.dma_transfers,
-            gs_prims: hs.devices.gs.prims_drawn,
-            frame: hs.devices.frame(),
-            gs_unsupported: hs.devices.gs.unsupported.clone(),
-            profile: hs.devices.profile.clone(),
-        }
+        make_report(&self.hs, self.end, self.steps, self.stdout.clone())
+    }
+}
+
+/// Builds a [`RunReport`] from the runtime state of a run.
+pub(crate) fn make_report(
+    hs: &hle::HleState,
+    end: Option<Outcome>,
+    steps: u64,
+    stdout: Vec<u8>,
+) -> RunReport {
+    RunReport {
+        outcome: end.unwrap_or(Outcome::StepLimit),
+        steps,
+        stdout,
+        unimplemented: hs.unimplemented.clone(),
+        rpc_calls: hs.iop.rpc_calls.clone(),
+        iop_modules: hs.iop.modules.clone(),
+        file_opens: hs.iop.files.opens.clone(),
+        thread_switches: hs.threads.switches,
+        threads: hs.threads.snapshot(),
+        semas: hs.threads.sema_snapshot(),
+        vblanks: hs.intc.vblanks,
+        unknown_iop_commands: hs.iop.unknown.clone(),
+        dma_qwords: hs.devices.dma_qwords,
+        dma_transfers: hs.devices.dma_transfers,
+        gs_prims: hs.devices.gs.prims_drawn,
+        frame: hs.devices.frame(),
+        gs_unsupported: hs.devices.gs.unsupported.clone(),
+        profile: hs.devices.profile.clone(),
     }
 }
 
