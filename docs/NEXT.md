@@ -28,10 +28,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       (SCHEDULE 18/19), a save-state (Machine + Session snapshot; DECISIONS first) to skip the 20-min approach.
    c. Other clocks the real kernel runs that our HLE does not (D80 lesson): check `Count` (COP0 9) advance vs. T3
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
-2. **Vulkan renderer (D82, done):** `run --renderer vulkan`. Next: owner measures TyraCraft with `--profile`
-   (`gs_vulkan` vs the old `gs_draw`); then speed it up if needed (present from the GPU mirror instead of reading
-   4 MiB back, fewer barriers, batching), 2×/4× scaling (N² dispatches with sub-pixel offsets, D79) and forced
-   bilinear on the GPU, a `renderer` settings key + F1 row (attach/detach live is safe after a flush).
+2. **Vulkan renderer (D82, done; owner's RTX 5060 measurements):** `gs_vulkan` per VSync 380 ms (system-RAM
+   mirror) → 83 ms (device-local + staging) → 35 ms (uploads as GPU pixels, PR #61). A frame now costs ~185 ms:
+   EE interpreter ~130 ms (70 %), GS replay ~35 ms, VIF/VU1 + transfers ~20 ms → native ports (item 18) first.
+   GS levers left: batch primitives (one dispatch per run of non-overlapping prims instead of dispatch + barrier
+   each), keep VRAM on the GPU and present from it (no 4 MiB copy back per chunk), GPU-side CLUT loads/copies.
+   Ask the owner for the `renderer vulkan:` summary line (GPU vs CPU split) before choosing.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
    **18 Native ports 1** (17b done the same day, D82) (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
    native == interpreter reports; DECISIONS first; `runtime-ps2/src/native.rs`, `crates/port-rt`).
