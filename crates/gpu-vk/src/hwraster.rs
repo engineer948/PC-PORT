@@ -35,9 +35,11 @@ pub struct HwReport {
     pub skipped: Vec<(usize, Skip)>,
     /// Exact number of skipped calls (may exceed `skipped.len()`).
     pub skipped_count: usize,
-    /// GPU submissions (each waited for): one per run of draws between
-    /// transfer/CLUT ops, plus the read-back (D82 speed notes).
+    /// GPU submissions (each waited for): one per run of draws/patches between
+    /// local copies and CLUT loads, plus copies back to the host (D82).
     pub submits: usize,
+    /// Host→local image ops applied on the GPU as patches.
+    pub patches: usize,
 }
 
 pub struct HwRaster<'g> {
@@ -348,6 +350,27 @@ impl<'g> HwRaster<'g> {
         // Snapshot index of the current CLUT in `snaps`, if taken.
         let mut slot: Option<u32> = None;
         for (i, op) in ops.iter().enumerate() {
+            // Host→local images become VRAM patches on the GPU (D82): no
+            // submission, no copy back for the most frequent op.
+            if let GsOp::Image {
+                blt,
+                pos,
+                rr,
+                first,
+                px,
+            } = op
+            {
+                let off = snaps.len();
+                let (n, _) = hwpack::image_patch(*blt, *pos, *rr, *first, px, &mut snaps);
+                let mut k = 0;
+                while k < n {
+                    let c = (n - k).min(hwpack::MAX_PATCH);
+                    batch.push(hwpack::patch((off + 3 * k) as u32, c as u32));
+                    k += c;
+                }
+                report.patches += 1;
+                continue;
+            }
             let GsOp::Draw(call) = op else {
                 self.submit(&batch, &snaps)?;
                 self.sync_to_host()?;
@@ -359,15 +382,7 @@ impl<'g> HwRaster<'g> {
                 // current; nothing else aliases the mapping.
                 let mirror = unsafe { std::slice::from_raw_parts_mut(self.vram_ptr, VRAM_WORDS) };
                 match op {
-                    GsOp::Image {
-                        blt,
-                        pos,
-                        rr,
-                        first,
-                        px,
-                    } => {
-                        xfer::image_pixels(mirror, *blt, *pos, *rr, *first, px);
-                    }
+                    GsOp::Image { .. } => unreachable!("image ops are patches"),
                     GsOp::Copy { blt, pos, rr } => {
                         xfer::local_copy(mirror, *blt, *pos, *rr);
                     }
@@ -382,8 +397,12 @@ impl<'g> HwRaster<'g> {
                 Ok(mut p) => {
                     if hwpack::uses_clut(&p.words) {
                         let s = *slot.get_or_insert_with(|| {
+                            // Snapshots sit at multiples of CLUT_WORDS
+                            // (patch data may come before them).
+                            let at = snaps.len().next_multiple_of(CLUT_WORDS);
+                            snaps.resize(at, 0);
                             snaps.extend_from_slice(clut);
-                            (snaps.len() / CLUT_WORDS - 1) as u32
+                            (at / CLUT_WORDS) as u32
                         });
                         hwpack::set_clut(&mut p.words, s);
                     }
@@ -480,7 +499,7 @@ impl<'g> HwRaster<'g> {
         self.submits += 1;
         let gpu = self.gpu;
         gpu.wait_idle_frame()?;
-        self.grow(packed.len(), snaps.len() / CLUT_WORDS)?;
+        self.grow(packed.len(), snaps.len().div_ceil(CLUT_WORDS))?;
         // SAFETY: both mappings are live, coherent and large enough
         // (prims_cap records, clut_cap snapshots); the GPU is idle.
         unsafe {

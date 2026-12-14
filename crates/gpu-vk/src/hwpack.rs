@@ -94,6 +94,80 @@ pub fn set_clut(words: &mut [u32; PRIM_WORDS], slot: u32) {
     words[W_CLUT] = slot;
 }
 
+/// Flag of a VRAM patch record (D82; must match `raster.comp`).
+const F_PATCH: u32 = 1 << 31;
+
+/// Most triples one patch dispatch covers (4096 × 512 invocations).
+pub const MAX_PATCH: usize = 4096 * 512;
+
+/// A record that applies `count` (word, mask, value) triples stored at
+/// `offset` in the CLUT/side-data buffer: `vram[w] = (vram[w] & !m) | (v & m)`.
+/// Words must be unique within one patch (they run in parallel).
+pub fn patch(offset: u32, count: u32) -> Packed {
+    let mut words = [0u32; PRIM_WORDS];
+    words[W_FLAGS] = F_PATCH;
+    words[1] = offset;
+    words[2] = count;
+    let width = count.clamp(1, 4096);
+    let height = count.div_ceil(4096).max(1);
+    words[W_EXTENT] = width;
+    words[W_EXTENT + 1] = height;
+    Packed {
+        words,
+        width,
+        height,
+    }
+}
+
+/// The patch triples of host→local image pixels (`xfer::image_pixels`
+/// semantics: pixel `first + k` of the TRXREG rectangle gets `px[k]`), one
+/// per touched word, later pixels winning. Appended to `out`; returns the
+/// number of triples and the next pixel index.
+pub fn image_patch(
+    blt: u64,
+    pos: u64,
+    rr: u64,
+    first: u64,
+    px: &[u32],
+    out: &mut Vec<u32>,
+) -> (usize, u64) {
+    let b = |v: u64, lo: u32, n: u32| (v >> lo) & ((1u64 << n) - 1);
+    let (dbp, dbw, dpsm) = (
+        b(blt, 32, 14) as u32,
+        b(blt, 48, 6) as u32,
+        b(blt, 56, 6) as u8,
+    );
+    let (dx, dy) = (b(pos, 32, 11) as u32, b(pos, 48, 11) as u32);
+    let (w, h) = (b(rr, 0, 12).max(1), b(rr, 32, 12));
+    let start = out.len();
+    // word → index of its triple in `out`
+    let mut seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut i = first;
+    for &p in px {
+        if i >= w * h {
+            break;
+        }
+        let (x, y) = (dx + (i % w) as u32, dy + (i / w) as u32);
+        if let Some(l) = mem::locate(dpsm, dbp * 64, dbw, x, y) {
+            let m = l.mask() << l.shift;
+            let v = (p & l.mask()) << l.shift;
+            let word = l.word as u32;
+            match seen.get(&word) {
+                Some(&k) => {
+                    out[k + 1] |= m;
+                    out[k + 2] = (out[k + 2] & !m) | v;
+                }
+                None => {
+                    seen.insert(word, out.len());
+                    out.extend_from_slice(&[word, m, v]);
+                }
+            }
+        }
+        i += 1;
+    }
+    ((out.len() - start) / 3, i)
+}
+
 /// Whether the packed record samples the CLUT (indexed texture).
 pub fn uses_clut(words: &[u32; PRIM_WORDS]) -> bool {
     words[W_FLAGS] & F_TEX != 0 && mem::indexed(words[W_TPSM] as u8)
@@ -489,5 +563,47 @@ mod tests {
         // A Z format as frame format has a layout: packed.
         c.frame = 10 << 16 | 0x31 << 24;
         assert!(pack(&c).is_ok());
+    }
+
+    #[test]
+    fn image_patches_equal_image_pixels() {
+        // Applying the triples on the CPU must equal `xfer::image_pixels`
+        // for every format (incl. 4/8/16/24-bit fields sharing words),
+        // partial transfers (`first` > 0) and rectangles that wrap.
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let formats = [
+            0x00u64, 0x01, 0x02, 0x0A, 0x13, 0x14, 0x1B, 0x24, 0x2C, 0x30, 0x31, 0x32, 0x3A,
+        ];
+        for case in 0..200 {
+            let psm = formats[case % formats.len()];
+            let blt = (next() % 0x400) << 32 | (1 + next() % 8) << 48 | psm << 56;
+            let pos = (next() % 2048) << 32 | (next() % 2048) << 48;
+            let (w, h) = (1 + next() % 40, 1 + next() % 40);
+            let rr = w | h << 32;
+            let first = next() % (w * h);
+            let px: Vec<u32> = (0..next() % 2000).map(|_| next() as u32).collect();
+            let mut a: Vec<u32> = (0..mem::VRAM_WORDS)
+                .map(|i| (i as u32).wrapping_mul(0x9E37_79B9))
+                .collect();
+            let mut b = a.clone();
+            let end = pc_port_gpu_ps2::xfer::image_pixels(&mut a, blt, pos, rr, first, &px);
+            let mut t = Vec::new();
+            let (n, end2) = image_patch(blt, pos, rr, first, &px, &mut t);
+            assert_eq!(end, end2);
+            assert_eq!(n * 3, t.len());
+            let mut words = std::collections::HashSet::new();
+            for c in t.chunks(3) {
+                assert!(words.insert(c[0]), "duplicate word in one patch");
+                let (wd, m, v) = (c[0] as usize, c[1], c[2]);
+                b[wd] = (b[wd] & !m) | (v & m);
+            }
+            assert!(a == b, "case {case} psm {psm:#x}");
+        }
     }
 }

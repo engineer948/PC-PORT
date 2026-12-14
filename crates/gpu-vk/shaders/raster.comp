@@ -64,6 +64,10 @@ const uint F_ABE = 1u << 10;
 const uint F_ZTE = 1u << 11;   // depth test on with a known Z format
 const uint F_ATE = 1u << 12;
 const uint F_ZWRITE = 1u << 13; // ZBUF.ZMSK == 0
+// A VRAM patch instead of a primitive (D82): word 1 = offset of (word, mask,
+// value) triples in `cluts`, word 2 = triple count; invocation (x, y) applies
+// triple y * 4096 + x. Words are unique within one patch.
+const uint F_PATCH = 1u << 31;
 
 const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
 const uint PSMT8 = 0x13u, PSMT4 = 0x14u, PSMT8H = 0x1Bu, PSMT4HL = 0x24u, PSMT4HH = 0x2Cu;
@@ -467,6 +471,14 @@ void line(uint i) {
 void main() {
     uvec2 g = gl_GlobalInvocationID.xy;
     if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
+    if ((P(W_FLAGS) & F_PATCH) != 0u) {
+        uint i = g.y * 4096u + g.x;
+        if (i >= P(2u)) return;
+        uint o = P(1u) + 3u * i;
+        uint w = cluts[o], m = cluts[o + 1u];
+        vram[w] = (vram[w] & ~m) | (cluts[o + 2u] & m);
+        return;
+    }
     int px = Pi(W_ORIGIN) + int(g.x), py = Pi(W_ORIGIN + 1u) + int(g.y);
     uint kind = P(W_FLAGS) & 3u;
     if (kind == 0u) {

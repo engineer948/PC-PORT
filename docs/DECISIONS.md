@@ -1323,4 +1323,11 @@ All register/cause/format details below are from memory of public PS2 hardware d
   dirty flags. Checked with the Khronos validation layer incl. synchronization validation on lavapipe: no messages. The summary line counts GPU submissions
   (one per run of draws between transfer/CLUT ops, each waited for) — the next lever if it is still slow: GPU-side
   transfers/CLUT loads so a whole chunk is one submission.
+- **Second measurement (RTX 5060, staging design):** no crash; `gs_vulkan` 41 s / 498 flushes = 83 ms (was 380).
+  Remaining cost: every host→local image op forced a submit + 4 MiB copy out + copy in. Now image ops become **VRAM
+  patches** on the GPU: the CPU turns the pixels into unique (word, mask, value) triples (`hwpack::image_patch`,
+  equal to `xfer::image_pixels` for all 13 layouts by test), stored after the CLUT snapshots (snapshots now padded
+  to 512-word slots), and a patch record (`F_PATCH`, bit 31) in the same batch applies them in order with the
+  draws. Only local→local copies and CLUT loads still sync through the host. Mutation (ignore the mask) caught by
+  two differential tests; validation layers clean.
 
