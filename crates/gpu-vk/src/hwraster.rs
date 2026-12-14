@@ -35,6 +35,9 @@ pub struct HwReport {
     pub skipped: Vec<(usize, Skip)>,
     /// Exact number of skipped calls (may exceed `skipped.len()`).
     pub skipped_count: usize,
+    /// GPU submissions (each waited for): one per run of draws between
+    /// transfer/CLUT ops, plus the read-back (D82 speed notes).
+    pub submits: usize,
 }
 
 pub struct HwRaster<'g> {
@@ -48,6 +51,13 @@ pub struct HwRaster<'g> {
     vram_buf: vk::Buffer,
     vram_mem: vk::DeviceMemory,
     vram_ptr: *mut u32,
+    /// The VRAM mirror lives in device-local memory (D82): the shader's
+    /// atomics stay on the GPU; the result is copied out through `rb_*`.
+    vram_device_local: bool,
+    /// Host-cached read-back buffer (only when `vram_device_local`).
+    rb_buf: vk::Buffer,
+    rb_mem: vk::DeviceMemory,
+    rb_ptr: *mut u32,
     prims_buf: vk::Buffer,
     prims_mem: vk::DeviceMemory,
     prims_ptr: *mut u32,
@@ -56,6 +66,8 @@ pub struct HwRaster<'g> {
     clut_mem: vk::DeviceMemory,
     clut_ptr: *mut u32,
     clut_cap: usize, // snapshots
+    /// Submissions in the current `draw` call.
+    submits: usize,
 }
 
 impl<'g> HwRaster<'g> {
@@ -74,6 +86,10 @@ impl<'g> HwRaster<'g> {
             vram_buf: vk::Buffer::null(),
             vram_mem: vk::DeviceMemory::null(),
             vram_ptr: std::ptr::null_mut(),
+            vram_device_local: false,
+            rb_buf: vk::Buffer::null(),
+            rb_mem: vk::DeviceMemory::null(),
+            rb_ptr: std::ptr::null_mut(),
             prims_buf: vk::Buffer::null(),
             prims_mem: vk::DeviceMemory::null(),
             prims_ptr: std::ptr::null_mut(),
@@ -82,6 +98,7 @@ impl<'g> HwRaster<'g> {
             clut_mem: vk::DeviceMemory::null(),
             clut_ptr: std::ptr::null_mut(),
             clut_cap: 0,
+            submits: 0,
         };
         // On error `Drop` destroys whatever was created (null handles are skipped).
         s.init()?;
@@ -166,18 +183,62 @@ impl<'g> HwRaster<'g> {
                 ),
             )?[0];
         }
-        let (b, m, p) = self.alloc_mapped(VRAM_BYTES)?;
+        let (b, m, p, local) = self.alloc_mapped_usage(
+            VRAM_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
         (self.vram_buf, self.vram_mem, self.vram_ptr) = (b, m, p as *mut u32);
+        self.vram_device_local = local;
+        if local {
+            let (b, m, p) = self.alloc_readback(VRAM_BYTES)?;
+            (self.rb_buf, self.rb_mem, self.rb_ptr) = (b, m, p as *mut u32);
+        }
         self.grow(64, 1)
     }
 
     /// A host-visible coherent storage buffer, mapped.
     fn alloc_mapped(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
-        let (buf, mem) = self.gpu.create_buffer(
-            size,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        let (b, m, p, _) = self.alloc_mapped_usage(size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        Ok((b, m, p))
+    }
+
+    /// A host-visible coherent buffer, mapped; device-local memory (the
+    /// GPU's own, e.g. the BAR window on discrete cards) is preferred so the
+    /// shader does not reach over PCIe for every pixel (D82). Returns whether
+    /// the memory is device-local.
+    fn alloc_mapped_usage(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void, bool)> {
+        use vk::MemoryPropertyFlags as F;
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        match self.map_new(size, usage, host | F::DEVICE_LOCAL) {
+            Ok((b, m, p)) => Ok((b, m, p, true)),
+            Err(_) => self
+                .map_new(size, usage, host)
+                .map(|(b, m, p)| (b, m, p, false)),
+        }
+    }
+
+    /// A mapped transfer destination for reading the mirror back, in cached
+    /// host memory when available (reads from uncached memory are slow).
+    fn alloc_readback(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
+        use vk::MemoryPropertyFlags as F;
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        self.map_new(size, usage, host | F::HOST_CACHED)
+            .or_else(|_| self.map_new(size, usage, host))
+    }
+
+    /// Creates a buffer in memory with `flags` and maps it whole.
+    fn map_new(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
+        let (buf, mem) = self.gpu.create_buffer(size, usage, flags)?;
         // SAFETY: the memory is host-visible, unmapped and at least `size` bytes.
         let p = unsafe {
             self.gpu
@@ -348,9 +409,94 @@ impl<'g> HwRaster<'g> {
             }
         }
         self.submit(&batch, &snaps)?;
-        // SAFETY: the GPU is idle (submit waited) and the host-read barrier ran.
-        unsafe { std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS) };
+        report.submits = std::mem::take(&mut self.submits) + usize::from(self.vram_device_local);
+        if self.vram_device_local {
+            self.read_back(vram)?;
+        } else {
+            // SAFETY: the GPU is idle (submit waited) and the host-read barrier ran.
+            unsafe { std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS) };
+        }
         Ok(report)
+    }
+
+    /// Copies the device-local mirror into the cached read-back buffer on the
+    /// GPU, waits, and copies that into `vram`.
+    fn read_back(&mut self, vram: &mut [u32]) -> Result<()> {
+        let gpu = self.gpu;
+        let dev = &gpu.device;
+        let cmd = gpu.cmd;
+        gpu.wait_idle_frame()?;
+        // SAFETY: the command buffer is idle (fence waited); handles are live.
+        unsafe {
+            vkr(
+                "vkResetCommandBuffer",
+                dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()),
+            )?;
+            vkr(
+                "vkBeginCommandBuffer",
+                dev.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+            )?;
+            let before = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.vram_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &before,
+                &[],
+            );
+            dev.cmd_copy_buffer(
+                cmd,
+                self.vram_buf,
+                self.rb_buf,
+                &[vk::BufferCopy::default().size(VRAM_BYTES)],
+            );
+            let after = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.rb_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &after,
+                &[],
+            );
+            vkr("vkEndCommandBuffer", dev.end_command_buffer(cmd))?;
+            vkr("vkResetFences", dev.reset_fences(&[gpu.fence]))?;
+            let cmds = [cmd];
+            vkr(
+                "vkQueueSubmit",
+                dev.queue_submit(
+                    gpu.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                    gpu.fence,
+                ),
+            )?;
+            gpu.wait_idle_frame()?;
+            // SAFETY: the copy finished (fence) and the host-read barrier ran;
+            // the read-back memory is coherent and VRAM_BYTES long.
+            std::ptr::copy_nonoverlapping(self.rb_ptr, vram.as_mut_ptr(), VRAM_WORDS);
+        }
+        Ok(())
     }
 
     /// Runs `packed` on the GPU over the mapped VRAM (one dispatch + barrier
@@ -359,6 +505,7 @@ impl<'g> HwRaster<'g> {
         if packed.is_empty() {
             return Ok(());
         }
+        self.submits += 1;
         let gpu = self.gpu;
         gpu.wait_idle_frame()?;
         self.grow(packed.len(), snaps.len() / CLUT_WORDS)?;
@@ -472,6 +619,10 @@ impl Drop for HwRaster<'_> {
             if self.vram_buf != vk::Buffer::null() {
                 dev.destroy_buffer(self.vram_buf, None);
                 dev.free_memory(self.vram_mem, None);
+            }
+            if self.rb_buf != vk::Buffer::null() {
+                dev.destroy_buffer(self.rb_buf, None);
+                dev.free_memory(self.rb_mem, None);
             }
             if self.pool != vk::DescriptorPool::null() {
                 dev.destroy_descriptor_pool(self.pool, None); // frees the set

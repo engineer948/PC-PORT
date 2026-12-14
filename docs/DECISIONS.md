@@ -1313,3 +1313,11 @@ All register/cause/format details below are from memory of public PS2 hardware d
   `run_ps2::vulkan_renderer_draws_the_same_frame_as_software` (guest ELF drawing through GIF DMA: identical PNG);
   flag checks; scaling refused. Expected effect: GS drawing was 71 % of TyraCraft's run time (D78) — not measured
   on the game in this session (no ELF): `--profile --renderer vulkan` on the owner's machine is the check.
+- **Speed fix (same day, owner's first measurement):** on an RTX 5060 `--profile` showed `gs_vulkan` 76 s for 200
+  flushes (380 ms each, 70 % of the run): the VRAM mirror was allocated as just HOST_VISIBLE|HOST_COHERENT, which on
+  discrete cards is system RAM — every shader atomic crossed PCIe (lavapipe hid it: one memory for all). Now the
+  mirror (and the primitive/CLUT buffers) prefer DEVICE_LOCAL|HOST_VISIBLE (the BAR window), and the result is read
+  back with a GPU copy into a HOST_CACHED buffer instead of uncached reads. The summary line counts GPU submissions
+  (one per run of draws between transfer/CLUT ops, each waited for) — the next lever if it is still slow: GPU-side
+  transfers/CLUT loads so a whole chunk is one submission.
+
