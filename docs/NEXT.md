@@ -33,7 +33,7 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
    (a `Gs` flag) but still applies transfers/CLUT loads. DECISIONS first (VRAM ownership, present from the mirror,
    batching). Test: headless `Session` run with both renderers gives the same frames.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **18 Native ports 1** (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
+   **17b = item 2 above (owner 2026-12-14: speed first)**, then **18 Native ports 1** (lifted loads/stores through the MMIO device bus, interrupts + VSync in native code,
    native == interpreter reports; DECISIONS first; `runtime-ps2/src/native.rs`, `crates/port-rt`).
    Open ends of D79/D81: the overlay also saves `--scale`/`--unthrottled` overrides when the user changes any value;
    overlay text has no inner padding; FSR/aspect/limiter in a real window are unchecked (ask the owner to try
