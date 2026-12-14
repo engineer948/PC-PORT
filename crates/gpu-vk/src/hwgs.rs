@@ -28,6 +28,8 @@ pub struct HwGsStats {
     pub skipped: u64,
     /// Ops lost because the record was full (`Gs::hw_dropped`).
     pub dropped: u64,
+    /// GPU submissions waited for (`HwReport::submits`).
+    pub submits: u64,
 }
 
 /// Replays a `Gs` in hardware replay mode on the GPU (see the module doc).
@@ -93,6 +95,7 @@ impl HwGs {
         let r = self.raster.draw(&mut self.vram, &mut self.clut, &ops)?;
         self.stats.drawn += r.drawn as u64;
         self.stats.skipped += r.skipped_count as u64;
+        self.stats.submits += r.submits as u64;
         gs.vram.copy_from_slice(&self.vram);
         gs.clut.copy_from_slice(&self.clut);
         Ok(())

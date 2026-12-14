@@ -112,8 +112,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   the independent EE decoder and raw hand-written words caught it. Keep raw-word tests for every new encoding table.
 - Mutation runs need `cargo test --no-fail-fast`: cargo stops after the first failing test binary, hiding which other
   tests would have caught the mutant.
-- Changing "unimplemented" fixtures: lower word 0x12345678 became ISUBIU once lower ops landed; use words in an opcode
-  space that stays unused (0xFE000000 for VU lower) as "unimplemented" fixtures.
 
 - **A "deadlock" can be a timer sleep** (2026-12-10): TyraCraft's WaitSema stop at 0x002a49e8 (open for 6 days) was
   an alarm-based sleep: create sema → arm a timer alarm whose callback runs `iSignalSema` → WaitSema. Find the
@@ -128,7 +126,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Mutating a clamp's compare (Sgt → Sge) is an equivalent mutant** (at the bound both give the bound): mutate
   clamps by removing them or changing the bound. MMI encodings are shared by oracle, lifter and fuzz (`mmi::encoding`),
   so only the raw-word table in `tests/mmi.rs` catches a swapped encoding — keep it pinned (Sonnet report, D65).
-- PCEQ test vectors: lanes left 0 on both sides compare equal (all-ones) — fill every lane in hand expectations.
 
 - **Parallel agent builds + a release run can OOM the sandbox** (2026-12-10): two worktree `cargo test` runs plus a
   3G-step TyraCraft run got killed. Run the north-star measurement when agents are idle, and the big fuzz (difftest
@@ -294,6 +291,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Symmetry tests miss orientation bugs:** a sign flip in EASU's rotation (`off·(-dy, dx)` → `off·(dy, dx)`) passed
   mirror/transpose tests (a reflected frame is also symmetric); only a pinned diagonal-edge row caught it.
 - FSR's `APrxMedRcpF1(1)` ≈ 0.9969 → RCAS turns white 255 into 254 even with lobe 0 (the original does too).
+- **lavapipe hides memory-type mistakes** (D82): one memory type has every flag there. On discrete GPUs a
+  HOST_VISIBLE buffer is system RAM (shader atomics over PCIe, 380 ms/frame) and CPU writes into mapped BAR memory
+  crashed the NVIDIA driver. Keep shader buffers DEVICE_LOCAL and unmapped; stage through host memory.
 - **Replaying recorded GS ops needs the VRAM from before the ops** (D82): the record-only GS already applied the
   chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
 - `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes

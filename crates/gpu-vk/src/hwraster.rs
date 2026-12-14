@@ -35,6 +35,9 @@ pub struct HwReport {
     pub skipped: Vec<(usize, Skip)>,
     /// Exact number of skipped calls (may exceed `skipped.len()`).
     pub skipped_count: usize,
+    /// GPU submissions (each waited for): one per run of draws between
+    /// transfer/CLUT ops, plus the read-back (D82 speed notes).
+    pub submits: usize,
 }
 
 pub struct HwRaster<'g> {
@@ -47,7 +50,16 @@ pub struct HwRaster<'g> {
     set: vk::DescriptorSet,
     vram_buf: vk::Buffer,
     vram_mem: vk::DeviceMemory,
+    /// The host copy of the mirror: the mapped staging buffer (D82). The
+    /// shader works on `vram_buf` in device-local memory; the CPU only ever
+    /// touches the staging copy, and GPU copies move data between the two.
     vram_ptr: *mut u32,
+    stage_buf: vk::Buffer,
+    stage_mem: vk::DeviceMemory,
+    /// The staging copy has changes the device buffer lacks.
+    host_dirty: bool,
+    /// The device buffer has changes the staging copy lacks.
+    dev_dirty: bool,
     prims_buf: vk::Buffer,
     prims_mem: vk::DeviceMemory,
     prims_ptr: *mut u32,
@@ -56,6 +68,8 @@ pub struct HwRaster<'g> {
     clut_mem: vk::DeviceMemory,
     clut_ptr: *mut u32,
     clut_cap: usize, // snapshots
+    /// Submissions in the current `draw` call.
+    submits: usize,
 }
 
 impl<'g> HwRaster<'g> {
@@ -74,6 +88,10 @@ impl<'g> HwRaster<'g> {
             vram_buf: vk::Buffer::null(),
             vram_mem: vk::DeviceMemory::null(),
             vram_ptr: std::ptr::null_mut(),
+            stage_buf: vk::Buffer::null(),
+            stage_mem: vk::DeviceMemory::null(),
+            host_dirty: false,
+            dev_dirty: false,
             prims_buf: vk::Buffer::null(),
             prims_mem: vk::DeviceMemory::null(),
             prims_ptr: std::ptr::null_mut(),
@@ -82,6 +100,7 @@ impl<'g> HwRaster<'g> {
             clut_mem: vk::DeviceMemory::null(),
             clut_ptr: std::ptr::null_mut(),
             clut_cap: 0,
+            submits: 0,
         };
         // On error `Drop` destroys whatever was created (null handles are skipped).
         s.init()?;
@@ -166,18 +185,46 @@ impl<'g> HwRaster<'g> {
                 ),
             )?[0];
         }
-        let (b, m, p) = self.alloc_mapped(VRAM_BYTES)?;
-        (self.vram_buf, self.vram_mem, self.vram_ptr) = (b, m, p as *mut u32);
+        use vk::BufferUsageFlags as U;
+        (self.vram_buf, self.vram_mem) = self.gpu.create_buffer(
+            VRAM_BYTES,
+            U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let (b, m, p) = self.alloc_staging(VRAM_BYTES)?;
+        (self.stage_buf, self.stage_mem, self.vram_ptr) = (b, m, p as *mut u32);
         self.grow(64, 1)
     }
 
-    /// A host-visible coherent storage buffer, mapped.
+    /// A host-visible coherent storage buffer, mapped (primitive records,
+    /// CLUT snapshots: written by the CPU, read once by the shader).
     fn alloc_mapped(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
-        let (buf, mem) = self.gpu.create_buffer(
+        use vk::MemoryPropertyFlags as F;
+        self.map_new(
             size,
             vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+            F::HOST_VISIBLE | F::HOST_COHERENT,
+        )
+    }
+
+    /// The mapped staging copy of the mirror (transfer source and target),
+    /// in cached host memory when available (the CPU reads it).
+    fn alloc_staging(&self, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
+        use vk::MemoryPropertyFlags as F;
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        self.map_new(size, usage, host | F::HOST_CACHED)
+            .or_else(|_| self.map_new(size, usage, host))
+    }
+
+    /// Creates a buffer in memory with `flags` and maps it whole.
+    fn map_new(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut c_void)> {
+        let (buf, mem) = self.gpu.create_buffer(size, usage, flags)?;
         // SAFETY: the memory is host-visible, unmapped and at least `size` bytes.
         let p = unsafe {
             self.gpu
@@ -292,8 +339,10 @@ impl<'g> HwRaster<'g> {
         let mut report = HwReport::default();
         // The previous submission (if any) must be done before touching buffers.
         self.gpu.wait_idle_frame()?;
-        // SAFETY: the mapping is live, coherent, VRAM_BYTES long; the GPU is idle.
+        // SAFETY: the staging mapping is live, coherent, VRAM_BYTES long; the GPU is idle.
         unsafe { std::ptr::copy_nonoverlapping(vram.as_ptr(), self.vram_ptr, VRAM_WORDS) };
+        self.host_dirty = true;
+        self.dev_dirty = false;
         let mut batch: Vec<Packed> = Vec::new();
         let mut snaps: Vec<u32> = Vec::new();
         // Snapshot index of the current CLUT in `snaps`, if taken.
@@ -301,11 +350,13 @@ impl<'g> HwRaster<'g> {
         for (i, op) in ops.iter().enumerate() {
             let GsOp::Draw(call) = op else {
                 self.submit(&batch, &snaps)?;
+                self.sync_to_host()?;
+                self.host_dirty = true;
                 batch.clear();
                 snaps.clear();
                 slot = None;
-                // SAFETY: the GPU is idle (submit waited) and the host-read
-                // barrier ran; nothing else aliases the mapping.
+                // SAFETY: the GPU is idle (sync waited) and the staging copy is
+                // current; nothing else aliases the mapping.
                 let mirror = unsafe { std::slice::from_raw_parts_mut(self.vram_ptr, VRAM_WORDS) };
                 match op {
                     GsOp::Image {
@@ -348,9 +399,76 @@ impl<'g> HwRaster<'g> {
             }
         }
         self.submit(&batch, &snaps)?;
-        // SAFETY: the GPU is idle (submit waited) and the host-read barrier ran.
+        self.sync_to_host()?;
+        report.submits = std::mem::take(&mut self.submits);
+        // SAFETY: the GPU is idle and the staging copy is current.
         unsafe { std::ptr::copy_nonoverlapping(self.vram_ptr, vram.as_mut_ptr(), VRAM_WORDS) };
         Ok(report)
+    }
+
+    /// Copies the device mirror into the staging copy when it is newer
+    /// (GPU copy, waited for).
+    fn sync_to_host(&mut self) -> Result<()> {
+        if !self.dev_dirty {
+            return Ok(());
+        }
+        self.submits += 1;
+        let gpu = self.gpu;
+        let dev = &gpu.device;
+        let cmd = gpu.cmd;
+        gpu.wait_idle_frame()?;
+        // SAFETY: the command buffer is idle (fence waited); handles are live.
+        unsafe {
+            vkr(
+                "vkResetCommandBuffer",
+                dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()),
+            )?;
+            vkr(
+                "vkBeginCommandBuffer",
+                dev.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+            )?;
+            dev.cmd_copy_buffer(
+                cmd,
+                self.vram_buf,
+                self.stage_buf,
+                &[vk::BufferCopy::default().size(VRAM_BYTES)],
+            );
+            let after = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.stage_buf)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &after,
+                &[],
+            );
+            vkr("vkEndCommandBuffer", dev.end_command_buffer(cmd))?;
+            vkr("vkResetFences", dev.reset_fences(&[gpu.fence]))?;
+            let cmds = [cmd];
+            vkr(
+                "vkQueueSubmit",
+                dev.queue_submit(
+                    gpu.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                    gpu.fence,
+                ),
+            )?;
+            gpu.wait_idle_frame()?;
+        }
+        self.dev_dirty = false;
+        Ok(())
     }
 
     /// Runs `packed` on the GPU over the mapped VRAM (one dispatch + barrier
@@ -359,6 +477,7 @@ impl<'g> HwRaster<'g> {
         if packed.is_empty() {
             return Ok(());
         }
+        self.submits += 1;
         let gpu = self.gpu;
         gpu.wait_idle_frame()?;
         self.grow(packed.len(), snaps.len() / CLUT_WORDS)?;
@@ -419,6 +538,20 @@ impl<'g> HwRaster<'g> {
                 );
             };
             // Host writes (coherent) are visible to the submission implicitly.
+            if self.host_dirty {
+                dev.cmd_copy_buffer(
+                    cmd,
+                    self.stage_buf,
+                    self.vram_buf,
+                    &[vk::BufferCopy::default().size(VRAM_BYTES)],
+                );
+                buf_barrier(
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                );
+            }
             for (i, p) in packed.iter().enumerate() {
                 dev.cmd_push_constants(
                     cmd,
@@ -438,11 +571,12 @@ impl<'g> HwRaster<'g> {
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                 );
             }
+            // Before a later copy out of (or into) the device mirror.
             buf_barrier(
                 vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::HOST_READ,
+                vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
             );
             vkr("vkEndCommandBuffer", dev.end_command_buffer(cmd))?;
             vkr("vkResetFences", dev.reset_fences(&[gpu.fence]))?;
@@ -457,6 +591,8 @@ impl<'g> HwRaster<'g> {
             )?;
             gpu.wait_idle_frame()?;
         }
+        self.host_dirty = false;
+        self.dev_dirty = true;
         Ok(())
     }
 }
@@ -472,6 +608,10 @@ impl Drop for HwRaster<'_> {
             if self.vram_buf != vk::Buffer::null() {
                 dev.destroy_buffer(self.vram_buf, None);
                 dev.free_memory(self.vram_mem, None);
+            }
+            if self.stage_buf != vk::Buffer::null() {
+                dev.destroy_buffer(self.stage_buf, None);
+                dev.free_memory(self.stage_mem, None);
             }
             if self.pool != vk::DescriptorPool::null() {
                 dev.destroy_descriptor_pool(self.pool, None); // frees the set
