@@ -10,7 +10,7 @@ set -euo pipefail
 BASE="$HOME/pcport"
 REPO="$BASE/PC-PORT"
 GAME="$BASE/tyracraft"
-BRANCH="main"
+BRANCH="${PCPORT_BRANCH:-main}"   # test an unmerged branch: PCPORT_BRANCH=<branch> bash …
 REL="https://github.com/Wellinator/tyracraft/releases/download/v0.86.140"
 ELF_SHA="f4f62a54113796d7286ffbac1f235914e0abdb69d48bf3464ad7db68cef7b1eb"
 ASSETS_SHA="2505a87bcd23b1d125c4cac9b97e54dc44c9ba21f6fe6c04a73981dc5ea8a661"

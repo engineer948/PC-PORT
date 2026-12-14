@@ -168,8 +168,8 @@ enum Cmd {
         /// GPU, falls back to software when Vulkan is unavailable; no
         /// `--scale` > 1 or forced texture filtering yet). Not with
         /// `--trace-pc`.
-        #[arg(long, default_value = "software", value_parser = ["software", "vulkan"])]
-        renderer: String,
+        #[arg(long, value_enum, default_value_t = Renderer::Software)]
+        renderer: Renderer,
     },
     /// Print the default settings file for `run` (save it as
     /// `pc-port-settings.txt` next to the ELF and edit it).
@@ -434,7 +434,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 !(profile && trace_pc.is_some()),
                 "--profile cannot be combined with --trace-pc"
             );
-            let vulkan = renderer == "vulkan";
+            let vulkan = renderer == Renderer::Vulkan;
             anyhow::ensure!(
                 !(vulkan && trace_pc.is_some()),
                 "--renderer vulkan cannot be combined with --trace-pc"
@@ -669,6 +669,13 @@ struct RunOpts {
     /// `--renderer vulkan` (D82).
     vulkan: bool,
     save_dir: SaveDir,
+}
+
+/// `run --renderer` (D82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Renderer {
+    Software,
+    Vulkan,
 }
 
 /// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a

@@ -567,7 +567,7 @@ fn gif_scene_elf() -> Vec<u8> {
             imm: v as u16,
         });
     };
-    let mut store = |ops: &mut Vec<Op>, addr: u32, v: u32| {
+    let store = |ops: &mut Vec<Op>, addr: u32, v: u32| {
         li(ops, 9, addr);
         li(ops, 10, v);
         ops.push(Op::Mem {
