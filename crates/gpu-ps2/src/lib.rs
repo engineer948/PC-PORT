@@ -216,6 +216,8 @@ pub struct Gs {
     /// Sub-pixel shift of a shadow renderer (12.4 units subtracted from
     /// every kicked vertex); (0, 0) for the real GS.
     sub: (i32, i32),
+    /// Forced bilinear texture sampling (D81), shadows included.
+    force_bilinear: bool,
 }
 
 /// Internal resolution factors [`Gs::set_scale`] accepts (D79).
@@ -254,6 +256,7 @@ impl Default for Gs {
             timing: None,
             upscale: None,
             sub: (0, 0),
+            force_bilinear: false,
         }
     }
 }
@@ -323,6 +326,23 @@ impl Gs {
             .collect();
         self.upscale = Some(Box::new(Upscale { n, shadows }));
         Ok(())
+    }
+
+    /// Whether every textured sample is forced to bilinear (D81).
+    pub fn texture_filter(&self) -> bool {
+        self.force_bilinear
+    }
+
+    /// Forces bilinear sampling for every textured sample regardless of
+    /// TEX1 (D81); the D79 shadow renderers follow (shadows made later by
+    /// [`Gs::set_scale`] clone this flag). Changes VRAM contents like scaling.
+    pub fn set_texture_filter(&mut self, bilinear: bool) {
+        self.force_bilinear = bilinear;
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.force_bilinear = bilinear;
+            }
+        }
     }
 
     /// Writes a general register (as through A+D).

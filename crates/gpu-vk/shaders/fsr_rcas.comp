@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Derived from AMD FidelityFX Super Resolution 1.0 (`ffx-fsr/ffx_fsr1.h` and the
+// approximations in `ffx-fsr/ffx_a.h`), https://github.com/GPUOpen-Effects/FidelityFX-FSR,
+// commit a21ffb8f6c13233ba336352bdff293894c706575.
+// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License (the original permission notice is reproduced in
+// CREDITS.md). Adapted to GLSL compute: 32-bit float path only, direct texel fetches
+// (imageLoad) with clamp-to-edge instead of textureGather, deterministic RCAS limits
+// (DECISIONS D81). Follows crates/gpu-vk/src/fsr.rs operation by operation.
+// RCAS: robust contrast-adaptive sharpening. src (EASU output) -> dst, same size.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+// con = fsr::rcas_con(sharpness) = 2^-stops.
+layout(push_constant) uniform PC { float con; } pc;
+
+const float RCAS_LIMIT = 0.25 - 1.0 / 16.0;
+
+vec3 texel(ivec2 p) {
+    p = clamp(p, ivec2(0), imageSize(src) - ivec2(1));
+    return imageLoad(src, p).rgb;
+}
+
+float prx_med_rcp(float a) {
+    float b = uintBitsToFloat(0x7ef19fffu - floatBitsToUint(a));
+    return b * (-b * a + 2.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(dst)))) return;
+    vec3 b = texel(p + ivec2(0, -1));
+    vec3 d = texel(p + ivec2(-1, 0));
+    vec3 e = texel(p);
+    vec3 f = texel(p + ivec2(1, 0));
+    vec3 h = texel(p + ivec2(0, 1));
+    float lobe_max = -1e30;
+    for (int k = 0; k < 3; k++) {
+        float mn4 = min(min(b[k], d[k]), min(f[k], h[k]));
+        float mx4 = max(max(b[k], d[k]), max(f[k], h[k]));
+        // A limiter whose divisor would be 0 (0/0) is skipped (D81).
+        float neg_hit_min = -1e30;
+        if (mx4 > 0.0) neg_hit_min = -(min(mn4, e[k]) * (1.0 / (4.0 * mx4)));
+        float hit_max = -1e30;
+        if (mn4 < 1.0) hit_max = (1.0 - max(mx4, e[k])) * (1.0 / (4.0 * mn4 + -4.0));
+        lobe_max = max(lobe_max, max(neg_hit_min, hit_max));
+    }
+    float lobe = max(-RCAS_LIMIT, min(lobe_max, 0.0)) * pc.con;
+    float rcp_l = prx_med_rcp(4.0 * lobe + 1.0);
+    vec3 pix = (lobe * b + lobe * d + lobe * h + lobe * f + e) * rcp_l;
+    imageStore(dst, p, vec4(pix, 1.0));
+}

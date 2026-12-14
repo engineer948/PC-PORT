@@ -788,6 +788,10 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     if let Some(n) = scale {
         settings.scale = n;
     }
+    if unthrottled {
+        settings.frame_limiter = false;
+    }
+    let bilinear = settings.texture_filter == settings::TextureFilter::Bilinear;
     let (r, trace) = if window {
         let (bindings, used) = find_bindings(elf.as_deref(), keys.as_deref())?;
         if let Some(path) = used {
@@ -797,6 +801,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         session
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
+        session.set_texture_filter(bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -823,7 +828,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             &mut session,
             max_steps,
             &|o| outcome_text(o, max_steps),
-            unthrottled,
             bindings,
             audio_out.as_ref().map(|_| &mut sink as window::AudioSink),
             settings,
@@ -848,6 +852,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         session
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
+        session.set_texture_filter(bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;

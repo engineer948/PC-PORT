@@ -1256,3 +1256,34 @@ All register/cause/format details below are from memory of public PS2 hardware d
   the first 32 COP1 ops that divide by zero or produce exponent 255). Together they found this bug in 3 runs.
 - **Open (FPU, D49):** `max − 0.05` gives `max − 1 ulp` in our model (exact result, then truncation); real hardware
   probably returns `max` (shifted-out bits are lost before the subtraction). Unverified; does not matter here.
+
+## D81 — 2026-12-14 — Settings overlay 2: FSR 1, texture filtering, aspect ratio, frame limiter (SCHEDULE 17)
+- **FSR 1 source:** AMD FidelityFX-FSR (github.com/GPUOpen-Effects/FidelityFX-FSR, commit a21ffb8f), MIT — read
+  from `license.txt` and the header of `ffx_fsr1.h`; quarantined, `scan-injection` clean (only "long whitespace"
+  lows from its ASCII-art banners). Only the 32-bit float EASU + RCAS paths and three `ffx_a.h` approximations
+  (`APrxLoRcpF1`, `APrxMedRcpF1`, `APrxLoRsqF1`) were ported; FP16 paths, LFGA, TEPD and the sample app are not used.
+  CREDITS entry with the MIT notice; header comment in each derived file.
+- **CPU reference = oracle** (`gpu-vk/src/fsr.rs`, written first): direct texel fetches with clamp-to-edge instead of
+  `textureGather` (the 12 taps are named by offset, identical values), EASU output quantised to RGBA8 before RCAS
+  (= the GPU's RGBA8 intermediate image), alpha 255. **Deviation:** RCAS's limiters divide 0/0 on an all-black
+  (`hitMin`) or all-white (`hitMax`) ring; the original relies on the GPU's `max` dropping the NaN (D3D rule, undefined
+  in GLSL). We skip such a limiter explicitly — same result as the original on D3D-style hardware, defined
+  everywhere. Known effects of the original kept: RCAS's medium-precision reciprocal darkens flat areas by < 0.4 %
+  (255 → 254). Tests: constants, 1:1 identity (flat + straight edges), deringing bound vs the 2×2 quad, mirror x/y
+  exact, transpose (except `zro` pixels, where FSR picks direction (1, 0)), RCAS hand values, edge sharper than
+  bilinear, a pinned diagonal row (catches kernel-orientation bugs the symmetries cannot see).
+- **GPU path:** two compute shaders (`fsr_easu.comp`, `fsr_rcas.comp`) mirror the reference operation by operation
+  (`imageLoad` with clamped coordinates, bit tricks via `floatBitsToUint`); frame image → EASU → RGBA8 storage image
+  at the target rectangle's size → RCAS → second storage image → 1:1 blit into the letterboxed target. Differential
+  tests against the CPU reference on lavapipe: ±2 per channel (float contraction, unorm conversion).
+- **Present options** (`gpu-vk`): `Upscale::{Nearest, Linear, Fsr{sharpness}}` and `Aspect::{Square, Ratio(a, b),
+  Stretch}` (`target_rect`). The library default stays D68 (nearest, square); the settings file defaults to the
+  PS2's real look: **4:3** display aspect (a PS2 drove a 4:3 TV; square pixels squashed 640×448 frames), nearest.
+- **Texture filtering** (`texture_filter = original | bilinear`): forces TEX1 bilinear sampling (MMAG/MMIN linear)
+  in the software GS, real GS and shadows alike (D79 shadows get the flag too). OFF by default; it changes VRAM
+  contents, like scaling (an enhancement, not accuracy). The Vulkan rasterizer (not used in runs yet) ignores it.
+- **Frame limiter** (`frame_limiter = on | off`): off = `--unthrottled` (D71); the flag still overrides the file.
+- **Settings file keys** (strict, D79 rules): `upscale = nearest | linear | fsr`, `sharpness = 0 | 0.25 | 0.5 | 1 |
+  2` (stops; 0.25 default, close to AMD's 0.2), `aspect = 4:3 | 16:9 | stretch | square`, `texture_filter`,
+  `frame_limiter`. Overlay rows follow the file order. Alternatives rejected: CAS alone (no upscaler), a CPU FSR in
+  the present path (~25 ms per 1080p frame single-threaded), FSR 2 (needs depth + motion vectors we do not have).

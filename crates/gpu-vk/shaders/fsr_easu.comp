@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Derived from AMD FidelityFX Super Resolution 1.0 (`ffx-fsr/ffx_fsr1.h` and the
+// approximations in `ffx-fsr/ffx_a.h`), https://github.com/GPUOpen-Effects/FidelityFX-FSR,
+// commit a21ffb8f6c13233ba336352bdff293894c706575.
+// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License (the original permission notice is reproduced in
+// CREDITS.md). Adapted to GLSL compute: 32-bit float path only, direct texel fetches
+// (imageLoad) with clamp-to-edge instead of textureGather, deterministic RCAS limits
+// (DECISIONS D81). Follows crates/gpu-vk/src/fsr.rs operation by operation.
+// EASU: edge-adaptive spatial upsampling. src (frame) -> dst (rect-sized RGBA8).
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+// con = (scale.xy, offset.xy) from fsr::easu_con.
+layout(push_constant) uniform PC { vec4 con; } pc;
+
+vec3 texel(ivec2 p) {
+    p = clamp(p, ivec2(0), imageSize(src) - ivec2(1));
+    return imageLoad(src, p).rgb;
+}
+
+float prx_lo_rcp(float a) { return uintBitsToFloat(0x7ef07ebbu - floatBitsToUint(a)); }
+float prx_lo_rsq(float a) { return uintBitsToFloat(0x5f347d74u - (floatBitsToUint(a) >> 1)); }
+float sat(float a) { return clamp(a, 0.0, 1.0); }
+float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+
+// The 12 taps as offsets from the quad's top-left texel (fsr::EASU_TAPS):
+// b c / e f g h / i j k l / n o.
+const ivec2 TAPS[12] = ivec2[12](
+    ivec2(0, -1), ivec2(1, -1),
+    ivec2(-1, 0), ivec2(0, 0), ivec2(1, 0), ivec2(2, 0),
+    ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1), ivec2(2, 1),
+    ivec2(0, 2), ivec2(1, 2));
+const int B = 0, C = 1, E = 2, F = 3, G = 4, H = 5, I = 6, J = 7, K = 8, L = 9, N = 10, O = 11;
+
+void easu_set(inout vec2 dir, inout float len, float w, float la, float lb, float lc, float ld, float le) {
+    float dc = ld - lc;
+    float cb = lc - lb;
+    float len_x = max(abs(dc), abs(cb));
+    len_x = prx_lo_rcp(len_x);
+    float dir_x = ld - lb;
+    dir.x += dir_x * w;
+    len_x = sat(abs(dir_x) * len_x);
+    len_x *= len_x;
+    len += len_x * w;
+    float ec = le - lc;
+    float ca = lc - la;
+    float len_y = max(abs(ec), abs(ca));
+    len_y = prx_lo_rcp(len_y);
+    float dir_y = le - la;
+    dir.y += dir_y * w;
+    len_y = sat(abs(dir_y) * len_y);
+    len_y *= len_y;
+    len += len_y * w;
+}
+
+void easu_tap(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
+    float vx = (off.x * dir.x + off.y * dir.y) * len.x;
+    float vy = (off.x * -dir.y + off.y * dir.x) * len.y;
+    float d2 = vx * vx + vy * vy;
+    d2 = min(d2, clp);
+    float wb = (2.0 / 5.0) * d2 + -1.0;
+    float wa = lob * d2 + -1.0;
+    wb *= wb;
+    wa *= wa;
+    wb = (25.0 / 16.0) * wb + -(25.0 / 16.0 - 1.0);
+    float w = wb * wa;
+    ac += c * w;
+    aw += w;
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, imageSize(dst)))) return;
+    float ppx = float(o.x) * pc.con.x + pc.con.z;
+    float ppy = float(o.y) * pc.con.y + pc.con.w;
+    float fx = floor(ppx);
+    float fy = floor(ppy);
+    vec2 pp = vec2(ppx - fx, ppy - fy);
+    ivec2 f0 = ivec2(int(fx), int(fy));
+    vec3 t[12];
+    float l[12];
+    for (int i = 0; i < 12; i++) {
+        t[i] = texel(f0 + TAPS[i]);
+        l[i] = luma2(t[i]);
+    }
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    float ws = (1.0 - pp.x) * (1.0 - pp.y);
+    float wt = pp.x * (1.0 - pp.y);
+    float wu = (1.0 - pp.x) * pp.y;
+    float wv = pp.x * pp.y;
+    easu_set(dir, len, ws, l[B], l[E], l[F], l[G], l[J]);
+    easu_set(dir, len, wt, l[C], l[F], l[G], l[H], l[K]);
+    easu_set(dir, len, wu, l[F], l[I], l[J], l[K], l[N]);
+    easu_set(dir, len, wv, l[G], l[J], l[K], l[L], l[O]);
+
+    float dir_r0 = dir.x * dir.x + dir.y * dir.y;
+    bool zro = dir_r0 < 1.0 / 32768.0;
+    float dir_r = zro ? 1.0 : prx_lo_rsq(dir_r0);
+    if (zro) dir.x = 1.0;
+    dir = vec2(dir.x * dir_r, dir.y * dir_r);
+    len *= 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) * prx_lo_rcp(max(abs(dir.x), abs(dir.y)));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 + -0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = prx_lo_rcp(lob);
+
+    vec3 min4 = min(min(t[F], t[G]), min(t[J], t[K]));
+    vec3 max4 = max(max(t[F], t[G]), max(t[J], t[K]));
+
+    vec3 ac = vec3(0.0);
+    float aw = 0.0;
+    for (int i = 0; i < 12; i++) {
+        vec2 off = vec2(float(TAPS[i].x) - pp.x, float(TAPS[i].y) - pp.y);
+        easu_tap(ac, aw, off, dir, len2, lob, clp, t[i]);
+    }
+    float rcp = 1.0 / aw;
+    vec3 pix = min(max4, max(min4, ac * rcp));
+    imageStore(dst, o, vec4(pix, 1.0));
+}
