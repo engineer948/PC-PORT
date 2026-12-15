@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod capture;
+mod fps;
 mod gamepad;
 mod host_audio;
 mod keys;

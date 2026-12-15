@@ -52,6 +52,8 @@ struct App<'a> {
     /// Time (since `origin`) the next chunk may start.
     deadline: Option<Duration>,
     last_present: Option<Instant>,
+    /// Game fps + emulation speed, shown in the title and the terminal.
+    fps: crate::fps::FpsMeter,
     // Field order matters: the presenter must drop before the window.
     presenter: Option<WindowPresenter>,
     window: Option<Window>,
@@ -85,11 +87,15 @@ impl App<'_> {
     }
 
     /// Takes the frame on screen from the session (black when none).
-    fn grab_frame(&mut self) {
-        self.last = Some(match self.session.frame() {
+    /// Takes the session's frame; returns whether the picture changed.
+    fn grab_frame(&mut self) -> bool {
+        let new = match self.session.frame() {
             Some(f) => (f.rgba, f.width, f.height),
             None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
-        });
+        };
+        let changed = self.last.as_ref() != Some(&new);
+        self.last = Some(new);
+        changed
     }
 
     /// Handles an overlay key press; returns whether the overlay used it
@@ -113,6 +119,7 @@ impl App<'_> {
                 }
                 // Paused time is not caught up afterwards.
                 self.pacer = None;
+                self.fps.reset();
                 self.deadline = None;
                 self.overlay.set_message(None);
             }
@@ -278,7 +285,14 @@ impl ApplicationHandler for App<'_> {
                 f(&samples);
             }
         }
-        self.grab_frame();
+        let changed = self.grab_frame();
+        if let Some(r) = self.fps.tick(Instant::now(), changed) {
+            let t = r.text();
+            eprintln!("{t}");
+            if let Some(w) = &self.window {
+                w.set_title(&format!("pc-port - {t}"));
+            }
+        }
         // Unthrottled: FIFO present blocks on the display refresh, so only
         // present about every 1/60 s (and always on the final frame).
         let due = !self.unthrottled
@@ -407,6 +421,7 @@ pub fn run_windowed<'a>(
         pacer: None,
         deadline: None,
         last_present: None,
+        fps: Default::default(),
         presenter: None,
         window: None,
         last: None,
