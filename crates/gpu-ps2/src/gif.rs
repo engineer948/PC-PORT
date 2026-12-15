@@ -48,6 +48,29 @@ impl Gs {
         self.gif.mode == Mode::Tag
     }
 
+    /// Feeds consecutive qwords of GIF data: the same as calling
+    /// [`Gs::gif_qword`] for each, but runs of IMAGE data go to
+    /// [`Gs::image_qwords`] in one piece (one timing section per run).
+    pub fn gif_qwords(&mut self, qs: &[[u8; 16]]) {
+        let mut i = 0;
+        while i < qs.len() {
+            if self.gif.mode == Mode::Image && !self.reference() {
+                let n = (self.gif.nloop as usize).min(qs.len() - i);
+                let t = self.tick();
+                self.image_qwords(&qs[i..i + n]);
+                self.tock(t, false);
+                self.gif.nloop -= n as u32;
+                if self.gif.nloop == 0 {
+                    self.gif.mode = Mode::Tag;
+                }
+                i += n;
+            } else {
+                self.gif_qword(&qs[i]);
+                i += 1;
+            }
+        }
+    }
+
     /// Feeds one qword of GIF data (PATH3).
     pub fn gif_qword(&mut self, qw: &[u8; 16]) {
         let lo = u64::from_le_bytes(qw[..8].try_into().unwrap());

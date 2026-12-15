@@ -75,6 +75,36 @@ impl Unpack {
     }
 }
 
+/// One UNPACK element from exactly `elem_bytes()` bytes: the same values
+/// as `Vif1::unpack_element` takes from the byte queue.
+fn element_from(u: &Unpack, b: &[u8]) -> [u32; 4] {
+    let le = |b: &[u8]| b.iter().rev().fold(0u32, |v, &x| v << 8 | x as u32);
+    if u.width == 5 {
+        let h = le(&b[..2]);
+        return [
+            (h & 0x1F) << 3,
+            ((h >> 5) & 0x1F) << 3,
+            ((h >> 10) & 0x1F) << 3,
+            ((h >> 15) & 1) << 7,
+        ];
+    }
+    let k = u.width as usize / 8;
+    let mut c = [0u32; 4];
+    for (i, x) in c.iter_mut().take(u.comps as usize).enumerate() {
+        let v = le(&b[i * k..i * k + k]);
+        *x = match (u.width, u.usn) {
+            (16, false) => v as u16 as i16 as i32 as u32,
+            (8, false) => v as u8 as i8 as i32 as u32,
+            _ => v,
+        };
+    }
+    match u.comps {
+        1 => [c[0]; 4],
+        2 => [c[0], c[1], c[0], c[1]],
+        _ => c,
+    }
+}
+
 /// Something the VIF wants done outside itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VifOut {
@@ -131,6 +161,9 @@ pub struct Vif1 {
     pub vu_runs: u64,
     /// Pair budget of one microprogram run (0 = [`VU1_STEP_BUDGET`]).
     pub vu_budget: u64,
+    /// Frozen reference paths (test oracle): [`Vif1::words`] feeds word by
+    /// word and VU1 runs on `Vu::run_reference`.
+    reference: bool,
 }
 
 impl Vif1 {
@@ -211,6 +244,99 @@ impl Vif1 {
             }
         }
         self.finish_ibit();
+    }
+
+    /// Selects the frozen reference paths (see [`Vif1::reference`]).
+    pub fn set_reference(&mut self, on: bool) {
+        self.reference = on;
+    }
+
+    /// Feeds little-endian words like [`Vif1::word`] for each, with bulk
+    /// handling of UNPACK and MPG data. Stops right after a word that
+    /// stalls the VIF (i-bit) and returns how many words it consumed; the
+    /// caller decides what happens to the rest (held or left in memory).
+    pub fn words(&mut self, ws: &[[u8; 4]], vu: &mut Vu, out: &mut Vec<VifOut>) -> usize {
+        let mut i = 0;
+        while i < ws.len() {
+            if self.int_stall {
+                return i;
+            }
+            if self.reference || self.stopped.is_some() {
+                self.word(u32::from_le_bytes(ws[i]), vu, out);
+                i += 1;
+                continue;
+            }
+            match self.pending {
+                Pending::Unpack { left } => {
+                    let k = (left as usize).min(ws.len() - i);
+                    self.unpack_bulk(ws[i..i + k].as_flattened(), vu);
+                    i += k;
+                    if left as usize > k {
+                        self.pending = Pending::Unpack {
+                            left: left - k as u32,
+                        };
+                    } else {
+                        // Data complete: padding bytes are dropped.
+                        self.unpack.bytes.clear();
+                        self.pending = Pending::Code;
+                    }
+                    self.finish_ibit();
+                }
+                Pending::Mpg { mut addr, left } => {
+                    let k = (left as usize).min(ws.len() - i);
+                    let m = vu.micro.len() as u32 - 1;
+                    for w in &ws[i..i + k] {
+                        // `addr` is word aligned: a word never wraps.
+                        vu.micro[addr as usize..addr as usize + 4].copy_from_slice(w);
+                        addr = (addr + 4) & m;
+                    }
+                    i += k;
+                    self.pending = if left as usize > k {
+                        Pending::Mpg {
+                            addr,
+                            left: left - k as u32,
+                        }
+                    } else {
+                        Pending::Code
+                    };
+                    self.finish_ibit();
+                }
+                _ => {
+                    self.word(u32::from_le_bytes(ws[i]), vu, out);
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    /// UNPACK data words in bulk: the same writes in the same order as
+    /// feeding them one by one (`unpack_run` after each word), elements read
+    /// straight from `bytes` instead of through the byte queue.
+    fn unpack_bulk(&mut self, bytes: &[u8], vu: &mut Vu) {
+        if !self.unpack.bytes.is_empty() {
+            // An element straddles the previous transfer: queue path.
+            self.unpack.bytes.extend(bytes);
+            self.unpack_run(vu);
+            return;
+        }
+        let eb = self.unpack.elem_bytes();
+        let mut off = 0;
+        while self.unpack.n < self.unpack.num {
+            let n = self.unpack.n;
+            let data = if self.is_fill(n) {
+                None
+            } else if bytes.len() - off >= eb {
+                let e = element_from(&self.unpack, &bytes[off..off + eb]);
+                off += eb;
+                Some(e)
+            } else {
+                break;
+            };
+            self.unpack_write(vu, n, data);
+            self.unpack.n += 1;
+        }
+        self.unpack.bytes.extend(&bytes[off..]);
     }
 
     /// An i-bit command that has finished stalls the VIF (D63).
@@ -421,7 +547,12 @@ impl Vif1 {
         } else {
             self.vu_budget
         };
-        match vu.run(budget) {
+        let stop = if self.reference {
+            vu.run_reference(budget)
+        } else {
+            vu.run(budget)
+        };
+        match stop {
             Stop::Ended => self.vu_stop = None,
             s => self.vu_stop = Some(s),
         }
@@ -444,6 +575,7 @@ impl Vif1 {
     pub fn reset(&mut self) {
         *self = Vif1 {
             vu_budget: self.vu_budget,
+            reference: self.reference,
             ..Vif1::default()
         };
     }

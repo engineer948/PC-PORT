@@ -3,7 +3,10 @@
 
 use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper};
 use pc_port_ir::ps2float as pf;
-use pc_port_ir::ps2vu::{self as vu, Vec4};
+use pc_port_ir::ps2vu::{self as vu, Vec4, VuArith};
+
+#[path = "interp_reference.rs"]
+mod reference;
 
 /// 1.0 as a float bit pattern (vf0.w).
 const ONE: u32 = 0x3F80_0000;
@@ -81,6 +84,45 @@ pub struct Vu {
     pub data: Vec<u8>,
     /// GIF qwords kicked by XGKICK (PATH1), drained by VIF1.
     pub gif_out: Vec<[u8; 16]>,
+    /// Decoded pairs of micro memory, validated against the raw words on
+    /// every fetch (so direct writes to `micro` never need invalidation).
+    /// Host-side cache: ignored by `==` and `Debug`.
+    decoded: DecodeCache,
+}
+
+/// What [`Vu::step`] needs from a decoded pair.
+#[derive(Clone, Copy, Debug)]
+enum Pre {
+    /// Executable: the upper op and the lower op (`None` = NOP or I bit).
+    Run(Upper, Option<Lower>),
+    /// Reserved upper word: stop.
+    Reserved,
+    /// Unimplemented lower word (this value): stop.
+    Unimplemented(u32),
+}
+
+/// One cache slot: the raw pair it was decoded from.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    lw: u32,
+    uw: u32,
+    pre: Pre,
+}
+
+/// Per-pair decode cache (see [`Vu::decoded`]).
+#[derive(Clone, Default)]
+struct DecodeCache(Vec<Option<Slot>>);
+
+impl PartialEq for DecodeCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for DecodeCache {}
+impl std::fmt::Debug for DecodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecodeCache")
+    }
 }
 
 impl Vu {
@@ -107,6 +149,7 @@ impl Vu {
             micro: vec![0; n],
             data: vec![0; n],
             gif_out: Vec::new(),
+            decoded: DecodeCache::default(),
         }
     }
 
@@ -201,21 +244,10 @@ impl Vu {
     pub fn step(&mut self) -> Result<bool, Stop> {
         let pc = self.pc;
         let (lw, uw) = self.fetch(pc);
-        let upper = isa::decode_upper(uw);
-        if let Upper::Reserved(_) = upper {
-            return Err(Stop::Reserved { pc, upper: uw });
-        }
-        let lower: Option<Lower> = if uw & isa::BIT_I != 0 {
-            None
-        } else {
-            match isa::decode_lower(lw) {
-                Lower::Nop => None,
-                Lower::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
-                Lower::Xgkick { .. } if self.kind != VuKind::Vu1 => {
-                    return Err(Stop::Unimplemented { pc, lower: lw })
-                }
-                l => Some(l),
-            }
+        let (upper, lower) = match self.predecode(pc, lw, uw) {
+            Pre::Run(u, l) => (u, l),
+            Pre::Reserved => return Err(Stop::Reserved { pc, upper: uw }),
+            Pre::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
         };
         let effect = self.upper(upper);
         // The lower op runs before `effect` is applied, so it sees the
@@ -243,6 +275,43 @@ impl Vu {
         Ok(true)
     }
 
+    /// The decoded pair (`lw`, `uw`) at `pc`, from the cache when the raw
+    /// words still match.
+    #[inline]
+    fn predecode(&mut self, pc: u32, lw: u32, uw: u32) -> Pre {
+        let k = (pc as usize & (self.micro.len() - 1)) >> 3;
+        if let Some(Some(s)) = self.decoded.0.get(k) {
+            if s.lw == lw && s.uw == uw {
+                return s.pre;
+            }
+        }
+        let pre = self.decode_pair(lw, uw);
+        if self.decoded.0.len() != self.micro.len() / 8 {
+            self.decoded.0 = vec![None; self.micro.len() / 8];
+        }
+        self.decoded.0[k] = Some(Slot { lw, uw, pre });
+        pre
+    }
+
+    /// Decodes a pair exactly as the reference `step` does.
+    fn decode_pair(&self, lw: u32, uw: u32) -> Pre {
+        let upper = isa::decode_upper(uw);
+        if let Upper::Reserved(_) = upper {
+            return Pre::Reserved;
+        }
+        let lower = if uw & isa::BIT_I != 0 {
+            None
+        } else {
+            match isa::decode_lower(lw) {
+                Lower::Nop => None,
+                Lower::Unimplemented(w) => return Pre::Unimplemented(w),
+                Lower::Xgkick { .. } if self.kind != VuKind::Vu1 => return Pre::Unimplemented(lw),
+                l => Some(l),
+            }
+        };
+        Pre::Run(upper, lower)
+    }
+
     /// Computes an upper operation from the current state without writing.
     fn upper(&self, u: Upper) -> Effect {
         match u {
@@ -255,29 +324,38 @@ impl Vu {
                 fs,
                 ft,
             } => {
-                let (r, mac) = vu::compute_flags(
-                    op,
-                    src,
-                    acc,
-                    dest,
-                    self.vf(fs),
-                    self.vf(ft),
-                    self.acc,
-                    self.i,
-                    self.q,
-                );
+                // Same values as `ps2vu::compute_flags` + `merge`, but each
+                // lane of `dest` is computed once (result and O/U flags from
+                // one soft-float call) and the other lanes not at all.
+                let (s, tv) = (self.vf(fs), self.vf(ft));
+                let t = vu::operand(src, tv, self.i, self.q);
+                let mut r = if acc { self.acc } else { self.vf(fd) };
+                let mut mac = 0;
+                for (l, x) in r.iter_mut().enumerate() {
+                    if dest & vu::lane_bit(l) == 0 {
+                        continue;
+                    }
+                    let (a, b) = if op == VuArith::Op {
+                        (s[vu::OUTER_FS[l]], tv[vu::OUTER_FT[l]])
+                    } else {
+                        (s[l], t[l])
+                    };
+                    let (v, ou) = lane_flags(op, acc, a, b, self.acc[l]);
+                    *x = v;
+                    mac |= vu::mac_lane(l, v, ou);
+                }
                 let flags = op
                     .sets_flags()
                     .then(|| (mac, vu::status_fmac(self.status, mac)));
                 if acc {
                     Effect {
-                        acc: Some(vu::merge(self.acc, r, dest)),
+                        acc: Some(r),
                         flags,
                         ..Effect::default()
                     }
                 } else {
                     Effect {
-                        vf: Some((fd, vu::merge(self.vf(fd), r, dest))),
+                        vf: Some((fd, r)),
                         flags,
                         ..Effect::default()
                     }
@@ -312,16 +390,19 @@ impl Vu {
     }
 
     fn load_q(&self, index: u32) -> Vec4 {
-        let a = self.qaddr(index);
-        std::array::from_fn(|l| self.data_read(a + 4 * l as u32, 4) as u32)
+        // `qaddr` is qword aligned inside `data`: no wrap within the qword.
+        let a = self.qaddr(index) as usize;
+        let q = &self.data[a..a + 16];
+        std::array::from_fn(|l| u32::from_le_bytes(q[4 * l..4 * l + 4].try_into().unwrap()))
     }
 
     /// Stores the lanes of `v` selected by `dest` at qword `index`.
     fn store_q(&mut self, index: u32, v: Vec4, dest: u8) {
-        let a = self.qaddr(index);
+        let a = self.qaddr(index) as usize;
+        let q = &mut self.data[a..a + 16];
         for (l, &x) in v.iter().enumerate() {
             if dest & vu::lane_bit(l) != 0 {
-                self.data_write(a + 4 * l as u32, 4, x as u128);
+                q[4 * l..4 * l + 4].copy_from_slice(&x.to_le_bytes());
             }
         }
     }
@@ -637,6 +718,24 @@ impl Vu {
 pub fn rnext(r: u32) -> u32 {
     let bit = ((r >> 4) ^ (r >> 22)) & 1;
     ((r << 1) | bit) & 0x7F_FFFF
+}
+
+/// Result and O/U flags of one lane: [`vu::lane`] and [`vu::lane_ou`] in one
+/// soft-float evaluation (`ps2float::add` is `add_flags(..).0`, `sub(a, b)`
+/// is `add(a, b ^ sign)`, `mul` is `mul_flags(..).0`).
+#[inline]
+fn lane_flags(op: VuArith, opa: bool, s: u32, t: u32, a: u32) -> (u32, u32) {
+    const SIGN: u32 = 0x8000_0000;
+    match op {
+        VuArith::Add => pf::add_flags(s, t),
+        VuArith::Sub => pf::add_flags(s, t ^ SIGN),
+        VuArith::Mul => pf::mul_flags(s, t),
+        VuArith::Op if opa => pf::mul_flags(s, t),
+        VuArith::Madd => pf::add_flags(a, pf::mul(s, t)),
+        VuArith::Msub | VuArith::Op => pf::add_flags(a, pf::mul(s, t) ^ SIGN),
+        VuArith::Max => (pf::max(s, t), 0),
+        VuArith::Min => (pf::min(s, t), 0),
+    }
 }
 
 /// Pending writes of an upper operation.

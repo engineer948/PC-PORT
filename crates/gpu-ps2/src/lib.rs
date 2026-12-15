@@ -225,6 +225,9 @@ pub struct Gs {
     /// Ops dropped because the record was full while in hardware replay
     /// mode (their pixels are missing from the frame).
     pub hw_dropped: u64,
+    /// Use the frozen pre-speed-up transfer code (test oracle, see
+    /// [`Gs::set_reference`]).
+    reference: bool,
 }
 
 /// Internal resolution factors [`Gs::set_scale`] accepts (D79).
@@ -266,6 +269,7 @@ impl Default for Gs {
             force_bilinear: false,
             hw_replay: false,
             hw_dropped: 0,
+            reference: false,
         }
     }
 }
@@ -310,6 +314,25 @@ impl Gs {
         self.hw_replay = on;
         self.record = on.then(Vec::new);
         Ok(())
+    }
+
+    /// Test oracle switch: `true` makes [`Gs::image_qword`] use the frozen
+    /// [`xfer::image_pixels_reference`] (the bulk [`Gs::gif_qwords`] path is
+    /// then not taken by callers that honour it). Shadows follow.
+    #[doc(hidden)]
+    pub fn set_reference(&mut self, on: bool) {
+        self.reference = on;
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.set_reference(on);
+            }
+        }
+    }
+
+    /// Whether the frozen reference transfer code is selected.
+    #[doc(hidden)]
+    pub fn reference(&self) -> bool {
+        self.reference
     }
 
     /// Whether hardware replay mode is on (D82).
@@ -673,9 +696,109 @@ impl Gs {
         }
         self.trx_bytes.drain(..full);
         let first = self.trx_pixels;
-        self.trx_pixels = xfer::image_pixels(&mut self.vram, blt, pos, rr, first, &px);
+        self.trx_pixels = if self.reference {
+            xfer::image_pixels_reference(&mut self.vram, blt, pos, rr, first, &px)
+        } else {
+            xfer::image_pixels(&mut self.vram, blt, pos, rr, first, &px)
+        };
         if self.record.is_some() && !px.is_empty() {
             // Extend the previous op when it is the same transfer.
+            if let Some(GsOp::Image {
+                blt: b,
+                pos: p,
+                rr: r,
+                first: f,
+                px: v,
+            }) = self.record.as_mut().and_then(|r| r.last_mut())
+            {
+                if (*b, *p, *r) == (blt, pos, rr) && *f + v.len() as u64 == first {
+                    v.extend_from_slice(&px);
+                    return;
+                }
+            }
+            self.push_op(GsOp::Image {
+                blt,
+                pos,
+                rr,
+                first,
+                px,
+            });
+        }
+    }
+
+    /// [`Gs::image_qword`] for consecutive IMAGE qwords of one transfer, in
+    /// one pass: the pixels of all qwords are unpacked together, written by
+    /// one [`xfer::image_pixels`] call and appended to the record as one
+    /// merged op. Leaves exactly the state that feeding the qwords one by one
+    /// leaves (the per-qword path is used where that could differ: shadow
+    /// renderers, a full record).
+    pub fn image_qwords(&mut self, qs: &[[u8; 16]]) {
+        let per_qword = |gs: &mut Gs| {
+            for q in qs {
+                gs.image_qword(q);
+            }
+        };
+        let full_record = self.record.as_ref().is_some_and(|r| r.len() >= MAX_RECORD);
+        if self.upscale.is_some() || full_record || self.reference || qs.len() < 2 {
+            return per_qword(self);
+        }
+        if bits(self.regs[reg::TRXDIR as usize], 0, 2) != 0 {
+            return;
+        }
+        let blt = self.regs[reg::BITBLTBUF as usize];
+        let pos = self.regs[reg::TRXPOS as usize];
+        let rr = self.regs[reg::TRXREG as usize];
+        let dpsm = bits(blt, 56, 6) as u8;
+        let Some(bpp) = mem::bpp(dpsm) else {
+            self.note_format(dpsm);
+            return;
+        };
+        let bytes = qs.as_flattened();
+        // Data beyond the transfer's end: the cursor stops at width × height
+        // and every further qword becomes its own record op; keep that exact
+        // behaviour on the per-qword path.
+        let step = (bpp as usize / 8).max(1);
+        let npx = (self.trx_bytes.len() + bytes.len()) / step * if bpp == 4 { 2 } else { 1 };
+        let total = bits(rr, 0, 12).max(1) * bits(rr, 32, 12);
+        if self.trx_pixels + npx as u64 > total {
+            return per_qword(self);
+        }
+        let px: Vec<u32> = match bpp {
+            32 if self.trx_bytes.is_empty() => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect(),
+            16 if self.trx_bytes.is_empty() => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c) as u32)
+                .collect(),
+            8 if self.trx_bytes.is_empty() => bytes.iter().map(|&b| b as u32).collect(),
+            4 if self.trx_bytes.is_empty() => bytes
+                .iter()
+                .flat_map(|&b| [b as u32 & 0xF, b as u32 >> 4])
+                .collect(),
+            _ => {
+                // 24-bit (or bytes left over): the generic byte walk.
+                self.trx_bytes.extend_from_slice(bytes);
+                let full = self.trx_bytes.len() / step * step;
+                let mut px = Vec::with_capacity(full / step * if bpp == 4 { 2 } else { 1 });
+                for c in self.trx_bytes[..full].chunks_exact(step) {
+                    match bpp {
+                        4 => px.extend([c[0] as u32 & 0xF, c[0] as u32 >> 4]),
+                        _ => px.push(c.iter().rev().fold(0, |a, &b| a << 8 | b as u32)),
+                    }
+                }
+                self.trx_bytes.drain(..full);
+                px
+            }
+        };
+        let first = self.trx_pixels;
+        self.trx_pixels = xfer::image_pixels(&mut self.vram, blt, pos, rr, first, &px);
+        if self.record.is_some() && !px.is_empty() {
             if let Some(GsOp::Image {
                 blt: b,
                 pos: p,
