@@ -280,3 +280,13 @@ fn housekeeping() {
     assert_eq!(gc_object_cache(&obj, &keep, 150), 1);
     assert!(obj.join("aa.o").exists() && !obj.join("bb.o").exists());
 }
+
+/// D87: parts over `BIG_PART_BYTES` compile with `-O0`, smaller ones with
+/// `-O1` (huge game functions hit the compile timeout at `-O1`).
+#[test]
+fn big_parts_compile_fast() {
+    use pc_port_runtime_ps2::nativelib::{is_big_part, BIG_PART_BYTES};
+    assert!(!is_big_part(BIG_PART_BYTES));
+    assert!(is_big_part(BIG_PART_BYTES + 1));
+    assert!(!is_big_part(1 << 20));
+}

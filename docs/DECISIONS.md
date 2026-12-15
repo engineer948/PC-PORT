@@ -1481,3 +1481,6 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - The VRAM mirror stays on the GPU between flushes; only written pages are copied into `gs.vram`. lavapipe synthetic
   chunk: 66 → 1 submit, 3399 → 34 dispatches, ~550 → ~290 ms; word-exact vs the software renderer (mutation:
   "no overlap" fails the differential tests). Next lever: present from the GPU mirror, lazy readback.
+- **Owner run (same day):** 145 of 146 parts cached, the last part never finished (killed / 30-min timeout each
+  try). Parts over 8 MiB of C (`BIG_PART_BYTES`) now compile with `-O0` (object name covers the flags); the summary
+  line prints the largest part size so the next report shows whether this was the cause.

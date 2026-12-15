@@ -148,6 +148,17 @@ pub fn compiler_identity(cc: &str) -> String {
 pub struct ObjectJob<'a> {
     pub source: &'a str,
     pub out: PathBuf,
+    /// Compile without optimization (`-O0`): huge generated files take
+    /// clang hours and gigabytes at `-O1` (D87).
+    pub fast: bool,
+}
+
+/// [`object_flags`] with `-O0` instead of `-O1` when `fast`.
+pub fn object_flags_for(fast: bool) -> Vec<&'static str> {
+    object_flags()
+        .into_iter()
+        .map(|f| if fast && f == "-O1" { "-O0" } else { f })
+        .collect()
 }
 
 /// Compiles each job's source to its `out` with at most `jobs` compiler
@@ -179,7 +190,10 @@ pub fn compile_objects(
                     .map_err(|e| format!("write C source: {e}"))
                     .and_then(|()| {
                         let mut cmd = Command::new(cc);
-                        cmd.args(object_flags()).arg("-o").arg(&tmp).arg(&c);
+                        cmd.args(object_flags_for(work[i].fast))
+                            .arg("-o")
+                            .arg(&tmp)
+                            .arg(&c);
                         run_checked(cmd, build_dir, "C compiler")
                     })
                     .and_then(|()| {
@@ -326,5 +340,19 @@ pub fn truncate(s: &str, max: usize) -> String {
         let mut t: String = s.chars().take(max).collect();
         t.push_str("...[truncated]");
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_objects_compile_without_optimization() {
+        let slow = object_flags_for(false);
+        let fast = object_flags_for(true);
+        assert!(slow.contains(&"-O1") && !slow.contains(&"-O0"));
+        assert!(fast.contains(&"-O0") && !fast.contains(&"-O1"));
+        assert_eq!(slow.len(), fast.len());
     }
 }

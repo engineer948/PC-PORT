@@ -264,6 +264,15 @@ pub struct BuildStats {
 
 /// Object cache name: SHA-256 (first 32 hex) over compiler identity, flags
 /// and source text.
+/// Parts larger than this compile with `-O0` (D87): one 1000s-of-instruction
+/// game function can make clang `-O1` run for hours and hit the timeout.
+pub const BIG_PART_BYTES: usize = 8 << 20;
+
+/// Whether a part of `len` bytes of C is compiled without optimization.
+pub fn is_big_part(len: usize) -> bool {
+    len > BIG_PART_BYTES
+}
+
 fn object_name(identity: &str, flags: &[&str], source: &str) -> String {
     let mut h = Sha256::new();
     for t in std::iter::once(identity).chain(flags.iter().copied()) {
@@ -352,7 +361,6 @@ pub fn build_library_incremental(
     }
     let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
     let identity = pc_port_difftest::cc::compiler_identity(&cc);
-    let flags = pc_port_difftest::cc::object_flags();
     std::fs::create_dir_all(obj_dir)
         .map_err(|e| format!("cannot create {}: {e}", obj_dir.display()))?;
     let mut names = Vec::new();
@@ -360,6 +368,7 @@ pub fn build_library_incremental(
     let mut todo: Vec<usize> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, src) in sources.iter().enumerate() {
+        let flags = pc_port_difftest::cc::object_flags_for(is_big_part(src.len()));
         let name = object_name(&identity, &flags, src);
         let path = obj_dir.join(format!("{name}.o"));
         if !path.is_file() && seen.insert(name.clone()) {
@@ -371,18 +380,31 @@ pub fn build_library_incremental(
     let compiled = todo.len();
     let cached = sources.len() - compiled;
     let jobs = jobs.clamp(1, compiled.max(1));
+    let largest = sources.iter().map(String::len).max().unwrap_or(0);
+    let big = todo
+        .iter()
+        .filter(|&&i| is_big_part(sources[i].len()))
+        .count();
     log(&format!(
-        "native: {} functions, {} MB of C in {} parts ({cached} cached, {compiled} to compile, {jobs} parallel)",
+        "native: {} functions, {} MB of C in {} parts ({cached} cached, {compiled} to compile, {jobs} parallel; largest part {} MB)",
         parts.functions,
         c_bytes >> 20,
-        sources.len()
+        sources.len(),
+        largest >> 20
     ));
+    if big > 0 {
+        log(&format!(
+            "native: {big} part(s) over {} MB compile without optimization (-O0, faster to build)",
+            BIG_PART_BYTES >> 20
+        ));
+    }
     if compiled > 0 {
         let work: Vec<pc_port_difftest::cc::ObjectJob> = todo
             .iter()
             .map(|&i| pc_port_difftest::cc::ObjectJob {
                 source: &sources[i],
                 out: objs[i].clone(),
+                fast: is_big_part(sources[i].len()),
             })
             .collect();
         let step = (compiled / 20).clamp(1, 10);
