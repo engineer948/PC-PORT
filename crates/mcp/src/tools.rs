@@ -537,6 +537,11 @@ pub struct DivergeToolOptions {
     pub native_dir: NativeDir,
     pub rebuild: bool,
     pub cc: Option<String>,
+    /// CLI only (D86): lift the entries learned by `run --native-learn`
+    /// (`<cache dir>/<elf>.entries.txt`) and use the save folder next to the
+    /// ELF like `run`, so a recorded `--pad-script` replays the same game.
+    /// The MCP server never sets it (no workspace-controlled entries/saves).
+    pub like_run: bool,
 }
 
 impl DivergeToolOptions {
@@ -551,6 +556,7 @@ impl DivergeToolOptions {
             native_dir,
             rebuild: false,
             cc: None,
+            like_run: false,
         }
     }
 }
@@ -685,7 +691,10 @@ pub fn diverge(
     let (_, img) = load(&bytes)?;
     let mut m = Machine::new(img).map_err(|e| terr(e.to_string()))?;
     m.host_root = elf_path.parent().map(Path::to_path_buf);
-    m.save_root = None;
+    m.save_root = opt
+        .like_run
+        .then(|| m.host_root.as_ref().map(|r| r.join("pcport-saves")))
+        .flatten();
     let mut session = Session::new(&m);
     if let Some(p) = pads {
         session.hs.iop.pads.script = p;
@@ -694,12 +703,21 @@ pub fn diverge(
         NativeDir::NextToElf => None,
         NativeDir::Dir(d) => Some(d.as_path()),
     };
-    let native = pc_port_runtime_ps2::nativelib::load_or_build(
+    let known = if opt.like_run {
+        pc_port_runtime_ps2::nativelib::read_entries(
+            &pc_port_runtime_ps2::nativelib::entries_path(&elf_path, cache),
+            &mut |s| eprintln!("{s}"),
+        )
+    } else {
+        Default::default()
+    };
+    let native = pc_port_runtime_ps2::nativelib::load_or_build_with(
         m.image(),
         &elf_path,
         cache,
         opt.cc.as_deref(),
         opt.rebuild,
+        &known,
         &mut |s| eprintln!("{s}"),
     )
     .map_err(|e| terr(format!("native library: {}", escape_untrusted(&e, 4000).0)))?;

@@ -232,6 +232,28 @@ pub fn parse_pad_state(s: &str) -> Result<PadInput, String> {
     })
 }
 
+/// Formats a pad state in [`parse_pad_state`] syntax (`none`, `cross+l1`,
+/// `lx=0+cross`; centred sticks are left out): the inverse of the parser,
+/// used to record window input as a replayable script.
+pub fn format_pad_state(p: &PadInput) -> String {
+    let pressed = !p.buttons;
+    let mut toks: Vec<String> = BUTTON_NAMES
+        .iter()
+        .filter(|&&(_, b)| pressed & b != 0)
+        .map(|&(n, _)| n.to_string())
+        .collect();
+    for &(n, i) in &STICK_NAMES {
+        if p.sticks[i] != 0x80 {
+            toks.push(format!("{n}={}", p.sticks[i]));
+        }
+    }
+    if toks.is_empty() {
+        "none".into()
+    } else {
+        toks.join("+")
+    }
+}
+
 /// A deterministic input script for port 0 (D71, sticks D77): at the start
 /// of guest VSync `n` (counting from 1) the pad state becomes the event's
 /// state (held buttons + stick positions) and stays until the next event.
@@ -983,5 +1005,29 @@ mod tests {
         assert_eq!((v[1].0, v[1].1.len()), (0x3000, 128));
         let v = p.vsync();
         assert_eq!((v[0].0, v[1].0), (0x2040, 0x3080));
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn format_round_trips_through_the_parser() {
+        for text in [
+            "none",
+            "cross",
+            "l1+r1",
+            "lx=0+cross",
+            "up+ry=255+ly=7",
+            "start+square",
+        ] {
+            let p = parse_pad_state(text).unwrap();
+            let f = format_pad_state(&p);
+            assert_eq!(parse_pad_state(&f).unwrap(), p, "{text} -> {f}");
+        }
+        assert_eq!(format_pad_state(&PadInput::default()), "none");
+        let p = parse_pad_state("cross+lx=0").unwrap();
+        assert_eq!(format_pad_state(&p), "cross+lx=0");
     }
 }
