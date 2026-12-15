@@ -27,11 +27,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   `--profile` speed, build time of the library. Open: fallback-log entries not used by `--native`; Windows/macOS
   library builds only checked by CI tests; a DLL rename failure keeps the temp build folder.
 ## ORDER
-0. **Owner ran `--native --renderer vulkan --profile` on Fedora (RTX 5060, 2026-12-15):** world loads, 2.3G insns in
-   77.6 s: ee_and_rest 50.4 s (only ~46M insns/s, ×1.6 vs interpreter → most code likely still interpreted),
-   gs_vulkan 20.4 s (468 flushes, 48k submits, 96k dispatches → batch prims), vif_vu1 4.0 s. `--profile` now prints
-   the native/interpreter split + top interpreted pcs: ask the owner for that output, then lift/feed those pcs
-   (computed-jump targets, handlers: `known` entries from the fallback log) before 19b.
+0. **Speed (D86):** owner's profile: 58 % of instructions interpreted (jalr targets). `run --native` now learns
+   fallback pcs into `pcport-native/<elf>.entries.txt` and rebuilds with them; ask the owner for the `native split`
+   line after 2–3 starts. If still high: delay-slot fallbacks, handlers, `jr` tables. GS: batch prims (48k submits).
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
    a. **Check playing:** walk (`ly=0`), turn (`rx=255`), jump (cross), break/place blocks (R2/L2?) with `--frame-at`
       pictures 30 VSyncs apart; confirm the 4700 view change is movement and not a falling/looking-up camera.

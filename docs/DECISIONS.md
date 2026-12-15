@@ -1437,3 +1437,20 @@ All register/cause/format details below are from memory of public PS2 hardware d
   "≤ 2 concurrent calls" limit was never implemented). Open (NEXT): M2 no size/time budget for the library build
   (crafted all-code ELF → GBs of C), L1 no cancel/shutdown timeout, L2 private cache grows, L3 ELF read twice without
   the size cap, L4 panic in `extern "C"` bus callbacks aborts, L5 compiler runs with the workspace as cwd.
+
+## D86 — 2026-12-15 — `run --native` learns entries from its own fallbacks (owner measurement)
+- **Measured by the owner** (Fedora, RTX 5060, `--native --renderer vulkan --profile`, TyraCraft to the world):
+  lifted code ran 948M instructions in 0.83 s (~1.1G/s) but 58 % of all instructions (1.34G) ran in the
+  interpreter, which took ~48 s; native code handed over 1.59M times ("need interpreter"). The top pcs are targets
+  of `jalr` (C++ virtual calls / function pointers), which static discovery (ELF entry, symbols, `jal` targets)
+  never finds. `--profile` now prints this split and the top interpreted pcs.
+- **Decision:** every `run --native` records the pcs (with `ds = 0`) where native code handed over to the
+  interpreter and how many instructions ran from there (`HleState::native_fallbacks`, capped at 65 536). At the end
+  of the run, pcs with ≥ 64 interpreted instructions are merged into `<cache dir>/<elf name>.entries.txt`; the
+  next start passes them as `known` entries to discovery (`load_or_build_with`), and since the cache key covers the
+  entry list, the library is rebuilt once with them. Runs converge after a few starts. Same mechanism as the
+  standalone port's fallback log (D25), now for `--native`. The file is read with `parse_entry_list` (untrusted
+  input, capped); a wrong entry only costs lifting time, every lifted function is still checked by the same lifter
+  rules, and `diverge` (D85) can verify the result.
+- Alternatives rejected: constant propagation of `la`+`jalr` targets in discovery (misses vtables and pointers loaded
+  from memory), lifting on demand at run time (needs a JIT-like compile step inside the run).
