@@ -27,9 +27,10 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   `--profile` speed, build time of the library. Open: fallback-log entries not used by `--native`; Windows/macOS
   library builds only checked by CI tests; a DLL rename failure keeps the temp build folder.
 ## ORDER
-0. **Speed (D86):** owner's profile: 58 % of instructions interpreted (jalr targets). `run --native` now learns
-   fallback pcs into `pcport-native/<elf>.entries.txt` and rebuilds with them; ask the owner for the `native split`
-   line after 2–3 starts. If still high: delay-slot fallbacks, handlers, `jr` tables. GS: batch prims (48k submits).
+0. **Speed (D86) — FIRST:** owner: 58 % interpreted; learned 1469 entries → rebuild = 24 236 functions, ~289 MB C,
+   15–45 min (owner interrupted twice; stale `.build-*` dirs left). Make library builds incremental: split C files
+   by guest address window (stable), cache each object by hash of its source, link; progress lines ("part i/N");
+   remove stale `.build-*` at start; then ask the owner for the `native split` line. GS: batch prims (58k submits).
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
    a. **Check playing:** walk (`ly=0`), turn (`rx=255`), jump (cross), break/place blocks (R2/L2?) with `--frame-at`
       pictures 30 VSyncs apart; confirm the 4700 view change is movement and not a falling/looking-up camera.
