@@ -100,12 +100,14 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   `Session::new(&machine)` + `run(&mut machine, n)` = resumable run (chunks ≡ one run, D68); `frame()`, `report()`.
 - `pc_port_runtime_ps2::native` — `discover_native` (entries + resume points), `emit_native_program(image) -> NativeProgram
   {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc, rt_lib)`. CLI: `pc-port build <elf> [-o out] [--rt-lib path]`.
+- `pc_port_runtime_ps2::diverge` (D85) — `Checked: NativeCode` wraps lifted code: per checked native run, copy regs + RAM, record device accesses, replay `clk`-delta reference steps on the copy (`Replay` bus), compare stop/regs (not `clk_limit`)/RAM → `Divergence`; `run(machine, session, native, opts) -> DivergeReport` (`check_from`, `every`, `max_checks`, fast-forward interp|native).
 - `pcport_rt` C ABI: `pcp_rt_new(segs, n, entry)`, `pcp_rt_ram`, `pcp_rt_syscall`, `pcp_rt_interp(.., is_entry, ..)`,
   `pcp_rt_service`, `pcp_rt_bus_read/write(.., clk, .., *limit)` (D83), `pcp_rt_flush`; return codes NATIVE=0, EXIT=1, TRAP=2.
 - `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
 
 ## 4. MCP layer (crates/mcp)
-- Tools: `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`. CLI: `analyze`, `show-function`, `test`, `progress`, `scan-injection` (+ `toy-asm`, `mcp`).
+- Tools: `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`, `diverge` (D85). CLI: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `diverge` (+ `toy-asm`, `mcp`).
+- `diverge`: native library built into a private per-server TempDir (never loaded from the workspace), no save writes, step/check caps; guest stdout tail + entry symbol as `UntrustedText`.
 - `Workspace::confined(root)`: every path canonicalized and required to be inside root (symlink escapes rejected), regular file, ≤ 256 MiB. CLI uses `Workspace::unconfined()`.
 - No shell tool, no write tool, no network. CPU-heavy tools run in `spawn_blocking`. List outputs capped (500 entries), `cases` capped (5000).
 - Binary-derived text only inside `UntrustedText`. IR/C output contains only address-derived names.

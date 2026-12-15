@@ -7,33 +7,26 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
 - **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
-
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-
 - **Decoded-text rescans create false positives** (D58): decoding `'\u{FEFF}'` written in source code yields a real
   hidden char. From decoded variants take only High directive/action/secret findings, never `unicode.*`.
 - **Writing `\u200B` into a file can produce the raw character** (tool/Python escape handling): the injectguard README
   shipped a real U+200B. Write escapes as `\u{200B}` and run `scan-injection` on docs before committing.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
-
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
-
 - **Run `cargo fmt --all` after every scripted edit (sed/python)** and before each push: two lint failures on
   2026-12-01 came from hand-aligned comments / reflowed lines. Constant-size `chunks_exact` → use `as_chunks`.
   The same lint then failed CI again in new code: **lint with CI's toolchain** — `rustup toolchain install stable`
   works in the session; run `cargo +stable clippy --workspace --all-targets -- -D warnings` before pushing.
-
 - **`arch-mips::fuzz` only branches forward** (2026-12-14, D83): random programs never loop, so back edges were only
   covered by hand-written tests. Loop-specific code (clock checks) needs its own generator (`tests/clock.rs`).
 - **A test that compares whole register files breaks when the register file grows:** new pseudo-registers (`clk`)
   must be added to the "only pc/npc differ" exemption lists in `tests/mmi.rs` / `tests/semantics.rs`.
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
-
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
-
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
   runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
@@ -83,11 +76,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   size1/size2 — otherwise the handler copies stale bytes over good data.
 - **Equivalent mutants exist** (thread scheduler tie-break, swapped C.EQ operands, clamp Sgt→Sge): when a mutation
   survives, first check whether it can change behaviour at all before adding tests.
-
 - **A "spin" can be a delay loop:** TyraCraft's stop at 0x00210c94 for two runs was `lui v0,0x100; nop×4; addiu;
   bne` inside a 5× outer loop (~500M instructions). Disassemble the loop and compute its trip count before
   treating a step-limit stop as a hang; measure the north star with 1.5G steps.
-
 - **Parallel Sonnet agents** (D49, D79): disjoint files, worktrees from an explicit pushed commit (stub modules +
   `mod` lines in the base so both compile), ~5–9 min each. Watch: lints in the base, `cargo fmt --all` outside scope,
   heredocs refused in their shells.
@@ -109,13 +100,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Worktree-isolated subagent shells refuse compound commands that mention git: brief them to use single git commands.
   Mutations that remove a loop exit make tests hang, not fail: run them under `timeout`, commit before mutating
   (a `git checkout <file>` restore is blocked/destructive), restore in a separate command (D84 agent reports).
-
 - **Tables encoded and decoded by the same code hide table bugs** (2026-12-08): swapping two opcodes in `arch-vu`'s
   `arith_code` passed every round-trip and known-value test built with `encode_upper`; only the cross-check against
   the independent EE decoder and raw hand-written words caught it. Keep raw-word tests for every new encoding table.
 - Mutation runs need `cargo test --no-fail-fast`: cargo stops after the first failing test binary, hiding which other
   tests would have caught the mutant.
-
 - **A "deadlock" can be a timer sleep** (2026-12-10): TyraCraft's WaitSema stop at 0x002a49e8 (open for 6 days) was
   an alarm-based sleep: create sema → arm a timer alarm whose callback runs `iSignalSema` → WaitSema. Find the
   sema's creator (`--trace-pc` the WaitSema wrapper, disassemble the caller) and look for MMIO stores near it
@@ -125,11 +114,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - Timer model edge (Sonnet report): with COMP = 0 the 0xFFFF → 0 wrap is also a compare match (EQUF + OVFF).
   `Timers` clamps time to never go backwards. The `threads.rs` test `Asm` helper puts WORKER at CODE + 0x400, which
   main overflows at ~40 syscall sequences — use CODE + 0x1000 in bigger guest programs.
-
 - **Mutating a clamp's compare (Sgt → Sge) is an equivalent mutant** (at the bound both give the bound): mutate
   clamps by removing them or changing the bound. MMI encodings are shared by oracle, lifter and fuzz (`mmi::encoding`),
   so only the raw-word table in `tests/mmi.rs` catches a swapped encoding — keep it pinned (Sonnet report, D65).
-
 - **Parallel agent builds + a release run can OOM the sandbox** (2026-12-10): two worktree `cargo test` runs plus a
   3G-step TyraCraft run got killed. Run the north-star measurement when agents are idle, and the big fuzz (difftest
   `every_opcode_all_layers`) tops out near 600 cases per kind in memory here (Sonnet report).
@@ -172,7 +159,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
   initialized". Read it first when a run stops — it says what the game was doing.
 - MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.
-
 - **Chain the gates with `&&` before `git push`** (2026-12-08): a `clippy; commit; push` line pushed a commit that
   failed `chunks_exact_to_as_chunks` — `;` does not stop on failure. Write `fmt && clippy && test && commit && push`.
 - **Branch/delay-slot mutants are caught only by programs that branch over code with side effects**: both "no delay
@@ -198,7 +184,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   example words with the formula, don't hand-concatenate field values.
 - **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
   VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.
-
 - **Vulkan in the session (2026-12-11):** `apt-get update && apt-get install -y mesa-vulkan-drivers vulkan-tools
   vulkan-validationlayers` gives lavapipe + the Khronos validation layer. Check new Vulkan code with
   `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test -p pc-port-gpu-vk -- --nocapture | grep VUID` (prints to
@@ -283,7 +268,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   the guest may read (T0..T3 COUNT, Count, CD clock) — the real kernel leaves T3 counting H-BLANKs. Find it with
   `--peek` on the accumulator + `--fpu-watch-from` (x/0 → ±max is a PS2 tell-tale). Identical frames with/without
   input meant "nothing drawn", not "input ignored" (D77): compare `gs.prims_drawn` first.
-
 - **GPU vs CPU tolerance for chained filters (D81):** a 1-LSB difference after EASU is amplified by RCAS up to
   1/(1 + 4·lobe) ≈ 4× at sharpness 0 → bound per sharpness, not a flat ±2. Random 8-bit noise has neighbours with
   exactly equal luma, where EASU's direction analysis divides rounding noise: CPU and GPU may pick different
@@ -298,3 +282,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
 - `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes
   ~50 min in the container — iterate with `--bin pc-port -- settings::` / `--test <name>`.
+- **Diverge (D85):** a survivor mutant (comparing `clk_limit` too) passed the fake-native tests because only a
+  device write that makes an interrupt due lowers `clk_limit` (GIF DMA program in `diverge_lib.rs` caught it). A
+  `jal` callee runs inside its caller's native run, so a divergence reports the *caller's* entry; handlers passed in
+  registers are not lifted (`known = {}`) and run interpreted. A new MCP tool must also be added to the tool list in
+  `crates/cli/tests/mcp_stdio.rs`. Corrupted-C tests match printed constants (`UINT64_C(0x7)`): codegen changes break them loudly.
+- **`dlopen` of the same path returns the same mapping** (D85 review): C globals in a loaded library (the native
+  host pointer) are shared by every `NativeLib` of that file, even after the file was replaced. Serialize native
+  runs or keep per-run state out of C globals. A 4-thread test aborted 3/3 without the lock.

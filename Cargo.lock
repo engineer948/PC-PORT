@@ -1644,6 +1644,7 @@ dependencies = [
  "pc-port-difftest",
  "pc-port-ir",
  "pc-port-platform-ps2",
+ "pc-port-runtime-ps2",
  "pc-port-scan",
  "rmcp",
  "schemars",

@@ -56,6 +56,40 @@ enum Cmd {
         #[arg(long, default_value_t = 32)]
         count: u32,
     },
+    /// Find the first lifted native run of a PS2 ELF whose result differs
+    /// from the reference interpreter (D85). Builds/loads the native library
+    /// like `run --native`. Exit code 0 = no divergence, 1 = divergence.
+    Diverge {
+        file: String,
+        /// Instruction budget of the run.
+        #[arg(long, default_value_t = tools::DEFAULT_DIVERGE_STEPS)]
+        max_steps: u64,
+        /// Only check native runs starting at this instruction clock or later.
+        #[arg(long, default_value_t = 0)]
+        check_from: u64,
+        /// How to reach `--check-from`: `interp` (every checked state is a
+        /// reference state) or `native` (faster, unchecked native code).
+        #[arg(long, value_enum, default_value_t = FastForwardArg::Interp)]
+        fast_forward: FastForwardArg,
+        /// Check every n-th native run.
+        #[arg(long, default_value_t = 1)]
+        every: u64,
+        /// Stop after this many checks.
+        #[arg(long, default_value_t = tools::DEFAULT_DIVERGE_CHECKS)]
+        max_checks: u64,
+        /// Scripted pad input (see `run --pad-script`).
+        #[arg(long)]
+        pad_script: Option<String>,
+        /// Folder for the built library (default: `pcport-native/` next to the ELF).
+        #[arg(long)]
+        native_dir: Option<PathBuf>,
+        /// Rebuild the library even if one is cached.
+        #[arg(long)]
+        native_rebuild: bool,
+        /// C compiler to use (default: $PCPORT_CC, clang, cc, gcc).
+        #[arg(long)]
+        cc: Option<String>,
+    },
     /// Run differential tests (interpreter vs IR evaluator vs compiled C).
     Test {
         file: String,
@@ -544,6 +578,44 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             return run_ps2(&ws, &file, opts);
         }
+        Cmd::Diverge {
+            file,
+            max_steps,
+            check_from,
+            fast_forward,
+            every,
+            max_checks,
+            pad_script,
+            native_dir,
+            native_rebuild,
+            cc,
+        } => {
+            let mut opt = tools::DivergeToolOptions::new(
+                native_dir.map_or(tools::NativeDir::NextToElf, tools::NativeDir::Dir),
+            );
+            opt.max_steps = max_steps;
+            opt.check_from = check_from;
+            opt.every = every;
+            opt.max_checks = max_checks;
+            opt.pad_script = pad_script;
+            opt.rebuild = native_rebuild;
+            opt.cc = cc;
+            opt.fast_forward = match fast_forward {
+                FastForwardArg::Interp => tools::DivergeFastForward::Interp,
+                FastForwardArg::Native => tools::DivergeFastForward::Native,
+            };
+            let r = tools::diverge(&ws, &file, &opt)?;
+            if cli.json {
+                print_json(&r)?;
+            } else {
+                print_diverge(&r);
+            }
+            return Ok(if r.divergence.is_some() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
         Cmd::Build {
             file,
             output,
@@ -742,6 +814,93 @@ fn attach_native(
             false
         }
     }
+}
+
+/// `diverge --fast-forward` (D85).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum FastForwardArg {
+    Interp,
+    Native,
+}
+
+/// Prints a [`tools::DivergeOut`] as text.
+fn print_diverge(r: &tools::DivergeOut) {
+    println!(
+        "{}: {} steps, clk {}, {} native runs, {} checks ({} instructions){}",
+        r.outcome,
+        r.steps,
+        r.clk,
+        r.native_runs,
+        r.checks,
+        r.checked_steps,
+        if r.checks_exhausted {
+            ", check limit reached"
+        } else {
+            ""
+        }
+    );
+    if !r.stdout_tail.text.is_empty() {
+        println!("guest output (tail): {}", r.stdout_tail.text);
+    }
+    let Some(d) = &r.divergence else {
+        println!("no divergence found");
+        return;
+    };
+    println!(
+        "DIVERGENCE ({}) in check {} at clk {}: entry {}{}",
+        d.kind,
+        d.check,
+        d.clk,
+        d.entry,
+        d.entry_symbol
+            .as_ref()
+            .map(|s| format!(" <{}>", s.text))
+            .unwrap_or_default()
+    );
+    println!(
+        "  native: {} steps, stop {}, pc {}",
+        d.native_steps, d.native_stop, d.native_pc
+    );
+    println!(
+        "  reference: {} steps, stop {}, pc {}",
+        d.reference_steps, d.reference_stop, d.reference_pc
+    );
+    for x in &d.registers {
+        println!(
+            "  reg {}: native {} reference {}",
+            x.name, x.native, x.reference
+        );
+    }
+    for x in &d.memory {
+        println!(
+            "  mem {}: native {} reference {}",
+            x.addr, x.native, x.reference
+        );
+    }
+    if d.memory_diff_bytes > 0 {
+        println!("  ({} differing RAM bytes in total)", d.memory_diff_bytes);
+    }
+    if let Some(dev) = &d.device {
+        let f = |a: &Option<tools::AccessOut>| match a {
+            Some(a) => format!(
+                "{} {} x{} value {} claimed {} clk {}",
+                if a.write { "write" } else { "read" },
+                a.addr,
+                a.bytes,
+                a.value,
+                a.claimed,
+                a.clk
+            ),
+            None => "none".into(),
+        };
+        println!("  device access #{}:", dev.index);
+        println!("    native:    {}", f(&dev.native));
+        println!("    reference: {}", f(&dev.reference));
+    }
+    for i in &d.disasm {
+        println!("{:>10}  {}  {}", i.addr, i.bytes, i.text);
+    }
+    println!("{}", d.hint);
 }
 
 /// `run --renderer` (D82).

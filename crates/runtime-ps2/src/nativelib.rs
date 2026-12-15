@@ -18,8 +18,10 @@
 //! access RAM while a callback runs (same model as `crates/port-rt`). The
 //! host (`&mut dyn NativeHost`) is reached through a raw pointer to a local
 //! that outlives the C call. The generated C keeps its current host in a
-//! library-global, so one library must not run on two threads at once; the
-//! `&mut self` receiver of `run` enforces that.
+//! library-global, so one library must not run on two threads at once. The
+//! `&mut self` receiver of `run` is not enough (loading the same file twice
+//! returns the same mapping and globals), so every run holds a process-wide
+//! lock.
 
 use crate::native::{
     compile_library_parts, emit_native_library_parts, LibraryParts, SPLIT_THRESHOLD,
@@ -97,6 +99,10 @@ unsafe extern "C" fn tramp_write(
     cb.host
         .bus_write(mem, addr, n, v, clk, unsafe { &mut *limit }) as u32
 }
+
+/// Held for the duration of every `pcp_native_run` call (see
+/// [`NativeLib::run`]).
+static NATIVE_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A loaded native library.
 pub struct NativeLib {
@@ -178,9 +184,19 @@ impl NativeCode for NativeLib {
             bus_write: tramp_write,
         };
         let mut trap = 0u32;
+        // The generated C keeps the current host in a library global
+        // (`pcp_g_host`), and loading the same file twice (two `diverge`
+        // calls of one MCP server, which share its private cache directory)
+        // returns the same mapping: two runs on different threads would use
+        // each other's host and stack frames. Serialize all native runs of
+        // the process (uncontended in the normal single-run case).
+        let _guard = NATIVE_RUN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: see the module docs. `chost`, `cb`, `regs` and `mem` live
         // across the call; `cb.mem` is the only pointer to RAM used until
-        // the call returns.
+        // the call returns; `_guard` keeps other threads out of every
+        // loaded library while it runs.
         let r = unsafe {
             (self.run)(
                 &chost,

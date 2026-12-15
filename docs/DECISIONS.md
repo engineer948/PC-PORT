@@ -1399,3 +1399,41 @@ All register/cause/format details below are from memory of public PS2 hardware d
   lifter never reuses an old library; costs one lifting pass per start, seconds); name `pcport-<32 hex>-abi1.<ext>`;
   builds in a temp folder inside the cache, renamed into place. `sha2` (=0.11.3, already in the lockfile) for the
   key. CLI: `run --native [--native-dir D] [--native-rebuild] [--cc C]`, JSON field `native`; failure → interpreter.
+
+## D85 — 2026-12-15 — `pc-port diverge`: lifted code checked against the interpreter on real run states (SCHEDULE 19)
+- **Goal:** find the first native run whose result is wrong, on the states of a real game run (TyraCraft as a
+  native port, D84), and hand it to the MCP fix workflow (D20) — accelerator B / "shadow mode" in ROADMAP.
+- **Unit of comparison = one native run** (`NativeCode::run`, i.e. from a lifted entry to the next stop), not a
+  lockstep clock comparison of two whole sessions. Two sessions would drift legitimately because native code takes
+  interrupts later (D83 latency); comparing single runs from the *same* state has no such noise, so every
+  difference is a lifter/codegen/ABI bug in that run. Rejected: lockstep sessions (false positives after the first
+  interrupt), per-instruction tracing in C (needs a second library flavour).
+- **Mechanism** (`runtime-ps2/src/diverge.rs`, wrapper `Checked: NativeCode`, so `Session`/`native_loop` stay
+  unchanged): copy registers + RAM (persistent 32 MiB shadow, ~4 ms copy + compare per check), run the lifted code on
+  the live state through a recording host (every device access: read/write, address, size, value, claimed, `clk`),
+  then step the reference interpreter `clk` delta times on the copy with a **replay bus**: device-range accesses
+  (same `PCP_IS_DEV` filter as the library) must match the recording in order and clock, reads return the recorded
+  values, devices are not touched twice. Then: syscall/trap stops must trap the same way on the next reference step,
+  all registers except `clk_limit` and all RAM must be equal. First difference → `Divergence` (kind
+  stop/device/registers/memory, entry, clocks, steps, register diffs with our own names, first 64 RAM bytes + total,
+  device access pair) and the run ends with trap `TRAP_DIVERGED` ("DIVE").
+- Native-first order is required: only the native run knows where it stops (back edge/function exit after
+  `clk_limit`, D83); the interpreter cannot predict that. Device accesses never write guest RAM today
+  (`Devices::{read,write}` only read `mem`); a future device that writes RAM during a bus access must be recorded
+  too, or the check reports a false memory difference.
+- **Cost control:** `check_from` (clock), `every` (check every n-th run), `max_checks`; fast-forward to `check_from`
+  with the interpreter (default: every checked state is a reference state) or unchecked native code (faster).
+- **Front ends:** `pc-port diverge <elf>` (CLI, `--json`) and MCP tool `diverge`, both through
+  `mcp::tools::diverge`. MCP: the native library is built into a **private per-server temp directory**, never loaded
+  from the workspace (a library planted next to an ELF under the predictable cache name would be code execution;
+  D84's cache trust model is for the user's own CLI only); no save writes; step/check caps; guest-derived text
+  (stdout tail, symbol names) only as `UntrustedText`; injection-suite cases.
+- **As built + security review (Opus, same day):** CLI `pc-port diverge <elf> [--max-steps --check-from --fast-forward
+  interp|native --every --max-checks --pad-script --native-dir --native-rebuild --cc] [--json]` (exit 0 = none, 1 =
+  divergence, 2 = error); MCP caps max_steps ≤ 5e9, max_checks ≤ 1e5, defaults 2e8 / 2e4. Review findings: **H1 fixed**
+  — the library keeps its host pointer in a C global and `dlopen` of the same path returns the same mapping, so two
+  concurrent runs mixed hosts (heap corruption, abort) → process-wide `NATIVE_RUN_LOCK` around `pcp_native_run`
+  (regression test, mutation-checked); **M1 fixed** — one `diverge` call at a time (server semaphore; D12's general
+  "≤ 2 concurrent calls" limit was never implemented). Open (NEXT): M2 no size/time budget for the library build
+  (crafted all-code ELF → GBs of C), L1 no cancel/shutdown timeout, L2 private cache grows, L3 ELF read twice without
+  the size cap, L4 panic in `extern "C"` bus callbacks aborts, L5 compiler runs with the workspace as cwd.
