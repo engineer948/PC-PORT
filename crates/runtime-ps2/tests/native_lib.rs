@@ -379,8 +379,9 @@ fn split_library_matches_single_file() {
     let m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
     let parts = emit_native_library_parts(m.image(), &Default::default()).unwrap();
     let sources = parts.sources(1);
+    // One window part + the table file (parts are per 16 KiB guest window).
     assert!(
-        sources.len() > 2,
+        sources.len() >= 2,
         "expected several files, got {}",
         sources.len()
     );

@@ -478,6 +478,8 @@ pub struct LibraryParts {
     pub(crate) header: String,
     /// One definition per lifted function: (symbol, C text).
     pub(crate) funcs: Vec<(String, String)>,
+    /// Guest entry address of each function in `funcs`, ascending.
+    pub(crate) entries: Vec<u64>,
     /// Entry table and exported functions.
     pub(crate) tail: String,
     pub functions: usize,
@@ -487,6 +489,22 @@ pub struct LibraryParts {
 /// More functions than this are split over several C files compiled in
 /// parallel (see [`LibraryParts::sources`]).
 pub const SPLIT_THRESHOLD: usize = 2000;
+
+/// Guest address window of a part: `entry >> WINDOW_SHIFT` (16 KiB).
+pub const WINDOW_SHIFT: u32 = 14;
+/// A window with more functions than this is split into consecutive chunks
+/// of this many functions (by ascending entry).
+pub const MAX_FUNCS_PER_PART: usize = 400;
+
+/// One compilation unit of the library: the prelude plus the functions of
+/// one guest address window (chunk). Text depends only on those functions,
+/// so adding an entry elsewhere leaves it byte-identical (incremental builds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub window: u32,
+    pub chunk: u32,
+    pub text: String,
+}
 
 impl LibraryParts {
     /// One C file with everything (the single-file form of the library).
@@ -500,35 +518,58 @@ impl LibraryParts {
         s
     }
 
-    /// C files for the build: one file up to `threshold` functions, else the
-    /// functions are spread over several files of about `threshold / 2`
-    /// functions each, plus a file with the table (which declares them).
-    pub fn sources(&self, threshold: usize) -> Vec<String> {
-        if self.funcs.len() <= threshold.max(1) {
-            return vec![self.single_source()];
-        }
-        let per_file = (threshold / 2).max(1);
-        let nfiles = self.funcs.len().div_ceil(per_file);
-        let size = self.funcs.len().div_ceil(nfiles);
-        let mut out: Vec<String> = self
-            .funcs
-            .chunks(size)
-            .map(|chunk| {
-                let mut s = self.header.clone();
-                for (_, f) in chunk {
-                    s.push_str(f);
-                    s.push('\n');
+    /// Function parts grouped by guest window (see [`WINDOW_SHIFT`],
+    /// [`MAX_FUNCS_PER_PART`]), ordered by (window, chunk). Deterministic.
+    pub fn window_parts(&self) -> Vec<Part> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.funcs.len() {
+            let window = (self.entries[i] >> WINDOW_SHIFT) as u32;
+            let mut j = i;
+            while j < self.funcs.len() && (self.entries[j] >> WINDOW_SHIFT) as u32 == window {
+                j += 1;
+            }
+            for (chunk, c) in self.funcs[i..j].chunks(MAX_FUNCS_PER_PART).enumerate() {
+                let mut text = self.header.clone();
+                for (_, f) in c {
+                    text.push_str(f);
+                    text.push('\n');
                 }
-                s
-            })
-            .collect();
+                out.push(Part {
+                    window,
+                    chunk: chunk as u32,
+                    text,
+                });
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// The file with the declarations, the dispatch table and the exports.
+    pub fn table_source(&self) -> String {
         let mut t = self.header.clone();
         for (sym, _) in &self.funcs {
             let _ = writeln!(t, "uint32_t {sym}(pcp_ctx *ctx);");
         }
         t.push_str(&self.tail);
-        out.push(t);
-        out
+        t
+    }
+
+    /// All C files of the incremental build: the window parts, then the table.
+    pub fn incremental_sources(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.window_parts().into_iter().map(|p| p.text).collect();
+        v.push(self.table_source());
+        v
+    }
+
+    /// C files for the one-shot build: one file up to `threshold` functions,
+    /// else the window parts plus the table file.
+    pub fn sources(&self, threshold: usize) -> Vec<String> {
+        if self.funcs.len() <= threshold.max(1) {
+            return vec![self.single_source()];
+        }
+        self.incremental_sources()
     }
 }
 
@@ -582,6 +623,7 @@ pub fn emit_native_library_parts(
     Ok(LibraryParts {
         header,
         funcs,
+        entries: lifted.iter().map(|f| f.entry_addr).collect(),
         tail,
         functions: lifted.len(),
         lift_failures,

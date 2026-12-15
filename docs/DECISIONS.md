@@ -1458,3 +1458,26 @@ All register/cause/format details below are from memory of public PS2 hardware d
   core): learning is now **opt-in** (`run --native --native-learn` reads and writes the entries file; plain
   `--native` ignores it), and `cc::compile_jobs` limits parallel compilers to half the cores, ≤ 4, ≤ one per 3 GiB
   of available RAM (`$PCPORT_CC_JOBS` overrides). Incremental builds + a size budget = SCHEDULE 19a.
+
+## D87 — 2026-12-15 — Incremental native library builds (SCHEDULE 19a, owner: PC shut down during a rebuild)
+- Lifted functions are grouped into C parts by guest window `entry >> 14` (16 KiB; > 400 functions → chunks of 400);
+  part text depends only on its functions, so a new entry changes only its window's part + the dispatch-table file.
+- Objects are cached in `<cache dir>/obj/<sha256(compiler path + --version, flags, source)>.o`, compiled to a temp
+  name and renamed (a killed build leaves no half object), at most `compile_jobs()` clang processes; then linked.
+- Progress lines (`native: N functions, X MB of C in P parts (C cached, K to compile, J parallel)`, `compiled i/K`,
+  `linking`); 1 GiB C budget (review M2) before any compile; `.build-*` older than 1 h removed at start; `obj/` pruned
+  to this build's objects above 2 GiB. Library cache key and ABI unchanged. The table file recompiles on every entry
+  change (24k declarations: measure; split it if slow).
+
+## D88 — 2026-12-15 — GS Vulkan replay: one submit per flush, batched dispatches (SCHEDULE 19c, owner profile)
+- Owner: `gs_vulkan` ≈ 50 ms/frame on an RTX 5060 from ~124 submit + wait round trips per flush with 4 MiB copies.
+- `HwRaster::replay` records the whole chunk into one command buffer: upload only a changed host copy, batches as
+  single `vkCmdDispatch`es with a global barrier between batches, copy back only the 2 KiB pages records may write.
+- `gpu-vk/src/hwbatch.rs`: per-record footprints (frame/Z, texture rect from wrap modes, image/copy/CLUT accesses,
+  CLUT snapshot slot); a record starts a new batch when a read/write pair could race (rectangles on clean surfaces,
+  else conservative page intervals with wrap). Draws are binned per 8×8 tile and one workgroup walks a tile's list in
+  GS order, so overlapping blended/Z draws need no barrier. CLUT loads and order-independent local copies run on the
+  GPU; overlapping/wrapping copies still go through the CPU (one extra submit each, `cpu_copies`).
+- The VRAM mirror stays on the GPU between flushes; only written pages are copied into `gs.vram`. lavapipe synthetic
+  chunk: 66 → 1 submit, 3399 → 34 dispatches, ~550 → ~290 ms; word-exact vs the software renderer (mutation:
+  "no overlap" fails the differential tests). Next lever: present from the GPU mirror, lazy readback.

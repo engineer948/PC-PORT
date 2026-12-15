@@ -3,11 +3,13 @@
 //!
 //! The software `Gs` runs in hardware replay mode (`Gs::set_hw_replay`): it
 //! records every op of a run chunk but rasterizes nothing. At the end of the
-//! chunk [`HwGs::flush`] replays the ops with [`HwRaster::draw`] on top of a
-//! copy of the VRAM/CLUT **the chunk started from** (transfers and CLUT loads
-//! are replayed in order with the draws, so the GS's own already-updated
-//! VRAM must not be the base), then writes the result back into the `Gs`.
-//! Afterwards the base equals the `Gs` again, ready for the next chunk.
+//! chunk [`HwGs::flush`] replays the ops with [`HwRaster::replay`] on top of
+//! the VRAM/CLUT **the chunk started from** (transfers and CLUT loads are
+//! replayed in order with the draws, so the GS's own already-updated VRAM
+//! must not be the base), then writes the result back into the `Gs`. The
+//! base VRAM stays resident in the rasterizer's GPU mirror between chunks
+//! (D86: no upload per chunk, one submission per flush); afterwards it
+//! equals the `Gs` again, ready for the next chunk.
 //!
 //! The rasterizer runs on its own headless device (`Gpu::headless`), separate
 //! from the window's presenter, so the two never borrow each other.
@@ -30,8 +32,10 @@ pub struct HwGsStats {
     pub dropped: u64,
     /// GPU submissions waited for (`HwReport::submits`).
     pub submits: u64,
-    /// Records dispatched (`HwReport::dispatches`).
+    /// `vkCmdDispatch` calls = record batches (`HwReport::dispatches`).
     pub dispatches: u64,
+    /// Records run (`HwReport::records`).
+    pub records: u64,
     /// Time in GPU submissions/copies incl. waiting, and in `draw` overall (ns).
     pub gpu_ns: u64,
     pub draw_ns: u64,
@@ -41,7 +45,6 @@ pub struct HwGsStats {
 pub struct HwGs {
     raster: HwRaster<'static>,
     device: String,
-    vram: Vec<u32>,
     clut: Vec<u32>,
     pub stats: HwGsStats,
 }
@@ -60,10 +63,14 @@ impl HwGs {
         Ok(HwGs {
             raster: HwRaster::new(gpu)?,
             device: gpu.device_name().to_string(),
-            vram: vec![0; VRAM_WORDS],
             clut: vec![0; CLUT_WORDS],
             stats: HwGsStats::default(),
         })
+    }
+
+    /// Record batching on (default) or off (`HwRaster::set_batching`).
+    pub fn set_batching(&mut self, on: bool) {
+        self.raster.set_batching(on);
     }
 
     /// The Vulkan device's name.
@@ -77,8 +84,8 @@ impl HwGs {
         if gs.vram.len() != VRAM_WORDS || gs.clut.len() != CLUT_WORDS {
             return Err(VkError::Unsupported("GS VRAM/CLUT size".into()));
         }
+        self.raster.load(&gs.vram)?;
         gs.set_hw_replay(true).map_err(VkError::Unsupported)?;
-        self.vram.copy_from_slice(&gs.vram);
         self.clut.copy_from_slice(&gs.clut);
         Ok(())
     }
@@ -93,18 +100,30 @@ impl HwGs {
             ));
         };
         self.stats.flushes += 1;
+        // Dropped ops changed `gs.vram` without a record: copy everything.
+        let lost = gs.hw_dropped != self.stats.dropped;
         self.stats.dropped = gs.hw_dropped;
-        if ops.is_empty() {
+        if ops.is_empty() && !lost {
             return Ok(());
         }
-        let r = self.raster.draw(&mut self.vram, &mut self.clut, &ops)?;
+        let r = self.raster.replay(&mut self.clut, &ops)?;
         self.stats.drawn += r.drawn as u64;
         self.stats.skipped += r.skipped_count as u64;
         self.stats.submits += r.submits as u64;
         self.stats.dispatches += r.dispatches as u64;
+        self.stats.records += r.records as u64;
         self.stats.gpu_ns += r.gpu_ns;
         self.stats.draw_ns += r.total_ns;
-        gs.vram.copy_from_slice(&self.vram);
+        // Only pages the replay may have changed: elsewhere the `Gs` VRAM
+        // still equals the base (its own transfers are replayed records,
+        // whose pages are in `written`).
+        let m = self.raster.mirror();
+        if lost {
+            gs.vram.copy_from_slice(m);
+        }
+        for w in &r.written {
+            gs.vram[w.clone()].copy_from_slice(&m[w.clone()]);
+        }
         gs.clut.copy_from_slice(&self.clut);
         Ok(())
     }

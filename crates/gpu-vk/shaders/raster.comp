@@ -12,12 +12,19 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) buffer Vram { uint vram[]; };
-layout(std430, set = 0, binding = 1) readonly buffer Prims { uint prims[]; };
-// CLUT snapshots, 512 raw entries each; W_CLUT picks one (D72).
-layout(std430, set = 0, binding = 2) readonly buffer Clut { uint cluts[]; };
+layout(std430, set = 0, binding = 1) restrict readonly buffer Prims { uint prims[]; };
+// Side data: CLUT snapshots (512 raw entries each, W_CLUT picks one, D72;
+// written by CLUT load records, D86), image pixels and patch triples (D82).
+layout(std430, set = 0, binding = 2) restrict readonly buffer Clut { uint cluts[]; };
+layout(std430, set = 0, binding = 4) restrict writeonly buffer ClutOut { uint clut_out[]; };
+// Work lists (D86): an entry is 3 words (list offset, count, tile x | tile y
+// << 16); its work group runs the `count` records listed at `list offset`
+// in order on the 8x8 tile. Binned draws use screen tiles (absolute
+// pixels), every other record its own invocation tiles.
+layout(std430, set = 0, binding = 3) restrict readonly buffer Tiles { uint tiles[]; };
 
-// Index of the primitive record (PRIM_WORDS uints each) to draw.
-layout(push_constant) uniform Push { uint prim; } pc;
+// The batch: entries [first, first + 3 * count) of `tiles`.
+layout(push_constant) uniform Push { uint first; uint count; } pc;
 
 // Record layout: keep in sync with crates/gpu-vk/src/hwraster.rs.
 const uint PRIM_WORDS = 80;
@@ -72,12 +79,22 @@ const uint F_PATCH = 1u << 31;
 // pixel count, 3 = DPSM, 4 = base (words), 5 = DBW, 6/7 = DSAX/DSAY,
 // 8 = RRW, 9 = index of the first pixel. Pixels are distinct (no wrap).
 const uint F_IMAGE = 1u << 30;
+// A CLUT load (D86): word 1 = previous snapshot offset, 2 = new snapshot
+// offset, 3 = CPSM, 4 = CBP (words), 5 = PSMT4 flag, 6 = first entry;
+// invocation (x, y) writes entry y * 64 + x (xfer.rs `load_clut`).
+const uint F_CLUTLOAD = 1u << 29;
+// A local->local copy run in parallel (D86): words 1-5 = source PSM, base,
+// BW, x, y; 6-10 = destination PSM, base, BW, x, y; invocation (x, y)
+// copies pixel (x, y) of the rectangle.
+const uint F_COPY = 1u << 28;
 
 const uint PSMCT32 = 0x00u, PSMCT24 = 0x01u, PSMCT16 = 0x02u, PSMCT16S = 0x0Au;
 const uint PSMT8 = 0x13u, PSMT4 = 0x14u, PSMT8H = 0x1Bu, PSMT4HL = 0x24u, PSMT4HH = 0x2Cu;
 const uint PSMZ32 = 0x30u, PSMZ24 = 0x31u, PSMZ16 = 0x32u, PSMZ16S = 0x3Au;
 
-uint P(uint w) { return prims[pc.prim * PRIM_WORDS + w]; }
+// Start of the record being run in `prims`.
+uint rec;
+uint P(uint w) { return prims[rec + w]; }
 int Pi(uint w) { return int(P(w)); }
 
 // --- GS memory layout (mem.rs, every format) ---
@@ -472,10 +489,15 @@ void line(uint i) {
     plot(x, y, c, z);
 }
 
-void main() {
-    uvec2 g = gl_GlobalInvocationID.xy;
-    if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
-    if ((P(W_FLAGS) & F_IMAGE) != 0u) {
+// Record `rec` on tile t (see `Tiles`).
+void run(uvec2 t) {
+    uint flags = P(W_FLAGS);
+    uvec2 g = t * 8u + gl_LocalInvocationID.xy;
+    bool special = (flags & (F_IMAGE | F_PATCH | F_CLUTLOAD | F_COPY)) != 0u;
+    if (special || (flags & 3u) == 3u) {
+        if (g.x >= P(W_EXTENT) || g.y >= P(W_EXTENT + 1u)) return;
+    }
+    if ((flags & F_IMAGE) != 0u) {
         uint i = g.y * 4096u + g.x;
         if (i >= P(2u)) return;
         uint idx = P(9u) + i, w = P(8u);
@@ -484,7 +506,7 @@ void main() {
         write_px(l, cluts[P(1u) + i], 0xFFFFFFFFu);
         return;
     }
-    if ((P(W_FLAGS) & F_PATCH) != 0u) {
+    if ((flags & F_PATCH) != 0u) {
         uint i = g.y * 4096u + g.x;
         if (i >= P(2u)) return;
         uint o = P(1u) + 3u * i;
@@ -492,15 +514,60 @@ void main() {
         vram[w] = (vram[w] & ~m) | (cluts[o + 2u] & m);
         return;
     }
-    int px = Pi(W_ORIGIN) + int(g.x), py = Pi(W_ORIGIN + 1u) + int(g.y);
-    uint kind = P(W_FLAGS) & 3u;
+    if ((flags & F_CLUTLOAD) != 0u) {
+        uint e = g.y * 64u + g.x, off = P(6u), n = P(5u) != 0u ? 16u : 256u;
+        uint v = cluts[P(1u) + e];
+        if (e >= off && e - off < n) {
+            uint i = e - off, x, y;
+            if (P(5u) != 0u) {
+                x = i % 8u;
+                y = i / 8u;
+            } else {
+                uint p = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+                x = p % 16u;
+                y = p / 16u;
+            }
+            uint cpsm = P(3u);
+            v = 0u;
+            if (cpsm == PSMCT32 || cpsm == PSMCT16 || cpsm == PSMCT16S) {
+                v = read_px(locate(cpsm, P(4u), 1u, x, y));
+            }
+        }
+        clut_out[P(2u) + e] = v;
+        return;
+    }
+    if ((flags & F_COPY) != 0u) {
+        uvec3 s = locate(P(1u), P(2u), P(3u), P(4u) + g.x, P(5u) + g.y);
+        uvec3 d = locate(P(6u), P(7u), P(8u), P(9u) + g.x, P(10u) + g.y);
+        if (s.z != 0u && d.z != 0u) write_px(d, read_px(s), 0xFFFFFFFFu);
+        return;
+    }
+    uint kind = flags & 3u;
+    if (kind == 3u) {
+        line(g.x);
+        return;
+    }
+    // Binned draw: the tile is in screen pixels.
+    int px = int(g.x), py = int(g.y);
+    int ox = Pi(W_ORIGIN), oy = Pi(W_ORIGIN + 1u);
+    if (px < ox || py < oy || px >= ox + Pi(W_EXTENT) || py >= oy + Pi(W_EXTENT + 1u)) return;
     if (kind == 0u) {
         plot(px, py, vrgba(0u), vz(0u));
     } else if (kind == 1u) {
         sprite(px, py);
-    } else if (kind == 2u) {
-        triangle(px, py);
     } else {
-        line(g.x);
+        triangle(px, py);
+    }
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (t >= pc.count) return;
+    uint e = pc.first + 3u * t;
+    uint off = tiles[e], n = tiles[e + 1u], txy = tiles[e + 2u];
+    uvec2 tt = uvec2(txy & 0xFFFFu, txy >> 16);
+    for (uint k = 0u; k < n; k++) {
+        rec = tiles[off + k] * PRIM_WORDS;
+        run(tt);
     }
 }
