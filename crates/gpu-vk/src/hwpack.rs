@@ -14,53 +14,53 @@ use pc_port_gpu_ps2::{mem, DrawCall};
 /// Words per primitive record (keep in sync with `raster.comp`).
 pub const PRIM_WORDS: usize = 80;
 
-const W_FLAGS: usize = 0;
-const W_FPSM: usize = 1;
-const W_FBASE: usize = 2;
-const W_FBW: usize = 3;
-const W_FMASK: usize = 4;
-const W_SC: usize = 5;
-const W_ORIGIN: usize = 9;
-const W_EXTENT: usize = 11; // and 12
-const W_TPSM: usize = 13;
-const W_TBASE: usize = 14;
-const W_TBW: usize = 15;
-const W_TW: usize = 16;
-const W_TH: usize = 17;
-const W_TFX: usize = 18;
-const W_WRAP: usize = 19;
-const W_TA0: usize = 25;
-const W_TA1: usize = 26;
-const W_AEM: usize = 27;
-const W_MMIN: usize = 28;
-const W_L: usize = 29;
-const W_K: usize = 30;
-const W_FIX: usize = 31;
-const W_VERT: usize = 32;
-const W_Z: usize = 56;
-const W_ZPSM: usize = 59;
-const W_ZBASE: usize = 60;
-const W_TEST: usize = 61;
-const W_CPSM: usize = 62;
-const W_CSA: usize = 63;
+pub(crate) const W_FLAGS: usize = 0;
+pub(crate) const W_FPSM: usize = 1;
+pub(crate) const W_FBASE: usize = 2;
+pub(crate) const W_FBW: usize = 3;
+pub(crate) const W_FMASK: usize = 4;
+pub(crate) const W_SC: usize = 5;
+pub(crate) const W_ORIGIN: usize = 9;
+pub(crate) const W_EXTENT: usize = 11; // and 12
+pub(crate) const W_TPSM: usize = 13;
+pub(crate) const W_TBASE: usize = 14;
+pub(crate) const W_TBW: usize = 15;
+pub(crate) const W_TW: usize = 16;
+pub(crate) const W_TH: usize = 17;
+pub(crate) const W_TFX: usize = 18;
+pub(crate) const W_WRAP: usize = 19;
+pub(crate) const W_TA0: usize = 25;
+pub(crate) const W_TA1: usize = 26;
+pub(crate) const W_AEM: usize = 27;
+pub(crate) const W_MMIN: usize = 28;
+pub(crate) const W_L: usize = 29;
+pub(crate) const W_K: usize = 30;
+pub(crate) const W_FIX: usize = 31;
+pub(crate) const W_VERT: usize = 32;
+pub(crate) const W_Z: usize = 56;
+pub(crate) const W_ZPSM: usize = 59;
+pub(crate) const W_ZBASE: usize = 60;
+pub(crate) const W_TEST: usize = 61;
+pub(crate) const W_CPSM: usize = 62;
+pub(crate) const W_CSA: usize = 63;
 /// CLUT snapshot index (set by the caller, see [`set_clut`]).
-const W_CLUT: usize = 64;
-const W_ALPHA: usize = 65;
+pub(crate) const W_CLUT: usize = 64;
+pub(crate) const W_ALPHA: usize = 65;
 
-const KIND_POINT: u32 = 0;
-const KIND_SPRITE: u32 = 1;
-const KIND_TRIANGLE: u32 = 2;
-const KIND_LINE: u32 = 3;
-const F_GOURAUD: u32 = 1 << 4;
-const F_TEX: u32 = 1 << 5;
-const F_FST: u32 = 1 << 6;
-const F_TCC: u32 = 1 << 7;
-const F_LCM: u32 = 1 << 8;
-const F_MMAG: u32 = 1 << 9;
-const F_ABE: u32 = 1 << 10;
-const F_ZTE: u32 = 1 << 11;
-const F_ATE: u32 = 1 << 12;
-const F_ZWRITE: u32 = 1 << 13;
+pub(crate) const KIND_POINT: u32 = 0;
+pub(crate) const KIND_SPRITE: u32 = 1;
+pub(crate) const KIND_TRIANGLE: u32 = 2;
+pub(crate) const KIND_LINE: u32 = 3;
+pub(crate) const F_GOURAUD: u32 = 1 << 4;
+pub(crate) const F_TEX: u32 = 1 << 5;
+pub(crate) const F_FST: u32 = 1 << 6;
+pub(crate) const F_TCC: u32 = 1 << 7;
+pub(crate) const F_LCM: u32 = 1 << 8;
+pub(crate) const F_MMAG: u32 = 1 << 9;
+pub(crate) const F_ABE: u32 = 1 << 10;
+pub(crate) const F_ZTE: u32 = 1 << 11;
+pub(crate) const F_ATE: u32 = 1 << 12;
+pub(crate) const F_ZWRITE: u32 = 1 << 13;
 
 /// Why a draw call is not drawn by the compute rasterizer (yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,7 +95,7 @@ pub fn set_clut(words: &mut [u32; PRIM_WORDS], slot: u32) {
 }
 
 /// Flag of a VRAM patch record (D82; must match `raster.comp`).
-const F_PATCH: u32 = 1 << 31;
+pub(crate) const F_PATCH: u32 = 1 << 31;
 
 /// Most triples one patch dispatch covers (4096 × 512 invocations).
 pub const MAX_PATCH: usize = 4096 * 512;
@@ -120,7 +120,7 @@ pub fn patch(offset: u32, count: u32) -> Packed {
 }
 
 /// Flag of a host→local image record (D82; must match `raster.comp`).
-const F_IMAGE: u32 = 1 << 30;
+pub(crate) const F_IMAGE: u32 = 1 << 30;
 
 /// Records that write host→local image pixels on the GPU: `px` (already
 /// stored at `offset` of the side-data buffer) go to pixels `first..` of the
@@ -225,9 +225,73 @@ pub fn image_patch(
     ((out.len() - start) / 3, i)
 }
 
+/// Flag of a CLUT load record (D86; must match `raster.comp`).
+pub(crate) const F_CLUTLOAD: u32 = 1 << 29;
+
+/// A record that performs the CSM1 CLUT load of TEX0 `t0` on the GPU
+/// (`xfer::load_clut` semantics): CLUT snapshot `new` (512 words at
+/// `512 * new` of the side-data buffer) = snapshot `prev` with the loaded
+/// entries replaced by VRAM contents (0 for an unknown CLUT format).
+pub fn clut_load(t0: u64, prev: u32, new: u32) -> Packed {
+    let psm = bits(t0, 20, 6) as u8;
+    let t4 = mem::bpp(psm) == Some(4);
+    let mut words = [0u32; PRIM_WORDS];
+    words[W_FLAGS] = F_CLUTLOAD;
+    words[1] = prev * 512;
+    words[2] = new * 512;
+    words[3] = bits(t0, 51, 4) as u32;
+    words[4] = bits(t0, 37, 14) as u32 * 64;
+    words[5] = t4 as u32;
+    words[6] = if t4 { bits(t0, 56, 5) as u32 * 16 } else { 0 };
+    // 512 invocations: entry = y * 64 + x.
+    words[W_EXTENT] = 64;
+    words[W_EXTENT + 1] = 8;
+    Packed {
+        words,
+        width: 64,
+        height: 8,
+    }
+}
+
+/// Flag of a local→local copy record (D86; must match `raster.comp`).
+pub(crate) const F_COPY: u32 = 1 << 28;
+
+/// A record that copies the TRXREG rectangle of a local→local transfer on
+/// the GPU, all pixels in parallel. Only valid when the order does not
+/// matter (see `hwbatch::gpu_copy_ok`): no coordinate wraps at 2048, source
+/// and destination share no word, destination pixels are distinct. `None`
+/// for unknown formats (nothing is copied).
+pub fn copy_record(blt: u64, pos: u64, rr: u64) -> Option<Packed> {
+    let (spsm, dpsm) = (bits(blt, 24, 6) as u8, bits(blt, 56, 6) as u8);
+    mem::bpp(spsm)?;
+    mem::bpp(dpsm)?;
+    let (w, h) = (bits(rr, 0, 12) as u32, bits(rr, 32, 12) as u32);
+    let mut words = [0u32; PRIM_WORDS];
+    words[W_FLAGS] = F_COPY;
+    words[1] = spsm as u32;
+    words[2] = bits(blt, 0, 14) as u32 * 64;
+    words[3] = bits(blt, 16, 6) as u32;
+    words[4] = bits(pos, 0, 11) as u32;
+    words[5] = bits(pos, 16, 11) as u32;
+    words[6] = dpsm as u32;
+    words[7] = bits(blt, 32, 14) as u32 * 64;
+    words[8] = bits(blt, 48, 6) as u32;
+    words[9] = bits(pos, 32, 11) as u32;
+    words[10] = bits(pos, 48, 11) as u32;
+    words[W_EXTENT] = w;
+    words[W_EXTENT + 1] = h;
+    Some(Packed {
+        words,
+        width: w,
+        height: h,
+    })
+}
+
 /// Whether the packed record samples the CLUT (indexed texture).
 pub fn uses_clut(words: &[u32; PRIM_WORDS]) -> bool {
-    words[W_FLAGS] & F_TEX != 0 && mem::indexed(words[W_TPSM] as u8)
+    words[W_FLAGS] & (F_PATCH | F_IMAGE | F_CLUTLOAD | F_COPY) == 0
+        && words[W_FLAGS] & F_TEX != 0
+        && mem::indexed(words[W_TPSM] as u8)
 }
 
 /// First pixel index ≥ the 12.4 coordinate `v` (pixels sampled at 16 i).
