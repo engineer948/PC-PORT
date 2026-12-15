@@ -1,25 +1,21 @@
 # STATUS
-_Last updated: 2026-12-14 (D84 **`run --native`**: lifted code as a shared library in the normal run; D83 native ports 1)._
+_Last updated: 2026-12-15 (D85 **`pc-port diverge`** + MCP `diverge`: every native run checked against the interpreter; D84 `run --native`)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
-
 **VU1 interpreter DONE (D59–D61, XGKICK D63):** crate `crates/arch-vu` (oracle): VU0/VU1 state, 64-bit pair decoder,
 all 95 upper ops on the shared `ps2vu` module (bit-identical to VU0 macro mode), I/E bits, pair write order; lower
 moves, integer ALU, loads/stores, branches with MIPS-style delay slots (pc/npc), FDIV/Q, EFU/P (no ESIN/EATAN/EEXP),
 R and flag ops, XTOP/XITOP, XGKICK (GIF packet → `Vu::gif_out`); disassembler; VU memories at EE 0x1100_0000.
-
 **Vulkan presentation DONE (D68, SCHEDULE 9):** crate `gpu-vk` (ash, loader opened at run time) blits the GS software
 frame into a winit window (FIFO swapchain, letterbox, NEAREST) — `pc-port run <elf> --window` runs one VSync interval
 per chunk through the resumable `runtime-ps2::Session` (chunks ≡ one run, tested). Same commands offscreen with
 readback → 13 tests on Mesa lavapipe in CI (Linux, `PCPORT_REQUIRE_VULKAN=1`); skipped on Windows/macOS runners.
-
 **Vulkan rasterizer DONE (D70, D72, SCHEDULE 10/11):** `gpu-ps2` records a `GsOp` stream (draws, uploads, copies,
 CLUT loads; `xfer` shared with the software renderer); `gpu-vk` `hwpack` + `hwraster` (`shaders/raster.comp`) draw it
 on a 4 MiB VRAM mirror: flat/Gouraud/textured, blending, alpha/depth test (all Z formats), every memory layout, CLUT
 snapshots, lines — random scenes match the software renderer word for word (STQ within 0.001 %). Used by
 `run --renderer vulkan` since D82 (record-only GS + per-chunk GPU replay; no 2×/4× or forced bilinear there yet).
-
 **Playable window part 1 DONE (D71, NEXT 1):** keyboard → pad port 0 in `run --window` (arrows, X/Z/S/A, Enter,
 Backspace, Q/E, 1/3; focus loss releases all), deterministic `run --pad-script "600:cross,606:none"` (guest VSyncs;
 headless too), 59.94 Hz frame deadlines (exact integer ns, re-anchor > 4 frames late) and `--unthrottled`; audsrv
@@ -27,7 +23,6 @@ HLE (server 0x0870884e; real audio since D75). Window loop is build-only here (n
 container). **Speed estimate:** the interpreter runs ~20M guest instructions/s (TyraCraft: 3G in ~2.5 min) vs
 4.92M × 59.94 ≈ 295M/s for full speed when the EE is busy → about 1/6–1/15 speed in the window; native ports
 (SCHEDULE 18/19) are needed for real time.
-
 **Audio 1 DONE (D75, SCHEDULE 14):** audsrv keeps the streamed PCM in a real ring buffer and renders every 512-frame
 SPU2 block as 48 kHz stereo s16 (zero-order hold like ps2sdk's upsamplers, 8-bit/mono conversion, SPU volume
 0..0x3fff; silence when stopped, so output time = guest time). `Session::take_audio`; `run --audio-out out.wav`
@@ -36,13 +31,11 @@ ALSA/CoreAudio/WASAPI; 200 ms queue, linear resampling; "audio: off (…)" witho
 is an IOP → EE RPC: BIND during INIT (retried per VSync), CALL fn 1 with rmode 1, one in flight; packet-level tests
 only — **UNVERIFIED against a real ps2sdk EE sifrpc** (needs a homebrew using `audsrv_on_fillbuf`, or TyraCraft).
 Playback on a real sound device not checked (no device in the container).
-
 **Audio 2 DONE (D76, SCHEDULE 15):** `runtime-ps2/src/spu2.rs`: 2 MiB sound RAM, 2×24 voices, PS-ADPCM decode
 (5 filters, shift rule, saturation), pitch counter (clamp 0x3fff), fixed L/R volume, loop START/END/REPEAT + ENDX,
 KON/KOFF; audsrv LOAD copies sample data into sound RAM, PLAY/IS_PLAYING/SET_ADPCM_VOL/INIT_ADPCM/FREE follow
 ps2sdk's rules, voices mix with the PCM stream (clamped). No ADSR, interpolation, reverb; libsd/freesd direct users
 need IOP LLE. Not checked on a real device or game.
-
 **Settings overlay 1+2 DONE (D79, D81, SCHEDULE 16/17):** internal resolution N ∈ {1, 2, 4} = N² − 1 sub-pixel
 shifted shadow `Gs` copies (exactly the scene ×N; real GS bit-identical). `pc-port-settings.txt` next to the ELF
 (`--settings`, `--scale`, `pc-port settings`) with `upscale = nearest|linear|fsr`, `sharpness`, `aspect = 4:3|16:9|
@@ -50,20 +43,17 @@ stretch|square` (default 4:3), `texture_filter = original|bilinear`, `frame_limi
 `run --window` pauses the guest. **FSR 1** (AMD, MIT): CPU oracle `gpu-vk/src/fsr.rs` + EASU/RCAS compute shaders
 (`fsrpass.rs`), GPU vs CPU within 1 LSB before RCAS (≤ 4 after, RCAS amplifies; equal-luma noise ties may diverge);
 `render_offscreen_with` + `WindowPresenter::set_options`. Window wiring not checked on a real display (no driver here).
-
 **North-star tools + speed (D77, D78, 2026-12-13, with the ELF):** `--pad-script` takes sticks (`lx=0+cross`, each
 event a complete state); `run --frame-at "<vsync>:<png>,…"` and `--stop-at-vsync N` (headless, chunked, capture does
 not change the run); `run --profile` = wall time per subsystem. **TyraCraft profile (3G insns): GS software drawing
 81 %, EE interpreter + rest 18 %, DMA/VIF/IOP/syscalls < 1 %.** The rasterizer now walks exact spans, hoists
 per-primitive work and uses a page table (D78); random scenes match a frozen copy of the old rasterizer VRAM-exact,
 and TyraCraft's frames at VSync 800/1500/3G are byte-identical: gs_draw 490 s → 289 s, total ×1.5 (loaded machine).
-
 **VIF1 DONE (D62, D63) — first VU1 triangle end to end:** `runtime-ps2/src/vif.rs`: DMA channel 1 (normal + chain,
 TTE) and FIFO window 0x1000_5000 → VIFcode state machine; MPG, MSCAL/MSCALF/MSCNT run VU1 at once (TOPS/ITOP double
 buffering), UNPACK (all formats, USN, CL/WL skip/fill, MASK/ROW/COL, offset/difference, FLG), DIRECT/HL (PATH2) and
 XGKICK (PATH1) → GIF, i-bit stall + DMA suspend/resume + INTC cause 5, FBRST/ERR/MARK writes, PATH3 masking
 (MSKPATH3, GIF_MODE). VIF0 not modelled. All register/format details UNVERIFIED (from memory).
-
 **Native ports 1 DONE (D83, SCHEDULE 18):** CPU pseudo-registers `clk`/`clk_limit` (oracle +1 per completed step,
 lifter flushes counts before terminators and memory ops → checked by every difftest; loops exit at back edges when
 `clk >= clk_limit`, an exit = an oracle prefix, property-tested); lifted loads/stores go through the `Devices` bus
@@ -74,6 +64,12 @@ when due; `PCPORT_REPORT` → `report_lines` equal to `pc-port run` on 5 device/
 (`native_run.rs`: events before entry, chunk-limited `clk_limit`, SYSCALL/interp/handlers as in `interp_loop`) →
 window, pads, audio, assets/saves, `--renderer vulkan`, `--frame-at` all work with native code. Tested on guest
 programs (reports equal in one run and in chunks); **never run on TyraCraft** (no ELF here).
+**Native ports 2 DONE (D85, SCHEDULE 19):** `runtime-ps2/src/diverge.rs` wraps the lifted code: each checked native
+run is repeated by the reference interpreter from a copy of the same state (device accesses recorded and replayed,
+clock-exact); stop, registers (not `clk_limit`) and all RAM must match → first `Divergence` (kind, entry, clocks, reg/RAM/
+device diffs). `pc-port diverge <elf>` + MCP `diverge` (private temp library dir, caps, one call at a time, untrusted
+stdout tail/symbol). Real-library tests: 5 clean programs, 3 corrupted-C bugs found at the right run. Opus security
+review: H1 (concurrent runs shared the library's host global) + M1 fixed; M2/L1–L5 open. **Not run on TyraCraft yet.**
 **Hybrid runtime DONE (parts 1–3, D26):** `runtime-ps2` runs ELFs on the interpreter with syscall HLE (`pc-port
 run`); `pc-port build <elf>` lifts every function (+ resume points) into one C file with a dispatcher `main`,
 compiled with clang, linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged to
@@ -105,13 +101,13 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (874 passed, 3 ignored, 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (904 passed, 3 ignored, 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
 - **Toy CPU** (`crates/arch-toy`): 15-instruction reference arch; 300 random programs + 160 functions × 40 states verified, mutation-tested.
 - **scan-injection** (`crates/scan`, mirrored in injectguard D57): ~45 rules (AI directives, action/secret requests, hidden Unicode incl. controls, HTML comments, hidden CSS, base64 with recursive decode, whitespace, spaced-out letters D56; decoded rescans, i18n, exfiltration rules D58: 38/40 held-out attacks); `UntrustedText` sanitizer.
-- **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`; workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
+- **MCP** (`crates/mcp`): tools `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`, `diverge` (D85); workspace confinement; injection suite (hostile symbols/strings, confinement incl. symlinks, malformed-binary fuzz); real stdio JSON-RPC roundtrip test.
 - **Security review (Opus, 2026-12-01):** no injection/confinement/code-injection holes found; DoS findings H1–H3, M1, M2, L1, L4 fixed (DECISIONS D12, D13). L3 fixed (combining-mark runs > 2 escaped); L2 mostly fixed (type/size re-checked on the open handle, bounded read; symlink swap between canonicalize and open remains). Spaced-letter bypass fixed (D56).
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
@@ -136,14 +132,14 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 |---|---|
 | scan | 48 (+2 ignored: perf, long fuzz) |
 | arch-toy | 11 (6 unit + 5 difftest) |
-| mcp | 9 (6 injection suite + 3 resource limits) |
+| mcp | 9 (6 injection suite + 3 resource limits) + diverge ×3 (caps/confinement, clean + untrusted stdout + nothing written, concurrent calls) |
 | arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
 | gpu-vk | 49 + D81: fsr ×9, target_rect ×1, present ×5 on lavapipe (FSR GPU vs CPU, linear blit, aspect, default = old) (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
-| runtime-ps2 | 240 (SPU2 D76 ×32: decode known values, encoder round trips exact, voices/pitch/loops/ENDX, audsrv ADPCM RPC path end to end ×4, mixing + clamp; audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 53 (upscale D79 ×6: scale N ≡ coordinates ×N for flat/Gouraud/Z, real GS unchanged, mid-strip switch, uploads; xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 13 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap; D83: scratchpad/GS bus, timer polling, WaitSema VSync, long-loop VSync, GIF DMA, polled VSync handler, CSR polling — reports equal) · arch-mips clock ×6 (D83) |
+| runtime-ps2 | 257 (diverge D85 ×8 fake-native bugs + ×9 real libraries incl. 3 corrupted-C bugs; SPU2 D76 ×32: decode known values, encoder round trips exact, voices/pitch/loops/ENDX, audsrv ADPCM RPC path end to end ×4, mixing + clamp; audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 53 (upscale D79 ×6: scale N ≡ coordinates ×N for flat/Gouraud/Z, real GS unchanged, mid-strip switch, uploads; xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 13 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap; D83: scratchpad/GS bus, timer polling, WaitSema VSync, long-loop VSync, GIF DMA, polled VSync handler, CSR polling — reports equal) · arch-mips clock ×6 (D83) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+33. 2026-12-15 (SCHEDULE 19, no ELF) — D85: Opus: design + diverge core + unit tests; Sonnet ×2: MCP/CLI tool, real-library
+    tests; Opus security review (H1 fix). Tests re-run, mutations checked.
 32. 2026-12-14 (owner: native with window etc.) — D84: Opus: design + Session native loop + cache-key fix; Sonnet ×2:
     library emit/split/build/load + tests, CLI flags + tests.
-31. 2026-12-14 (SCHEDULE 18 native ports 1, no ELF) — D83: Opus: design, clock + loop exits in the lifter, report tests;
-    Sonnet ×1: codegen bus mode, PortRt service/bus, C ABI, dispatcher. Tests re-run, mutations checked.

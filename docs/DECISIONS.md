@@ -1428,3 +1428,12 @@ All register/cause/format details below are from memory of public PS2 hardware d
   from the workspace (a library planted next to an ELF under the predictable cache name would be code execution;
   D84's cache trust model is for the user's own CLI only); no save writes; step/check caps; guest-derived text
   (stdout tail, symbol names) only as `UntrustedText`; injection-suite cases.
+- **As built + security review (Opus, same day):** CLI `pc-port diverge <elf> [--max-steps --check-from --fast-forward
+  interp|native --every --max-checks --pad-script --native-dir --native-rebuild --cc] [--json]` (exit 0 = none, 1 =
+  divergence, 2 = error); MCP caps max_steps ≤ 5e9, max_checks ≤ 1e5, defaults 2e8 / 2e4. Review findings: **H1 fixed**
+  — the library keeps its host pointer in a C global and `dlopen` of the same path returns the same mapping, so two
+  concurrent runs mixed hosts (heap corruption, abort) → process-wide `NATIVE_RUN_LOCK` around `pcp_native_run`
+  (regression test, mutation-checked); **M1 fixed** — one `diverge` call at a time (server semaphore; D12's general
+  "≤ 2 concurrent calls" limit was never implemented). Open (NEXT): M2 no size/time budget for the library build
+  (crafted all-code ELF → GBs of C), L1 no cancel/shutdown timeout, L2 private cache grows, L3 ELF read twice without
+  the size cap, L4 panic in `extern "C"` bus callbacks aborts, L5 compiler runs with the workspace as cwd.

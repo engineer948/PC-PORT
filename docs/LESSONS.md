@@ -287,3 +287,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `jal` callee runs inside its caller's native run, so a divergence reports the *caller's* entry; handlers passed in
   registers are not lifted (`known = {}`) and run interpreted. A new MCP tool must also be added to the tool list in
   `crates/cli/tests/mcp_stdio.rs`. Corrupted-C tests match printed constants (`UINT64_C(0x7)`): codegen changes break them loudly.
+- **`dlopen` of the same path returns the same mapping** (D85 review): C globals in a loaded library (the native
+  host pointer) are shared by every `NativeLib` of that file, even after the file was replaced. Serialize native
+  runs or keep per-run state out of C globals. A 4-thread test aborted 3/3 without the lock.
