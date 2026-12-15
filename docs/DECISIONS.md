@@ -1454,3 +1454,7 @@ All register/cause/format details below are from memory of public PS2 hardware d
   rules, and `diverge` (D85) can verify the result.
 - Alternatives rejected: constant propagation of `la`+`jalr` targets in discovery (misses vtables and pointers loaded
   from memory), lifting on demand at run time (needs a JIT-like compile step inside the run).
+- **Same day, after the owner's PC shut down** during the learned rebuild (24 236 functions, ~289 MB C, one clang per
+  core): learning is now **opt-in** (`run --native --native-learn` reads and writes the entries file; plain
+  `--native` ignores it), and `cc::compile_jobs` limits parallel compilers to half the cores, ≤ 4, ≤ one per 3 GiB
+  of available RAM (`$PCPORT_CC_JOBS` overrides). Incremental builds + a size budget = SCHEDULE 19a.

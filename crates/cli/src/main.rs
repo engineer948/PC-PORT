@@ -218,6 +218,12 @@ enum Cmd {
         /// With `--native`: rebuild the library even if one is cached.
         #[arg(long, requires = "native")]
         native_rebuild: bool,
+        /// With `--native`: learn the pcs where lifted code fell back to the
+        /// interpreter and lift them on the next start (D86). The rebuild
+        /// can be large (minutes to an hour, several GB of RAM); off by
+        /// default.
+        #[arg(long, requires = "native")]
+        native_learn: bool,
         /// With `--native`: C compiler to use (default: $PCPORT_CC, clang,
         /// cc, gcc).
         #[arg(long, requires = "native")]
@@ -484,6 +490,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             native,
             native_dir,
             native_rebuild,
+            native_learn,
             cc,
         } => {
             anyhow::ensure!(
@@ -563,6 +570,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 native: native.then_some(NativeOpts {
                     dir: native_dir,
                     rebuild: native_rebuild,
+                    learn: native_learn,
                     cc,
                 }),
                 profile,
@@ -780,6 +788,8 @@ struct RunOpts {
 struct NativeOpts {
     dir: Option<PathBuf>,
     rebuild: bool,
+    /// `--native-learn` (D86).
+    learn: bool,
     cc: Option<String>,
 }
 
@@ -799,10 +809,14 @@ fn attach_native(
     use pc_port_runtime_ps2::nativelib;
     // Entries learned from earlier runs (D86): pcs where lifted code fell
     // back to the interpreter, lifted as entries this time.
-    let known = nativelib::read_entries(
-        &nativelib::entries_path(elf, opts.dir.as_deref()),
-        &mut |s| eprintln!("{s}"),
-    );
+    let known = if opts.learn {
+        nativelib::read_entries(
+            &nativelib::entries_path(elf, opts.dir.as_deref()),
+            &mut |s| eprintln!("{s}"),
+        )
+    } else {
+        Default::default()
+    };
     if !known.is_empty() {
         eprintln!("native: {} learned entries", known.len());
     }
@@ -923,6 +937,9 @@ fn learn_native_entries(
 ) {
     use pc_port_runtime_ps2::nativelib;
     let Some(elf) = elf else { return };
+    if !opts.learn {
+        return;
+    }
     let path = nativelib::entries_path(elf, opts.dir.as_deref());
     let known = nativelib::read_entries(&path, &mut |_| {});
     let interp: u64 = session.hs.native_fallbacks.values().sum();

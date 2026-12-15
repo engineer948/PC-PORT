@@ -140,10 +140,34 @@ fn run_checked(cmd: Command, dir: &Path, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parallel compiler processes for [`compile_shared_library`]:
+/// `$PCPORT_CC_JOBS` if set, else half the CPU cores, at most one per 3 GiB
+/// of available RAM (Linux), at most 4 — a big generated C file can take
+/// gigabytes in clang, and all cores at once overloaded a 2026-12-15 owner
+/// machine (D86).
+pub fn compile_jobs() -> usize {
+    if let Some(n) = std::env::var("PCPORT_CC_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return n.clamp(1, 64);
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut jobs = (cores / 2).clamp(1, 4);
+    if let Some(kib) = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        t.lines()
+            .find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+    }) {
+        jobs = jobs.min(((kib / (3 << 20)) as usize).max(1));
+    }
+    jobs
+}
+
 /// Compiles C11 translation units into one shared library inside `dir`
 /// (`lib<stem>.so`, `lib<stem>.dylib` or `<stem>.dll`). A single source is
 /// compiled and linked in one command; several are compiled to objects in
-/// parallel (at most `available_parallelism` compiler processes) and linked.
+/// parallel (at most [`compile_jobs`] compiler processes) and linked.
 pub fn compile_shared_library(
     cc: &str,
     sources: &[String],
@@ -169,9 +193,7 @@ pub fn compile_shared_library(
         .map(|i| dir.join(format!("{stem}_{i}.o")))
         .collect();
     let next = AtomicUsize::new(0);
-    let jobs = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(c_paths.len());
+    let jobs = compile_jobs().min(c_paths.len());
     let errors = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|sc| {
         for _ in 0..jobs {

@@ -688,6 +688,7 @@ fn native_flag_errors() {
     for (args, needle) in [
         (&["--native-rebuild"][..], "--native"),
         (&["--native-dir", "x"], "--native"),
+        (&["--native-learn"], "--native"),
         (&["--cc", "clang"], "--native"),
         (&["--native", "--trace-pc", "0x100000"], "--trace-pc"),
     ] {
@@ -730,4 +731,11 @@ fn native_run_uses_library() {
     );
     assert_eq!(v["native"], true, "{e}");
     assert_eq!(v["outcome"], "exited with status 3");
+    // Learning (D86) is opt-in: a plain --native run writes no entries file.
+    let learned: Vec<_> = std::fs::read_dir(&ndir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".entries.txt"))
+        .collect();
+    assert!(learned.is_empty(), "{learned:?}");
 }
