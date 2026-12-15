@@ -492,3 +492,304 @@ pub fn scan_injection(ws: &Workspace, path: &str) -> Result<ScanOut, ToolError> 
         report,
     })
 }
+
+// ---------------------------------------------------------------------------
+// diverge (D85)
+// ---------------------------------------------------------------------------
+
+/// Instruction budget cap of one `diverge` call.
+pub const MAX_DIVERGE_STEPS: u64 = 5_000_000_000;
+/// Check cap of one `diverge` call (each check copies and compares 32 MiB).
+pub const MAX_DIVERGE_CHECKS: u64 = 100_000;
+/// Defaults of [`DivergeToolOptions`].
+pub const DEFAULT_DIVERGE_STEPS: u64 = 200_000_000;
+pub const DEFAULT_DIVERGE_CHECKS: u64 = 20_000;
+/// Guest debug output bytes returned (the tail).
+pub const DIVERGE_STDOUT_TAIL: usize = 4096;
+/// Instructions disassembled at the divergent entry.
+pub const DIVERGE_DISASM: usize = 64;
+
+/// Where the native library of `diverge` is built and loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeDir {
+    /// D84 default: `pcport-native/` next to the ELF (CLI only).
+    NextToElf,
+    /// An explicit directory. The MCP server always passes its private
+    /// temp directory here, never a path from tool arguments.
+    Dir(PathBuf),
+}
+
+/// How the checked run fast-forwards to `check_from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DivergeFastForward {
+    Interp,
+    Native,
+}
+
+#[derive(Debug, Clone)]
+pub struct DivergeToolOptions {
+    pub max_steps: u64,
+    pub max_checks: u64,
+    pub every: u64,
+    pub check_from: u64,
+    pub fast_forward: DivergeFastForward,
+    pub pad_script: Option<String>,
+    pub native_dir: NativeDir,
+    pub rebuild: bool,
+    pub cc: Option<String>,
+}
+
+impl DivergeToolOptions {
+    pub fn new(native_dir: NativeDir) -> Self {
+        DivergeToolOptions {
+            max_steps: DEFAULT_DIVERGE_STEPS,
+            max_checks: DEFAULT_DIVERGE_CHECKS,
+            every: 1,
+            check_from: 0,
+            fast_forward: DivergeFastForward::Interp,
+            pad_script: None,
+            native_dir,
+            rebuild: false,
+            cc: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegDiffOut {
+    pub name: String,
+    pub native: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemDiffOut {
+    pub addr: String,
+    pub native: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessOut {
+    pub write: bool,
+    pub addr: String,
+    pub bytes: u32,
+    pub value: String,
+    pub claimed: bool,
+    pub clk: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceDiffOut {
+    pub index: usize,
+    pub native: Option<AccessOut>,
+    pub reference: Option<AccessOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DivergenceOut {
+    pub kind: &'static str,
+    pub check: u64,
+    pub clk: u64,
+    pub entry: String,
+    /// Symbol at the entry, if any (untrusted).
+    pub entry_symbol: Option<UntrustedText>,
+    pub native_steps: u64,
+    pub reference_steps: u64,
+    pub native_stop: String,
+    pub reference_stop: String,
+    pub native_pc: String,
+    pub reference_pc: String,
+    pub registers: Vec<RegDiffOut>,
+    pub memory: Vec<MemDiffOut>,
+    pub memory_diff_bytes: u64,
+    pub device: Option<DeviceDiffOut>,
+    /// Our own disassembly from the entry (up to 64 instructions).
+    pub disasm: Vec<InsnOut>,
+    pub hint: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DivergeOut {
+    pub notice: &'static str,
+    pub outcome: String,
+    pub steps: u64,
+    pub clk: u64,
+    pub native_runs: u64,
+    pub checks: u64,
+    pub checked_steps: u64,
+    pub checks_exhausted: bool,
+    pub divergence: Option<DivergenceOut>,
+    /// Last bytes of the guest's debug output (guest-derived: untrusted).
+    pub stdout_tail: UntrustedText,
+}
+
+fn access_out(a: &pc_port_runtime_ps2::diverge::Access) -> AccessOut {
+    AccessOut {
+        write: a.write,
+        addr: hex(a.addr.into()),
+        bytes: a.bytes,
+        value: hex(a.value),
+        claimed: a.claimed,
+        clk: a.clk,
+    }
+}
+
+fn diverge_disasm(img: &CodeImage, entry: u32, pcs: [u32; 2]) -> Vec<InsnOut> {
+    use pc_port_arch_mips::isa;
+    let end = pcs.into_iter().filter(|&p| p >= entry).max();
+    let mut out = Vec::new();
+    for i in 0..DIVERGE_DISASM as u32 {
+        let a = entry.wrapping_add(4 * i);
+        let Some(w) = isa::fetch(img, a.into()) else {
+            break;
+        };
+        out.push(InsnOut {
+            addr: hex(a.into()),
+            bytes: w.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect(),
+            text: isa::disasm(&isa::decode(w), a.into()),
+        });
+        if end.is_some_and(|e| a >= e) {
+            break;
+        }
+    }
+    out
+}
+
+/// Runs the program with its lifted native code checked against the
+/// reference interpreter (D85) and reports the first divergence.
+pub fn diverge(
+    ws: &Workspace,
+    path: &str,
+    opt: &DivergeToolOptions,
+) -> Result<DivergeOut, ToolError> {
+    use pc_port_runtime_ps2::diverge::{self as dv, CheckConfig, DivergeKind, DivergeOptions};
+    use pc_port_runtime_ps2::{Machine, Outcome, Session};
+    if opt.max_steps == 0 || opt.max_steps > MAX_DIVERGE_STEPS {
+        return Err(terr(format!("max_steps must be 1..={MAX_DIVERGE_STEPS}")));
+    }
+    if opt.max_checks == 0 || opt.max_checks > MAX_DIVERGE_CHECKS {
+        return Err(terr(format!("max_checks must be 1..={MAX_DIVERGE_CHECKS}")));
+    }
+    if opt.every == 0 {
+        return Err(terr("every must be at least 1"));
+    }
+    let pads = opt
+        .pad_script
+        .as_deref()
+        .map(pc_port_runtime_ps2::pad::PadScript::parse)
+        .transpose()
+        .map_err(|e| terr(format!("pad_script: {e}")))?;
+    let elf_path = ws.resolve_file(path)?;
+    let bytes = ws.read(path)?;
+    let (_, img) = load(&bytes)?;
+    let mut m = Machine::new(img).map_err(|e| terr(e.to_string()))?;
+    m.host_root = elf_path.parent().map(Path::to_path_buf);
+    m.save_root = None;
+    let mut session = Session::new(&m);
+    if let Some(p) = pads {
+        session.hs.iop.pads.script = p;
+    }
+    let cache = match &opt.native_dir {
+        NativeDir::NextToElf => None,
+        NativeDir::Dir(d) => Some(d.as_path()),
+    };
+    let native = pc_port_runtime_ps2::nativelib::load_or_build(
+        m.image(),
+        &elf_path,
+        cache,
+        opt.cc.as_deref(),
+        opt.rebuild,
+        &mut |s| eprintln!("{s}"),
+    )
+    .map_err(|e| terr(format!("native library: {}", escape_untrusted(&e, 4000).0)))?;
+    let rep = dv::run(
+        &mut m,
+        &mut session,
+        native,
+        &DivergeOptions {
+            max_steps: opt.max_steps,
+            check: CheckConfig {
+                check_from: opt.check_from,
+                every: opt.every,
+                max_checks: opt.max_checks,
+            },
+            fast_forward: match opt.fast_forward {
+                DivergeFastForward::Interp => dv::FastForward::Interp,
+                DivergeFastForward::Native => dv::FastForward::Native,
+            },
+        },
+    );
+    let outcome = match rep.outcome {
+        Some(Outcome::Exited(c)) => format!("exited {c}"),
+        Some(Outcome::Trap { code, .. }) if code == dv::TRAP_DIVERGED => "diverged".into(),
+        Some(Outcome::Trap { code, pc }) => format!("trap {code:#x} at {pc:#010x}"),
+        Some(Outcome::StepLimit) | None => "step limit".into(),
+    };
+    let stdout = session.report().stdout;
+    let tail = &stdout[stdout.len().saturating_sub(DIVERGE_STDOUT_TAIL)..];
+    let stdout_tail =
+        UntrustedText::with_limit(&String::from_utf8_lossy(tail), DIVERGE_STDOUT_TAIL);
+    let divergence = rep.state.divergence.as_ref().map(|d| {
+        let kind = match d.kind {
+            DivergeKind::Stop => "stop",
+            DivergeKind::Device => "device",
+            DivergeKind::Registers => "registers",
+            DivergeKind::Memory => "memory",
+        };
+        DivergenceOut {
+            kind,
+            check: d.check,
+            clk: d.clk,
+            entry: hex(d.entry.into()),
+            entry_symbol: symbol_at(m.image(), d.entry.into()),
+            native_steps: d.native_steps,
+            reference_steps: d.reference_steps,
+            native_stop: d.native_stop.clone(),
+            reference_stop: d.reference_stop.clone(),
+            native_pc: hex(d.native_pc.into()),
+            reference_pc: hex(d.reference_pc.into()),
+            registers: d
+                .registers
+                .iter()
+                .map(|r| RegDiffOut {
+                    name: r.name.clone(),
+                    native: hex(r.native),
+                    reference: hex(r.reference),
+                })
+                .collect(),
+            memory: d
+                .memory
+                .iter()
+                .map(|x| MemDiffOut {
+                    addr: hex(x.addr.into()),
+                    native: format!("{:#04x}", x.native),
+                    reference: format!("{:#04x}", x.reference),
+                })
+                .collect(),
+            memory_diff_bytes: d.memory_diff_bytes,
+            device: d.device.as_ref().map(|(i, n, r)| DeviceDiffOut {
+                index: *i,
+                native: n.as_ref().map(access_out),
+                reference: r.as_ref().map(access_out),
+            }),
+            disasm: diverge_disasm(m.image(), d.entry, [d.native_pc, d.reference_pc]),
+            hint: format!(
+                "call show_function on {}, compare the lifted C with the instructions above, fix the lifter rule and add a difftest",
+                hex(d.entry.into())
+            ),
+        }
+    });
+    Ok(DivergeOut {
+        notice: UNTRUSTED_NOTICE,
+        outcome,
+        steps: rep.steps,
+        clk: rep.clk,
+        native_runs: rep.state.native_runs,
+        checks: rep.state.checks,
+        checked_steps: rep.state.checked_steps,
+        checks_exhausted: rep.checks_exhausted,
+        divergence,
+        stdout_tail,
+    })
+}

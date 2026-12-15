@@ -17,6 +17,8 @@ pc-port-difftest.workspace = true
 pc-port-arch-toy.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
 pc-port-platform-ps2 = { path = "../platform-ps2" }
+pc-port-runtime-ps2 = { path = "../runtime-ps2" }
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
@@ -26,4 +28,3 @@ anyhow.workspace = true
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
-tempfile.workspace = true
