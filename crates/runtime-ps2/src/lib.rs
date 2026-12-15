@@ -21,6 +21,7 @@
 
 pub mod audsrv;
 pub mod devices;
+pub mod diverge;
 pub mod fileio;
 pub mod hle;
 pub mod intc;
@@ -162,6 +163,16 @@ impl Machine {
 
     pub fn image(&self) -> &CodeImage {
         &self.image
+    }
+
+    /// The guest register file (MIPS + pseudo-registers).
+    pub fn reg_file(&self) -> &RegFile {
+        &self.rf
+    }
+
+    /// The guest memory model (32 MiB RAM).
+    pub fn mem_model(&self) -> &MemModel {
+        &self.mm
     }
 
     /// Runs with the reference interpreter until exit, a fatal trap, or
