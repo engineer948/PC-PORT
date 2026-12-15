@@ -1487,3 +1487,17 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - Learned entries are used by every `--native` start when the file exists (builds are incremental now); only
   recording new ones needs `--native-learn` (owner measured without the flag and got the small library again).
   Owner profile with native EE: vif_vu1 ≈ 24 ms, gs_transfer ≈ 13 ms, dma ≈ 5 ms, gs_vulkan ≈ 8 ms per VSync → 19d.
+
+## D89 — 2026-12-15 — VIF1/VU1/GS-transfer speed-up, bit-exact vs frozen references (SCHEDULE 19d, owner profile)
+- Owner (TyraCraft, native EE): vif_vu1 ≈ 24, gs_transfer ≈ 13, dma_other ≈ 5 ms per VSync; the world scene ran at
+  5–8 % of PS2 speed (FPS meter in `run --window`, same day).
+- VU1: `decode_upper` built a `Vec` per executed pair (69 % of instructions under callgrind) → table lookup + a
+  per-Vu decoded-pair cache validated against the raw micro words on every fetch (MPG/EE writes need no
+  invalidation); upper ops compute result + O/U flags in one soft-float call for the dest lanes only; LQ/SQ by slice.
+- DMA hands whole blocks to GIF/VIF1; VIF1 copies UNPACK/MPG data in bulk and stops right after an i-bit word (same
+  suspend qword); IMAGE data unpacked per run with row writes via the page-table locator (fallback to the per-qword
+  path for overflow past width × height, a full record, shadow renderers); the profiler is entered per block.
+- Frozen copies of the old paths (`Vu::run_reference`, `xfer::image_pixels_reference`, `Devices::sink_reference`,
+  `Devices::reference_paths(true)`) + random equivalence tests (600 VU programs, 3000 image cases, random VIF1
+  streams via DMA/chain/FIFO) and a TyraCraft-like VSync workload compared state by state. Synthetic VSync:
+  72.8 → ~8 ms (vif_vu1 61.8 → 5.4, gs_transfer 10.7 → 1.1, dma 6.9 → 0.2). Next lever: VU1 microprogram lifting.
