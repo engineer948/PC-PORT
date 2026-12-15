@@ -67,6 +67,9 @@ pub struct PcPortServer {
     /// Private directory for native libraries built by `diverge`; removed
     /// when the last clone of the server is dropped.
     native_dir: Arc<tempfile::TempDir>,
+    /// One `diverge` at a time (each holds ~64 MiB of guest state plus a
+    /// library build with parallel compilers; security review M1, D85).
+    diverge_gate: Arc<tokio::sync::Semaphore>,
     #[allow(dead_code)] // read by the #[tool_handler] macro
     tool_router: ToolRouter<Self>,
 }
@@ -98,6 +101,7 @@ impl PcPortServer {
     pub fn new(ws: Workspace) -> Self {
         PcPortServer {
             ws: Arc::new(ws),
+            diverge_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             native_dir: Arc::new(
                 tempfile::Builder::new()
                     .prefix("pcport-mcp-native-")
@@ -191,6 +195,12 @@ impl PcPortServer {
             }
         }
         let keep = self.native_dir.clone();
+        let _permit = self
+            .diverge_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         to_result(
             blocking(move || {
                 let r = tools::diverge(&ws, &a.path, &opt);
