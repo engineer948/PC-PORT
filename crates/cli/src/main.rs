@@ -135,6 +135,11 @@ enum Cmd {
         /// per second.
         #[arg(long, requires = "window")]
         unthrottled: bool,
+        /// With `--window`: write the keyboard/gamepad input of this run as
+        /// a `--pad-script` to this file (replay it headless, e.g. with
+        /// `pc-port diverge --pad-script "$(cat file)"`).
+        #[arg(long, requires = "window")]
+        record_pad: Option<PathBuf>,
         /// Scripted pad input on port 0, counted in guest VSyncs:
         /// `<vsync>:<state>,...` e.g. `600:cross,606:none` (buttons joined
         /// with `+`, e.g. `cross+start`; sticks as `lx=0`, `ly=255`, `rx=`,
@@ -473,6 +478,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             frame,
             window,
             unthrottled,
+            record_pad,
             pad_script,
             audio_out,
             frame_at,
@@ -548,6 +554,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 frame_out: frame,
                 window,
                 unthrottled,
+                record_pad,
                 pad_script,
                 audio_out,
                 frame_at,
@@ -608,6 +615,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             opt.pad_script = pad_script;
             opt.rebuild = native_rebuild;
             opt.cc = cc;
+            opt.like_run = true;
             opt.fast_forward = match fast_forward {
                 FastForwardArg::Interp => tools::DivergeFastForward::Interp,
                 FastForwardArg::Native => tools::DivergeFastForward::Native,
@@ -765,6 +773,7 @@ struct RunOpts {
     frame_out: Option<PathBuf>,
     window: bool,
     unthrottled: bool,
+    record_pad: Option<PathBuf>,
     pad_script: Option<pc_port_runtime_ps2::pad::PadScript>,
     audio_out: Option<PathBuf>,
     frame_at: Vec<capture::FrameTarget>,
@@ -1100,6 +1109,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         frame_out,
         window,
         unthrottled,
+        record_pad,
         pad_script,
         audio_out,
         frame_at,
@@ -1194,7 +1204,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 }
             }
         };
-        window::run_windowed(
+        let recorded = window::run_windowed(
             &mut m,
             &mut session,
             max_steps,
@@ -1204,6 +1214,19 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             settings,
             settings_path.clone(),
         )?;
+        if let Some(path) = &record_pad {
+            let text: Vec<String> = recorded
+                .iter()
+                .map(|(v, p)| format!("{v}:{}", pc_port_runtime_ps2::pad::format_pad_state(p)))
+                .collect();
+            std::fs::write(path, text.join(","))
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!(
+                "pad input: {} events written to {}",
+                recorded.len(),
+                path.display()
+            );
+        }
         if let (Some((w, err)), Some(path)) = (wav_out, &audio_out) {
             let frames = w.data_bytes() / 4;
             w.finish()

@@ -54,6 +54,8 @@ struct App<'a> {
     last_present: Option<Instant>,
     /// Game fps + emulation speed, shown in the title and the terminal.
     fps: crate::fps::FpsMeter,
+    /// Host input by guest VSync, for `--record-pad` (replayable script).
+    recorded: Vec<(u64, pc_port_runtime_ps2::pad::PadInput)>,
     // Field order matters: the presenter must drop before the window.
     presenter: Option<WindowPresenter>,
     window: Option<Window>,
@@ -267,6 +269,16 @@ impl ApplicationHandler for App<'_> {
                 }
             }
             pads.input = input;
+            let at = pads.vsyncs + 1;
+            if self.recorded.last().map(|r| r.1) != Some(input)
+                && self.recorded.len() < pc_port_runtime_ps2::pad::MAX_SCRIPT_EVENTS
+                && (!self.recorded.is_empty() || input != Default::default())
+            {
+                match self.recorded.last_mut() {
+                    Some(last) if last.0 == at => last.1 = input,
+                    _ => self.recorded.push((at, input)),
+                }
+            }
         }
         let left = self.max_steps.saturating_sub(self.session.steps());
         let end = if left == 0 {
@@ -381,7 +393,7 @@ pub fn run_windowed<'a>(
     extra_audio: Option<AudioSink<'a>>,
     settings: Settings,
     settings_path: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<Vec<(u64, pc_port_runtime_ps2::pad::PadInput)>> {
     let event_loop = new_event_loop()?;
     let gamepads = match Gamepads::new() {
         Ok(g) => Some(g),
@@ -422,6 +434,7 @@ pub fn run_windowed<'a>(
         deadline: None,
         last_present: None,
         fps: Default::default(),
+        recorded: Vec::new(),
         presenter: None,
         window: None,
         last: None,
@@ -430,11 +443,13 @@ pub fn run_windowed<'a>(
     };
     let result = event_loop.run_app(&mut app);
     let error = app.error.take();
+    let recorded = std::mem::take(&mut app.recorded);
     drop(app);
     if let Some(e) = error {
         return Err(e);
     }
-    result.map_err(|e| anyhow!("--window: event loop failed: {e}"))
+    result.map_err(|e| anyhow!("--window: event loop failed: {e}"))?;
+    Ok(recorded)
 }
 
 /// `EventLoop::new`, turning winit's panics into errors: on X11 winit panics
