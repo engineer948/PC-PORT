@@ -27,9 +27,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   `--profile` speed, build time of the library. Open: fallback-log entries not used by `--native`; Windows/macOS
   library builds only checked by CI tests; a DLL rename failure keeps the temp build folder.
 ## ORDER
-0. **SCHEDULE 19d next** (19a D87 + 19c D88 done the same day, owner did not want to measure): VIF/VU1 + GS
-   transfers. Owner's PC shut down once during a full native rebuild (fixed: D86 opt-in learning, D87 jobs/progress).
-   Open: present from the GPU mirror (D88), `cpu_copies` in `vulkan_summary`, table-file compile time (D87).
+0. **Speed (19a/19c/19d done, D87–D89):** ask the owner for the FPS meter line in the world scene (was 3–5 VSync/s
+   = 5–8 % of PS2 before D89). If still low: VU1 microprogram lifting (35 ns/pair left), `Gs::vertex` allocations.
+   Owner report: the view "goes up" by itself in the world — check stick centre values (keyboard/gamepad, D73).
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
    a. **Check playing:** walk (`ly=0`), turn (`rx=255`), jump (cross), break/place blocks (R2/L2?) with `--frame-at`
       pictures 30 VSyncs apart; confirm the 4700 view change is movement and not a falling/looking-up camera.

@@ -115,6 +115,9 @@ pub struct Devices {
     pub clock: u64,
     /// Wall-clock profile (`run --profile`, D77); `None` = off.
     pub profile: Option<crate::profile::Profile>,
+    /// Route DMA/VIF1/VU1/GS transfers through the frozen pre-speed-up
+    /// paths (test oracle, see [`Devices::reference_paths`]).
+    reference: bool,
 }
 
 impl Default for Devices {
@@ -137,6 +140,7 @@ impl Default for Devices {
             timers: crate::timers::Timers::at_boot(),
             clock: 0,
             profile: None,
+            reference: false,
         }
     }
 }
@@ -149,6 +153,14 @@ fn device_addr(addr: u32) -> Option<u32> {
         addr
     };
     (DEV_BASE..DEV_END).contains(&phys).then_some(phys)
+}
+
+/// `qwc` qwords of RAM at `addr` as a slice when they lie inside `mem`
+/// without wrapping (what [`Devices::dma_qword`] reads byte by byte);
+/// `None` for scratchpad sources or wrapping ranges.
+fn dma_slice(mem: &[u8], addr: u32, qwc: u32) -> Option<&[[u8; 16]]> {
+    let (a, n) = (addr as usize, 16 * qwc as usize);
+    (addr & 0x8000_0000 == 0 && a + n <= mem.len()).then(|| mem[a..a + n].as_chunks::<16>().0)
 }
 
 /// Which VU memory a physical address falls in: (is_data, is_vu1, offset).
@@ -165,6 +177,16 @@ fn vu_window(a: u32) -> Option<(bool, bool, u32)> {
 }
 
 impl Devices {
+    /// Test oracle switch: `true` sends every DMA, VIF1 word, VU1 run and GS
+    /// transfer through the frozen reference implementations (the code before
+    /// the bulk/decode-cache speed-up), `false` (default) uses the fast paths.
+    /// Both must leave identical state; `tests/vsync_bench.rs` checks it.
+    pub fn reference_paths(&mut self, on: bool) {
+        self.reference = on;
+        self.vif1.set_reference(on);
+        self.gs.set_reference(on);
+    }
+
     /// Starts a profile section (`None` and one branch when profiling is off).
     pub fn prof_in(&mut self, c: crate::profile::Cat) -> Option<crate::profile::Cat> {
         self.profile.as_mut().map(|p| p.enter(c))
@@ -256,8 +278,106 @@ impl Devices {
     }
 
     /// Transfers `qwc` qwords from `addr` to channel `ch`; returns how many
-    /// were taken (fewer only when VIF1 stalls, D63).
+    /// were taken (fewer only when VIF1 stalls, D63). Whole blocks: GIF data
+    /// goes to [`pc_port_gpu_ps2::Gs::gif_qwords`], VIF1 data to
+    /// [`crate::vif::Vif1::words`] in one profile section (the same state as
+    /// [`Devices::sink_reference`], qword by qword).
     fn sink(&mut self, ch: usize, mem: &[u8], addr: u32, qwc: u32) -> u32 {
+        if self.reference {
+            return self.sink_reference(ch, mem, addr, qwc);
+        }
+        let gif_or_vif = ch == DMA_GIF || ch == DMA_VIF1;
+        if qwc == 0 || !gif_or_vif {
+            self.dma_qwords[ch] += qwc as u64;
+            if gif_or_vif {
+                self.gs_events();
+            }
+            return qwc;
+        }
+        let copy: Vec<[u8; 16]>;
+        let data = match dma_slice(mem, addr, qwc) {
+            Some(d) => d,
+            None => {
+                copy = (0..qwc)
+                    .map(|i| self.dma_qword(mem, addr.wrapping_add(16 * i)))
+                    .collect();
+                &copy[..]
+            }
+        };
+        let taken = if ch == DMA_GIF {
+            self.gif_many(data);
+            qwc
+        } else {
+            let prof = self.prof_in(crate::profile::Cat::VifVu1);
+            let ws = data.as_flattened().as_chunks::<4>().0;
+            let mut out = Vec::new();
+            let c = self.vif1.words(ws, &mut self.vu1, &mut out);
+            let taken = if self.vif1.stalled() {
+                // The rest of the qword with the stall is held in the VIF
+                // (D63); the DMA stops after that qword.
+                let q = c.saturating_sub(1) / 4;
+                for w in &ws[c..4 * (q + 1)] {
+                    self.vif1
+                        .word(u32::from_le_bytes(*w), &mut self.vu1, &mut out);
+                }
+                q as u32 + 1
+            } else {
+                qwc
+            };
+            self.vif1_out_many(out);
+            self.prof_out(prof);
+            taken
+        };
+        self.dma_qwords[ch] += taken as u64;
+        self.gs_events();
+        taken
+    }
+
+    /// Qwords into the GIF in one piece (fast path of [`Devices::gif`]).
+    fn gif_many(&mut self, qs: &[[u8; 16]]) {
+        if qs.is_empty() {
+            return;
+        }
+        self.gs.gif_qwords(qs);
+        if self.profile.is_some() {
+            self.prof_gs();
+        }
+        let room = MAX_GIF_LOG.saturating_sub(self.gif_log.len());
+        self.gif_log.extend_from_slice(&qs[..room.min(qs.len())]);
+    }
+
+    /// Feeds little-endian words to VIF1 (D62): TTE tag halves and FIFO
+    /// stores. Words after an i-bit stall are held (D63).
+    fn vif1_words(&mut self, bytes: &[u8]) {
+        if self.reference {
+            return self.vif1_words_reference(bytes);
+        }
+        let prof = self.prof_in(crate::profile::Cat::VifVu1);
+        let ws = bytes.as_chunks::<4>().0;
+        let mut out = Vec::new();
+        let c = self.vif1.words(ws, &mut self.vu1, &mut out);
+        for w in &ws[c..] {
+            self.vif1
+                .word(u32::from_le_bytes(*w), &mut self.vu1, &mut out);
+        }
+        self.vif1_out_many(out);
+        self.prof_out(prof);
+    }
+
+    /// [`Devices::vif1_out`] with the GIF qwords sent in one piece.
+    fn vif1_out_many(&mut self, out: Vec<crate::vif::VifOut>) {
+        let qs: Vec<[u8; 16]> = out
+            .into_iter()
+            .map(|crate::vif::VifOut::Gif(q)| q)
+            .collect();
+        self.gif_many(&qs);
+        if std::mem::take(&mut self.vif1.irq) {
+            self.irq_causes |= 1 << crate::intc::INTC_VIF1;
+        }
+    }
+
+    /// Frozen pre-speed-up [`Devices::sink`]: one qword at a time (oracle).
+    fn sink_reference(&mut self, ch: usize, mem: &[u8], addr: u32, qwc: u32) -> u32 {
         let mut taken = qwc;
         for i in 0..qwc {
             let q = self.dma_qword(mem, addr.wrapping_add(16 * i));
@@ -265,7 +385,7 @@ impl Devices {
             match ch {
                 DMA_GIF => self.gif(q),
                 DMA_VIF1 => {
-                    self.vif1_words(&q);
+                    self.vif1_words_reference(&q);
                     if self.vif1.stalled() {
                         taken = i + 1;
                         break;
@@ -280,7 +400,8 @@ impl Devices {
         taken
     }
 
-    /// One qword into the GIF (PATH3 from channel 2, PATH2 from VIF1).
+    /// One qword into the GIF (PATH3 from channel 2, PATH2 from VIF1);
+    /// reference path.
     fn gif(&mut self, q: [u8; 16]) {
         self.gs.gif_qword(&q);
         if self.profile.is_some() {
@@ -291,8 +412,8 @@ impl Devices {
         }
     }
 
-    /// Feeds little-endian words to VIF1 (D62).
-    fn vif1_words(&mut self, bytes: &[u8]) {
+    /// Feeds little-endian words to VIF1 (D62); reference path.
+    fn vif1_words_reference(&mut self, bytes: &[u8]) {
         let prof = self.prof_in(crate::profile::Cat::VifVu1);
         let mut out = Vec::new();
         for w in bytes.as_chunks::<4>().0 {

@@ -100,7 +100,68 @@ pub fn local_copy(vram: &mut [u32], blt: u64, pos: u64, rr: u64) -> CopyResult {
 /// pixels `first..` of the BITBLTBUF/TRXPOS/TRXREG transfer, row by row from
 /// (DSAX, DSAY); pixels past TRXREG's width × height are dropped. Returns
 /// the transfer's new pixel count. Unknown destination formats write nothing.
+///
+/// Walks whole row segments with a [`mem::Locator`] (equal to
+/// [`mem::locate`] by test) and stores 32-bit pixels as whole words; same
+/// result as [`image_pixels_reference`].
 pub fn image_pixels(vram: &mut [u32], blt: u64, pos: u64, rr: u64, first: u64, px: &[u32]) -> u64 {
+    let (dbp, dbw, dpsm) = (
+        bits(blt, 32, 14) as u32,
+        bits(blt, 48, 6) as u32,
+        bits(blt, 56, 6) as u8,
+    );
+    let (dx, dy) = (bits(pos, 32, 11) as u32, bits(pos, 48, 11) as u32);
+    let (w, h) = (bits(rr, 0, 12).max(1), bits(rr, 32, 12));
+    let total = w * h;
+    if first >= total {
+        return first;
+    }
+    let n = (px.len() as u64).min(total - first);
+    let Some(loc) = mem::Locator::new(dpsm, dbp * 64, dbw) else {
+        // Unknown format: nothing written, the cursor still advances.
+        return first + n;
+    };
+    let mut i = first;
+    let mut src = &px[..n as usize];
+    while !src.is_empty() {
+        let (x0, y) = ((i % w) as u32, dy + (i / w) as u32);
+        let run = ((w - x0 as u64) as usize).min(src.len());
+        let (row, rest) = src.split_at(run);
+        let x = dx + x0;
+        let l0 = loc.at(x, y);
+        if l0.bits == 32 {
+            for (k, &p) in row.iter().enumerate() {
+                vram[loc.at(x + k as u32, y).word] = p;
+            }
+        } else {
+            for (k, &p) in row.iter().enumerate() {
+                let l = loc.at(x + k as u32, y);
+                let m = l.mask();
+                vram[l.word] = (vram[l.word] & !(m << l.shift)) | ((p & m) << l.shift);
+            }
+        }
+        i += run as u64;
+        src = rest;
+    }
+    i
+}
+
+/// Frozen pre-speed-up [`image_pixels`] (one `locate` per pixel), kept as the
+/// test oracle: both must leave identical VRAM and return the same count.
+///
+/// Host→local pixels: writes `px` (raw values in the destination format) as
+/// pixels `first..` of the BITBLTBUF/TRXPOS/TRXREG transfer, row by row from
+/// (DSAX, DSAY); pixels past TRXREG's width × height are dropped. Returns
+/// the transfer's new pixel count. Unknown destination formats write nothing.
+#[doc(hidden)]
+pub fn image_pixels_reference(
+    vram: &mut [u32],
+    blt: u64,
+    pos: u64,
+    rr: u64,
+    first: u64,
+    px: &[u32],
+) -> u64 {
     let (dbp, dbw, dpsm) = (
         bits(blt, 32, 14) as u32,
         bits(blt, 48, 6) as u32,

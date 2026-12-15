@@ -403,6 +403,29 @@ pub fn arith(op: VuArith, src: VuSrc, acc: bool, dest: u8, fd: u8, fs: u8, ft: u
     }
 }
 
+/// `[acc][code]` → arithmetic form (see [`arith_table`]).
+type ArithTable = [[Option<(VuArith, VuSrc)>; 128]; 2];
+
+/// `(op, src)` of every arithmetic form by `[acc][6/7-bit code]`, built
+/// once from [`arith_forms`] / [`arith_code`] (the first form with a code
+/// wins, as in the linear search this table replaces).
+fn arith_table() -> &'static ArithTable {
+    use std::sync::OnceLock;
+    static T: OnceLock<ArithTable> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [[None; 128]; 2];
+        for (op, src, acc) in arith_forms() {
+            if let Some(c) = arith_code(op, src) {
+                let e = &mut t[acc as usize][c as usize & 0x7F];
+                if e.is_none() {
+                    *e = Some((op, src));
+                }
+            }
+        }
+        t
+    })
+}
+
 /// Decodes an upper word (flag bits 31..25 ignored).
 pub fn decode_upper(w: u32) -> Upper {
     let funct = w & 0x3F;
@@ -414,11 +437,7 @@ pub fn decode_upper(w: u32) -> Upper {
     } else {
         funct
     };
-    let found = arith_forms()
-        .into_iter()
-        .filter(|f| f.2 == acc)
-        .find(|&(op, src, _)| arith_code(op, src) == Some(code));
-    if let Some((op, src, _)) = found {
+    if let Some((op, src)) = arith_table()[acc as usize][code as usize & 0x7F] {
         if op == VuArith::Op && dest != DEST_XYZ {
             return Upper::Reserved(w & 0x07FF_FFFF);
         }
