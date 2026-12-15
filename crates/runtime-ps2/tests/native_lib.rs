@@ -455,3 +455,40 @@ fn cache_reuse_rebuild_and_key() {
     assert!(fourth.contains("native: building"), "{fourth}");
     assert_eq!(libs(), 2);
 }
+
+/// `--profile` splits instructions between native code and the interpreter
+/// and names the pcs where the interpreter took over.
+#[test]
+fn profile_reports_native_split() {
+    if !have_cc() {
+        return;
+    }
+    let (ops, data) = sema_program();
+    let elf = elf_bytes(&ops, &data);
+    let dir = tempfile::tempdir().unwrap();
+    let (n, _) = load_counting(&elf, dir.path());
+    let mut m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
+    let mut s = Session::new(&m);
+    s.set_native(Some(n));
+    s.set_profile(true);
+    s.run(&mut m, BIG);
+    let r = s.report();
+    assert_eq!(r.outcome, Outcome::Exited(3));
+    let p = r.profile.expect("profile");
+    let ns = &p.native_stats;
+    assert!(ns.native_insns > 0 && ns.runs > 0, "{ns:?}");
+    assert_eq!(
+        ns.stop_service + ns.stop_syscall + ns.stop_need_interp,
+        ns.runs
+    );
+    // Every syscall of main (5) stops native code.
+    assert!(ns.stop_syscall >= 5, "{ns:?}");
+    assert!(
+        ns.native_insns + ns.interp_insns <= r.steps,
+        "{ns:?} {}",
+        r.steps
+    );
+    let top = ns.top_fallbacks(3);
+    assert!(top.iter().map(|t| t.2).sum::<u64>() <= ns.interp_insns);
+    assert!(p.native.calls == ns.runs, "{} {}", p.native.calls, ns.runs);
+}

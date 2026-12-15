@@ -1372,6 +1372,28 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             for (n, ms, calls, pct) in p.lines() {
                 eprintln!("[pc-port]   {n:<12} {ms:>10.1} ms {pct:>5.1} %  {calls} calls");
             }
+            let ns = &p.native_stats;
+            if ns.runs > 0 {
+                let all = (ns.native_insns + ns.interp_insns).max(1) as f64;
+                eprintln!(
+                    "[pc-port] native split: {} insns native ({:.1} %), {} interpreted; {} native runs \
+                     (service {}, syscall {}, need interpreter {})",
+                    ns.native_insns,
+                    100.0 * ns.native_insns as f64 / all,
+                    ns.interp_insns,
+                    ns.runs,
+                    ns.stop_service,
+                    ns.stop_syscall,
+                    ns.stop_need_interp
+                );
+                eprintln!("[pc-port] top interpreted pcs (pc, times, insns):");
+                for (pc, c, i) in ns.top_fallbacks(15) {
+                    eprintln!(
+                        "[pc-port]   {pc:#010x} {c:>10} {i:>14}  {:5.1} %",
+                        100.0 * i as f64 / all
+                    );
+                }
+            }
         }
         for u in &r.unimplemented {
             eprintln!(

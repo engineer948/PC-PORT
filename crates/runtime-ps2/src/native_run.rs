@@ -184,10 +184,14 @@ pub fn native_loop(
         let pc = st.reg(PC) as u32;
         if st.reg(DS) != 0 || !native.is_entry(pc) {
             // Interpreter until a lifted entry (it checks events itself).
+            let from = pc;
             let (end, n) = interp_loop(image, mm, rf, st, hs, out, max_steps - steps, &mut |s| {
                 s.reg(DS) == 0 && native.is_entry(s.reg(PC) as u32)
             });
             steps += n;
+            if let Some(p) = hs.devices.profile.as_mut() {
+                p.native_stats.interp(from, n);
+            }
             match end {
                 LoopEnd::Stopped => continue,
                 LoopEnd::Done(o) => return (LoopEnd::Done(o), steps),
@@ -206,12 +210,25 @@ pub fn native_loop(
         st.regs[CLK.0 as usize] = start;
         st.regs[CLK_LIMIT.0 as usize] = limit(hs, chunk_end);
         st.regs[count.0 as usize] = start & 0xFFFF_FFFF;
+        let prof = hs.devices.prof_in(crate::profile::Cat::Native);
         let stop = {
             let mut host = Host { hs, chunk_end };
             let GuestState { regs, mem } = st;
             native.run(regs, mem, &mut host)
         };
+        hs.devices.prof_out(prof);
         let clk = st.reg(CLK);
+        if let Some(p) = hs.devices.profile.as_mut() {
+            let ns = &mut p.native_stats;
+            ns.runs += 1;
+            ns.native_insns += clk.saturating_sub(start);
+            match stop {
+                NativeStop::Service => ns.stop_service += 1,
+                NativeStop::Syscall => ns.stop_syscall += 1,
+                NativeStop::NeedInterp => ns.stop_need_interp += 1,
+                NativeStop::Trap(_) => {}
+            }
+        }
         hs.intc.clock = hs.intc.clock.max(clk);
         hs.devices.clock = hs.intc.clock;
         steps += clk.saturating_sub(start);
