@@ -25,6 +25,54 @@ pub enum Cat {
     DmaOther,
     IopVsync,
     Syscall,
+    /// Lifted code (`run --native`, D84), excluding device work it causes.
+    Native,
+}
+
+/// Where instructions ran in a `run --native` profile (`--profile`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeStats {
+    /// Instructions executed by lifted code / by the interpreter (handlers
+    /// and thread switches included in the latter).
+    pub native_insns: u64,
+    pub interp_insns: u64,
+    /// Calls into lifted code and how they ended.
+    pub runs: u64,
+    pub stop_service: u64,
+    pub stop_syscall: u64,
+    pub stop_need_interp: u64,
+    /// pc where the interpreter took over → (times, instructions it ran
+    /// until the next lifted entry). Capped at [`MAX_FALLBACK_PCS`] pcs.
+    pub fallback: std::collections::HashMap<u32, (u64, u64)>,
+}
+
+/// Distinct fallback pcs kept in [`NativeStats::fallback`].
+pub const MAX_FALLBACK_PCS: usize = 4096;
+
+impl NativeStats {
+    /// Records an interpreter stretch that started at `pc`.
+    pub fn interp(&mut self, pc: u32, insns: u64) {
+        self.interp_insns += insns;
+        let n = self.fallback.len();
+        if let Some(e) = self.fallback.get_mut(&pc) {
+            e.0 += 1;
+            e.1 += insns;
+        } else if n < MAX_FALLBACK_PCS {
+            self.fallback.insert(pc, (1, insns));
+        }
+    }
+
+    /// The `n` fallback pcs with the most interpreted instructions.
+    pub fn top_fallbacks(&self, n: usize) -> Vec<(u32, u64, u64)> {
+        let mut v: Vec<_> = self
+            .fallback
+            .iter()
+            .map(|(&pc, &(c, i))| (pc, c, i))
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
 }
 
 /// Time and entry count of one category.
@@ -47,6 +95,10 @@ pub struct Profile {
     /// GPU replay of the recorded draws at the end of each chunk (D82,
     /// `--renderer vulkan`; includes waiting for the GPU).
     pub gs_vulkan: Stat,
+    /// Time inside lifted code (`run --native`).
+    pub native: Stat,
+    /// Native vs interpreter instruction split (`run --native`).
+    pub native_stats: NativeStats,
     cur: Cat,
     last: Option<Instant>,
     /// Time credited to other categories during the current section.
@@ -64,6 +116,8 @@ impl Default for Profile {
             iop_vsync: Stat::default(),
             syscall: Stat::default(),
             gs_vulkan: Stat::default(),
+            native: Stat::default(),
+            native_stats: NativeStats::default(),
             cur: Cat::Ee,
             last: None,
             sub: Duration::ZERO,
@@ -81,6 +135,7 @@ impl Profile {
             Cat::DmaOther => Some(&mut self.dma_other),
             Cat::IopVsync => Some(&mut self.iop_vsync),
             Cat::Syscall => Some(&mut self.syscall),
+            Cat::Native => Some(&mut self.native),
         }
     }
 
@@ -138,7 +193,7 @@ impl Profile {
     }
 
     /// The timed categories in report order.
-    pub fn rows(&self) -> [(&'static str, Stat); 7] {
+    pub fn rows(&self) -> [(&'static str, Stat); 8] {
         [
             ("gs_draw", self.gs_draw),
             ("gs_transfer", self.gs_transfer),
@@ -147,6 +202,7 @@ impl Profile {
             ("iop_vsync", self.iop_vsync),
             ("syscall", self.syscall),
             ("gs_vulkan", self.gs_vulkan),
+            ("native_code", self.native),
         ]
     }
 

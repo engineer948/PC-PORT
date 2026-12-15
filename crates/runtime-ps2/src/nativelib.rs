@@ -261,22 +261,110 @@ pub fn load_or_build(
     rebuild: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<Box<dyn NativeCode>, String> {
-    let elf =
-        std::fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
-    let dir: PathBuf = match cache_dir {
+    load_or_build_with(
+        image,
+        elf_path,
+        cache_dir,
+        cc,
+        rebuild,
+        &BTreeSet::new(),
+        log,
+    )
+}
+
+/// The cache folder of [`load_or_build`]: `cache_dir`, else `pcport-native/`
+/// next to the ELF.
+pub fn cache_dir_for(elf_path: &Path, cache_dir: Option<&Path>) -> PathBuf {
+    match cache_dir {
         Some(d) => d.to_path_buf(),
         None => elf_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .join("pcport-native"),
-    };
-    let known = BTreeSet::new();
+    }
+}
+
+/// Learned entries of an ELF (D86): `<cache dir>/<elf file name>.entries.txt`.
+pub fn entries_path(elf_path: &Path, cache_dir: Option<&Path>) -> PathBuf {
+    let name = elf_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "elf".into());
+    cache_dir_for(elf_path, cache_dir).join(format!("{name}.entries.txt"))
+}
+
+/// Interpreted stretches shorter than this (in total per pc) are not worth
+/// a lifted entry (D86).
+pub const MIN_LEARNED_INSNS: u64 = 64;
+
+/// Reads learned entries (missing file = none; a malformed file is
+/// reported and ignored).
+pub fn read_entries(path: &Path, log: &mut dyn FnMut(&str)) -> BTreeSet<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => crate::native::parse_entry_list(&t).unwrap_or_else(|e| {
+            log(&format!("native: ignoring {} ({e})", path.display()));
+            BTreeSet::new()
+        }),
+        Err(_) => BTreeSet::new(),
+    }
+}
+
+/// Adds the fallback pcs of a run with at least [`MIN_LEARNED_INSNS`]
+/// interpreted instructions to `known` (capped) and writes the file when
+/// something new was learned. Returns the number of new entries.
+pub fn learn_entries(
+    path: &Path,
+    known: &BTreeSet<u64>,
+    fallbacks: &std::collections::BTreeMap<u32, u64>,
+) -> Result<usize, String> {
+    let mut all = known.clone();
+    let mut new = 0;
+    for (&pc, &n) in fallbacks {
+        if n >= MIN_LEARNED_INSNS
+            && all.len() < crate::native::MAX_KNOWN_ENTRIES
+            && all.insert(pc as u64)
+        {
+            new += 1;
+        }
+    }
+    if new == 0 {
+        return Ok(0);
+    }
+    let text: String = std::iter::once(
+        "# pcs where lifted code fell back to the interpreter (learned by run --native, D86)\n"
+            .to_string(),
+    )
+    .chain(all.iter().map(|a| format!("{a:#010x}\n")))
+    .collect();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(new)
+}
+
+/// [`load_or_build`] with extra lifted entries `known` (D86: learned
+/// fallback pcs); the cache key covers them.
+pub fn load_or_build_with(
+    image: &CodeImage,
+    elf_path: &Path,
+    cache_dir: Option<&Path>,
+    cc: Option<&str>,
+    rebuild: bool,
+    known: &BTreeSet<u64>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Box<dyn NativeCode>, String> {
+    let elf =
+        std::fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
+    let dir = cache_dir_for(elf_path, cache_dir);
     // Lifting takes seconds even for big games; compiling takes minutes.
-    let parts = emit_native_library_parts(image, &known).map_err(|e| e.to_string())?;
+    let parts = emit_native_library_parts(image, known).map_err(|e| e.to_string())?;
     let stem = format!(
         "pcport-{}-abi{NATIVE_ABI}",
-        &cache_key(image, &elf, &known, &parts)[..32]
+        &cache_key(image, &elf, known, &parts)[..32]
     );
     let file = dir.join(pc_port_difftest::cc::shared_library_file_name(&stem));
     let nregs = pc_port_arch_mips::MipsArch::new().reg_file().len();

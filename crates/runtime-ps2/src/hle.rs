@@ -100,6 +100,10 @@ pub struct HleState {
     pub stdout_total: usize,
     /// Sorted by first occurrence; capped at [`MAX_UNIMPLEMENTED`] entries.
     pub unimplemented: Vec<UnimplementedSyscall>,
+    /// `run --native` (D86): pcs (with `ds = 0`) where native code handed
+    /// over to the interpreter → instructions interpreted from there.
+    /// Capped at `native::MAX_KNOWN_ENTRIES` distinct pcs.
+    pub native_fallbacks: std::collections::BTreeMap<u32, u64>,
     /// Lowest address of the main thread's stack (set by `SetupThread`).
     pub stack_bottom: Option<u32>,
     /// Heap end (set by `SetupHeap`, read by `EndOfHeap`).
