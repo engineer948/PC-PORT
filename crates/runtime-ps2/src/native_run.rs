@@ -185,12 +185,23 @@ pub fn native_loop(
         if st.reg(DS) != 0 || !native.is_entry(pc) {
             // Interpreter until a lifted entry (it checks events itself).
             let from = pc;
+            let in_delay_slot = st.reg(DS) != 0;
             let (end, n) = interp_loop(image, mm, rf, st, hs, out, max_steps - steps, &mut |s| {
                 s.reg(DS) == 0 && native.is_entry(s.reg(PC) as u32)
             });
             steps += n;
             if let Some(p) = hs.devices.profile.as_mut() {
                 p.native_stats.interp(from, n);
+            }
+            if !in_delay_slot {
+                let len = hs.native_fallbacks.len();
+                match hs.native_fallbacks.get_mut(&from) {
+                    Some(v) => *v += n,
+                    None if len < crate::native::MAX_KNOWN_ENTRIES => {
+                        hs.native_fallbacks.insert(from, n);
+                    }
+                    None => {}
+                }
             }
             match end {
                 LoopEnd::Stopped => continue,

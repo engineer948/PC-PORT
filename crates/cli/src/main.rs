@@ -796,12 +796,23 @@ fn attach_native(
         eprintln!("native: off (cannot locate the ELF file); using the interpreter");
         return false;
     };
-    match pc_port_runtime_ps2::nativelib::load_or_build(
+    use pc_port_runtime_ps2::nativelib;
+    // Entries learned from earlier runs (D86): pcs where lifted code fell
+    // back to the interpreter, lifted as entries this time.
+    let known = nativelib::read_entries(
+        &nativelib::entries_path(elf, opts.dir.as_deref()),
+        &mut |s| eprintln!("{s}"),
+    );
+    if !known.is_empty() {
+        eprintln!("native: {} learned entries", known.len());
+    }
+    match nativelib::load_or_build_with(
         m.image(),
         elf,
         opts.dir.as_deref(),
         opts.cc.as_deref(),
         opts.rebuild,
+        &known,
         &mut |s| eprintln!("{s}"),
     ) {
         Ok(code) => {
@@ -901,6 +912,28 @@ fn print_diverge(r: &tools::DivergeOut) {
         println!("{:>10}  {}  {}", i.addr, i.bytes, i.text);
     }
     println!("{}", d.hint);
+}
+
+/// After a `run --native`: stores the pcs where lifted code fell back to
+/// the interpreter, so the next start lifts them too (D86).
+fn learn_native_entries(
+    session: &pc_port_runtime_ps2::Session,
+    elf: Option<&std::path::Path>,
+    opts: &NativeOpts,
+) {
+    use pc_port_runtime_ps2::nativelib;
+    let Some(elf) = elf else { return };
+    let path = nativelib::entries_path(elf, opts.dir.as_deref());
+    let known = nativelib::read_entries(&path, &mut |_| {});
+    let interp: u64 = session.hs.native_fallbacks.values().sum();
+    match nativelib::learn_entries(&path, &known, &session.hs.native_fallbacks) {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "native: learned {n} new entries ({interp} instructions ran in the interpreter); \
+             the next --native start compiles them (rebuild takes a while once)"
+        ),
+        Err(e) => eprintln!("native: could not save learned entries: {e}"),
+    }
 }
 
 /// `run --renderer` (D82).
@@ -1170,6 +1203,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         if let Some(h) = &hw {
             eprintln!("{}", vulkan_summary(&h.borrow()));
         }
+        if let (true, Some(n)) = (native_on, &native) {
+            learn_native_entries(&session, elf.as_deref(), n);
+        }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)
@@ -1232,6 +1268,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         }
         if let Some(h) = &hw {
             eprintln!("{}", vulkan_summary(&h.borrow()));
+        }
+        if let (true, Some(n)) = (native_on, &native) {
+            learn_native_entries(&session, elf.as_deref(), n);
         }
         (session.report(), Vec::new())
     };

@@ -492,3 +492,78 @@ fn profile_reports_native_split() {
     assert!(top.iter().map(|t| t.2).sum::<u64>() <= ns.interp_insns);
     assert!(p.native.calls == ns.runs, "{} {}", p.native.calls, ns.runs);
 }
+
+/// D86: a function reached only through `jalr` (a function pointer) is not
+/// discovered, so it runs in the interpreter; its pc is recorded, and a
+/// library built with the learned entries runs it natively.
+#[test]
+fn learned_entries_move_pointer_calls_to_native_code() {
+    use pc_port_runtime_ps2::nativelib::{
+        entries_path, learn_entries, load_or_build_with, read_entries,
+    };
+    if !have_cc() {
+        return;
+    }
+    const FUNC: u32 = CODE + 0x200;
+    const T9: u8 = 25;
+    let mut ops = vec![li(S0, 0)];
+    let top = ops.len();
+    ops.extend(la(T9, FUNC));
+    ops.push(Op::Jalr { rd: RA, rs: T9 });
+    ops.push(NOP);
+    ops.push(imm(AluImm::Addiu, S0, S0, 1));
+    ops.push(li(T0, 20));
+    let at = ops.len();
+    ops.push(br(Br2::Bne, S0, T0, at, top));
+    ops.push(NOP);
+    ops.extend(exit_with(V0));
+    ops.resize(((FUNC - CODE) / 4) as usize, NOP);
+    // FUNC: v0 += 1 a hundred times, straight-line (no interior entries:
+    // a loop's back-edge target would become a resume point).
+    for _ in 0..100 {
+        ops.push(imm(AluImm::Addiu, V0, V0, 1));
+    }
+    ops.extend([Op::Jr { rs: RA }, NOP]);
+    let elf = elf_bytes(&ops, &[0u8; 16]);
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("prog.elf");
+    std::fs::write(&elf_path, &elf).unwrap();
+    let cache = dir.path().join("cache");
+    let (reference, _) = run_session(&elf, None, BIG);
+    assert_eq!(reference.outcome, Outcome::Exited(2000));
+    let run = |known: &std::collections::BTreeSet<u64>| {
+        let mut m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
+        let lib = load_or_build_with(
+            m.image(),
+            &elf_path,
+            Some(&cache),
+            None,
+            false,
+            known,
+            &mut |_| {},
+        )
+        .expect("library");
+        let mut s = Session::new(&m);
+        s.set_native(Some(lib));
+        s.run(&mut m, BIG);
+        assert_eq!(report_lines(&s.report()), report_lines(&reference));
+        s.hs.native_fallbacks.clone()
+    };
+    let path = entries_path(&elf_path, Some(&cache));
+    assert!(read_entries(&path, &mut |_| {}).is_empty());
+    let first = run(&Default::default());
+    let at_func = first.get(&FUNC).copied().unwrap_or(0);
+    assert!(at_func >= 20 * 100, "FUNC not interpreted: {first:?}");
+    assert!(learn_entries(&path, &Default::default(), &first).unwrap() >= 1);
+    let known = read_entries(&path, &mut |_| {});
+    assert!(known.contains(&(FUNC as u64)), "{known:?}");
+    let second = run(&known);
+    assert!(!second.contains_key(&FUNC), "{second:?}");
+    let total = |m: &std::collections::BTreeMap<u32, u64>| m.values().sum::<u64>();
+    assert!(
+        total(&second) * 10 < total(&first),
+        "{second:?} vs {first:?}"
+    );
+    // Nothing new to learn: the file is left alone.
+    assert_eq!(learn_entries(&path, &known, &second).unwrap(), 0);
+}
