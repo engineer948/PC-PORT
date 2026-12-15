@@ -5,14 +5,10 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-
 ## Where we are (2026-12-15, after D85)
-- **North star TyraCraft** (D28/D29): ELF + assets come from the owner per session (ELF sha256 f4f62a54…7b1eb;
-  github.com/Wellinator/tyracraft release v0.86.140, `ASSETS.7z` sha256 2505a87b…a661; extract with py7zr, LESSONS)
-  into `.quarantine/tyracraft-assets/`. Not uploaded this session.
-- **D80:** after Cross at VSync 4520 the world is drawn, ~20 updates/s of guest time, sticks change the view. Debug
-  flags: `--pc-histogram-from N`, `--peek a,b`, `--fpu-watch-from N`, `--frame-at`, `--profile` (D77/D80).
-- Settings D79/D81 (`cli/src/settings.rs`, `overlay.rs`, FSR in `gpu-vk`); speed D77/D78: EE interpreter ~28M insns/s.
+- **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
+  the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
+  4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
 - **Native ports 1 (D83):** `clk`/`clk_limit` pseudo-registers, loop exits in `arch-mips/src/lift.rs`, codegen bus
   mode, `PortRt`, tests `port-rt/tests/{native,native_reports}.rs`. Open: a native non-SYSCALL trap stops in C
   without writing the report; COP0 Count in native code only updates when the runtime runs; the bus clock `clk + 1`
@@ -30,8 +26,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   then `run tyracraft.elf --native --stop-at-vsync 4700 --pad-script … --frame-at …` vs the interpreter (same frames?),
   `--profile` speed, build time of the library. Open: fallback-log entries not used by `--native`; Windows/macOS
   library builds only checked by CI tests; a DLL rename failure keeps the temp build folder.
-
 ## ORDER
+0. **Owner ran `--native --renderer vulkan --profile` on Fedora (RTX 5060, 2026-12-15):** world loads, 2.3G insns in
+   77.6 s: ee_and_rest 50.4 s (only ~46M insns/s, ×1.6 vs interpreter → most code likely still interpreted),
+   gs_vulkan 20.4 s (468 flushes, 48k submits, 96k dispatches → batch prims), vif_vu1 4.0 s. `--profile` now prints
+   the native/interpreter split + top interpreted pcs: ask the owner for that output, then lift/feed those pcs
+   (computed-jump targets, handlers: `known` entries from the fallback log) before 19b.
 1. **OWNER GOAL: TyraCraft PLAYABLE** (ELF needed for a/b; without it do c/2).
    a. **Check playing:** walk (`ly=0`), turn (`rx=255`), jump (cross), break/place blocks (R2/L2?) with `--frame-at`
       pictures 30 VSyncs apart; confirm the 4700 view change is movement and not a falling/looking-up camera.
