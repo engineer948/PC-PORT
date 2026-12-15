@@ -218,10 +218,9 @@ enum Cmd {
         /// With `--native`: rebuild the library even if one is cached.
         #[arg(long, requires = "native")]
         native_rebuild: bool,
-        /// With `--native`: learn the pcs where lifted code fell back to the
-        /// interpreter and lift them on the next start (D86). The rebuild
-        /// can be large (minutes to an hour, several GB of RAM); off by
-        /// default.
+        /// With `--native`: record the pcs where lifted code fell back to the
+        /// interpreter; the next `--native` start lifts them (D86). Entries
+        /// learned earlier are used with or without this flag.
         #[arg(long, requires = "native")]
         native_learn: bool,
         /// With `--native`: C compiler to use (default: $PCPORT_CC, clang,
@@ -809,14 +808,12 @@ fn attach_native(
     use pc_port_runtime_ps2::nativelib;
     // Entries learned from earlier runs (D86): pcs where lifted code fell
     // back to the interpreter, lifted as entries this time.
-    let known = if opts.learn {
-        nativelib::read_entries(
-            &nativelib::entries_path(elf, opts.dir.as_deref()),
-            &mut |s| eprintln!("{s}"),
-        )
-    } else {
-        Default::default()
-    };
+    // Entries learned earlier are always used (builds are incremental since
+    // D87); `--native-learn` only decides whether new ones are recorded.
+    let known = nativelib::read_entries(
+        &nativelib::entries_path(elf, opts.dir.as_deref()),
+        &mut |s| eprintln!("{s}"),
+    );
     if !known.is_empty() {
         eprintln!("native: {} learned entries", known.len());
     }

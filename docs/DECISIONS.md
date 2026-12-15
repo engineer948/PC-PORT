@@ -1484,3 +1484,6 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - **Owner run (same day):** 145 of 146 parts cached, the last part never finished (killed / 30-min timeout each
   try). Parts over 8 MiB of C (`BIG_PART_BYTES`) now compile with `-O0` (object name covers the flags); the summary
   line prints the largest part size so the next report shows whether this was the cause.
+- Learned entries are used by every `--native` start when the file exists (builds are incremental now); only
+  recording new ones needs `--native-learn` (owner measured without the flag and got the small library again).
+  Owner profile with native EE: vif_vu1 ≈ 24 ms, gs_transfer ≈ 13 ms, dma ≈ 5 ms, gs_vulkan ≈ 8 ms per VSync → 19d.
