@@ -149,6 +149,9 @@ enum Bug {
     ExtraClock,
     /// Return `Syscall` at a pc that is no syscall.
     FalseSyscall,
+    /// Not a bug: the host lowered `clk_limit` (an interrupt became due
+    /// during a device access); the reference never sees that.
+    LimitDrop,
 }
 
 /// The interpreter dressed up as lifted code: every pc in the code segment
@@ -248,6 +251,7 @@ impl NativeCode for FakeNative {
             Bug::FlipV0 => regs[V0 as usize] ^= 1,
             Bug::PokeRam => mem[(DATA + 0x800) as usize] ^= 0x5A,
             Bug::ExtraClock => regs[CLK.0 as usize] += 1,
+            Bug::LimitDrop => regs[CLK_LIMIT.0 as usize] = regs[CLK.0 as usize],
             Bug::FalseSyscall if stop != NativeStop::Syscall => return NativeStop::Syscall,
             _ => {}
         }
@@ -304,6 +308,13 @@ fn correct_native_code_never_diverges() {
     assert_eq!(r.state.checks, r.state.native_runs);
     assert!(r.state.checks > 2 * ITER as u64, "{}", r.state.checks);
     assert!(r.state.checked_steps > 15 * ITER as u64);
+}
+
+#[test]
+fn clk_limit_changes_are_not_divergences() {
+    let r = run(Bug::LimitDrop, 5, CheckConfig::default());
+    assert!(r.state.divergence.is_none(), "{:?}", r.state.divergence);
+    assert!(matches!(r.outcome, Some(Outcome::Exited(_))));
 }
 
 fn expect(bug: Bug, kind: DivergeKind) -> diverge::Divergence {
