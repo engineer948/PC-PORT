@@ -208,3 +208,64 @@ fn clean_program_has_no_divergence_and_writes_nothing_to_the_workspace() {
         .contains("never instructions"));
     assert!(json["divergence"].is_null());
 }
+
+/// Tight loop of device reads (`lw` from the EE register range), then `Exit(0)`.
+fn device_loop_elf(iters: u32) -> Vec<u8> {
+    let (t0, t1, t2, v1) = (8, 9, 10, 3);
+    let mut ops = Vec::new();
+    ops.extend(li32(t0, 0x1000_0000));
+    ops.extend(li32(t1, iters));
+    let top = ops.len();
+    ops.push(Op::Mem {
+        op: Mem::Lw,
+        rt: t2,
+        base: t0,
+        imm: 0x10,
+    });
+    ops.push(addiu(t1, t1, -1));
+    let at = ops.len();
+    ops.push(Op::Br2 {
+        op: Br2::Bne,
+        rs: t1,
+        rt: 0,
+        off: top as i16 - at as i16 - 1,
+    });
+    ops.push(NOP);
+    ops.push(addiu(4, 0, 0));
+    ops.push(addiu(v1, 0, SYS_EXIT as i16));
+    ops.push(Op::Syscall { code: 0 });
+    let code: Vec<u8> = ops.iter().flat_map(|o| encode(o).to_le_bytes()).collect();
+    build_elf32(CODE, &[(CODE, &code, PF_R | PF_X)], &[])
+}
+
+/// Several concurrent `diverge` calls of one MCP server share its private
+/// native directory, hence the same library file and (dlopen returns the
+/// already loaded handle) the same library-global host pointer. Each run
+/// must still see only its own device accesses.
+#[test]
+fn concurrent_calls_on_one_library_do_not_mix_hosts() {
+    if !have_cc() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("t.elf"), device_loop_elf(300_000)).unwrap();
+    let w = std::sync::Arc::new(Workspace::confined(d.path()).unwrap());
+    let native = tempfile::tempdir().unwrap();
+    let opt = DivergeToolOptions::new(NativeDir::Dir(native.path().to_path_buf()));
+    // Build once, so every thread loads the cached file.
+    let first = tools::diverge(&w, "t.elf", &opt).unwrap();
+    assert!(first.divergence.is_none(), "{first:#?}");
+    let results: Vec<_> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..4)
+            .map(|_| {
+                let (w, o) = (w.clone(), opt.clone());
+                s.spawn(move || tools::diverge(&w, "t.elf", &o).unwrap())
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in results {
+        assert!(r.divergence.is_none(), "{r:#?}");
+        assert_eq!(r.outcome, "exited 0", "{r:#?}");
+    }
+}
