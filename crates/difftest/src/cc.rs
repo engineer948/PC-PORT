@@ -123,6 +123,102 @@ pub fn shared_library_file_name(stem: &str) -> String {
     }
 }
 
+/// Flags of one library object compile (hashed into object cache names).
+pub fn object_flags() -> Vec<&'static str> {
+    let mut v = vec!["-std=c11", "-O1"];
+    if !cfg!(windows) {
+        v.extend(["-fPIC", "-fvisibility=hidden"]);
+    }
+    v.push("-c");
+    v
+}
+
+/// Compiler identity for object cache names: the command and the first
+/// 2 KiB of its `--version` output.
+pub fn compiler_identity(cc: &str) -> String {
+    let v = Command::new(cc)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    format!("{cc}\n{}", truncate(&v, 2048))
+}
+
+/// One object to compile: C text and the final object path.
+pub struct ObjectJob<'a> {
+    pub source: &'a str,
+    pub out: PathBuf,
+}
+
+/// Compiles each job's source to its `out` with at most `jobs` compiler
+/// processes. Work happens in `build_dir` (source and a temporary object);
+/// the object is renamed into place only when the compile succeeded, so a
+/// killed build never leaves a half object. `progress(done, total)` is called
+/// after each finished object (from worker threads).
+pub fn compile_objects(
+    cc: &str,
+    work: &[ObjectJob<'_>],
+    build_dir: &Path,
+    jobs: usize,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let errors = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..jobs.clamp(1, work.len().max(1)) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= work.len() {
+                    break;
+                }
+                let c = build_dir.join(format!("part_{i}.c"));
+                let tmp = build_dir.join(format!("part_{i}.o.tmp"));
+                let r = std::fs::write(&c, work[i].source)
+                    .map_err(|e| format!("write C source: {e}"))
+                    .and_then(|()| {
+                        let mut cmd = Command::new(cc);
+                        cmd.args(object_flags()).arg("-o").arg(&tmp).arg(&c);
+                        run_checked(cmd, build_dir, "C compiler")
+                    })
+                    .and_then(|()| {
+                        std::fs::rename(&tmp, &work[i].out)
+                            .map_err(|e| format!("cannot store object: {e}"))
+                    });
+                let _ = std::fs::remove_file(&c);
+                let _ = std::fs::remove_file(&tmp);
+                match r {
+                    Ok(()) => progress(done.fetch_add(1, Ordering::SeqCst) + 1, work.len()),
+                    Err(e) => {
+                        errors.lock().unwrap().push(e);
+                        next.store(work.len(), Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    match errors.into_inner().unwrap().into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Links object files into `dir/<shared library file for stem>`.
+pub fn link_shared_library(
+    cc: &str,
+    objs: &[PathBuf],
+    dir: &Path,
+    stem: &str,
+) -> Result<PathBuf, String> {
+    let lib = dir.join(shared_library_file_name(stem));
+    let mut cmd = Command::new(cc);
+    cmd.arg("-shared").arg("-o").arg(&lib).args(objs);
+    run_checked(cmd, dir, "linker")?;
+    Ok(lib)
+}
+
 fn library_flags(cmd: &mut Command) {
     cmd.arg("-std=c11").arg("-O1");
     if !cfg!(windows) {

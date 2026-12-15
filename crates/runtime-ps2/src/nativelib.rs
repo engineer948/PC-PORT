@@ -23,9 +23,7 @@
 //! returns the same mapping and globals), so every run holds a process-wide
 //! lock.
 
-use crate::native::{
-    compile_library_parts, emit_native_library_parts, LibraryParts, SPLIT_THRESHOLD,
-};
+use crate::native::{emit_native_library_parts, LibraryParts};
 use crate::native_run::{NativeCode, NativeHost, NativeStop};
 use pc_port_core::{Arch, CodeImage};
 use sha2::{Digest, Sha256};
@@ -246,6 +244,183 @@ fn cache_key(image: &CodeImage, elf: &[u8], known: &BTreeSet<u64>, parts: &Libra
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Emitted C above this many bytes is refused without compiling (a runaway
+/// lift must not fill the disk or the owner's patience; security review M2).
+pub const MAX_C_BYTES: usize = 1 << 30;
+/// Object cache size above which unused objects are deleted after a build.
+pub const OBJ_CACHE_LIMIT: u64 = 2 << 30;
+/// `.build-*` folders older than this are leftovers of killed builds.
+pub const STALE_BUILD_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What an incremental build did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildStats {
+    /// Compilation units (window parts plus the table file).
+    pub parts: usize,
+    pub cached: usize,
+    pub compiled: usize,
+    pub c_bytes: usize,
+}
+
+/// Object cache name: SHA-256 (first 32 hex) over compiler identity, flags
+/// and source text.
+fn object_name(identity: &str, flags: &[&str], source: &str) -> String {
+    let mut h = Sha256::new();
+    for t in std::iter::once(identity).chain(flags.iter().copied()) {
+        h.update((t.len() as u64).to_le_bytes());
+        h.update(t.as_bytes());
+    }
+    h.update((source.len() as u64).to_le_bytes());
+    h.update(source.as_bytes());
+    let d = h.finalize();
+    d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Removes `.build-*` folders in `dir` last modified more than `max_age` ago.
+pub fn clean_stale_builds(dir: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if e.file_name().to_string_lossy().starts_with(".build-")
+            && old
+            && std::fs::remove_dir_all(e.path()).is_ok()
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// When the objects in `obj_dir` total more than `limit` bytes, deletes the
+/// ones not named in `keep`. Returns the number deleted.
+pub fn gc_object_cache(
+    obj_dir: &Path,
+    keep: &std::collections::HashSet<String>,
+    limit: u64,
+) -> usize {
+    let Ok(rd) = std::fs::read_dir(obj_dir) else {
+        return 0;
+    };
+    let files: Vec<_> = rd
+        .flatten()
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?.len())))
+        .collect();
+    if files.iter().map(|f| f.1).sum::<u64>() <= limit {
+        return 0;
+    }
+    let mut n = 0;
+    for (p, _) in files {
+        let name = p.file_stem().map(|s| s.to_string_lossy().into_owned());
+        if name.is_some_and(|nm| !keep.contains(&nm)) && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Incremental library build: compiles only the parts whose object is not in
+/// `obj_dir` (at most `jobs` compiler processes at once), then links all
+/// objects into `build_dir`. Progress goes to `log`. Fails without compiling
+/// when the C text exceeds `max_c_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_library_incremental(
+    parts: &LibraryParts,
+    build_dir: &Path,
+    obj_dir: &Path,
+    stem: &str,
+    cc: Option<&str>,
+    jobs: usize,
+    max_c_bytes: usize,
+    log: &mut dyn FnMut(&str),
+) -> Result<(PathBuf, BuildStats), String> {
+    let sources = parts.incremental_sources();
+    let c_bytes: usize = sources.iter().map(String::len).sum();
+    if c_bytes > max_c_bytes {
+        return Err(format!(
+            "native: generated C is {} MB, over the {} MB budget; refusing to compile",
+            c_bytes >> 20,
+            max_c_bytes >> 20
+        ));
+    }
+    let cc = pc_port_difftest::cc::find_c_compiler(cc)?;
+    let identity = pc_port_difftest::cc::compiler_identity(&cc);
+    let flags = pc_port_difftest::cc::object_flags();
+    std::fs::create_dir_all(obj_dir)
+        .map_err(|e| format!("cannot create {}: {e}", obj_dir.display()))?;
+    let mut names = Vec::new();
+    let mut objs = Vec::new();
+    let mut todo: Vec<usize> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, src) in sources.iter().enumerate() {
+        let name = object_name(&identity, &flags, src);
+        let path = obj_dir.join(format!("{name}.o"));
+        if !path.is_file() && seen.insert(name.clone()) {
+            todo.push(i);
+        }
+        names.push(name);
+        objs.push(path);
+    }
+    let compiled = todo.len();
+    let cached = sources.len() - compiled;
+    let jobs = jobs.clamp(1, compiled.max(1));
+    log(&format!(
+        "native: {} functions, {} MB of C in {} parts ({cached} cached, {compiled} to compile, {jobs} parallel)",
+        parts.functions,
+        c_bytes >> 20,
+        sources.len()
+    ));
+    if compiled > 0 {
+        let work: Vec<pc_port_difftest::cc::ObjectJob> = todo
+            .iter()
+            .map(|&i| pc_port_difftest::cc::ObjectJob {
+                source: &sources[i],
+                out: objs[i].clone(),
+            })
+            .collect();
+        let step = (compiled / 20).clamp(1, 10);
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let tx = std::sync::Mutex::new(tx);
+        let result = std::thread::scope(|sc| {
+            let (cc, work, build_dir) = (&cc, &work, build_dir);
+            let h = sc.spawn(move || {
+                pc_port_difftest::cc::compile_objects(cc, work, build_dir, jobs, &|i, _| {
+                    let _ = tx.lock().unwrap().send(i);
+                })
+            });
+            for i in rx {
+                if i % step == 0 && i != compiled {
+                    log(&format!("native: compiled {i}/{compiled} parts"));
+                }
+            }
+            h.join()
+                .unwrap_or_else(|_| Err("compiler worker panicked".into()))
+        });
+        result?;
+        log(&format!("native: compiled {compiled}/{compiled} parts"));
+    }
+    log("native: linking");
+    let lib = pc_port_difftest::cc::link_shared_library(&cc, &objs, build_dir, stem)?;
+    let keep: std::collections::HashSet<String> = names.into_iter().collect();
+    gc_object_cache(obj_dir, &keep, OBJ_CACHE_LIMIT);
+    Ok((
+        lib,
+        BuildStats {
+            parts: sources.len(),
+            cached,
+            compiled,
+            c_bytes,
+        },
+    ))
+}
+
 /// Loads the cached library for `image` (the ELF at `elf_path`) from
 /// `cache_dir` (default: `pcport-native/` next to the ELF), building it with
 /// the C compiler (`cc` override, else as [`crate::native::build_executable`])
@@ -378,16 +553,22 @@ pub fn load_or_build_with(
         }
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    log(&format!(
-        "native: building {} ({} functions)",
-        file.display(),
-        parts.functions
-    ));
+    clean_stale_builds(&dir, STALE_BUILD_AGE);
+    log(&format!("native: building {}", file.display()));
     let tmp = tempfile::Builder::new()
         .prefix(".build-")
         .tempdir_in(&dir)
         .map_err(|e| format!("cannot create a build directory in {}: {e}", dir.display()))?;
-    let built = compile_library_parts(&parts, tmp.path(), &stem, cc, SPLIT_THRESHOLD)?;
+    let (built, _stats) = build_library_incremental(
+        &parts,
+        tmp.path(),
+        &dir.join("obj"),
+        &stem,
+        cc,
+        pc_port_difftest::cc::compile_jobs(),
+        MAX_C_BYTES,
+        log,
+    )?;
     // Rename within one directory tree is atomic; a failure (e.g. another
     // process won the race, or Windows holds the old file) falls back to the
     // freshly built copy if the target is not replaceable.
