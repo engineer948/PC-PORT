@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-17 (D90 **MCP debug tools**: `run_probe`, `disasm`, prompt "why does my port freeze?", CLI `probe`; D85 review L3/L4/L5 fixed)._
+_Last updated: 2026-12-17 (D91 **CDVD 1**: user-supplied disc images, own ISO 9660 reader, cdvdfsv RPC HLE, `cdrom0:` on the image, `run <image>` boots SYSTEM.CNF)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -54,6 +54,11 @@ TTE) and FIFO window 0x1000_5000 → VIFcode state machine; MPG, MSCAL/MSCALF/MS
 buffering), UNPACK (all formats, USN, CL/WL skip/fill, MASK/ROW/COL, offset/difference, FLG), DIRECT/HL (PATH2) and
 XGKICK (PATH1) → GIF, i-bit stall + DMA suspend/resume + INTC cause 5, FBRST/ERR/MARK writes, PATH3 masking
 (MSKPATH3, GIF_MODE). VIF0 not modelled. All register/format details UNVERIFIED (from memory).
+**CDVD 1 DONE (D91, SCHEDULE 20):** `run --cd <image>` / `run <image.iso|.bin>` (boots `BOOT2` from `SYSTEM.CNF`);
+`runtime-ps2/src/iso9660.rs` (own ECMA-119 reader, cooked 2048 + raw 2352 Mode 1/2, opened per access, fuzzed) +
+`cdvd.rs` (servers 0x80000592/593/595/597/59A: init, disk ready, sceCdSearchFile with cdvdman's name rules, sceCdRead
+2048-byte sectors instant, disk type/status/error/tray/break/mmode); FILEIO `cdrom0:` reads the image. Item 21 left:
+streaming, GETTOC, 2328/2340, dual layer, timing. Not tried on a real disc.
 **MCP debug tools DONE (D90, SCHEDULE 19b):** MCP `run_probe` (interpreter-only headless run: frames as summaries + ≤ 4 PNG images, `peek`, pc/ra histogram, FPU watch, `profile`, threads, unimplemented calls; caps rejected; deadline + client cancel; no writes), `disasm`, prompt `why_does_my_port_freeze`; CLI `pc-port probe` (same JSON). One loop `runtime-ps2::probe` for CLI `run` and MCP.
 **Native ports 1 DONE (D83, SCHEDULE 18):** CPU pseudo-registers `clk`/`clk_limit` (oracle +1 per completed step,
 lifter flushes counts before terminators and memory ops → checked by every difftest; loops exit at back edges when
@@ -102,7 +107,7 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (904 passed, 3 ignored, 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (990 passed, 5 ignored, 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -116,7 +121,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 - FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
   mode done except VU0 data-memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x (D54); VCALLMS/VCALLMSR and
   CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 started only by VIF1 MSCAL (VU0 microprograms not run); no indirect-jump IR terminator.
-- HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO open/close/read/lseek read-only, CD clock (D42);
+- HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO (D42/D69), CDVD on disc images (D91, no streaming/timing);
   writes only into the save overlay (D69), no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); EE timers T0..T3 (D64, no gate modes), EI/DI
   ignored, no interrupts in native code.
@@ -140,7 +145,6 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
-34. 2026-12-17 (SCHEDULE 19b, no ELF) — D90: Opus: design + shared probe loop + tool layer + D85 L3/L4/L5; Sonnet ×2:
-    CLI probe/disasm, MCP tools + prompt + tests. Tests re-run, mutations checked (L4 abort, stdout tail, peek).
-33. 2026-12-15 (SCHEDULE 19, no ELF) — D85: Opus: design + diverge core + unit tests; Sonnet ×2: MCP/CLI tool, real-library
-    tests; Opus security review (H1 fix). Tests re-run, mutations checked.
+35. 2026-12-17 (SCHEDULE 20, no ELF) — D91: Opus: design (ps2sdk facts) + cdvd RPC core + tests; Sonnet ×2: ISO 9660
+    reader/writer, FILEIO `cdrom0:` + CLI `--cd`/boot from image. Tests re-run (990), mutations checked.
+34. 2026-12-17 (SCHEDULE 19b) — D90: Opus design + probe loop + tool layer; Sonnet ×2 CLI/MCP tools; mutations checked.

@@ -1568,3 +1568,11 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - **Timing:** reads complete instantly (RPC_END on the next delivery). The read timing model is item 21.
 - **Rejected:** loading the whole image into memory (DVD images are up to 8.5 GB), an ISO crate (own small reader is
   enough and avoids a dependency on parsing untrusted data), LLE of the real cdvdman (item 24+).
+- **As built:** multi-extent entries are skipped by `list`/`lookup` (a multi-extent root is a format error); raw images
+  need size % 2352 = 0, the sync pattern at sector 16 and mode byte 1/2, else cooked. FILEIO on the image: missing →
+  ENOENT, image lookup error → EACCES, sector read error → EINVAL, writes/mkdir/remove → EROFS. `run <image>` reads
+  `SYSTEM.CNF;1` (≤ 64 KiB, `BOOT2 = cdrom0:\…`, PS1 `BOOT =` → "not a PS2 disc"), the ELF ≤ 64 MiB, and treats the
+  image's folder like the ELF's (assets, saves, settings); `--native` with an image is rejected (use the ELF + `--cd`).
+  CLI `probe --cd` works; the MCP `run_probe` tool has no `cd` parameter (needs its own security review). Real
+  cdvdman caches only the first sector of a directory (≤ 64 entries); the HLE searches the whole directory.
+

@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-17, after D90)
+## Where we are (2026-12-17, after D91)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -19,9 +19,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   Security review open items (D85): M2 `diverge` library build has no size/time budget (cap C bytes/functions + one
   overall deadline), L1 cancel flag for `diverge` (reuse D90's `RequestContext` pattern from `run_probe`), L2 private
   cache growth + capped compiler output. L3/L4/L5 fixed in D90.
-- **MCP debug tools (D90):** `run_probe`/`disasm`/prompt in `mcp/src/server.rs`, logic in `mcp/src/tools.rs`, loop in
-  `runtime-ps2/src/probe.rs`, CLI `probe`; tests `mcp/tests/probe.rs`, `cli/tests/probe.rs`, `runtime-ps2/tests/session.rs`.
-  Not done: an Opus security review of `run_probe` (interpreter only, no writes; low risk) — fold into the next MCP work.
+- **MCP debug tools (D90):** `run_probe`/`disasm`/prompt (`mcp/src/{server,tools}.rs`, `runtime-ps2/src/probe.rs`).
+- **CDVD 1 (D91):** `runtime-ps2/src/iso9660.rs` (reader + `build` test writer), `cdvd.rs` (servers, `Cdvd::serve`),
+  FILEIO `cdrom0:` on `HostFiles::cd`, CLI `run --cd`, `run <image>` (`cli/src/disc.rs`), `probe --cd` (CLI only).
 - **`run --native` (D84):** `native_run.rs` (Session loop), `nativelib.rs` (load/build/cache), `native.rs`
   (`emit_native_library_parts`, split > 2000 functions), CLI `--native/--native-dir/--native-rebuild/--cc`; tests
   `runtime-ps2/tests/native_lib.rs`, `cli/tests/run_ps2.rs`. **First thing with the ELF (or ask the owner):**
@@ -42,16 +42,16 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       (SCHEDULE 18/19), a save-state (Machine + Session snapshot; DECISIONS first) to skip the 20-min approach.
    c. Other clocks the real kernel runs that our HLE does not (D80 lesson): check `Count` (COP0 9) advance vs. T3
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
-2. **Vulkan renderer (D82, done; owner's RTX 5060 measurements):** `gs_vulkan` per VSync 380 ms (system-RAM
-   mirror) → 83 ms (device-local + staging) → 35 ms (uploads as GPU pixels, PR #61). A frame now costs ~185 ms:
-   EE interpreter ~130 ms (70 %), GS replay ~35 ms, VIF/VU1 + transfers ~20 ms → native ports (D83 = step 1).
-   GS levers left: batch primitives (one dispatch per run of non-overlapping prims instead of dispatch + barrier
-   each), keep VRAM on the GPU and present from it (no 4 MiB copy back per chunk), GPU-side CLUT loads/copies.
-   Ask the owner for the `renderer vulkan:` summary line (GPU vs CPU split) before choosing.
-3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **item 20 CDVD 1**: user-supplied ISO image (no decryption), ISO 9660 reader (own code from the public ECMA-119
-   spec; DECISIONS first), cdvdfsv/cdvdman RPC HLE (sceCdRead, search file, disk type) next to FILEIO's `cdrom0:`
-   (`runtime-ps2/src/fileio.rs`, `iop.rs`); tests with ISOs built in the test (no game data). Then item 21.
+2. **Vulkan renderer (D82/D88 done):** owner's RTX 5060: frame ~185 ms before D87–D89 (EE interpreter 70 %, GS replay
+   ~35 ms, VIF/VU1 ~20 ms). Ask the owner for the `renderer vulkan:` and FPS lines before choosing the next lever.
+3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`; 12 waits for the owner) → **item 21 CDVD 2:** streaming
+   (`sceCdSt*`: NCMD 9 STREAM sub-commands, ring buffer on the EE side), GETTOC (NCMD 4, 0x810 bytes to eedest),
+   2328/2340 sector reads (raw `.bin` images: `Layout::Raw`; cooked: synthesize header/subheader), dual-layer DVD
+   (search layer 1 = `0x12c` packet, `sceCdReadDvdDualInfo`), a read timing model (DECISIONS first; RPC_END after the
+   modelled seek + transfer time in guest VSync/clock units, keep `--unthrottled` runs deterministic). Facts: ps2sdk
+   `ee/rpc/cdvd/src/ncmd.c` + `iop/cdvd/cdvdfsv/src/cdvdfsv.c` (AFL-2.0, facts only, scan-injection first, CREDITS).
+   Open from D91: MCP `run_probe` has no `cd` parameter (needs a security review), `run <image> --native` rejected,
+   no test with a real ps2sdk EE libcdvd client (build a homebrew in CI when SCHEDULE 30 lands).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
