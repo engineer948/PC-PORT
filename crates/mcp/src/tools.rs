@@ -811,3 +811,665 @@ pub fn diverge(
         stdout_tail,
     })
 }
+
+// ---------------------------------------------------------------------------
+// disasm + run_probe (D90, SCHEDULE 19b)
+// ---------------------------------------------------------------------------
+
+/// Instruction cap of one `disasm` call (CLI; the MCP server allows
+/// [`MAX_DISASM_MCP`]).
+pub const MAX_DISASM: u32 = 4096;
+/// Instruction cap of the MCP `disasm` tool (keeps results context-sized).
+pub const MAX_DISASM_MCP: u32 = 512;
+
+#[derive(Debug, Serialize)]
+pub struct DisasmOut {
+    pub notice: &'static str,
+    /// Symbol exactly at the start address, if any (untrusted).
+    pub symbol: Option<UntrustedText>,
+    pub insns: Vec<InsnOut>,
+    /// The listing stopped before `count` because the address left the
+    /// loaded segments.
+    pub ended_outside_image: bool,
+}
+
+/// Disassembles `count` MIPS instructions from `address` (rounded down to a
+/// multiple of 4) of a PS2 ELF with our own disassembler. Counts above
+/// [`MAX_DISASM`] are rejected, not clamped.
+pub fn disasm(
+    ws: &Workspace,
+    path: &str,
+    address: &str,
+    count: u32,
+) -> Result<DisasmOut, ToolError> {
+    use pc_port_arch_mips::isa;
+    if count == 0 || count > MAX_DISASM {
+        return Err(terr(format!("count must be 1..={MAX_DISASM}")));
+    }
+    let bytes = ws.read(path)?;
+    let (arch, img) = load(&bytes)?;
+    if arch.name() != pc_port_arch_mips::ARCH_NAME {
+        return Err(terr("disasm supports PS2 (MIPS R5900) ELF files only"));
+    }
+    let start = parse_addr(address)? & !3;
+    if start > u64::from(u32::MAX) {
+        return Err(terr("address is outside the 32-bit address space"));
+    }
+    let mut insns = Vec::new();
+    let mut ended_outside_image = false;
+    for i in 0..u64::from(count) {
+        let a = start + 4 * i;
+        let Some(w) = (a <= u64::from(u32::MAX))
+            .then(|| isa::fetch(&img, a))
+            .flatten()
+        else {
+            ended_outside_image = true;
+            break;
+        };
+        insns.push(InsnOut {
+            addr: hex(a),
+            bytes: w.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect(),
+            text: isa::disasm(&isa::decode(w), a),
+        });
+    }
+    Ok(DisasmOut {
+        notice: UNTRUSTED_NOTICE,
+        symbol: symbol_at(&img, start),
+        insns,
+        ended_outside_image,
+    })
+}
+
+/// Instruction budget cap of one `run_probe` call.
+pub const MAX_PROBE_STEPS: u64 = 5_000_000_000;
+pub const DEFAULT_PROBE_STEPS: u64 = 200_000_000;
+/// Wall-clock cap of one `run_probe` call (seconds).
+pub const MAX_PROBE_SECONDS: u64 = 600;
+pub const DEFAULT_PROBE_SECONDS: u64 = 120;
+/// Most `frame_at` VSyncs per call (each may return an image).
+pub const MAX_PROBE_FRAMES: usize = 8;
+/// Most frame images returned per call (the rest only get a summary).
+pub const MAX_PROBE_IMAGES: usize = 4;
+/// Frame images are box-downscaled until at most this wide.
+pub const PROBE_IMAGE_MAX_WIDTH: u32 = 320;
+/// Most `peek` addresses per call.
+pub const MAX_PROBE_PEEKS: usize = 64;
+/// Guest debug output bytes returned (the tail).
+pub const PROBE_STDOUT_TAIL: usize = 4096;
+/// Most entries in the thread / syscall / RPC / file lists.
+pub const PROBE_LIST: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeToolOptions {
+    pub max_steps: u64,
+    pub max_seconds: u64,
+    pub stop_at_vsync: Option<u64>,
+    /// Guest VSyncs to capture the displayed frame at (strictly increasing).
+    pub frame_at: Vec<u64>,
+    /// Return downscaled PNG images of the captured frames.
+    pub frame_images: bool,
+    /// RAM word addresses (decimal or 0x hex).
+    pub peek: Vec<String>,
+    pub pc_histogram_from: Option<u64>,
+    pub fpu_watch_from: Option<u64>,
+    pub pad_script: Option<String>,
+    pub profile: bool,
+    /// Set from another thread to end the run at the next chunk boundary.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ProbeToolOptions {
+    pub fn new() -> Self {
+        ProbeToolOptions {
+            max_steps: DEFAULT_PROBE_STEPS,
+            max_seconds: DEFAULT_PROBE_SECONDS,
+            frame_images: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FrameOut {
+    pub vsync: u64,
+    /// Guest VSync counter when the frame was taken (>= `vsync`).
+    pub taken_at_vsync: u64,
+    /// `false` = the display was not set up yet (no frame).
+    pub captured: bool,
+    pub width: u32,
+    pub height: u32,
+    /// FNV-1a 64 of the RGBA bytes (compare frames without images).
+    pub rgba_hash: String,
+    /// Share of pixels that are not black, in percent.
+    pub non_black_percent: f64,
+    /// Index into the returned images, if an image was attached.
+    pub image: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeekWordOut {
+    pub addr: String,
+    pub value: String,
+    /// The word as an f32 (`NaN`, `inf` spelled out).
+    pub f32: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeekOut {
+    pub vsync: u64,
+    pub words: Vec<PeekWordOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistOut {
+    pub addr: String,
+    pub samples: u64,
+    pub percent: f64,
+    /// Symbol exactly at this address, if any (untrusted).
+    pub symbol: Option<UntrustedText>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FpuEventOut {
+    pub vsync: u64,
+    pub pc: String,
+    pub insn: String,
+    pub text: String,
+    pub fs: String,
+    pub ft: String,
+    pub fd: String,
+    pub fs_f32: String,
+    pub ft_f32: String,
+    pub fd_f32: String,
+    pub ra: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileRowOut {
+    pub name: &'static str,
+    pub ms: f64,
+    pub calls: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileOut {
+    pub total_ms: f64,
+    pub rows: Vec<ProfileRowOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ThreadOut {
+    pub id: u32,
+    pub status: u32,
+    pub prio: u32,
+    pub entry: String,
+    pub wait: &'static str,
+    pub wait_sema: u32,
+    pub pc: Option<String>,
+    pub ra: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyscallOut {
+    pub syscall: i64,
+    pub first_pc: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcOut {
+    pub server: String,
+    pub function: u32,
+    pub count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileOpenOut {
+    /// Guest path (untrusted).
+    pub path: UntrustedText,
+    pub result: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProbeOut {
+    pub notice: &'static str,
+    /// "exited N", "trap …", "step limit", "stopped at VSync N",
+    /// "deadline" or "cancelled".
+    pub outcome: String,
+    pub steps: u64,
+    pub vsyncs: u64,
+    pub pc: String,
+    pub ra: String,
+    pub frames: Vec<FrameOut>,
+    /// `frame_at` VSyncs the run ended before.
+    pub frames_not_reached: Vec<u64>,
+    pub peeks: Vec<PeekOut>,
+    pub pc_samples: u64,
+    pub pc_histogram: Vec<HistOut>,
+    pub ra_histogram: Vec<HistOut>,
+    pub fpu_events: Vec<FpuEventOut>,
+    pub profile: Option<ProfileOut>,
+    pub threads: Vec<ThreadOut>,
+    pub unimplemented_syscalls: Vec<SyscallOut>,
+    pub unimplemented_rpc_calls: Vec<RpcOut>,
+    pub file_opens: Vec<FileOpenOut>,
+    pub gs_prims_drawn: u64,
+    /// Last bytes of the guest's debug output (guest-derived: untrusted).
+    pub stdout_tail: UntrustedText,
+}
+
+/// [`run_probe`] result: the JSON report and the PNG images it refers to.
+#[derive(Debug)]
+pub struct ProbeResult {
+    pub report: ProbeOut,
+    pub images: Vec<Vec<u8>>,
+}
+
+fn f32_text(w: u32) -> String {
+    let f = f32::from_bits(w);
+    if f.is_nan() {
+        "NaN".into()
+    } else {
+        format!("{f}")
+    }
+}
+
+fn fnv1a(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+        (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Box-downscales by 2 until `width <= max_w` (alpha forced to 255).
+pub fn downscale(mut w: u32, mut h: u32, mut rgba: Vec<u8>, max_w: u32) -> (u32, u32, Vec<u8>) {
+    while w > max_w && w >= 2 && h >= 2 {
+        let (nw, nh) = (w / 2, h / 2);
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..4 {
+                    let at = |dx: u32, dy: u32| {
+                        u32::from(rgba[(((2 * y + dy) * w + 2 * x + dx) * 4 + c) as usize])
+                    };
+                    let s = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
+                    out[((y * nw + x) * 4 + c) as usize] = ((s + 2) / 4) as u8;
+                }
+            }
+        }
+        (w, h, rgba) = (nw, nh, out);
+    }
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+    (w, h, rgba)
+}
+
+/// Standard base64 (RFC 4648, with padding), for MCP image content.
+pub fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// Validates `opt`; every cap is rejected, never clamped (D90).
+pub fn check_probe_options(opt: &ProbeToolOptions) -> Result<Vec<u32>, ToolError> {
+    if opt.max_steps == 0 || opt.max_steps > MAX_PROBE_STEPS {
+        return Err(terr(format!("max_steps must be 1..={MAX_PROBE_STEPS}")));
+    }
+    if opt.max_seconds == 0 || opt.max_seconds > MAX_PROBE_SECONDS {
+        return Err(terr(format!("max_seconds must be 1..={MAX_PROBE_SECONDS}")));
+    }
+    if opt.frame_at.len() > MAX_PROBE_FRAMES {
+        return Err(terr(format!("at most {MAX_PROBE_FRAMES} frame_at VSyncs")));
+    }
+    if opt.frame_at.first() == Some(&0) {
+        return Err(terr("frame_at VSyncs count from 1"));
+    }
+    if opt.frame_at.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(terr("frame_at VSyncs must strictly increase"));
+    }
+    if opt.stop_at_vsync == Some(0) {
+        return Err(terr("stop_at_vsync counts from 1"));
+    }
+    if opt.peek.len() > MAX_PROBE_PEEKS {
+        return Err(terr(format!("at most {MAX_PROBE_PEEKS} peek addresses")));
+    }
+    opt.peek
+        .iter()
+        .map(|s| {
+            let a = parse_addr(s.trim())?;
+            u32::try_from(a).map_err(|_| terr(format!("peek address {s} is not 32-bit")))
+        })
+        .collect()
+}
+
+/// Runs a PS2 ELF headless in the reference interpreter and reports what
+/// it did (D90): frames at chosen VSyncs, RAM words, pc/ra histograms, FPU
+/// overflow/divide-by-zero events, the wall-time profile, threads and
+/// unimplemented calls. Nothing is written: the guest gets no save folder
+/// (FILEIO writes fail with EROFS), frames are returned in memory.
+pub fn run_probe(
+    ws: &Workspace,
+    path: &str,
+    opt: &ProbeToolOptions,
+) -> Result<ProbeResult, ToolError> {
+    use pc_port_runtime_ps2::probe::{self, Halt, ProbeOpts};
+    use pc_port_runtime_ps2::{Machine, Outcome, Session};
+    let peek = check_probe_options(opt)?;
+    let pads = opt
+        .pad_script
+        .as_deref()
+        .map(pc_port_runtime_ps2::pad::PadScript::parse)
+        .transpose()
+        .map_err(|e| terr(format!("pad_script: {e}")))?;
+    let elf_path = ws.resolve_file(path)?;
+    let bytes = ws.read(path)?;
+    let (arch, img) = load(&bytes)?;
+    if arch.name() != pc_port_arch_mips::ARCH_NAME {
+        return Err(terr("run_probe supports PS2 (MIPS R5900) ELF files only"));
+    }
+    let mut m = Machine::new(img).map_err(|e| terr(e.to_string()))?;
+    // FILEIO reads next to the ELF (inside the workspace), never writes.
+    m.host_root = elf_path.parent().map(Path::to_path_buf);
+    m.save_root = None;
+    let mut session = Session::new(&m);
+    if let Some(p) = pads {
+        session.hs.iop.pads.script = p;
+    }
+    session.set_profile(opt.profile);
+    let popts = ProbeOpts {
+        frames: opt.frame_at.clone(),
+        stop_at: opt.stop_at_vsync,
+        pc_from: opt.pc_histogram_from,
+        peek: peek.clone(),
+        fpu_from: opt.fpu_watch_from,
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(opt.max_seconds)),
+        cancel: opt.cancel.clone(),
+    };
+    let mut frames = Vec::new();
+    let mut images = Vec::new();
+    let mut on_frame = |i: usize, taken: u64, f: Option<pc_port_gpu_ps2::Frame>| {
+        let vsync = opt.frame_at[i];
+        let Some(f) = f else {
+            frames.push(FrameOut {
+                vsync,
+                taken_at_vsync: taken,
+                captured: false,
+                width: 0,
+                height: 0,
+                rgba_hash: String::new(),
+                non_black_percent: 0.0,
+                image: None,
+            });
+            return Ok(());
+        };
+        let px = (f.width as usize * f.height as usize).max(1);
+        let lit = f
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[..3] != [0, 0, 0])
+            .count();
+        let image = (opt.frame_images && images.len() < MAX_PROBE_IMAGES).then(|| {
+            let (w, h, rgba) = downscale(f.width, f.height, f.rgba.clone(), PROBE_IMAGE_MAX_WIDTH);
+            images.push(pc_port_gpu_ps2::png::encode(w, h, &rgba));
+            images.len() - 1
+        });
+        frames.push(FrameOut {
+            vsync,
+            taken_at_vsync: taken,
+            captured: true,
+            width: f.width,
+            height: f.height,
+            rgba_hash: format!("{:016x}", fnv1a(&f.rgba)),
+            non_black_percent: (1000.0_f64 * lit as f64 / px as f64).round() / 10.0,
+            image,
+        });
+        Ok(())
+    };
+    let (outcome, rep) = probe::run(
+        &mut session,
+        &mut m,
+        opt.max_steps,
+        &popts,
+        None,
+        &mut on_frame,
+    )
+    .map_err(terr)?;
+    let outcome = match (outcome, rep.halt) {
+        (Some(Outcome::Exited(c)), _) => format!("exited {c}"),
+        (Some(Outcome::Trap { code, pc }), _) => format!("trap {code:#x} at {pc:#010x}"),
+        (_, Some(Halt::StopAt(v))) => format!("stopped at VSync {v}"),
+        (_, Some(Halt::Deadline)) => "deadline".into(),
+        (_, Some(Halt::Cancelled)) => "cancelled".into(),
+        (Some(Outcome::StepLimit) | None, None) => "step limit".into(),
+    };
+    let r = session.report();
+    let img = m.image();
+    let hist = |h: &[(u32, u64)]| -> Vec<HistOut> {
+        h.iter()
+            .map(|&(a, n)| HistOut {
+                addr: hex(a.into()),
+                samples: n,
+                percent: (1000.0 * n as f64 / rep.samples.max(1) as f64).round() / 10.0,
+                symbol: symbol_at(img, a.into()),
+            })
+            .collect()
+    };
+    let fpu_events = rep
+        .fpu_events
+        .iter()
+        .map(|e| FpuEventOut {
+            vsync: e.vsync,
+            pc: hex(e.pc.into()),
+            insn: format!("{:#010x}", e.insn),
+            text: pc_port_arch_mips::isa::disasm(
+                &pc_port_arch_mips::isa::decode(e.insn),
+                e.pc.into(),
+            ),
+            fs: format!("{:#010x}", e.fs),
+            ft: format!("{:#010x}", e.ft),
+            fd: format!("{:#010x}", e.fd),
+            fs_f32: f32_text(e.fs),
+            ft_f32: f32_text(e.ft),
+            fd_f32: f32_text(e.fd),
+            ra: hex(e.ra.into()),
+        })
+        .collect();
+    let tail = &r.stdout[r.stdout.len().saturating_sub(PROBE_STDOUT_TAIL)..];
+    Ok(ProbeResult {
+        report: ProbeOut {
+            notice: UNTRUSTED_NOTICE,
+            outcome,
+            steps: r.steps,
+            vsyncs: r.vblanks,
+            pc: hex(m.state.reg(pc_port_arch_mips::PC) as u32 as u64),
+            ra: hex(m.state.reg(pc_port_arch_mips::RA) as u32 as u64),
+            frames_not_reached: rep.unreached.iter().map(|&i| opt.frame_at[i]).collect(),
+            frames,
+            peeks: rep
+                .peeks
+                .iter()
+                .map(|(v, ws)| PeekOut {
+                    vsync: *v,
+                    words: peek
+                        .iter()
+                        .zip(ws)
+                        .map(|(&a, &w)| PeekWordOut {
+                            addr: hex(a.into()),
+                            value: format!("{w:#010x}"),
+                            f32: f32_text(w),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            pc_samples: rep.samples,
+            pc_histogram: hist(&rep.pc_hist),
+            ra_histogram: hist(&rep.ra_hist),
+            fpu_events,
+            profile: r.profile.as_ref().map(|p| ProfileOut {
+                total_ms: p.total.as_secs_f64() * 1000.0,
+                rows: p
+                    .lines()
+                    .into_iter()
+                    .map(|(name, ms, calls, percent)| ProfileRowOut {
+                        name,
+                        ms,
+                        calls,
+                        percent,
+                    })
+                    .collect(),
+            }),
+            threads: r
+                .threads
+                .iter()
+                .take(PROBE_LIST)
+                .map(|t| ThreadOut {
+                    id: t.id,
+                    status: t.status,
+                    prio: t.prio,
+                    entry: hex(t.entry.into()),
+                    wait: t.wait,
+                    wait_sema: t.wait_sema,
+                    pc: t.pc.map(|v| hex(v.into())),
+                    ra: t.ra.map(|v| hex(v.into())),
+                })
+                .collect(),
+            unimplemented_syscalls: r
+                .unimplemented
+                .iter()
+                .take(PROBE_LIST)
+                .map(|u| SyscallOut {
+                    syscall: u.num.into(),
+                    first_pc: hex(u.first_pc.into()),
+                    count: u.count,
+                })
+                .collect(),
+            unimplemented_rpc_calls: r
+                .rpc_calls
+                .iter()
+                .take(PROBE_LIST)
+                .map(|c| RpcOut {
+                    server: format!("{:#010x}", c.sid),
+                    function: c.func,
+                    count: c.count,
+                })
+                .collect(),
+            file_opens: r
+                .file_opens
+                .iter()
+                .take(PROBE_LIST)
+                .map(|f| FileOpenOut {
+                    path: UntrustedText::with_limit(&String::from_utf8_lossy(&f.name), 256),
+                    result: f.result,
+                })
+                .collect(),
+            gs_prims_drawn: r.gs_prims,
+            stdout_tail: UntrustedText::with_limit(
+                &String::from_utf8_lossy(tail),
+                PROBE_STDOUT_TAIL,
+            ),
+        },
+        images,
+    })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn base64_known_values() {
+        // RFC 4648 §10 test vectors.
+        for (i, o) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(i.as_bytes()), o, "{i:?}");
+        }
+        assert_eq!(base64(&[0xFF, 0xFE, 0xFD]), "//79");
+    }
+
+    #[test]
+    fn downscale_known_values() {
+        // 4x2 → 2x1: each output pixel is the rounded mean of a 2x2 box.
+        let px = |r: u8, g: u8, b: u8| [r, g, b, 7];
+        let rows = [
+            [px(0, 0, 0), px(4, 8, 255), px(1, 1, 1), px(2, 2, 2)],
+            [px(2, 0, 0), px(2, 8, 255), px(3, 3, 3), px(4, 4, 4)],
+        ];
+        let rgba: Vec<u8> = rows.iter().flatten().flatten().copied().collect();
+        let (w, h, out) = downscale(4, 2, rgba.clone(), 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, vec![2, 4, 128, 255, 3, 3, 3, 255]);
+        // Already small enough: unchanged except alpha.
+        let (w, h, out) = downscale(4, 2, rgba, 4);
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(&out[4..8], &[4, 8, 255, 255]);
+        // 640x448 → 320x224.
+        let (w, h, out) = downscale(640, 448, vec![9; 640 * 448 * 4], 320);
+        assert_eq!((w, h, out.len()), (320, 224, 320 * 224 * 4));
+    }
+
+    #[test]
+    fn options_are_rejected_not_clamped() {
+        let ok = ProbeToolOptions::new();
+        assert_eq!(check_probe_options(&ok).unwrap(), Vec::<u32>::new());
+        type Mutate = Box<dyn Fn(&mut ProbeToolOptions)>;
+        let bad: Vec<Mutate> = vec![
+            Box::new(|o| o.max_steps = 0),
+            Box::new(|o| o.max_steps = MAX_PROBE_STEPS + 1),
+            Box::new(|o| o.max_seconds = 0),
+            Box::new(|o| o.max_seconds = MAX_PROBE_SECONDS + 1),
+            Box::new(|o| o.frame_at = (1..=MAX_PROBE_FRAMES as u64 + 1).collect()),
+            Box::new(|o| o.frame_at = vec![0, 5]),
+            Box::new(|o| o.frame_at = vec![5, 5]),
+            Box::new(|o| o.frame_at = vec![6, 5]),
+            Box::new(|o| o.stop_at_vsync = Some(0)),
+            Box::new(|o| o.peek = vec!["0x100".into(); MAX_PROBE_PEEKS + 1]),
+            Box::new(|o| o.peek = vec!["0x100000000".into()]),
+            Box::new(|o| o.peek = vec!["zz".into()]),
+        ];
+        for (i, f) in bad.iter().enumerate() {
+            let mut o = ProbeToolOptions::new();
+            f(&mut o);
+            assert!(check_probe_options(&o).is_err(), "case {i}");
+        }
+        let mut o = ProbeToolOptions::new();
+        o.max_steps = MAX_PROBE_STEPS;
+        o.max_seconds = MAX_PROBE_SECONDS;
+        o.frame_at = (1..=MAX_PROBE_FRAMES as u64).collect();
+        o.peek = vec!["0x00100000".into(), " 16 ".into()];
+        assert_eq!(check_probe_options(&o).unwrap(), vec![0x0010_0000, 16]);
+    }
+
+    #[test]
+    fn f32_text_spells_specials() {
+        assert_eq!(f32_text(0x3F80_0000), "1");
+        assert_eq!(f32_text(0x7F80_0000), "inf");
+        assert_eq!(f32_text(0x7FC0_0000), "NaN");
+        assert_eq!(
+            f32_text(0x7F7F_FFFF),
+            "340282350000000000000000000000000000000"
+        );
+    }
+}

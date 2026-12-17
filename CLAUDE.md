@@ -140,7 +140,8 @@ cargo run -p pc-port -- mcp        # start MCP server
 scripts/ci-wait.sh <sha>           # wait for the required CI checks of a commit (AUTOMATION §2)
 scripts/northstar.sh <file.elf>    # north-star progress: instructions executed + stop point + DMA/IOP report
 cargo run -p pc-port -- run <elf> --trace-pc <addr> --json   # record a0..a3 at an address (debugging)
-cargo run -p pc-port -- disasm <file.elf> <addr> [--count N]   # disassemble at any address
+cargo run -p pc-port -- disasm <file.elf> <addr> [--count N]   # disassemble at any address (N ≤ 4096)
+cargo run -p pc-port -- probe <elf> --json [--stop-at-vsync N --frame-at 600,700 --frames-dir D --peek 0x1000 --pc-histogram-from N --fpu-watch-from N --profile]   # = MCP run_probe (D90)
 cargo run -p pc-port -- run <elf> --window   # show the GS frame live in a Vulkan window (D68)
 cargo run -p pc-port -- run <elf> --pad-script "600:cross,606:none"   # scripted pad input by guest VSync (D71); --window: keyboard, --unthrottled
 scripts/build-shaders.sh           # rebuild the committed SPIR-V after editing crates/gpu-vk/shaders (D70)

@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-15, after D85)
+## Where we are (2026-12-17, after D90)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -16,9 +16,12 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
 - **`diverge` (D85, SCHEDULE 19 done):** `runtime-ps2/src/diverge.rs` (`Checked`, `run`), MCP `tools::diverge` +
   server tool, CLI `pc-port diverge <elf> [--check-from N --fast-forward interp|native --every N --max-checks N
   --pad-script …] [--json]`; tests `runtime-ps2/tests/diverge{,_lib}.rs`, `mcp/tests/diverge.rs`, `cli/tests/diverge.rs`.
-  Security review open items (D85): M2 library build has no size/time budget (cap C bytes/functions + one overall
-  deadline), L1 cancel flag + `shutdown_timeout`, L2 cache growth + capped compiler output, L3 pass the already-read
-  ELF bytes to `load_or_build`, L4 `catch_unwind` in `tramp_read/write`, L5 compiler `current_dir` = build dir.
+  Security review open items (D85): M2 `diverge` library build has no size/time budget (cap C bytes/functions + one
+  overall deadline), L1 cancel flag for `diverge` (reuse D90's `RequestContext` pattern from `run_probe`), L2 private
+  cache growth + capped compiler output. L3/L4/L5 fixed in D90.
+- **MCP debug tools (D90):** `run_probe`/`disasm`/prompt in `mcp/src/server.rs`, logic in `mcp/src/tools.rs`, loop in
+  `runtime-ps2/src/probe.rs`, CLI `probe`; tests `mcp/tests/probe.rs`, `cli/tests/probe.rs`, `runtime-ps2/tests/session.rs`.
+  Not done: an Opus security review of `run_probe` (interpreter only, no writes; low risk) — fold into the next MCP work.
 - **`run --native` (D84):** `native_run.rs` (Session loop), `nativelib.rs` (load/build/cache), `native.rs`
   (`emit_native_library_parts`, split > 2000 functions), CLI `--native/--native-dir/--native-rebuild/--cc`; tests
   `runtime-ps2/tests/native_lib.rs`, `cli/tests/run_ps2.rs`. **First thing with the ELF (or ask the owner):**
@@ -46,11 +49,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
    each), keep VRAM on the GPU and present from it (no 4 MiB copy back per chunk), GPU-side CLUT loads/copies.
    Ask the owner for the `renderer vulkan:` summary line (GPU vs CPU split) before choosing.
 3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`): 12 needs the owner's real-display confirmation →
-   **19b MCP debug tools** (`run_probe` = headless run with `pc_histogram_from`, `peek`, `fpu_watch_from`, `frame_at`,
-   `stop_at_vsync`, `pad_script`, `profile`; `disasm`; prompt "why does my port freeze?"). DECISIONS first. Reuse D85:
-   options struct in `mcp/src/tools.rs` shared with the CLI, caps rejected not clamped, guest text only as
-   `UntrustedText`, one heavy call at a time (semaphore like `diverge_gate`), injection cases, Opus review. Fix the
-   D85 review leftovers M2/L1–L5 with it (same files). Then item 20 (CDVD 1).
+   **item 20 CDVD 1**: user-supplied ISO image (no decryption), ISO 9660 reader (own code from the public ECMA-119
+   spec; DECISIONS first), cdvdfsv/cdvdman RPC HLE (sceCdRead, search file, disk type) next to FILEIO's `cdrom0:`
+   (`runtime-ps2/src/fileio.rs`, `iop.rs`); tests with ISOs built in the test (no game data). Then item 21.
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
@@ -61,7 +62,7 @@ rebuild cache · E ps2sdk samples in CI · G `missing_report` · H MCP fix workf
 - SPU2 leftovers (D76): ADSR, Gaussian interpolation, reverb, sweep volumes, libsd/freesd direct users, CD audio.
 - FILEIO D69 leftovers (dread result UNVERIFIED, no chstat/rename, fileXio not served); file-open log caps at 64.
 - `--frame-at` paths cannot contain `,`; `--profile` with `--trace-pc` is rejected. `chrono` unmaintained warning (via rmcp/schemars) in `cargo audit`; re-run `cargo audit` each release.
-- IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `list_failing`, `missing_hle` (`disasm`/`run_probe` = 19b).
+- IR: `Switch`/indirect-jump terminator, `TrapIf`. MCP: `list_failing`, `missing_hle`; `run_probe` with `--native`/save folder (not offered: trust model).
 - Packaging: no AppImage; deb/rpm lack libvulkan1/libxkbcommon-x11. D79/D81: overlay saves `--scale`; FSR unchecked on
   a real display. Licenses to re-check: parallel-GS, nxdk, libxenon, FidelityFX-SDK. TyraCraft CI build blocked (D29).
 

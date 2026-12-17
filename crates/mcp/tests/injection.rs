@@ -213,3 +213,38 @@ fn malformed_binaries_are_errors_not_panics() {
         let _ = tools::show_function(&w, "m.toy", "0x0");
     }
 }
+
+/// D90: `run_probe` guest text (symbol in the pc histogram) is labeled,
+/// escaped and flagged like every other tool output.
+#[test]
+fn run_probe_symbol_names_are_untrusted_and_flagged() {
+    use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_X};
+    let code: Vec<u8> = [0x1000_ffffu32, 0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let sym = format!("{DIRECTIVE}\u{200b}");
+    let elf = build_elf32(
+        0x0010_0000,
+        &[(0x0010_0000, &code, PF_R | PF_X)],
+        &[(sym.as_bytes(), 0x0010_0000, 8)],
+    );
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("e.elf"), elf).unwrap();
+    let w = Workspace::confined(d.path()).unwrap();
+    let mut o = tools::ProbeToolOptions::new();
+    o.max_steps = 2_000_000;
+    o.pc_histogram_from = Some(0);
+    let r = tools::run_probe(&w, "e.elf", &o).unwrap();
+    let json = serde_json::to_value(&r.report).unwrap();
+    assert_no_raw_dangerous(&serde_json::to_string(&json).unwrap(), "run_probe json");
+    let s = json["pc_histogram"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["symbol"])
+        .find(|s| !s.is_null())
+        .expect("symbol in histogram");
+    assert_eq!(s["untrusted"], true);
+    assert!(!s["injection_flags"].as_array().unwrap().is_empty());
+}

@@ -100,13 +100,15 @@ Dependency direction: `ir` ← `codegen-c` ← `difftest`; `ir` ← `core` ← `
   `Session::new(&machine)` + `run(&mut machine, n)` = resumable run (chunks ≡ one run, D68); `frame()`, `report()`.
 - `pc_port_runtime_ps2::native` — `discover_native` (entries + resume points), `emit_native_program(image) -> NativeProgram
   {c_source, functions, lift_failures}`, `build_executable(image, dir, stem, cc, rt_lib)`. CLI: `pc-port build <elf> [-o out] [--rt-lib path]`.
+- `pc_port_runtime_ps2::probe` (D90) — the headless chunked run loop (`ProbeOpts`, `ProbeReport`, `Halt`); `cli/src/capture.rs` wraps it to write PNG files.
 - `pc_port_runtime_ps2::diverge` (D85) — `Checked: NativeCode` wraps lifted code: per checked native run, copy regs + RAM, record device accesses, replay `clk`-delta reference steps on the copy (`Replay` bus), compare stop/regs (not `clk_limit`)/RAM → `Divergence`; `run(machine, session, native, opts) -> DivergeReport` (`check_from`, `every`, `max_checks`, fast-forward interp|native).
 - `pcport_rt` C ABI: `pcp_rt_new(segs, n, entry)`, `pcp_rt_ram`, `pcp_rt_syscall`, `pcp_rt_interp(.., is_entry, ..)`,
   `pcp_rt_service`, `pcp_rt_bus_read/write(.., clk, .., *limit)` (D83), `pcp_rt_flush`; return codes NATIVE=0, EXIT=1, TRAP=2.
 - `pc_port_scan` — `scan_text/scan_bytes -> ScanReport`, `UntrustedText::new(raw)` → `{untrusted: true, text (escaped, ≤256 chars), truncated, original_len, injection_flags}`.
 
 ## 4. MCP layer (crates/mcp)
-- Tools: `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`, `diverge` (D85). CLI: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `diverge` (+ `toy-asm`, `mcp`).
+- Tools: `analyze_binary`, `show_function`, `run_tests`, `progress_report`, `scan_injection`, `diverge` (D85), `run_probe`, `disasm` (D90); prompt `why_does_my_port_freeze` (D90). CLI: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `diverge`, `probe`, `disasm` (+ `toy-asm`, `mcp`).
+- `run_probe` (D90): interpreter-only headless run through `runtime-ps2::probe::run` (the loop shared with CLI `run`: frames via a `FrameSink` callback, peeks, pc/ra histogram, FPU watch, `deadline` + `cancel` at chunk boundaries); no save folder; caps rejected; report JSON + ≤ 4 downscaled PNG image blocks; `heavy_gate` semaphore shared with `diverge`; client cancel (`RequestContext.ct`) and dropped calls set the cancel flag.
 - `diverge`: native library built into a private per-server TempDir (never loaded from the workspace), no save writes, step/check caps; guest stdout tail + entry symbol as `UntrustedText`.
 - `Workspace::confined(root)`: every path canonicalized and required to be inside root (symlink escapes rejected), regular file, ≤ 256 MiB. CLI uses `Workspace::unconfined()`.
 - No shell tool, no write tool, no network. CPU-heavy tools run in `spawn_blocking`. List outputs capped (500 entries), `cases` capped (5000).

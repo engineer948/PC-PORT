@@ -241,7 +241,14 @@ fn library_flags(cmd: &mut Command) {
     }
 }
 
-fn run_checked(cmd: Command, dir: &Path, what: &str) -> Result<(), String> {
+fn run_checked(mut cmd: Command, dir: &Path, what: &str) -> Result<(), String> {
+    // The compiler runs inside the build directory, never in the user's
+    // workspace or the server's cwd (D85 review L5). Only for absolute
+    // directories: the path arguments are built from `dir`, so they are
+    // absolute too and do not depend on the working directory.
+    if dir.is_absolute() {
+        cmd.current_dir(dir);
+    }
     let out = output_with_timeout(cmd, LIBRARY_COMPILE_TIMEOUT, what)?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).replace(&*dir.to_string_lossy(), "<tmp>");

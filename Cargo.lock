@@ -1642,6 +1642,7 @@ dependencies = [
  "pc-port-codegen-c",
  "pc-port-core",
  "pc-port-difftest",
+ "pc-port-gpu-ps2",
  "pc-port-ir",
  "pc-port-platform-ps2",
  "pc-port-runtime-ps2",
