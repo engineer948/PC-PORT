@@ -1534,3 +1534,37 @@ All register/cause/format details below are from memory of public PS2 hardware d
   in the trampolines and resumed after the C call (no process abort), **L3** the ELF hashed for the cache key is read
   with a 256 MiB cap, **L5** the compiler runs with the build directory as cwd. Still open: M2 (build size/time
   budget for `diverge`), L1 (cancel for `diverge`), L2 (private cache growth).
+
+## D91 — 2026-12-17 — CDVD 1: user-supplied disc image, own ISO 9660 reader, cdvdfsv RPC HLE (SCHEDULE 20)
+- **Input:** a disc image the user dumped themselves (`run --cd <image>`, or `run <image.iso>` which boots the ELF
+  named by `BOOT2` in the image's `SYSTEM.CNF`). Plain files only: 2048-byte sectors (`.iso`) or raw 2352-byte
+  sectors (`.bin`, Mode 1 data at +16 / Mode 2 Form 1 at +24, detected by the sync pattern at sector 16). No
+  decryption, no keys, no disc-auth commands (`sceCdReadKey`, boot certify, mechacon/NVM writes stay unanswered:
+  legal rule 1). The image is never written. It is opened per access (like FILEIO, D42), so `HleIop` stays
+  `Clone + Eq` and runs stay snapshot-able; the parsed volume (size, layout, root) is cached in `CdImage`.
+- **ISO 9660 reader `runtime-ps2/src/iso9660.rs`**, own code from the public ECMA-119 standard: PVD at LBA 16 ("CD001",
+  type 1, block size 2048), directory records walked sector by sector (records never cross a sector; zero length =
+  skip to next sector), both-endian fields read from their LE half, flags bit 1 = directory, multi-extent files
+  refused. Disc data is untrusted: every length/LBA is bounds-checked against the image, directory size capped
+  (1 MiB), depth ≤ 8, ≤ 4096 entries per directory, no recursion on cycles. A small ISO **writer** (`iso9660::build`)
+  makes test images from in-memory files (no game data); since writer+reader tests are circular (LESSONS D72), the
+  reader also has hand-assembled known-byte tests.
+- **cdvdfsv servers (ids/functions/layouts = ps2sdk libcdvd facts, AFL-2.0, no code copied):** INIT 0x80000592
+  (reply retres 1, cdvdfsv version 0x0105 > 0x104 → the EE uses the 64-byte unaligned-data packet layout, cdvdman
+  version, debug 0); DISKREADY 0x8000059A (2 = SCECdComplete with an image, 6 = SCECdNotReady without);
+  SEARCHFILE 0x80000597 (packet size 0x124/0x128/0x12c selects the layout: path at +32/+36/+36, eedest after the
+  path, layer at 0x128; path must start with `\`, directories match exactly, file names compare the first 12 bytes
+  like cdvdman, ≤ 7 directory levels; writes `sceCdlFILE` {lsn, size, name[16], date[8] = flags?0, sec, min,
+  hour, day, month, year LE16} to eedest (32 bytes, +4 for the newer layouts), reply 1/0);
+  NCMD 0x80000595: READ/DVDREAD (1/3) copy `sectors × 2048` straight to EE `buf` (instant DMA), zero size1/size2 in the
+  unaligned-data packet (`m_eeremaindest`, the D42 FILEIO lesson) and write the final read position to `m_eedest`;
+  only datapattern 2048 for now (2328/2340 → error); SEEK/STANDBY/STOP/PAUSE succeed; DISKREADY (14) 2/6;
+  GETTOC (4) and the rest stay unimplemented (counted). SCMD 0x80000593: READCLOCK (D74), GETDISKTYPE (3:
+  0x12 PS2 CD if ≤ 360 000 sectors else 0x14 PS2 DVD; 0 = no disc), GETERROR (4: last read error, 0x20 illegal
+  LSN past the end, else 0), TRAYREQ (5: 1, traychk 0), STATUS (12: 0x0A paused with an image, 0 without),
+  BREAK (22: 1), MMODE (34: 1).
+- **FILEIO `cdrom0:` with an image** reads the ISO instead of the host folder (case-sensitive like cdvdman; `;1`
+  optional); without `--cd` it keeps the D42 host-folder behaviour so existing ports still work. `cdrom0:` stays read-only.
+- **Timing:** reads complete instantly (RPC_END on the next delivery). The read timing model is item 21.
+- **Rejected:** loading the whole image into memory (DVD images are up to 8.5 GB), an ISO crate (own small reader is
+  enough and avoids a dependency on parsing untrusted data), LLE of the real cdvdman (item 24+).

@@ -187,6 +187,9 @@ pub struct HostFiles {
     /// Writable overlay (D69); `None` = the file system is read-only
     /// (-EROFS). Created on the first change.
     pub save_root: Option<PathBuf>,
+    /// Disc image (D91): with one, `cdrom0:` reads the image instead of the
+    /// asset root, and the CDVD servers answer from it.
+    pub cd: Option<crate::iso9660::CdImage>,
     open: Vec<Option<OpenFile>>,
     dirs: Vec<Option<OpenDir>>,
     pub opens: Vec<FileOpen>,
