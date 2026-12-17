@@ -1099,7 +1099,7 @@ pub fn downscale(mut w: u32, mut h: u32, mut rgba: Vec<u8>, max_w: u32) -> (u32,
         }
         (w, h, rgba) = (nw, nh, out);
     }
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
     (w, h, rgba)
@@ -1219,7 +1219,9 @@ pub fn run_probe(
         let px = (f.width as usize * f.height as usize).max(1);
         let lit = f
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[..3] != [0, 0, 0])
             .count();
         let image = (opt.frame_images && images.len() < MAX_PROBE_IMAGES).then(|| {
