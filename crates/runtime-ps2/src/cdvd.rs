@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(s(&mut cd, SID_CD_SCMD, SCMD_STATUS, &[]).reply, [STAT_STOP]);
         assert_eq!(
             s(&mut cd, SID_CD_SCMD, SCMD_READCLOCK, &[]).reply,
-            [0x0302_0100, 0x0605_0400]
+            [1, 0x0302_0100, 0x0605_0400]
         );
         let r = s(&mut cd, SID_CD_NCMD, NCMD_READ, &read_pkt(16, 1, 0x1000, 0));
         // No data; the unaligned-data packet is zeroed, the position is 0.
