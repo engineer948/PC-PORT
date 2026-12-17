@@ -9,10 +9,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-- **Decoded-text rescans create false positives** (D58): decoding `'\u{FEFF}'` written in source code yields a real
-  hidden char. From decoded variants take only High directive/action/secret findings, never `unicode.*`.
-- **Writing `\u200B` into a file can produce the raw character** (tool/Python escape handling): the injectguard README
-  shipped a real U+200B. Write escapes as `\u{200B}` and run `scan-injection` on docs before committing.
+- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` in source yields a real hidden char (take only High findings from
+  decoded variants); writing `\u200B` via tools can emit the raw char — write `\u{200B}`, scan docs before committing.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
@@ -27,14 +25,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
 - **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
-- **MIPS interpreter fetches from `CodeImage`, not guest RAM:** fine for the runtime skeleton, but self-modifying or
-  runtime-loaded code (e.g. overlays, IRX) needs fetch-from-RAM before it can run.
+- **MIPS interpreter fetches from `CodeImage`, not guest RAM:** overlays/self-modifying code need fetch-from-RAM.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
   The native build adds them as resume points (`runtime-ps2/src/native.rs`); stripped ELFs depend on that.
 - **Native ports need resume points:** a function-entry-only dispatcher cannot resume after a `SYSCALL` or at a call's
   return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
-- **Build `pcport_rt` once per test binary (`OnceLock`)**: parallel tests each running `cargo build` raced on
-  macOS CI (one relinked `libpcport_rt.a` while another used it → "not found").
+- **Build `pcport_rt` once per test binary (`OnceLock`)**: parallel `cargo build`s raced on macOS CI.
 - **`cargo test` does not produce `staticlib` artifacts.** Tests that link `pcport_rt` run `$CARGO build -p
   pc-port-port-rt` themselves (same profile); this does not deadlock because cargo releases its lock before running tests.
   Take the artifact path from `--message-format=json` (`compiler-artifact.filenames`): newer cargo puts test binaries
@@ -298,3 +294,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   a tool can take `context: RequestContext<RoleServer>` and await `context.ct.cancelled_owned()` for client cancels.
 - **A panic unwinding out of an `extern "C"` callback aborts the process** (D85 L4): catch it in the trampoline,
   make the C code stop (`limit = 0`), resume the panic after the C call returns. Test aborted with SIGABRT without it.
+- **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
+  +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
+  buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds
+  `LONGNAME.DAT;1`) and directories exactly; the reply data goes to the packet's own `dest` pointer.
