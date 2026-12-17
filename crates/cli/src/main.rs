@@ -57,6 +57,45 @@ enum Cmd {
         #[arg(long, default_value_t = 32)]
         count: u32,
     },
+    /// Run a PS2 ELF headless in the interpreter and report what it did (D90):
+    /// frames, RAM words, pc histogram, FPU events, profile. Same JSON as the
+    /// MCP `run_probe` tool. Exit code 0 on success, 2 on an error.
+    Probe {
+        file: String,
+        /// Instruction budget.
+        #[arg(long, default_value_t = tools::DEFAULT_PROBE_STEPS)]
+        max_steps: u64,
+        /// Wall-clock budget in seconds.
+        #[arg(long, default_value_t = tools::DEFAULT_PROBE_SECONDS)]
+        max_seconds: u64,
+        /// Stop when the guest reaches this VSync.
+        #[arg(long)]
+        stop_at_vsync: Option<u64>,
+        /// Comma-separated guest VSyncs to capture the displayed frame at.
+        #[arg(long, value_delimiter = ',')]
+        frame_at: Vec<u64>,
+        /// Write the returned PNG images here as `frame-<vsync>.png`.
+        #[arg(long)]
+        frames_dir: Option<PathBuf>,
+        /// Do not return frame images (summaries only).
+        #[arg(long)]
+        no_images: bool,
+        /// Comma-separated RAM word addresses to read at each frame and at the end.
+        #[arg(long, value_delimiter = ',')]
+        peek: Vec<String>,
+        /// Sample the pc (histogram) from this VSync on.
+        #[arg(long)]
+        pc_histogram_from: Option<u64>,
+        /// Record FPU overflow / divide-by-zero events from this VSync on.
+        #[arg(long)]
+        fpu_watch_from: Option<u64>,
+        /// Scripted pad input (see `run --pad-script`).
+        #[arg(long)]
+        pad_script: Option<String>,
+        /// Report where the host time went.
+        #[arg(long)]
+        profile: bool,
+    },
     /// Find the first lifted native run of a PS2 ELF whose result differs
     /// from the reference interpreter (D85). Builds/loads the native library
     /// like `run --native`. Exit code 0 = no divergence, 1 = divergence.
@@ -354,20 +393,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             address,
             count,
         } => {
-            use pc_port_arch_mips::isa;
-            let bytes = ws.read(&file)?;
-            let (_, img) = tools::load(&bytes)?;
-            let start = tools::parse_addr(&address)? & !3;
-            let mut out = Vec::new();
-            for i in 0..u64::from(count.min(4096)) {
-                let a = start + 4 * i;
-                let Some(w) = isa::fetch(&img, a) else { break };
-                out.push(serde_json::json!({
-                    "addr": format!("{a:#010x}"),
-                    "word": format!("{w:#010x}"),
-                    "text": isa::disasm(&isa::decode(w), a),
-                }));
-            }
+            let r = tools::disasm(&ws, &file, &address, count)?;
+            // Compact, backwards-compatible shape: [{addr, word, text}].
+            let out: Vec<serde_json::Value> = r
+                .insns
+                .iter()
+                .map(|i| {
+                    let a = tools::parse_addr(&i.addr).unwrap_or(0);
+                    let w = u32::from_str_radix(&i.bytes, 16).map_or(0, u32::swap_bytes);
+                    serde_json::json!({
+                        "addr": format!("{a:#010x}"),
+                        "word": format!("{w:#010x}"),
+                        "text": i.text,
+                    })
+                })
+                .collect();
             if cli.json {
                 print_json(&out)?;
             } else {
@@ -592,6 +632,49 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             };
             return run_ps2(&ws, &file, opts);
+        }
+        Cmd::Probe {
+            file,
+            max_steps,
+            max_seconds,
+            stop_at_vsync,
+            frame_at,
+            frames_dir,
+            no_images,
+            peek,
+            pc_histogram_from,
+            fpu_watch_from,
+            pad_script,
+            profile,
+        } => {
+            let mut opt = tools::ProbeToolOptions::new();
+            opt.max_steps = max_steps;
+            opt.max_seconds = max_seconds;
+            opt.stop_at_vsync = stop_at_vsync;
+            opt.frame_at = frame_at;
+            opt.frame_images = !no_images;
+            opt.peek = peek;
+            opt.pc_histogram_from = pc_histogram_from;
+            opt.fpu_watch_from = fpu_watch_from;
+            opt.pad_script = pad_script;
+            opt.profile = profile;
+            let r = tools::run_probe(&ws, &file, &opt)?;
+            if let Some(dir) = &frames_dir {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                for f in &r.report.frames {
+                    let Some(png) = f.image.and_then(|i| r.images.get(i)) else {
+                        continue;
+                    };
+                    let p = dir.join(format!("frame-{}.png", f.vsync));
+                    std::fs::write(&p, png).with_context(|| format!("writing {}", p.display()))?;
+                }
+            }
+            if cli.json {
+                print_json(&r.report)?;
+            } else {
+                print_probe(&r, frames_dir.is_some());
+            }
         }
         Cmd::Diverge {
             file,
@@ -853,6 +936,69 @@ fn attach_native(
 enum FastForwardArg {
     Interp,
     Native,
+}
+
+/// Prints a [`tools::ProbeResult`] as text.
+fn print_probe(r: &tools::ProbeResult, written: bool) {
+    let p = &r.report;
+    println!(
+        "{}: {} steps, {} VSyncs, pc {} ra {}, {} GS prims",
+        p.outcome, p.steps, p.vsyncs, p.pc, p.ra, p.gs_prims_drawn
+    );
+    for f in &p.frames {
+        if f.captured {
+            println!(
+                "frame @VSync {} (taken at {}): {}x{}, hash {}, {}% non-black",
+                f.vsync, f.taken_at_vsync, f.width, f.height, f.rgba_hash, f.non_black_percent
+            );
+        } else {
+            println!("frame @VSync {}: display not set up", f.vsync);
+        }
+    }
+    if !p.frames_not_reached.is_empty() {
+        println!("frames not reached: {:?}", p.frames_not_reached);
+    }
+    if !r.images.is_empty() {
+        println!(
+            "{} frame image(s) returned{}",
+            r.images.len(),
+            if written {
+                ""
+            } else {
+                " (use --frames-dir to write them)"
+            }
+        );
+    }
+    for pk in &p.peeks {
+        println!("peek @VSync {}:", pk.vsync);
+        for w in &pk.words {
+            println!("  {}  {}  {}", w.addr, w.value, w.f32);
+        }
+    }
+    if p.pc_samples > 0 {
+        println!("pc histogram ({} samples):", p.pc_samples);
+        for h in p.pc_histogram.iter().take(10) {
+            println!("  {:>10}  {:>6}  {}%", h.addr, h.samples, h.percent);
+        }
+    }
+    if !p.fpu_events.is_empty() {
+        println!("FPU events:");
+        for e in &p.fpu_events {
+            println!("  VSync {} {} {}  ({})", e.vsync, e.pc, e.text, e.ra);
+        }
+    }
+    if let Some(pr) = &p.profile {
+        println!("profile ({:.1} ms):", pr.total_ms);
+        for row in &pr.rows {
+            println!(
+                "  {:<14} {:>10.2} ms {:>10} calls {:>5.1}%",
+                row.name, row.ms, row.calls, row.percent
+            );
+        }
+    }
+    if !p.stdout_tail.text.is_empty() {
+        println!("guest output (tail): {}", p.stdout_tail.text);
+    }
 }
 
 /// Prints a [`tools::DivergeOut`] as text.
