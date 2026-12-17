@@ -20,6 +20,7 @@
 //! is not executed correctly yet (stores to code only change data reads).
 
 pub mod audsrv;
+pub mod cdvd;
 pub mod devices;
 pub mod diverge;
 pub mod fileio;

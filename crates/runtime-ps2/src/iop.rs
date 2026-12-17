@@ -15,9 +15,9 @@
 use std::collections::VecDeque;
 
 use crate::fileio::{
-    HostFiles, CD_SCMD_READCLOCK, FIO_F_CLOSE, FIO_F_DCLOSE, FIO_F_DOPEN, FIO_F_DREAD,
-    FIO_F_GETSTAT, FIO_F_LSEEK, FIO_F_MKDIR, FIO_F_OPEN, FIO_F_READ, FIO_F_REMOVE, FIO_F_RMDIR,
-    FIO_F_WRITE, FIO_PATH_MAX, SID_CD_SCMD, SID_FILEIO,
+    HostFiles, FIO_F_CLOSE, FIO_F_DCLOSE, FIO_F_DOPEN, FIO_F_DREAD, FIO_F_GETSTAT, FIO_F_LSEEK,
+    FIO_F_MKDIR, FIO_F_OPEN, FIO_F_READ, FIO_F_REMOVE, FIO_F_RMDIR, FIO_F_WRITE, FIO_PATH_MAX,
+    SID_CD_SCMD, SID_FILEIO,
 };
 
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
@@ -140,6 +140,8 @@ pub struct HleIop {
     pub pads: crate::pad::Pads,
     /// Audio server HLE (D71).
     pub audsrv: crate::audsrv::Audsrv,
+    /// CDVD servers (D91); the disc image itself is `files.cd`.
+    pub cdvd: crate::cdvd::Cdvd,
 }
 
 /// A FILEIO host-file write job: fd, then (head bytes, EE address, length).
@@ -200,7 +202,7 @@ impl HleIop {
                 let slot = sd.wrapping_sub(HLE_SERVER_BASE) / HLE_SERVER_STRIDE;
                 let sid = self.servers.get(slot as usize).copied().unwrap_or(0);
                 let (func, recvbuf, recv_size) = (word(p, 8), word(p, 10), word(p, 11));
-                match self.serve(sid, func, sd + 0x100) {
+                match self.serve(sid, func, sd + 0x100, word(p, 9)) {
                     Some(reply) => {
                         let n = (4 * reply.len()).min(recv_size as usize);
                         if n > 0 {
@@ -257,7 +259,7 @@ impl HleIop {
 
     /// HLE RPC servers. `args` = IOP address of the call's send data.
     /// Returns the reply words, or `None` if the call is not implemented.
-    fn serve(&mut self, sid: u32, func: u32, args: u32) -> Option<Vec<u32>> {
+    fn serve(&mut self, sid: u32, func: u32, args: u32, send_size: u32) -> Option<Vec<u32>> {
         match (sid, func) {
             // _lf_module_buffer_load_arg: p.ptr = IRX image in IOP RAM.
             // Reply: p.result = module id, q.modres = 0 (start ok).
@@ -399,12 +401,24 @@ impl HleIop {
                 self.audsrv = audsrv;
                 r
             }
-            // Reply: result 1 (ok), then the 8-byte BCD clock, running with
-            // guest VSyncs (NTSC 59.94 Hz; the count survives IOP reboots).
-            (SID_CD_SCMD, CD_SCMD_READCLOCK) => {
-                let c = crate::fileio::clock_at(self.pads.vsyncs * 1001 / 60_000);
-                let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-                Some(vec![1, w(0), w(4)])
+            // CDVD servers (D91). The clock runs with guest VSyncs (D74: NTSC
+            // 59.94 Hz; the count survives IOP reboots).
+            (
+                crate::cdvd::SID_CD_INIT
+                | SID_CD_SCMD
+                | crate::cdvd::SID_CD_NCMD
+                | crate::cdvd::SID_CD_SEARCHFILE
+                | crate::cdvd::SID_CD_DISKREADY,
+                _,
+            ) => {
+                let clock = crate::fileio::clock_at(self.pads.vsyncs * 1001 / 60_000);
+                let n = send_size.min(HLE_SERVER_STRIDE - 0x100);
+                let data: Vec<u8> = (0..n).map(|i| self.read8(args.wrapping_add(i))).collect();
+                let s = self
+                    .cdvd
+                    .serve(self.files.cd.as_ref(), clock, sid, func, &data)?;
+                self.ee_writes.extend(s.ee_writes);
+                Some(s.reply)
             }
             _ => None,
         }
@@ -514,6 +528,12 @@ impl HleIop {
             pads: std::mem::take(&mut self.pads).after_iop_reboot(),
             // Likewise the audio sink and its timeline (D75).
             audsrv: std::mem::take(&mut self.audsrv).after_iop_reboot(),
+            // Run-report counters of the CDVD servers survive; the drive's
+            // error state does not.
+            cdvd: crate::cdvd::Cdvd {
+                error: 0,
+                ..std::mem::take(&mut self.cdvd)
+            },
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
@@ -538,6 +558,7 @@ impl HleIop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fileio::CD_SCMD_READCLOCK;
 
     fn words(p: &[u8]) -> Vec<u32> {
         (0..p.len() / 4).map(|i| word(p, i)).collect()
@@ -819,6 +840,51 @@ mod tests {
     /// and the EE address of the rest are queued; host files are read-only.
     /// GETSTAT: io_stat_t of a directory (the device root) and of a file,
     /// -ENOENT for a missing one.
+    #[test]
+    fn cdvd_search_and_read_over_rpc() {
+        use crate::cdvd::*;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.iso");
+        let file: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, crate::iso9660::build(&[("DIR/F.BIN", &file)])).unwrap();
+        let mut iop = HleIop::default();
+        iop.files.cd = Some(crate::iso9660::CdImage::open(&p).unwrap());
+        let sf = bind(&mut iop, SID_CD_SEARCHFILE);
+        // EE libcdvd's SearchFilePkt: 32 bytes, name[256], dest (0x124 bytes).
+        let mut pkt = vec![0u8; 0x124];
+        pkt[32..44].copy_from_slice(b"\\DIR\\F.BIN;1");
+        pkt[288..292].copy_from_slice(&0x9000u32.to_le_bytes());
+        iop.dma_to_iop(sf + 0x100, &pkt);
+        iop.command(&packet(
+            SIF_CMD_RPC_CALL,
+            &[0, 0, 0, 0, 0, 0x124, 0x3000, 4, 1, sf],
+        ));
+        let lsn = word(&iop.ee_writes[0].1, 0);
+        assert_eq!(iop.ee_writes[0].0, 0x9000);
+        assert_eq!(word(&iop.ee_writes[0].1, 1), 3000);
+        assert_eq!(iop.ee_writes[1], (0x3000, vec![1, 0, 0, 0]));
+        iop.ee_writes.clear();
+        let nc = bind(&mut iop, SID_CD_NCMD);
+        // sceCdRead: no reply buffer (NOWAIT), data + side packets only.
+        call(
+            &mut iop,
+            nc,
+            NCMD_READ,
+            &[lsn, 2, 0x20_0000, 0, 0x5000, 0x6000],
+            0,
+            0,
+        );
+        let (a, d) = iop.ee_writes[0].clone();
+        assert_eq!((a, &d[..3000]), (0x20_0000, &file[..]));
+        assert_eq!(iop.ee_writes[2], (0x6000, 4096u32.to_le_bytes().to_vec()));
+        assert_eq!(iop.cdvd.sectors_read, 2);
+        // The reboot keeps the report counters and the image.
+        iop.cdvd.error = 0x20;
+        iop.finish_reboot();
+        assert_eq!((iop.cdvd.error, iop.cdvd.sectors_read), (0, 2));
+        assert!(iop.files.cd.is_some());
+    }
+
     #[test]
     fn fileio_tty_write_and_getstat() {
         let dir = std::env::temp_dir().join(format!("pcport-iop-stat-{}", std::process::id()));
