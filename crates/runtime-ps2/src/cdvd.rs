@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn no_disc_answers() {
         let mut cd = Cdvd::default();
-        let mut s = |cd: &mut Cdvd, sid, f, a: &[u8]| cd.serve(None, CLOCK, sid, f, a).unwrap();
+        let s = |cd: &mut Cdvd, sid, f, a: &[u8]| cd.serve(None, CLOCK, sid, f, a).unwrap();
         assert_eq!(
             s(&mut cd, SID_CD_INIT, 0, &le(&[0])).reply,
             [1, 0x105, 0x105, 0]
