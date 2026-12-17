@@ -317,3 +317,187 @@ fn endless_loop_runs_at_least_one_chunk_and_has_no_outcome() {
     // A run that has not ended reports StepLimit.
     assert_eq!(s.report().outcome, Outcome::StepLimit);
 }
+
+// ---------------------------------------------------------------------------
+// probe::run (D90): the shared headless loop of `run` and MCP `run_probe`
+// ---------------------------------------------------------------------------
+
+use pc_port_runtime_ps2::probe::{self, Halt, ProbeOpts};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn probe_run(
+    m: &mut Machine,
+    s: &mut Session,
+    max: u64,
+    o: &ProbeOpts,
+) -> (Option<Outcome>, probe::ProbeReport, Vec<(usize, u64, bool)>) {
+    let mut seen = Vec::new();
+    let mut f = |i: usize, v: u64, fr: Option<pc_port_gpu_ps2::Frame>| {
+        seen.push((i, v, fr.is_some()));
+        Ok(())
+    };
+    let (out, rep) = probe::run(s, m, max, o, None, &mut f).expect("probe");
+    (out, rep, seen)
+}
+
+#[test]
+fn probe_with_every_watch_equals_one_run() {
+    let want = run_once();
+    let mut m = program();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        frames: vec![1, 2, 3, 1000],
+        peek: vec![DATA + 0x108, DATA + 0x200],
+        pc_from: Some(0),
+        fpu_from: Some(2),
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(600)),
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        ..Default::default()
+    };
+    let (out, rep, seen) = probe_run(&mut m, &mut s, BIG, &o);
+    assert_eq!(out, Some(Outcome::Exited(3)));
+    assert_eq!(snapshot(&m, &s), want, "watching changed the run");
+    assert_eq!(rep.steps, want.0.steps);
+    assert_eq!(rep.halt, None);
+    // VSyncs 1..3 reached (no display set up: no frame), 1000 never.
+    assert_eq!(seen.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert!(seen.iter().all(|x| !x.2));
+    assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1));
+    assert_eq!(rep.reached.len(), 3);
+    assert_eq!(rep.unreached, vec![3]);
+    // One peek per reached target plus the end; at the end the VBLANK
+    // handler count is 3 and the print string "T1" is there.
+    assert_eq!(rep.peeks.len(), 4);
+    let end = &rep.peeks[3].1;
+    assert_eq!(end[0], 3);
+    assert_eq!(end[1], u32::from_le_bytes(*b"T1\0\0"));
+    assert!(rep.fpu_events.is_empty());
+}
+
+#[test]
+fn probe_stop_cancel_and_deadline_end_an_endless_run() {
+    let endless = || {
+        let mut main = Asm::default();
+        main.0.extend([
+            Op::Br2 {
+                op: Br2::Beq,
+                rs: 0,
+                rt: 0,
+                off: -1,
+            },
+            NOP,
+        ]);
+        machine(&[(CODE, &main)], &data())
+    };
+    // stop_at: ends at the first chunk boundary at or after VSync 2.
+    let mut m = endless();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        stop_at: Some(2),
+        ..Default::default()
+    };
+    let (out, rep, _) = probe_run(&mut m, &mut s, u64::MAX, &o);
+    assert_eq!(out, None);
+    assert_eq!(rep.halt, Some(Halt::StopAt(s.hs.intc.vblanks)));
+    assert!(s.hs.intc.vblanks >= 2);
+    assert!(rep.steps < 3 * VSYNC_INTERVAL + probe::CAPTURE_CHUNK);
+    // A set cancel flag ends the run after the first chunk.
+    let mut m = endless();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    let (out, rep, _) = probe_run(&mut m, &mut s, u64::MAX, &o);
+    assert_eq!((out, rep.halt), (None, Some(Halt::Cancelled)));
+    assert_eq!(rep.steps, probe::CAPTURE_CHUNK);
+    // A deadline in the past ends it the same way.
+    let mut m = endless();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    let (out, rep, _) = probe_run(&mut m, &mut s, u64::MAX, &o);
+    assert_eq!((out, rep.halt), (None, Some(Halt::Deadline)));
+    assert_eq!(rep.steps, probe::CAPTURE_CHUNK);
+    // Without either, the step budget ends it (no halt).
+    let mut m = endless();
+    let mut s = Session::new(&m);
+    let (out, rep, _) = probe_run(&mut m, &mut s, 5000, &ProbeOpts::default());
+    assert_eq!((out, rep.halt, rep.steps), (None, None, 5000));
+    // pc sampling starts at the first chunk boundary at or after the VSync,
+    // then takes one sample every 1009 instructions (known values).
+    let mut m = endless();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        pc_from: Some(0),
+        ..Default::default()
+    };
+    let max = 5_000_000;
+    let (_, rep, _) = probe_run(&mut m, &mut s, max, &o);
+    let want = (max - probe::CAPTURE_CHUNK).div_ceil(probe::PC_SAMPLE_CHUNK);
+    assert_eq!(rep.samples, want);
+    assert_eq!(rep.pc_hist.iter().map(|x| x.1).sum::<u64>(), want);
+    assert!(rep.pc_hist.iter().all(|x| x.0 == CODE || x.0 == CODE + 4));
+    assert_eq!(rep.ra_hist, vec![(0, want)]);
+}
+
+#[test]
+fn probe_rejects_unordered_frames() {
+    let mut m = program();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        frames: vec![3, 3],
+        ..Default::default()
+    };
+    let mut f = |_: usize, _: u64, _: Option<pc_port_gpu_ps2::Frame>| Ok(());
+    assert!(probe::run(&mut s, &mut m, 10, &o, None, &mut f).is_err());
+    assert_eq!(s.steps(), 0);
+}
+
+#[test]
+fn probe_frame_sink_error_ends_the_run() {
+    let mut m = program();
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        frames: vec![1],
+        ..Default::default()
+    };
+    let mut f = |_: usize, _: u64, _: Option<pc_port_gpu_ps2::Frame>| Err("disk full".to_string());
+    assert_eq!(
+        probe::run(&mut s, &mut m, BIG, &o, None, &mut f).unwrap_err(),
+        "disk full"
+    );
+}
+
+#[test]
+fn probe_fpu_watch_logs_divide_by_zero_with_known_values() {
+    // div.s $f0, $f1, $f2 with $f1 = 1.0, $f2 = 0.0; then exit(0).
+    let mut a = Asm::default();
+    a.li(T0, 0x3F80_0000);
+    let mtc1 = 0x4480_0000 | (u32::from(T0) << 16) | (1 << 11); // mtc1 t0, $f1
+    let div = 0x4600_0003 | (2 << 16) | (1 << 11); // div.s $f0, $f1, $f2
+    let mut words: Vec<u32> = a.0.iter().map(encode).collect();
+    words.extend([mtc1, 0, div, 0]);
+    let mut tail = Asm::default();
+    tail.li(A0, 0).sys(SYS_EXIT);
+    words.extend(tail.0.iter().map(encode));
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let elf = build_elf32(CODE, &[(CODE, &code, PF_R | PF_X)], &[]);
+    let mut m = Machine::new(Elf32Loader.load(&elf).expect("load")).expect("machine");
+    let mut s = Session::new(&m);
+    let o = ProbeOpts {
+        fpu_from: Some(0),
+        ..Default::default()
+    };
+    let (out, rep, _) = probe_run(&mut m, &mut s, 1000, &o);
+    assert_eq!(out, Some(Outcome::Exited(0)));
+    assert_eq!(rep.fpu_events.len(), 1, "{:?}", rep.fpu_events);
+    let e = &rep.fpu_events[0];
+    assert_eq!((e.pc, e.insn), (CODE + 4 * 4, div));
+    assert_eq!((e.fs, e.ft), (0x3F80_0000, 0));
+    // PS2 FPU: x / 0 = ±max (exponent 255), not infinity.
+    assert_eq!(e.fd >> 23 & 0xFF, 0xFF);
+}

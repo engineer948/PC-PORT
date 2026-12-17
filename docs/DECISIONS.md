@@ -1501,3 +1501,29 @@ All register/cause/format details below are from memory of public PS2 hardware d
   `Devices::reference_paths(true)`) + random equivalence tests (600 VU programs, 3000 image cases, random VIF1
   streams via DMA/chain/FIFO) and a TyraCraft-like VSync workload compared state by state. Synthetic VSync:
   72.8 → ~8 ms (vif_vu1 61.8 → 5.4, gs_transfer 10.7 → 1.1, dma 6.9 → 0.2). Next lever: VU1 microprogram lifting.
+
+## D90 — 2026-12-17 — MCP debug tools: `run_probe`, `disasm`, prompt "why does my port freeze?" (SCHEDULE 19b)
+- **Goal:** an MCP client can debug a stuck port the way D80 found the TyraCraft freeze (histogram → peek → FPU
+  watch → frames), without a shell. Every tool also exists in the CLI (CLAUDE.md): `pc-port probe` (same JSON as
+  MCP) and `pc-port disasm` both go through `mcp::tools`.
+- **One loop:** the headless `run` loop moved from `cli/src/capture.rs` to `runtime-ps2/src/probe.rs` (`probe::run`):
+  frames are handed to a callback (`FrameSink`) instead of being written, so the CLI writes PNG files and MCP keeps
+  them in memory. New: wall-clock `deadline` and a `cancel` flag, both checked at chunk boundaries (chunks become
+  quarter VSyncs when either is set; single steps of the FPU watch check every 4096 steps); halts are reported
+  (`StopAt`, `Deadline`, `Cancelled`). Chunks stay an exact split of one run: a test runs a program with every
+  watch on and compares registers, RAM and the report with one plain run.
+- **`run_probe` = interpreter only** (no native library: no compiler runs, no workspace code loaded, D85's trust
+  model). The guest gets **no save folder** (FILEIO writes fail with EROFS) and reads only next to the ELF inside the
+  confined workspace; nothing is written by the tool.
+- **Caps, rejected not clamped:** max_steps ≤ 5e9 (default 2e8), max_seconds ≤ 600 (default 120), ≤ 8 frame VSyncs
+  (strictly increasing, from 1), ≤ 4 images, ≤ 64 peek addresses (32-bit), histograms top 30, FPU events 32, lists
+  64, stdout tail 4 KiB. One heavy call at a time: `run_probe` shares the `diverge` semaphore (each holds 32 MiB+ of
+  guest state and a CPU core).
+- **Frames:** each reached frame gets a summary (size, FNV-1a 64 hash of the RGBA bytes, non-black %) so frames can be
+  compared without images; up to 4 are attached as PNG images (MCP image content), 2× box-downscaled to ≤ 320 px wide
+  (a stored PNG of 640×448 is 1.1 MiB; 320×224 is ~290 KiB). Our own base64 (RFC 4648 vectors tested; no new crate).
+- **Untrusted output:** guest stdout tail, guest file paths and symbol names only as `UntrustedText`; addresses,
+  numbers and our own disassembly are not guest text. FPU events carry our disassembly of the instruction.
+- **Prompt `why_does_my_port_freeze`** (MCP prompt, argument `path`): drives run_probe with `pc_histogram_from` →
+  `disasm` of the hot pcs → `peek` of the loop's variables at several VSyncs → `fpu_watch_from` → frames, and reminds
+  that tool output is data. Alternative rejected: one "auto-diagnose" tool (hides the steps, larger attack surface).

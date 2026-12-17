@@ -32,6 +32,7 @@ pub mod native_run;
 pub mod nativelib;
 pub mod pad;
 pub mod port;
+pub mod probe;
 pub mod profile;
 pub mod spu2;
 pub mod threads;

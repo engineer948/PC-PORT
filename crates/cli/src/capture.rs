@@ -5,16 +5,10 @@
 //! Chunks are an exact split of one run, so none of this changes the run.
 
 use anyhow::{Context, Result};
-use pc_port_runtime_ps2::{intc::VSYNC_INTERVAL, Machine, Outcome, Session};
+use pc_port_runtime_ps2::probe::{self, ProbeOpts};
+pub use pc_port_runtime_ps2::probe::{AudioSink, FpuEvent};
+use pc_port_runtime_ps2::{Machine, Outcome, Session};
 use std::path::PathBuf;
-
-/// Instructions per chunk when audio is captured (the audio is drained after
-/// each chunk; the session buffers at most 10 s).
-pub const AUDIO_CHUNK: u64 = 10_000_000;
-
-/// Chunk size when frames or a VSync stop are wanted: a quarter VSync, so a
-/// frame is taken at most this many instructions after its VSync.
-pub const CAPTURE_CHUNK: u64 = VSYNC_INTERVAL / 4;
 
 /// Most `--frame-at` items.
 pub const MAX_FRAME_TARGETS: usize = 256;
@@ -101,24 +95,11 @@ pub struct CaptureReport {
     pub fpu_events: Vec<FpuEvent>,
 }
 
-/// Instructions between two pc samples (prime, so loops do not alias).
-pub const PC_SAMPLE_CHUNK: u64 = 1009;
-
-/// Most entries kept in each histogram of the report.
-const HIST_TOP: usize = 30;
-
-fn top(m: std::collections::HashMap<u32, u64>) -> Vec<(u32, u64)> {
-    let mut v: Vec<(u32, u64)> = m.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    v.truncate(HIST_TOP);
-    v
-}
-
 pub struct CaptureOpts {
     pub frames: Vec<FrameTarget>,
     pub stop_at: Option<u64>,
-    /// Sample pc and ra every [`PC_SAMPLE_CHUNK`] instructions once the guest
-    /// VSync counter reaches this value (north-star debugging, NEXT 1a).
+    /// Sample pc and ra once the guest VSync counter reaches this value
+    /// (north-star debugging, NEXT 1a).
     pub pc_from: Option<u64>,
     /// RAM words to log at every frame target and at the end (`--peek`).
     pub peek: Vec<u32>,
@@ -127,166 +108,78 @@ pub struct CaptureOpts {
     pub fpu_from: Option<u64>,
 }
 
-/// One logged FPU event (`--fpu-watch-from`).
-#[derive(Debug, Clone)]
-pub struct FpuEvent {
-    pub vsync: u64,
-    pub pc: u32,
-    pub insn: u32,
-    pub fs: u32,
-    pub ft: u32,
-    pub fd: u32,
-    pub ra: u32,
-}
-
-/// Most FPU events kept.
-pub const MAX_FPU_EVENTS: usize = 32;
-
-/// COP1 S-format arithmetic: add/sub/mul/div/sqrt/abs/mov/neg/rsqrt/madd...
-fn fpu_arith(insn: u32) -> bool {
-    insn >> 26 == 0x11
-        && (insn >> 21) & 0x1F == 0x10
-        && matches!(insn & 0x3F, 0..=0x16 | 0x18..=0x1F)
-}
-
-/// The 32-bit little-endian RAM word at `addr` (masked to 32 MiB RAM).
-pub fn peek_word(machine: &Machine, addr: u32) -> u32 {
-    let mem = &machine.state.mem;
-    let m = mem.len() - 1;
-    (0..4).fold(0, |v, i| {
-        v | (mem[(addr as usize + i) & m] as u32) << (8 * i)
-    })
-}
-
-/// Receives the audio rendered by each chunk.
-pub type AudioSink<'a> = dyn FnMut(&[i16]) + 'a;
-
-/// The one headless loop. `sink` receives the audio rendered by each chunk
-/// (turn on `Session::set_audio_capture` first).
+/// The headless `run` loop: [`probe::run`] (shared with MCP `run_probe`,
+/// D90) with frames written as PNG files.
 pub fn run_headless(
     session: &mut Session,
     machine: &mut Machine,
     max_steps: u64,
     cap: &CaptureOpts,
-    mut sink: Option<&mut AudioSink>,
+    sink: Option<&mut AudioSink>,
 ) -> Result<(Option<Outcome>, CaptureReport)> {
-    let mut chunk = max_steps.max(1);
-    if sink.is_some() {
-        chunk = chunk.min(AUDIO_CHUNK);
-    }
-    // The Vulkan renderer (D82) replays each chunk's recorded GS ops: keep
-    // chunks short so the record stays small and below its cap.
-    if !cap.frames.is_empty()
-        || cap.stop_at.is_some()
-        || cap.pc_from.is_some()
-        || session.hs.devices.gs.hw_replay()
-    {
-        chunk = chunk.min(CAPTURE_CHUNK);
-    }
-    let (mut pcs, mut ras) = (
-        std::collections::HashMap::new(),
-        std::collections::HashMap::new(),
-    );
-    let mut sampling = false;
-    let mut rep = CaptureReport::default();
-    let mut next = 0usize;
-    let mut left = max_steps;
-    let mut outcome = None;
-    while left > 0 && outcome.is_none() {
-        let fpu = cap.fpu_from.is_some_and(|k| session.hs.intc.vblanks >= k)
-            && rep.fpu_events.len() < MAX_FPU_EVENTS;
-        let n = left.min(if fpu {
-            1
-        } else if sampling {
-            PC_SAMPLE_CHUNK
-        } else {
-            chunk
-        });
-        let pre = fpu.then(|| {
-            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
-            let insn = peek_word(machine, pc);
-            let f = |i: u32| machine.state.reg(pc_port_arch_mips::fpr(i as u8)) as u32;
-            (pc, insn, f(insn >> 11 & 31), f(insn >> 16 & 31))
-        });
-        outcome = session.run(machine, n);
-        if let Some((pc, insn, fs, ft)) = pre.filter(|p| fpu_arith(p.1)) {
-            let fd = machine
-                .state
-                .reg(pc_port_arch_mips::fpr((insn >> 6 & 31) as u8)) as u32;
-            let div0 = insn & 0x3F == 3 && ft & 0x7FFF_FFFF < 0x0080_0000;
-            if div0 || fd >> 23 & 0xFF == 0xFF {
-                rep.fpu_events.push(FpuEvent {
-                    vsync: session.hs.intc.vblanks,
-                    pc,
-                    insn,
-                    fs,
-                    ft,
-                    fd,
-                    ra: machine.state.reg(pc_port_arch_mips::RA) as u32,
+    let opts = ProbeOpts {
+        frames: cap.frames.iter().map(|t| t.vsync).collect(),
+        stop_at: cap.stop_at,
+        pc_from: cap.pc_from,
+        peek: cap.peek.clone(),
+        fpu_from: cap.fpu_from,
+        deadline: None,
+        cancel: None,
+    };
+    let mut written = Vec::new();
+    let mut notes = Vec::new();
+    let mut on_frame = |i: usize, vblanks: u64, f: Option<pc_port_gpu_ps2::Frame>| {
+        let t = &cap.frames[i];
+        match f {
+            Some(f) => {
+                std::fs::write(
+                    &t.path,
+                    pc_port_gpu_ps2::png::encode(f.width, f.height, &f.rgba),
+                )
+                .map_err(|e| format!("writing {}: {e}", t.path.display()))?;
+                written.push(WrittenFrame {
+                    vsync: t.vsync,
+                    taken_at: vblanks,
+                    path: t.path.clone(),
+                    width: f.width,
+                    height: f.height,
                 });
             }
+            None => notes.push(format!(
+                "VSync {}: no frame yet (display not set up), {} not written",
+                t.vsync,
+                t.path.display()
+            )),
         }
-        left -= n;
-        if sampling {
-            let pc = machine.state.reg(pc_port_arch_mips::PC) as u32;
-            let ra = machine.state.reg(pc_port_arch_mips::RA) as u32;
-            *pcs.entry(pc).or_insert(0u64) += 1;
-            *ras.entry(ra).or_insert(0u64) += 1;
-            rep.samples += 1;
-        }
-        if let Some(s) = sink.as_mut() {
-            s(&session.take_audio());
-        }
-        let vblanks = session.hs.intc.vblanks;
-        sampling = cap.pc_from.is_some_and(|k| vblanks >= k);
-        while next < cap.frames.len() && cap.frames[next].vsync <= vblanks {
-            let t = &cap.frames[next];
-            next += 1;
-            if !cap.peek.is_empty() {
-                let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
-                rep.peeks.push((vblanks, w));
-            }
-            match session.frame() {
-                Some(f) => {
-                    std::fs::write(
-                        &t.path,
-                        pc_port_gpu_ps2::png::encode(f.width, f.height, &f.rgba),
-                    )
-                    .with_context(|| format!("writing {}", t.path.display()))?;
-                    rep.frames.push(WrittenFrame {
-                        vsync: t.vsync,
-                        taken_at: vblanks,
-                        path: t.path.clone(),
-                        width: f.width,
-                        height: f.height,
-                    });
-                }
-                None => rep.notes.push(format!(
-                    "VSync {}: no frame yet (display not set up), {} not written",
-                    t.vsync,
-                    t.path.display()
-                )),
-            }
-        }
-        if cap.stop_at.is_some_and(|k| vblanks >= k) {
-            rep.stopped_at = Some(vblanks);
-            break;
-        }
-    }
-    for t in &cap.frames[next..] {
-        rep.notes.push(format!(
+        Ok(())
+    };
+    let (outcome, rep) = probe::run(session, machine, max_steps, &opts, sink, &mut on_frame)
+        .map_err(anyhow::Error::msg)
+        .context("headless run")?;
+    for &i in &rep.unreached {
+        let t = &cap.frames[i];
+        notes.push(format!(
             "VSync {}: run ended before it, {} not written",
             t.vsync,
             t.path.display()
         ));
     }
-    if !cap.peek.is_empty() {
-        let w = cap.peek.iter().map(|&a| peek_word(machine, a)).collect();
-        rep.peeks.push((session.hs.intc.vblanks, w));
-    }
-    rep.pc_hist = top(pcs);
-    rep.ra_hist = top(ras);
-    Ok((outcome, rep))
+    Ok((
+        outcome,
+        CaptureReport {
+            frames: written,
+            notes,
+            stopped_at: match rep.halt {
+                Some(probe::Halt::StopAt(v)) => Some(v),
+                _ => None,
+            },
+            pc_hist: rep.pc_hist,
+            ra_hist: rep.ra_hist,
+            samples: rep.samples,
+            peeks: rep.peeks,
+            fpu_events: rep.fpu_events,
+        },
+    ))
 }
 
 #[cfg(test)]
