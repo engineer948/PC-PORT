@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod capture;
+mod disc;
 mod fps;
 mod gamepad;
 mod host_audio;
@@ -89,6 +90,10 @@ enum Cmd {
         /// Record FPU overflow / divide-by-zero events from this VSync on.
         #[arg(long)]
         fpu_watch_from: Option<u64>,
+        /// Disc image for `cdrom0:` / the CDVD services (D91; CLI only,
+        /// the MCP tool has no such parameter).
+        #[arg(long)]
+        cd: Option<PathBuf>,
         /// Scripted pad input (see `run --pad-script`).
         #[arg(long)]
         pad_script: Option<String>,
@@ -152,7 +157,10 @@ enum Cmd {
         files: Vec<String>,
     },
     /// Run a PS2 ELF with the reference interpreter (hybrid runtime skeleton).
-    /// Exit code: 0 if the program called Exit(0), 1 otherwise.
+    /// `FILE` may also be a disc image (`.iso`, or raw `.bin`) you dumped
+    /// yourself: it boots the ELF named by `BOOT2` in `SYSTEM.CNF` (D91; not
+    /// with `--native`). Exit code: 0 if the program called Exit(0), 1
+    /// otherwise.
     Run {
         file: String,
         /// Stop after this many guest instructions.
@@ -228,6 +236,12 @@ enum Cmd {
         /// Make the program's file system read-only (writes fail).
         #[arg(long)]
         no_saves: bool,
+        /// A disc image you dumped yourself (`.iso`, or raw 2352-byte
+        /// `.bin`; D91): `cdrom0:` / `cdfs:` paths and the CDVD services
+        /// read it (read-only). Without it, `cdrom0:` reads the folder next
+        /// to the ELF. (`run game.iso` boots the image directly.)
+        #[arg(long)]
+        cd: Option<PathBuf>,
         /// With `--window`: key bindings file (D73). Default:
         /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
         #[arg(long, requires = "window")]
@@ -528,6 +542,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             fpu_watch_from,
             save_dir,
             no_saves,
+            cd,
             keys,
             profile,
             settings,
@@ -621,6 +636,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     cc,
                 }),
                 profile,
+                cd,
                 keys,
                 settings_flag: settings,
                 scale,
@@ -644,10 +660,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             peek,
             pc_histogram_from,
             fpu_watch_from,
+            cd,
             pad_script,
             profile,
         } => {
             let mut opt = tools::ProbeToolOptions::new();
+            opt.cd = cd;
             opt.max_steps = max_steps;
             opt.max_seconds = max_seconds;
             opt.stop_at_vsync = stop_at_vsync;
@@ -874,6 +892,8 @@ struct RunOpts {
     /// `--renderer vulkan` (D82).
     vulkan: bool,
     save_dir: SaveDir,
+    /// `--cd` disc image (D91).
+    cd: Option<PathBuf>,
 }
 
 /// `run --native` options (D84).
@@ -1271,17 +1291,42 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         scale,
         vulkan,
         save_dir,
+        cd,
     } = opts;
     let mut native_on = false;
     let mut audio_info: Option<String> = None;
     let mut cap_report = capture::CaptureReport::default();
-    let bytes = ws.read(file)?;
+    // A disc image as the input file boots from it (D91); the folder of the
+    // image then plays the role of the ELF's folder.
+    let disc = disc::open_if_disc(std::path::Path::new(file));
+    let (bytes, cd_image, elf) = if let Some(image) = disc {
+        anyhow::ensure!(
+            cd.is_none(),
+            "{file} is a disc image already; --cd is for running an ELF with a disc"
+        );
+        anyhow::ensure!(
+            native.is_none(),
+            "--native does not support disc images yet; run the ELF with `--cd`"
+        );
+        let bytes = disc::boot_elf(&image)?;
+        let path = std::fs::canonicalize(file).with_context(|| format!("reading {file}"))?;
+        (bytes, Some(image), Some(path))
+    } else {
+        let image = cd
+            .as_deref()
+            .map(|p| {
+                pc_port_runtime_ps2::iso9660::CdImage::open(p)
+                    .map_err(|e| anyhow::anyhow!("--cd {}: {e}", p.display()))
+            })
+            .transpose()?;
+        (ws.read(file)?, image, ws.resolve_file(file).ok())
+    };
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
+    m.cd_image = cd_image;
     // HLE FILEIO reads files next to the ELF, read-only (D42).
-    m.host_root = ws
-        .resolve_file(file)
-        .ok()
+    m.host_root = elf
+        .as_ref()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     // Writes go to a separate save directory (D69).
     m.save_root = match save_dir {
@@ -1290,7 +1335,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         SaveDir::At(d) => Some(d),
     };
     // Port settings (D79): read for every run; `--scale` wins for this run.
-    let elf = ws.resolve_file(file).ok();
     let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
     let mut settings = match &settings_path {
         Some(p) => settings::load(p)?,

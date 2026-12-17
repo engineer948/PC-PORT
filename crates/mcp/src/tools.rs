@@ -914,6 +914,9 @@ pub struct ProbeToolOptions {
     pub fpu_watch_from: Option<u64>,
     pub pad_script: Option<String>,
     pub profile: bool,
+    /// Disc image (D91). Set by the CLI only: the MCP tool never fills it
+    /// (its trust model needs a separate review).
+    pub cd: Option<PathBuf>,
     /// Set from another thread to end the run at the next chunk boundary.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -1185,6 +1188,12 @@ pub fn run_probe(
     // FILEIO reads next to the ELF (inside the workspace), never writes.
     m.host_root = elf_path.parent().map(Path::to_path_buf);
     m.save_root = None;
+    if let Some(p) = &opt.cd {
+        m.cd_image = Some(
+            pc_port_runtime_ps2::iso9660::CdImage::open(p)
+                .map_err(|e| terr(format!("cd {}: {e}", p.display())))?,
+        );
+    }
     let mut session = Session::new(&m);
     if let Some(p) = pads {
         session.hs.iop.pads.script = p;
