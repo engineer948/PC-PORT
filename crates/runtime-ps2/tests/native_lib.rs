@@ -568,3 +568,72 @@ fn learned_entries_move_pointer_calls_to_native_code() {
     // Nothing new to learn: the file is left alone.
     assert_eq!(learn_entries(&path, &known, &second).unwrap(), 0);
 }
+
+/// D85 review L4: a panic in a host bus callback (called from C) must not
+/// abort the process. It surfaces as an ordinary Rust panic after the C call
+/// returned, and the host is not called again during that run.
+#[test]
+fn panic_in_bus_callback_unwinds_after_the_c_call() {
+    if !have_cc() {
+        return;
+    }
+    struct Boom(u32);
+    impl NativeHost for Boom {
+        fn bus_read(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            _: u64,
+            limit: &mut u64,
+        ) -> Option<u64> {
+            *limit = u64::MAX;
+            self.0 += 1;
+            panic!("bus boom");
+        }
+        fn bus_write(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            _: u64,
+            _: u64,
+            limit: &mut u64,
+        ) -> bool {
+            *limit = u64::MAX;
+            self.0 += 1;
+            false
+        }
+    }
+    // Three device reads (timer 0 COUNT), then exit.
+    let mut ops: Vec<Op> = la(T0, 0x1000_0000).to_vec();
+    ops.extend([lw(T1, T0, 0), lw(T2, T0, 0), lw(T3, T0, 0)]);
+    ops.extend(exit_with(ZERO));
+    let elf = elf_bytes(&ops, &[0; 16]);
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("prog.elf");
+    std::fs::write(&elf_path, &elf).unwrap();
+    let mut m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
+    let mut lib = load_or_build(
+        m.image(),
+        &elf_path,
+        Some(&dir.path().join("cache")),
+        None,
+        false,
+        &mut |_| {},
+    )
+    .expect("native library");
+    assert!(lib.is_entry(CODE));
+    let mut host = Boom(0);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lib.run(&mut m.state.regs, &mut m.state.mem, &mut host)
+    }));
+    let p = r.expect_err("the panic must reach Rust");
+    assert_eq!(p.downcast_ref::<&str>(), Some(&"bus boom"));
+    assert_eq!(host.0, 1, "host called again after its panic");
+    // The library stays usable for the next run.
+    let mut quiet = Boom(0);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lib.run(&mut m.state.regs, &mut m.state.mem, &mut quiet)
+    }));
+}

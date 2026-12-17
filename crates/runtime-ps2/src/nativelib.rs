@@ -59,6 +59,31 @@ struct CbCtx<'a, 'b> {
     host: &'a mut (dyn NativeHost + 'b),
     mem: *mut u8,
     len: usize,
+    /// A panic caught in a callback (D85 review L4): unwinding out of an
+    /// `extern "C"` function aborts the process (an MCP server would die),
+    /// so the trampolines catch it, ask the C code to stop (`limit = 0`),
+    /// treat later accesses as RAM without calling the host again, and
+    /// [`NativeLib::run`] resumes the panic once the C call has returned.
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// Runs `f` for a trampoline: `None` once a panic was caught (now or in an
+/// earlier callback of the same run).
+fn guarded<T>(cb: &mut CbCtx, limit: *mut u64, f: impl FnOnce(&mut CbCtx) -> T) -> Option<T> {
+    if cb.panic.is_some() {
+        // SAFETY: `limit` is valid for the call (see the trampolines).
+        unsafe { *limit = 0 };
+        return None;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cb))) {
+        Ok(v) => Some(v),
+        Err(p) => {
+            cb.panic = Some(p);
+            // SAFETY: as above.
+            unsafe { *limit = 0 };
+            None
+        }
+    }
 }
 
 unsafe extern "C" fn tramp_read(
@@ -73,8 +98,11 @@ unsafe extern "C" fn tramp_read(
     // module docs); `mem`/`len` describe the caller's slice; `out` and
     // `limit` point into C locals / the C ctx and are valid for the call.
     let cb = unsafe { &mut *(ctx as *mut CbCtx) };
-    let mem = unsafe { std::slice::from_raw_parts_mut(cb.mem, cb.len) };
-    match cb.host.bus_read(mem, addr, n, clk, unsafe { &mut *limit }) {
+    let r = guarded(cb, limit, |cb| {
+        let mem = unsafe { std::slice::from_raw_parts_mut(cb.mem, cb.len) };
+        cb.host.bus_read(mem, addr, n, clk, unsafe { &mut *limit })
+    });
+    match r.flatten() {
         Some(v) => {
             unsafe { *out = v };
             1
@@ -93,9 +121,12 @@ unsafe extern "C" fn tramp_write(
 ) -> u32 {
     // SAFETY: as in `tramp_read`.
     let cb = unsafe { &mut *(ctx as *mut CbCtx) };
-    let mem = unsafe { std::slice::from_raw_parts_mut(cb.mem, cb.len) };
-    cb.host
-        .bus_write(mem, addr, n, v, clk, unsafe { &mut *limit }) as u32
+    guarded(cb, limit, |cb| {
+        let mem = unsafe { std::slice::from_raw_parts_mut(cb.mem, cb.len) };
+        cb.host
+            .bus_write(mem, addr, n, v, clk, unsafe { &mut *limit })
+    })
+    .unwrap_or(false) as u32
 }
 
 /// Held for the duration of every `pcp_native_run` call (see
@@ -175,6 +206,7 @@ impl NativeCode for NativeLib {
             host,
             mem: mem.as_mut_ptr(),
             len: mem.len(),
+            panic: None,
         };
         let chost = CHost {
             ctx: &mut cb as *mut CbCtx as *mut std::ffi::c_void,
@@ -205,6 +237,10 @@ impl NativeCode for NativeLib {
                 &mut trap,
             )
         };
+        drop(_guard);
+        if let Some(p) = cb.panic.take() {
+            std::panic::resume_unwind(p);
+        }
         match r {
             0 => NativeStop::Service,
             1 => NativeStop::Syscall,
@@ -543,6 +579,29 @@ pub fn learn_entries(
     Ok(new)
 }
 
+/// Largest ELF hashed for the cache key (same cap as the MCP tools'
+/// `MAX_FILE_BYTES`; D85 review L3: the file was read a second time here
+/// without any cap).
+pub const MAX_ELF_BYTES: u64 = 256 << 20;
+
+/// Reads at most `max` bytes of a regular file; larger files are an error.
+fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let err = |e: String| format!("cannot read {}: {e}", path.display());
+    let f = std::fs::File::open(path).map_err(|e| err(e.to_string()))?;
+    if !f.metadata().map_err(|e| err(e.to_string()))?.is_file() {
+        return Err(err("not a regular file".into()));
+    }
+    let mut buf = Vec::new();
+    f.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| err(e.to_string()))?;
+    if buf.len() as u64 > max {
+        return Err(err(format!("larger than {max} bytes")));
+    }
+    Ok(buf)
+}
+
 /// [`load_or_build`] with extra lifted entries `known` (D86: learned
 /// fallback pcs); the cache key covers them.
 pub fn load_or_build_with(
@@ -554,8 +613,7 @@ pub fn load_or_build_with(
     known: &BTreeSet<u64>,
     log: &mut dyn FnMut(&str),
 ) -> Result<Box<dyn NativeCode>, String> {
-    let elf =
-        std::fs::read(elf_path).map_err(|e| format!("cannot read {}: {e}", elf_path.display()))?;
+    let elf = read_capped(elf_path, MAX_ELF_BYTES)?;
     let dir = cache_dir_for(elf_path, cache_dir);
     // Lifting takes seconds even for big games; compiling takes minutes.
     let parts = emit_native_library_parts(image, known).map_err(|e| e.to_string())?;
@@ -605,4 +663,20 @@ pub fn load_or_build_with(
     let lib = NativeLib::load(&loaded, nregs)?;
     log(&format!("native: built {}", file.display()));
     Ok(Box::new(lib))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_capped_limits() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        std::fs::write(&p, [7u8; 10]).unwrap();
+        assert_eq!(read_capped(&p, 10).unwrap(), vec![7; 10]);
+        assert!(read_capped(&p, 9).unwrap_err().contains("larger than 9"));
+        assert!(read_capped(d.path(), 100).is_err());
+        assert!(read_capped(&d.path().join("missing"), 100).is_err());
+    }
 }
