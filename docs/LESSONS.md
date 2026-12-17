@@ -290,3 +290,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **`dlopen` of the same path returns the same mapping** (D85 review): C globals in a loaded library (the native
   host pointer) are shared by every `NativeLib` of that file, even after the file was replaced. Serialize native
   runs or keep per-run state out of C globals. A 4-thread test aborted 3/3 without the lock.
+- **Probe/debug tools (D90):** `pc_histogram_from`/`fpu_watch_from`/`frame_at` are guest **VSync** numbers, and pc
+  sampling starts at the first chunk boundary after that VSync: a program shorter than one chunk (¼ VSync) gives no
+  samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
+  responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
+- **rmcp 3.12:** `#[tool_router]` and `#[prompt_router]` need separate `impl` blocks (+ a `prompt_router` field);
+  a tool can take `context: RequestContext<RoleServer>` and await `context.ct.cancelled_owned()` for client cancels.
+- **A panic unwinding out of an `extern "C"` callback aborts the process** (D85 L4): catch it in the trampoline,
+  make the C code stop (`limit = 0`), resume the panic after the C call returns. Test aborted with SIGABRT without it.

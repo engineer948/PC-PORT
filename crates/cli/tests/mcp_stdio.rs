@@ -55,8 +55,10 @@ fn mcp_stdio_roundtrip() {
         names,
         [
             "analyze_binary",
+            "disasm",
             "diverge",
             "progress_report",
+            "run_probe",
             "run_tests",
             "scan_injection",
             "show_function"

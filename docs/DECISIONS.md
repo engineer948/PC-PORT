@@ -1527,3 +1527,10 @@ All register/cause/format details below are from memory of public PS2 hardware d
 - **Prompt `why_does_my_port_freeze`** (MCP prompt, argument `path`): drives run_probe with `pc_histogram_from` →
   `disasm` of the hot pcs → `peek` of the loop's variables at several VSyncs → `fpu_watch_from` → frames, and reminds
   that tool output is data. Alternative rejected: one "auto-diagnose" tool (hides the steps, larger attack surface).
+- **As built:** CLI `pc-port probe` (same JSON; `--frames-dir` writes the images; `--json` keeps `disasm`'s old
+  array shape `[{addr, word, text}]`, MCP `disasm` returns `notice`/`symbol`/`ended_outside_image` too; MCP count ≤ 512,
+  CLI ≤ 4096). MCP `run_probe` takes `RequestContext`: a client `notifications/cancelled` or a dropped call sets the
+  cancel flag (tested over the wire). Also fixed from D85's review: **L4** panics in native bus callbacks are caught
+  in the trampolines and resumed after the C call (no process abort), **L3** the ELF hashed for the cache key is read
+  with a 256 MiB cap, **L5** the compiler runs with the build directory as cwd. Still open: M2 (build size/time
+  budget for `diverge`), L1 (cancel for `diverge`), L2 (private cache growth).
