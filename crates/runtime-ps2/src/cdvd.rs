@@ -696,7 +696,11 @@ mod tests {
             &search_pkt(0x124, b"\\SYSTEM.CNF;1", 0x7000, 0),
         );
         assert_eq!((f.reply, f.ee_writes), (vec![0], vec![]));
-        assert!(cd.serve(None, CLOCK, SID_CD_NCMD, 4, &[]).is_none()); // GETTOC: counted
+        let t = cd
+            .serve(None, CLOCK, SID_CD_NCMD, NCMD_GETTOC, &[])
+            .unwrap();
+        assert_eq!((t.reply, t.ee_writes.len()), (vec![0, 0], 0));
+        assert!(cd.serve(None, CLOCK, SID_CD_NCMD, 2, &[]).is_none()); // CDDA read: counted
     }
 
     #[test]
@@ -804,14 +808,29 @@ mod tests {
             &read_pkt(u32::MAX, 2, 0x2000, 0),
         );
         assert_eq!(err(&mut cd), [ERR_IPI]);
+        // 2340-byte sectors (D92): header + subheader + data, position in bytes.
+        let r = cd
+            .serve(
+                Some(&img),
+                CLOCK,
+                SID_CD_NCMD,
+                NCMD_READ,
+                &read_pkt(16, 1, 0x2000, 2),
+            )
+            .unwrap();
+        assert_eq!(err(&mut cd), [ERR_NONE]);
+        assert_eq!(r.ee_writes[0].1.len(), 2340);
+        assert_eq!(&r.ee_writes[0].1[..4], &[0x00, 0x02, 0x16, 2]); // MSF 00:02:16, mode 2
+        assert_eq!(&r.ee_writes[0].1[13..18], b"CD001");
+        assert_eq!(r.ee_writes[2], (0x6000, 2340u32.to_le_bytes().to_vec()));
         cd.serve(
             Some(&img),
             CLOCK,
             SID_CD_NCMD,
             NCMD_READ,
-            &read_pkt(16, 1, 0x2000, 2),
+            &read_pkt(16, 1, 0x2000, 3),
         );
-        assert_eq!(err(&mut cd), [ERR_PRM]); // 2340-byte sectors: not served yet
+        assert_eq!(err(&mut cd), [ERR_PRM]); // unknown datapattern
         cd.serve(
             Some(&img),
             CLOCK,
@@ -833,7 +852,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.ee_writes.len(), 2);
-        assert_eq!(cd.sectors_read, 5);
+        assert_eq!(cd.sectors_read, 6); // + the 2340-byte read
         let ready = cd
             .serve(Some(&img), CLOCK, SID_CD_DISKREADY, 0, &le(&[0]))
             .unwrap();
