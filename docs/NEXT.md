@@ -52,7 +52,8 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
    ASSETS from github.com/Wellinator/tyracraft releases v0.86.140 (sha256 = D29), empty save dir, `--pad-script
    "$(cat scripts/tyracraft-newworld.pad.txt)"` (owner's menu path + Create → new world): world visible at VSync
    1290, blocks gone by 1320, clouds below the horizon by 2000 (view rises; small stick offsets change nothing). RAM diff 3.12G–3.30G insns: only a slow yaw matrix
-   at 0x771380 changes. Menu Steve's face shows hair over the face. Then item 22 (memory card).
+   at 0x771380 changes. Menu Steve's face shows hair over the face. + PCSX2 interpreter defs (license per file).
+   Then 21c (one-click native: static vtable/jump-table discovery + background learner), then 22 (memory card).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
@@ -76,5 +77,4 @@ cargo test --release -p pc-port-port-rt --test native_reports   # native == inte
 cargo run --release -p pc-port -- diverge <elf> --json --max-checks 2000      # first native divergence (D85)
 ```
 
-## Open questions for the owner
-- TyraCraft source access was declined earlier; work from the binary unless the owner allows read access.
+## Open questions for the owner: TyraCraft source access was declined earlier; work from the binary.
