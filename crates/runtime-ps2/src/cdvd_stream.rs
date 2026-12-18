@@ -197,7 +197,7 @@ impl Stream {
                 }
                 reply(1)
             }
-            ST_READ => self.read(image, now, timing, w0, w2, sectors, sc),
+            ST_READ => self.read(image, now, timing, w1, w2, sectors, sc),
             _ => reply(0),
         }
     }
@@ -301,7 +301,7 @@ mod tests {
             self.c(now, [0, 0, 0, ST_STAT, 0]).reply
         }
         fn read(&mut self, now: u64, n: u32) -> StreamReply {
-            self.c(now, [n, 0, 0x100000, ST_READ, 0])
+            self.c(now, [0, n, 0x100000, ST_READ, 0])
         }
     }
 

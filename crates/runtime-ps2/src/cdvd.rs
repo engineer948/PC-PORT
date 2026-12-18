@@ -636,6 +636,67 @@ mod tests {
         assert_eq!(cd.error, ERR_NODISC);
     }
 
+    /// D92 wiring: SEARCHFILE layer 1 finds a layer-1 file at its absolute
+    /// sector and reads it back; NCMD 9 drives the EE stream (INIT, START,
+    /// READ straight to EE memory).
+    #[test]
+    fn layer1_search_and_stream_through_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("dual.iso");
+        let a = data(3000, 1);
+        let b = data(5000, 2);
+        std::fs::write(
+            &p,
+            crate::iso9660::build_dual(&[("A.BIN", &a)], &[("B.BIN", &b)]),
+        )
+        .unwrap();
+        let img = CdImage::open(&p).unwrap();
+        let l1 = img.layer1.unwrap();
+        let mut cd = Cdvd {
+            timing: CdTiming::Instant,
+            ..Cdvd::default()
+        };
+        let pkt = search_pkt(0x12c, b"\\B.BIN;1", 0x7000, 1);
+        let r = cd
+            .serve(Some(&img), CLOCK, SID_CD_SEARCHFILE, 0, &pkt)
+            .unwrap();
+        assert_eq!(r.reply, [1]);
+        let lsn = word(&r.ee_writes[0].1, 0);
+        assert!(lsn > l1, "{lsn} {l1}");
+        let mut got = Vec::new();
+        img.read(lsn, 3, &mut got).unwrap();
+        assert_eq!(&got[..5000], &b[..]);
+        // Layer 0 does not see it, layer 1 does not see A.BIN.
+        let pkt0 = search_pkt(0x12c, b"\\B.BIN;1", 0x7000, 0);
+        assert_eq!(
+            cd.serve(Some(&img), CLOCK, SID_CD_SEARCHFILE, 0, &pkt0)
+                .unwrap()
+                .reply,
+            [0]
+        );
+        let pkta = search_pkt(0x12c, b"\\A.BIN;1", 0x7000, 1);
+        assert_eq!(
+            cd.serve(Some(&img), CLOCK, SID_CD_SEARCHFILE, 0, &pkta)
+                .unwrap()
+                .reply,
+            [0]
+        );
+        // Stream: INIT 8 sectors in 2 banks, START at lsn, READ 3.
+        let st = |cd: &mut Cdvd, w: &[u32]| {
+            cd.serve(Some(&img), CLOCK, SID_CD_NCMD, NCMD_STREAM, &le(w))
+                .unwrap()
+        };
+        assert_eq!(st(&mut cd, &[8, 2, 0x1000, 5, 0]).reply, [1]);
+        assert_eq!(st(&mut cd, &[lsn, 0, 0, 1, 0]).reply, [1]);
+        let r = st(&mut cd, &[0, 3, 0x40_0000, 2, 0]);
+        assert_eq!((r.reply.as_slice(), r.due), ([3].as_slice(), None));
+        assert_eq!(r.ee_writes[0].0, 0x40_0000);
+        assert_eq!(&r.ee_writes[0].1[..], &got[..3 * 2048]);
+        // STAT: what the 2 banks hold (cut at the end of the disc) minus the 3 taken.
+        let held = 8.min(img.sectors - lsn);
+        assert_eq!(st(&mut cd, &[0, 0, 0, 6, 0]).reply, [held - 3]);
+    }
+
     /// D92 timing numbers by hand: CD 24× = 1800 sectors/s, DVD 2700/s;
     /// seeks 0 (sequential) / 2 ms (≤ 4096 sectors) / 80 ms + 1 ms per GB,
     /// capped at 150 ms; unknown head = 80 ms.
