@@ -14,10 +14,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
-- **Run `cargo fmt --all` after every scripted edit (sed/python)** and before each push: two lint failures on
-  2026-12-01 came from hand-aligned comments / reflowed lines. Constant-size `chunks_exact` → use `as_chunks`.
-  The same lint then failed CI again in new code: **lint with CI's toolchain** — `rustup toolchain install stable`
-  works in the session; run `cargo +stable clippy --workspace --all-targets -- -D warnings` before pushing.
+- **Run `cargo fmt --all` after every scripted edit** and lint with CI's toolchain (`cargo +stable clippy
+  --workspace --all-targets -- -D warnings`) before each push. Constant-size `chunks_exact` → use `as_chunks`.
 - **`arch-mips::fuzz` only branches forward** (2026-12-14, D83): random programs never loop, so back edges were only
   covered by hand-written tests. Loop-specific code (clock checks) needs its own generator (`tests/clock.rs`).
 - **A test that compares whole register files breaks when the register file grows:** new pseudo-registers (`clk`)
@@ -294,6 +292,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   a tool can take `context: RequestContext<RoleServer>` and await `context.ct.cancelled_owned()` for client cancels.
 - **A panic unwinding out of an `extern "C"` callback aborts the process** (D85 L4): catch it in the trampoline,
   make the C code stop (`limit = 0`), resume the panic after the C call returns. Test aborted with SIGABRT without it.
+- **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`, due clock in `next_event` → free idle
+  skip). Check packet words against the IOP handler too (cdvdstm READ count = word 1; agent tests shared the slip).
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
   +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
   buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds

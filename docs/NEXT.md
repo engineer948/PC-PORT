@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-17, after D91)
+## Where we are (2026-12-18, after D92)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -22,6 +22,8 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
 - **MCP debug tools (D90):** `run_probe`/`disasm`/prompt (`mcp/src/{server,tools}.rs`, `runtime-ps2/src/probe.rs`).
 - **CDVD 1 (D91):** `runtime-ps2/src/iso9660.rs` (reader + `build` test writer), `cdvd.rs` (servers, `Cdvd::serve`),
   FILEIO `cdrom0:` on `HostFiles::cd`, CLI `run --cd`, `run <image>` (`cli/src/disc.rs`), `probe --cd` (CLI only).
+  **CDVD 2 (D92):** `cdvd::CdTiming`, `Served::due` → `HleIop::delayed` (released in `service_interrupts`),
+  `cdvd_stream.rs`, `iso9660::{layer, read_format, build_dual}`, `run --cd-timing`; no real libcdvd client test.
 - **`run --native` (D84):** `native_run.rs` (Session loop), `nativelib.rs` (load/build/cache), `native.rs`
   (`emit_native_library_parts`, split > 2000 functions), CLI `--native/--native-dir/--native-rebuild/--cc`; tests
   `runtime-ps2/tests/native_lib.rs`, `cli/tests/run_ps2.rs`. **First thing with the ELF (or ask the owner):**
@@ -44,14 +46,13 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Vulkan renderer (D82/D88 done):** owner's RTX 5060: frame ~185 ms before D87–D89 (EE interpreter 70 %, GS replay
    ~35 ms, VIF/VU1 ~20 ms). Ask the owner for the `renderer vulkan:` and FPS lines before choosing the next lever.
-3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`; 12 waits for the owner) → **item 21 CDVD 2:** streaming
-   (`sceCdSt*`: NCMD 9 STREAM sub-commands, ring buffer on the EE side), GETTOC (NCMD 4, 0x810 bytes to eedest),
-   2328/2340 sector reads (raw `.bin` images: `Layout::Raw`; cooked: synthesize header/subheader), dual-layer DVD
-   (search layer 1 = `0x12c` packet, `sceCdReadDvdDualInfo`), a read timing model (DECISIONS first; RPC_END after the
-   modelled seek + transfer time in guest VSync/clock units, keep `--unthrottled` runs deterministic). Facts: ps2sdk
-   `ee/rpc/cdvd/src/ncmd.c` + `iop/cdvd/cdvdfsv/src/cdvdfsv.c` (AFL-2.0, facts only, scan-injection first, CREDITS).
-   Open from D91: MCP `run_probe` has no `cd` parameter (needs a security review), `run <image> --native` rejected,
-   no test with a real ps2sdk EE libcdvd client (build a homebrew in CI when SCHEDULE 30 lands).
+3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`; 12 waits for the owner) → **item 22 memory card:**
+   mcserv/mcman RPC HLE on host files (open/read/write/close/seek, getdir, mkdir/delete, format/getinfo, port/slot 0/1)
+   in a writable folder next to the port (like the D69 save overlay; DECISIONS first: folder layout, 8 MB card size,
+   what "formatted" means, icon.sys passthrough). Facts: ps2sdk `ee/rpc/memorycard/src/libmc.c` + `iop/memorycard/
+   mcserv` (AFL-2.0, facts only, quarantine + scan-injection first, CREDITS). Untrusted guest paths: no `..`,
+   bounded sizes, never outside the card folder (reuse `HostFiles` rules + their symlink tests). Save tests: write →
+   reboot → read back; two slots independent. D92 leftovers: READCHAIN/READIOPMEM/CDDA, `cd_timing` settings key.
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.

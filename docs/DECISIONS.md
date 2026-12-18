@@ -1617,3 +1617,9 @@ f59ffda0, scan-injection clean; facts only, no code copied). Drive speeds and se
 - **Rejected:** storing the ring in IOP RAM (nothing on the EE side reads it; HLE IOP RAM is only an RPC
   staging area), per-sector events (one delayed entry per call is enough), a wall-clock timing model (breaks
   determinism and chunked-run equality, D71/D74).
+- **As built:** stream state = INIT (≤ 512 banks), ring of filled bank sizes + offset, drive/read lsn, fill timer;
+  a partly consumed front bank is not free; PAUSE drops progress inside the bank being filled (UNVERIFIED); image read
+  error → `0x30 << 16`. The stream READ count is send word **1** (cdvdstm's `m_posszarg2`), not word 0 (the first
+  agent draft used word 0; caught only by the serve-level test). CLI: `run --cd-timing real|instant` (no settings-file
+  key yet). The e2e guest test (`tests/run.rs` `cd_read_completes_later…`) sleeps on `SleepThread` and is woken
+  by the read's RPC_END: real timing ≈ 4 VSyncs of guest time in < 1000 instructions, instant 0.
