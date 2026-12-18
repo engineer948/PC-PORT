@@ -1,0 +1,1 @@
+460:cross,462:none,463:cross,464:none,482:r1,484:none,519:up,525:none,527:up,528:none,533:up,534:none,549:cross,550:none,562:square,567:none,570:square,571:none,576:start,577:none,581:down,582:none,588:circle,590:none,596:circle,598:none,602:down,604:none,607:down,609:none,612:cross,613:none,1240:r1,1242:none,1270:cross,1272:none
