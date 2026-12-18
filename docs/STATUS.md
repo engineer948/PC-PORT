@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-17 (D91 **CDVD 1**: user-supplied disc images, own ISO 9660 reader, cdvdfsv RPC HLE, `cdrom0:` on the image, `run <image>` boots SYSTEM.CNF)._
+_Last updated: 2026-12-18 (D92 **CDVD 2**: read timing model in guest clocks, `sceCdSt*` streaming, GETTOC, 2328/2340-byte sectors, dual-layer DVD images)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -57,8 +57,10 @@ XGKICK (PATH1) → GIF, i-bit stall + DMA suspend/resume + INTC cause 5, FBRST/E
 **CDVD 1 DONE (D91, SCHEDULE 20):** `run --cd <image>` / `run <image.iso|.bin>` (boots `BOOT2` from `SYSTEM.CNF`);
 `runtime-ps2/src/iso9660.rs` (own ECMA-119 reader, cooked 2048 + raw 2352 Mode 1/2, opened per access, fuzzed) +
 `cdvd.rs` (servers 0x80000592/593/595/597/59A: init, disk ready, sceCdSearchFile with cdvdman's name rules, sceCdRead
-2048-byte sectors instant, disk type/status/error/tray/break/mmode); FILEIO `cdrom0:` reads the image. Item 21 left:
-streaming, GETTOC, 2328/2340, dual layer, timing. Not tried on a real disc.
+2048-byte sectors, disk type/status/error/tray/break/mmode); FILEIO `cdrom0:` reads the image. **CDVD 2 (D92):** reads/
+seeks/GETTOC complete after seek + transfer time (CD 24×, DVD 4×) in guest clocks — data + RPC_END wait in
+`HleIop::delayed`, idle EE skips there (`--cd-timing instant` = old behaviour); NCMD 9 stream (`cdvd_stream.rs`),
+2328/2340 sectors, layer-1 search + READDVDDUALINFO. Not tried on a real disc or a real libcdvd client.
 **MCP debug tools DONE (D90, SCHEDULE 19b):** MCP `run_probe` (interpreter-only headless run: frames as summaries + ≤ 4 PNG images, `peek`, pc/ra histogram, FPU watch, `profile`, threads, unimplemented calls; caps rejected; deadline + client cancel; no writes), `disasm`, prompt `why_does_my_port_freeze`; CLI `pc-port probe` (same JSON). One loop `runtime-ps2::probe` for CLI `run` and MCP.
 **Native ports 1 DONE (D83, SCHEDULE 18):** CPU pseudo-registers `clk`/`clk_limit` (oracle +1 per completed step,
 lifter flushes counts before terminators and memory ops → checked by every difftest; loops exit at back edges when
@@ -92,13 +94,10 @@ release package with a `pc-port self-test` job.
 | 10 | loads IOP modules over RPC → IOP RAM, LOADFILE + IOP heap servers, reply data, RPC_RDATA | D41 |
 | — | (ahead of the run) FILEIO read-only host files + CD clock; EE threads + semaphores; INTC + VSync | D42–D44 |
 | — | (ahead of the run) GS: all memory layouts, CLUT, indexed/16-bit textures; bilinear, VRAM copies, SIGNAL/FINISH | D45–D48 |
-| 11 | 0x00210c94 was a delay loop (5 × 2^24 iterations ≈ 500M insns), not a hang: measure with ≥ 1.5G steps | — |
 | 12 | 597M insns: trap RI at 0x00224400 `C.LE.S` → FPU arithmetic (PS2 soft-float, 30 instructions); FILEIO tty log + getstat | D49, D50 |
 | 13 | 597M insns, 722 VSyncs: WaitSema "deadlock" at 0x002a49e8 = alarm sleep on Timer 1 → EE timers T0..T3 | D64 |
 | 14 | 597M: trap RI `plzcw` at 0x001cf108 → MMI part 1 + PLZCW | D65 |
 | 15 | 3G insns: assertion "padPortOpen failed!" → padman HLE (old protocol 0x8000010f), then "not a dual shock controller" → mode table + ext-id | D67 |
-| 16 | "Failed to load host:textures/…" → owner's link to the matching ASSETS.7z (v0.86.140, quarantined, extracted next to the ELF) | — |
-| 17 | "Creating Save directory…": FILEIO dopen/mkdir/dread unanswered (dread polled 34931×) → dirs + writable save overlay; stat mode bits fixed | D69 |
 | 18 | (12-12) language menu ignored Cross: IOP reboot wiped the pad HLE incl. the script → host input kept across reboots; `--pad-script "1600:cross,1800:none"` → **main menu** (Play Game / Options / How to Play / About) at 2341 VSyncs, 5G insns; audsrv answered ("Audio initialized!") | D71 |
 | 19 | (12-12) Cross on "Play Game" → world list (Load/Create/Mini); R1 + Cross → "Stopping menu song", **Loading... screen, bar stays empty**: 11G insns but 6.3M VSyncs (idle skips dominate; ~2236 expected if busy), no new file opens, last pc 0x002a9174 is a compute loop → open (NEXT 1a) | — |
 | 20 | (12-12) "Loading..." = main thread polling `gettimeofday` (newlib mktime loop) against a **fixed** CD clock → clock runs with guest VSyncs → world loads: **"Welcome to TyraCraft!" screen** (hotbar, sky, textured blocks) at 11G insns, 4458 VSyncs, 9.9M prims; the owner saw the world in the window on Fedora | D74 |
@@ -107,7 +106,7 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (990 passed, 5 ignored, 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (1016 passed, 5 ignored, 2026-12-18 D92; 990 on 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -121,7 +120,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 - FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
   mode done except VU0 data-memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x (D54); VCALLMS/VCALLMSR and
   CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 started only by VIF1 MSCAL (VU0 microprograms not run); no indirect-jump IR terminator.
-- HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO (D42/D69), CDVD on disc images (D91, no streaming/timing);
+- HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO (D42/D69), CDVD on disc images (D91/D92; no READCHAIN/CDDA);
   writes only into the save overlay (D69), no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); EE timers T0..T3 (D64, no gate modes), EI/DI
   ignored, no interrupts in native code.
@@ -145,6 +144,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+36. 2026-12-18 (SCHEDULE 21, no ELF) — D92: Opus: design + timing core (delayed RPC completions) + wiring/e2e tests;
+    Sonnet ×2: iso9660 dual layer + sector formats, stream model. Stream word-index bug found by Opus test; mutations checked.
 35. 2026-12-17 (SCHEDULE 20, no ELF) — D91: Opus: design (ps2sdk facts) + cdvd RPC core + tests; Sonnet ×2: ISO 9660
     reader/writer, FILEIO `cdrom0:` + CLI `--cd`/boot from image. Tests re-run (990), mutations checked.
-34. 2026-12-17 (SCHEDULE 19b) — D90: Opus design + probe loop + tool layer; Sonnet ×2 CLI/MCP tools; mutations checked.

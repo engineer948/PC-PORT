@@ -188,6 +188,76 @@ fn parse_record(rec: &[u8]) -> Result<Option<DirEntry>, IsoError> {
     }))
 }
 
+/// Parses the primary volume descriptor at absolute sector `pvd_sector`.
+/// Returns the volume size and the root record with its LBA made absolute
+/// (`+ base`: stored LBAs of a layer-1 volume are relative to its start).
+fn parse_pvd(
+    path: &Path,
+    layout: Layout,
+    sectors: u32,
+    pvd_sector: u32,
+    base: u32,
+) -> Result<(u32, DirEntry), IsoError> {
+    if pvd_sector >= sectors {
+        return Err(fmt_err("volume descriptor outside the image"));
+    }
+    let mut pvd = Vec::with_capacity(SECTOR);
+    read_sectors(path, layout, pvd_sector, 1, &mut pvd)?;
+    if pvd[0] != 1 || &pvd[1..6] != b"CD001" || pvd[6] != 1 {
+        return Err(fmt_err("missing primary volume descriptor (CD001)"));
+    }
+    let block = u16::from_le_bytes([pvd[128], pvd[129]]);
+    let block_be = u16::from_be_bytes([pvd[130], pvd[131]]);
+    if block != SECTOR as u16 || block_be != SECTOR as u16 {
+        return Err(fmt_err("logical block size is not 2048"));
+    }
+    let volume_sectors = le32(&pvd, 80);
+    let rlen = pvd[156] as usize;
+    if rlen < 34 {
+        return Err(fmt_err("root directory record too short"));
+    }
+    let mut root = parse_record(&pvd[156..156 + rlen])?
+        .ok_or_else(|| fmt_err("root directory is multi-extent"))?;
+    if !root.is_dir {
+        return Err(fmt_err("root directory record is not a directory"));
+    }
+    root.lba = root
+        .lba
+        .checked_add(base)
+        .ok_or_else(|| fmt_err("root directory LBA overflows"))?;
+    Ok((volume_sectors, root))
+}
+
+/// Layer 1 start of a dual-layer image: candidates `volume_sectors - 16`
+/// (PVD at `volume_sectors`) and `volume_sectors` (PVD at `volume_sectors + 16`).
+fn detect_layer1(path: &Path, layout: Layout, sectors: u32, volume_sectors: u32) -> Option<u32> {
+    if sectors <= volume_sectors {
+        return None;
+    }
+    let candidates = [volume_sectors.checked_sub(16), Some(volume_sectors)];
+    candidates.into_iter().flatten().find(|&start| {
+        start
+            .checked_add(16)
+            .is_some_and(|pvd| parse_pvd(path, layout, sectors, pvd, start).is_ok())
+    })
+}
+
+/// Raw 2352-byte Mode 2 Form 1 sector for a cooked image (lsn = `lbn`).
+/// EDC/ECC (bytes 2072..2352) are left zero: UNVERIFIED, not computed.
+fn synth_raw_sector(lbn: u64, data: &[u8]) -> [u8; RAW_SECTOR] {
+    let mut raw = [0u8; RAW_SECTOR];
+    raw[1..11].fill(0xFF);
+    let frames = lbn + 150; // MSF starts 2 s (150 frames) before LBN 0
+    let bcd = |v: u64| (((v / 10) % 10) << 4 | (v % 10)) as u8;
+    raw[12] = bcd(frames / 4500 % 100);
+    raw[13] = bcd(frames / 75 % 60);
+    raw[14] = bcd(frames % 75);
+    raw[15] = 2;
+    raw[16..24].copy_from_slice(&[0, 0, 8, 0, 0, 0, 8, 0]);
+    raw[24..24 + SECTOR].copy_from_slice(data);
+    raw
+}
+
 impl CdImage {
     /// Opens `path`, detects the layout and parses the primary volume descriptor.
     pub fn open(path: &Path) -> Result<CdImage, IsoError> {
@@ -214,33 +284,15 @@ impl CdImage {
         if sectors < 17 {
             return Err(fmt_err("image too small for a volume descriptor"));
         }
-        let mut pvd = Vec::with_capacity(SECTOR);
-        read_sectors(path, layout, 16, 1, &mut pvd)?;
-        if pvd[0] != 1 || &pvd[1..6] != b"CD001" || pvd[6] != 1 {
-            return Err(fmt_err("missing primary volume descriptor (CD001)"));
-        }
-        let block = u16::from_le_bytes([pvd[128], pvd[129]]);
-        let block_be = u16::from_be_bytes([pvd[130], pvd[131]]);
-        if block != SECTOR as u16 || block_be != SECTOR as u16 {
-            return Err(fmt_err("logical block size is not 2048"));
-        }
-        let volume_sectors = le32(&pvd, 80);
-        let rlen = pvd[156] as usize;
-        if rlen < 34 {
-            return Err(fmt_err("root directory record too short"));
-        }
-        let root = parse_record(&pvd[156..156 + rlen])?
-            .ok_or_else(|| fmt_err("root directory is multi-extent"))?;
-        if !root.is_dir {
-            return Err(fmt_err("root directory record is not a directory"));
-        }
+        let (volume_sectors, root) = parse_pvd(path, layout, sectors, 16, 0)?;
+        let layer1 = detect_layer1(path, layout, sectors, volume_sectors);
         Ok(CdImage {
             path: path.to_path_buf(),
             layout,
             sectors,
             volume_sectors,
             root,
-            layer1: None,
+            layer1,
             base: 0,
         })
     }
@@ -248,13 +300,31 @@ impl CdImage {
     /// Volume of layer `n` (0 = this one; 1 = the second layer of a dual-layer
     /// image, its LBAs made absolute). `None` = no such layer (D92).
     pub fn layer(&self, n: u32) -> Option<CdImage> {
-        let _ = n;
-        todo!("D92 agent: dual-layer volumes")
+        match n {
+            0 => Some(self.clone()),
+            1 => {
+                let start = self.layer1?;
+                let pvd_sector = start.checked_add(16)?;
+                let (volume_sectors, root) =
+                    parse_pvd(&self.path, self.layout, self.sectors, pvd_sector, start).ok()?;
+                Some(CdImage {
+                    path: self.path.clone(),
+                    layout: self.layout,
+                    sectors: self.sectors,
+                    volume_sectors,
+                    root,
+                    layer1: self.layer1,
+                    base: start,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Appends `count` sectors from `lbn` in `format` (D92): 2048 = [`CdImage::read`];
     /// 2328/2340 = slices of the raw 2352-byte sector (raw images) or a
     /// synthesized one (cooked images: header, form-1 subheader, zero EDC/ECC).
+    /// On error `out` is left unchanged.
     pub fn read_format(
         &self,
         lbn: u32,
@@ -262,8 +332,59 @@ impl CdImage {
         format: SectorFormat,
         out: &mut Vec<u8>,
     ) -> Result<(), IsoError> {
-        let _ = (lbn, count, format, out);
-        todo!("D92 agent: 2328/2340 sector formats")
+        let from = match format {
+            SectorFormat::S2048 => return self.read(lbn, count, out),
+            SectorFormat::S2328 => 24,
+            SectorFormat::S2340 => 12,
+        };
+        if lbn as u64 + count as u64 > self.sectors as u64 {
+            return Err(IsoError::OutOfRange {
+                lbn,
+                count,
+                sectors: self.sectors,
+            });
+        }
+        let start_len = out.len();
+        let res = self.read_format_inner(lbn, count, from, out);
+        if res.is_err() {
+            out.truncate(start_len);
+        }
+        res
+    }
+
+    fn read_format_inner(
+        &self,
+        lbn: u32,
+        count: u32,
+        from: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IsoError> {
+        const CHUNK: u32 = 64;
+        let mut done = 0u32;
+        let mut buf = Vec::new();
+        while done < count {
+            let n = CHUNK.min(count - done);
+            let first = lbn + done; // range-checked by the caller
+            match self.layout {
+                Layout::Raw { .. } => {
+                    buf.resize(n as usize * RAW_SECTOR, 0);
+                    read_at(&self.path, first as u64 * RAW_SECTOR as u64, &mut buf)?;
+                    for raw in buf.chunks_exact(RAW_SECTOR) {
+                        out.extend_from_slice(&raw[from..]);
+                    }
+                }
+                Layout::Cooked => {
+                    buf.clear();
+                    read_sectors(&self.path, Layout::Cooked, first, n, &mut buf)?;
+                    for (i, data) in buf.chunks_exact(SECTOR).enumerate() {
+                        let raw = synth_raw_sector(first as u64 + i as u64, data);
+                        out.extend_from_slice(&raw[from..]);
+                    }
+                }
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     /// Appends `count` logical sectors from `lbn` to `out`.
@@ -318,7 +439,11 @@ impl CdImage {
             if len < 34 || pos % SECTOR + len > SECTOR {
                 return Err(fmt_err("malformed directory record length"));
             }
-            if let Some(e) = parse_record(&buf[pos..pos + len])? {
+            if let Some(mut e) = parse_record(&buf[pos..pos + len])? {
+                e.lba = e
+                    .lba
+                    .checked_add(self.base)
+                    .ok_or_else(|| fmt_err("directory entry LBA overflows"))?;
                 if entries.len() >= MAX_DIR_ENTRIES {
                     return Err(fmt_err("too many directory entries"));
                 }
@@ -615,6 +740,15 @@ pub fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
         let data = w.file_data[i];
         img[w.file_lba[i] as usize * SECTOR..][..data.len()].copy_from_slice(data);
     }
+    img
+}
+
+/// Dual-layer test image: layer 0 followed by layer 1. Layer 1 is a complete
+/// volume whose stored LBAs are relative to its own start, which is the
+/// sector count of layer 0 (= layer 0's PVD volume size).
+pub fn build_dual(layer0: &[(&str, &[u8])], layer1: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut img = build(layer0);
+    img.extend_from_slice(&build(layer1));
     img
 }
 
@@ -1092,5 +1226,268 @@ mod tests {
         assert_eq!(cd.read_file(&e, u32::MAX).unwrap(), b"hello world");
         let e = cd.lookup(&[b"SUB", b"DEEP.BIN;1"]).unwrap().unwrap();
         assert_eq!(cd.read_file(&e, u32::MAX).unwrap(), blob);
+    }
+
+    fn dual_image() -> (Vec<u8>, u32) {
+        let img = build_dual(
+            &[("L0.TXT", b"layer zero"), ("COMMON.TXT", b"c0")],
+            &[("DIR/L1.BIN", b"layer one data"), ("COMMON.TXT", b"c1")],
+        );
+        let l0 = build(&[("L0.TXT", b"layer zero"), ("COMMON.TXT", b"c0")]);
+        (img, (l0.len() / SECTOR) as u32)
+    }
+
+    #[test]
+    fn dual_layer_second_candidate() {
+        let (img, start) = dual_image();
+        let f = tmp_with(&img);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.volume_sectors, start);
+        assert_eq!(cd.layer1, Some(start));
+        let l1 = cd.layer(1).unwrap();
+        assert_eq!(l1.base, start);
+        assert_eq!(l1.volume_sectors, img.len() as u32 / SECTOR as u32 - start);
+        // Root of layer 1 is at stored LBA 20 (see build_known_offsets) + base.
+        assert_eq!(l1.root.lba, start + 20);
+        let e = l1.lookup(&[b"DIR", b"L1.BIN;1"]).unwrap().unwrap();
+        assert!(e.lba >= start);
+        assert_eq!(l1.read_file(&e, 100).unwrap(), b"layer one data");
+        assert_eq!(
+            l1.read_file(&l1.lookup(&[b"COMMON.TXT;1"]).unwrap().unwrap(), 10)
+                .unwrap(),
+            b"c1"
+        );
+        // Files are not visible across layers.
+        assert_eq!(l1.lookup(&[b"L0.TXT;1"]).unwrap(), None);
+        assert_eq!(cd.lookup(&[b"DIR"]).unwrap(), None);
+        let l0 = cd.layer(0).unwrap();
+        assert_eq!(l0, cd);
+        let e0 = l0.lookup(&[b"L0.TXT;1"]).unwrap().unwrap();
+        assert_eq!(l0.read_file(&e0, 100).unwrap(), b"layer zero");
+        assert!(cd.layer(2).is_none());
+    }
+
+    #[test]
+    fn dual_layer_first_candidate() {
+        let l0 = build(&[("L0.TXT", b"layer zero")]);
+        let start = (l0.len() / SECTOR) as u32;
+        let mut img = l0;
+        // Volume size claims 16 sectors more: candidate start = size - 16.
+        let p = 16 * SECTOR + 80;
+        img[p..p + 8].copy_from_slice(&both32(start + 16));
+        img.extend_from_slice(&build(&[("L1.BIN", b"one")]));
+        let f = tmp_with(&img);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.volume_sectors, start + 16);
+        assert_eq!(cd.layer1, Some(start));
+        let l1 = cd.layer(1).unwrap();
+        let e = l1.lookup(&[b"L1.BIN;1"]).unwrap().unwrap();
+        assert_eq!(l1.read_file(&e, 10).unwrap(), b"one");
+    }
+
+    #[test]
+    fn single_layer_has_no_layer1() {
+        let img = build(&[("A.TXT", b"abc")]);
+        let f = tmp_with(&img);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None);
+        assert!(cd.layer(1).is_none());
+        assert!(cd.layer(0).is_some());
+        // Trailing garbage that is no volume descriptor.
+        let mut padded = img;
+        padded.resize(padded.len() + 40 * SECTOR, 0x5A);
+        let f = tmp_with(&padded);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None);
+    }
+
+    #[test]
+    fn bad_layer1_pvd_keeps_layer0() {
+        let (img, start) = dual_image();
+        let pvd1 = (start as usize + 16) * SECTOR;
+        // Truncated inside the layer-1 PVD sector.
+        let f = tmp_with(&img[..pvd1 + 100]);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None);
+        assert!(cd.layer(1).is_none());
+        // Garbage PVD.
+        let mut bad = img.clone();
+        bad[pvd1..pvd1 + SECTOR].fill(0xEE);
+        let f = tmp_with(&bad);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None);
+        assert!(cd.lookup(&[b"L0.TXT;1"]).unwrap().is_some());
+        // Wrong block size.
+        let mut bad = img.clone();
+        bad[pvd1 + 128..pvd1 + 130].copy_from_slice(&512u16.to_le_bytes());
+        let f = tmp_with(&bad);
+        assert_eq!(CdImage::open(f.path()).unwrap().layer1, None);
+        // Layer 0 volume size below 16 must not underflow.
+        let mut small = img;
+        small[16 * SECTOR + 80..16 * SECTOR + 88].copy_from_slice(&both32(3));
+        let f = tmp_with(&small);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None);
+    }
+
+    #[test]
+    fn layer1_root_lba_overflow_means_no_layer1() {
+        let (mut img, start) = dual_image();
+        // Layer-1 root record LBA = u32::MAX - 1: stored + base overflows.
+        let p = (start as usize + 16) * SECTOR + 156 + 2;
+        img[p..p + 8].copy_from_slice(&both32(u32::MAX - 1));
+        let f = tmp_with(&img);
+        let cd = CdImage::open(f.path()).unwrap();
+        assert_eq!(cd.layer1, None); // PVD parse fails: no layer 1
+    }
+
+    /// Cooked 2340/2328 reads, expected bytes computed by hand (not via the
+    /// synthesis code): MSF of LBN 0 = 00:02:00.
+    #[test]
+    fn cooked_formats_known_values() {
+        let f = tmp_with(&hand_image());
+        let cd = CdImage::open(f.path()).unwrap();
+        let mut out = vec![0xEEu8; 3];
+        cd.read_format(0, 1, SectorFormat::S2340, &mut out).unwrap();
+        assert_eq!(out.len(), 3 + 2340);
+        let s = &out[3..];
+        // Header: BCD minute, second, frame, mode 2; then the subheader twice.
+        assert_eq!(&s[..4], &[0x00, 0x02, 0x00, 0x02]);
+        assert_eq!(&s[4..12], &[0, 0, 8, 0, 0, 0, 8, 0]);
+        assert_eq!(&s[12..2060], &hand_image()[..SECTOR]);
+        assert!(s[2060..].iter().all(|&b| b == 0));
+
+        // LBN 19 holds "hello": 2328 starts at the user data.
+        let mut out = Vec::new();
+        cd.read_format(19, 1, SectorFormat::S2328, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 2328);
+        assert_eq!(&out[..5], b"hello");
+        assert!(out[5..2048].iter().all(|&b| b == 0));
+        assert!(out[2048..].iter().all(|&b| b == 0));
+
+        // Header of LBN 19 = 169 frames = 00:02:19 -> 0x00 0x02 0x19.
+        let mut out = Vec::new();
+        cd.read_format(19, 1, SectorFormat::S2340, &mut out)
+            .unwrap();
+        assert_eq!(&out[..4], &[0x00, 0x02, 0x19, 0x02]);
+        assert_eq!(&out[12..17], b"hello");
+
+        // Two sectors back to back, then S2048 equals plain read.
+        let mut out = Vec::new();
+        cd.read_format(18, 2, SectorFormat::S2328, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 2 * 2328);
+        let mut plain = Vec::new();
+        cd.read_format(19, 1, SectorFormat::S2048, &mut plain)
+            .unwrap();
+        assert_eq!(plain.len(), SECTOR);
+        assert_eq!(&plain[..5], b"hello");
+    }
+
+    #[test]
+    fn msf_header_known_values() {
+        // 20 sectors are on disk; use a sparse-free image large enough for LBN 4500.
+        let mut img = hand_image();
+        img.resize(4502 * SECTOR, 0);
+        let f = tmp_with(&img);
+        let cd = CdImage::open(f.path()).unwrap();
+        let hdr = |lbn: u32| {
+            let mut out = Vec::new();
+            cd.read_format(lbn, 1, SectorFormat::S2340, &mut out)
+                .unwrap();
+            out[..4].to_vec()
+        };
+        // 4500 + 150 = 4650 frames = 62 s = 1 min 2 s.
+        assert_eq!(hdr(4500), [0x01, 0x02, 0x00, 0x02]);
+        // 4349 + 150 = 4499 frames = 59 s 74 f.
+        assert_eq!(hdr(4349), [0x00, 0x59, 0x74, 0x02]);
+        // 4350 + 150 = 4500 frames = exactly 1 min.
+        assert_eq!(hdr(4350), [0x01, 0x00, 0x00, 0x02]);
+        // 1_000_000 + 150 = 1_000_150 frames: 222 min (BCD wraps to 22), 25 s, 25 f.
+        assert_eq!(1_000_150 / 4500, 222);
+        assert_eq!(1_000_150 - 222 * 4500, 1150);
+        assert_eq!(1150 / 75, 15);
+        assert_eq!(1150 - 15 * 75, 25);
+        assert_eq!(
+            super::synth_raw_sector(1_000_000, &[0u8; SECTOR])[12..16],
+            [0x22, 0x15, 0x25, 0x02]
+        );
+    }
+
+    #[test]
+    fn raw_formats_slice_the_raw_sector() {
+        for mode_off in [(1u8, 16usize), (2, 24)] {
+            let (mode, off) = mode_off;
+            let mut bin = Vec::new();
+            for i in 0..18u8 {
+                let mut raw = vec![0u8; RAW_SECTOR];
+                raw[1..11].fill(0xFF);
+                raw[15] = mode;
+                raw[12] = 0x70 + i; // distinct marker in the header
+                raw[16] = 0x40 + i;
+                raw[23] = 0x50 + i;
+                raw[24] = 0x10 + i;
+                raw[2071] = 0x20 + i;
+                raw[2072] = 0x30 + i;
+                raw[2351] = 0x60 + i;
+                if i == 16 {
+                    // Valid PVD at the layout's data offset.
+                    raw[off] = 1;
+                    raw[off + 1..off + 6].copy_from_slice(b"CD001");
+                    raw[off + 6] = 1;
+                    put_both32(&mut raw, off + 80, 18);
+                    raw[off + 128..off + 130].copy_from_slice(&2048u16.to_le_bytes());
+                    raw[off + 130..off + 132].copy_from_slice(&2048u16.to_be_bytes());
+                    put_record(&mut raw, off + 156, 34, 17, 2048, 2, &[0]);
+                }
+                bin.extend_from_slice(&raw);
+            }
+            let f = tmp_with(&bin);
+            let cd = CdImage::open(f.path()).unwrap();
+            assert_eq!(cd.layout, Layout::Raw { offset: off as u32 });
+            // Sector 0, 1 (markers i = 0, 1; sector 16 is skipped).
+            let mut o = vec![9u8];
+            cd.read_format(0, 2, SectorFormat::S2328, &mut o).unwrap();
+            assert_eq!(o.len(), 1 + 2 * 2328);
+            for i in 0..2usize {
+                let s = &o[1 + i * 2328..1 + (i + 1) * 2328];
+                assert_eq!(s[0], 0x10 + i as u8); // raw 24
+                assert_eq!(s[2071 - 24], 0x20 + i as u8);
+                assert_eq!(s[2072 - 24], 0x30 + i as u8);
+                assert_eq!(s[2327], 0x60 + i as u8); // raw 2351
+            }
+            let mut o = Vec::new();
+            cd.read_format(1, 1, SectorFormat::S2340, &mut o).unwrap();
+            assert_eq!(o.len(), 2340);
+            assert_eq!(o[0], 0x71); // raw 12
+            assert_eq!(o[3], mode); // raw 15
+            assert_eq!(o[4], 0x41); // raw 16
+            assert_eq!(o[11], 0x51); // raw 23
+            assert_eq!(o[12], 0x11); // raw 24
+            assert_eq!(o[2339], 0x61); // raw 2351
+        }
+    }
+
+    #[test]
+    fn read_format_out_of_range_leaves_out_unchanged() {
+        let f = tmp_with(&hand_image());
+        let cd = CdImage::open(f.path()).unwrap();
+        for fmt in [
+            SectorFormat::S2048,
+            SectorFormat::S2328,
+            SectorFormat::S2340,
+        ] {
+            let mut out = vec![1u8, 2, 3];
+            let e = cd.read_format(19, 2, fmt, &mut out).unwrap_err();
+            assert!(matches!(e, IsoError::OutOfRange { .. }));
+            assert_eq!(out, [1, 2, 3]);
+            let e = cd.read_format(u32::MAX, 5, fmt, &mut out).unwrap_err();
+            assert!(matches!(e, IsoError::OutOfRange { .. }));
+            assert_eq!(out, [1, 2, 3]);
+            // Zero sectors at the end is fine.
+            cd.read_format(20, 0, fmt, &mut out).unwrap();
+            assert_eq!(out, [1, 2, 3]);
+        }
     }
 }

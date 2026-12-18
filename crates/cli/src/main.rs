@@ -242,6 +242,10 @@ enum Cmd {
         /// to the ELF. (`run game.iso` boots the image directly.)
         #[arg(long)]
         cd: Option<PathBuf>,
+        /// When disc commands complete (D92): `real` = modelled seek +
+        /// transfer time in guest time (default), `instant` = at once.
+        #[arg(long, value_name = "real|instant", default_value = "real", value_parser = parse_cd_timing)]
+        cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
         /// With `--window`: key bindings file (D73). Default:
         /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
         #[arg(long, requires = "window")]
@@ -543,6 +547,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             save_dir,
             no_saves,
             cd,
+            cd_timing,
             keys,
             profile,
             settings,
@@ -637,6 +642,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }),
                 profile,
                 cd,
+                cd_timing,
                 keys,
                 settings_flag: settings,
                 scale,
@@ -894,6 +900,13 @@ struct RunOpts {
     save_dir: SaveDir,
     /// `--cd` disc image (D91).
     cd: Option<PathBuf>,
+    /// `--cd-timing` (D92).
+    cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
+}
+
+fn parse_cd_timing(s: &str) -> Result<pc_port_runtime_ps2::cdvd::CdTiming, String> {
+    pc_port_runtime_ps2::cdvd::CdTiming::parse(s)
+        .ok_or_else(|| format!("unknown CD timing `{s}` (allowed: real, instant)"))
 }
 
 /// `run --native` options (D84).
@@ -1292,6 +1305,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         vulkan,
         save_dir,
         cd,
+        cd_timing,
     } = opts;
     let mut native_on = false;
     let mut audio_info: Option<String> = None;
@@ -1324,6 +1338,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
     m.cd_image = cd_image;
+    m.cd_timing = cd_timing;
     // HLE FILEIO reads files next to the ELF, read-only (D42).
     m.host_root = elf
         .as_ref()

@@ -126,6 +126,8 @@ pub struct Machine {
     pub save_root: Option<std::path::PathBuf>,
     /// User-supplied disc image for the CDVD servers and `cdrom0:` (D91).
     pub cd_image: Option<iso9660::CdImage>,
+    /// When CDVD commands complete (D92; default real).
+    pub cd_timing: cdvd::CdTiming,
 }
 
 impl Machine {
@@ -165,6 +167,7 @@ impl Machine {
             host_root: None,
             save_root: None,
             cd_image: None,
+            cd_timing: cdvd::CdTiming::Real,
         })
     }
 
@@ -235,6 +238,7 @@ impl Session {
         hs.iop.files.root = machine.host_root.clone();
         hs.iop.files.save_root = machine.save_root.clone();
         hs.iop.files.cd = machine.cd_image.clone();
+        hs.iop.cdvd.timing = machine.cd_timing;
         Session {
             hs,
             stdout: Vec::new(),
@@ -510,7 +514,10 @@ pub fn interp_loop(
 
 /// Clock of the next interrupt event: VSync/INTC (D44) or a timer (D64).
 pub fn next_event(hs: &hle::HleState) -> u64 {
-    hs.intc.next_event().min(hs.devices.timers.next)
+    hs.intc
+        .next_event()
+        .min(hs.devices.timers.next)
+        .min(hs.iop.next_due())
 }
 
 /// Idle VSync events allowed while every thread waits (about 10 s of guest
@@ -552,6 +559,20 @@ pub fn service_interrupts(
     out: &mut dyn FnMut(&[u8]),
 ) -> Result<u64, Outcome> {
     let mut steps = 0;
+    // Delayed IOP completions due by now (D92 CD timing): data first, then
+    // the RPC_END, delivered like any IOP answer.
+    if hs.iop.next_due() <= hs.intc.clock {
+        let mask = mm.mask();
+        for d in hs.iop.take_due(hs.intc.clock) {
+            for (addr, data) in d.ee_writes {
+                for (k, b) in data.iter().enumerate() {
+                    st.mem[(addr.wrapping_add(k as u32) as u64 & mask) as usize] = *b;
+                }
+            }
+            hs.iop.queue(d.packet);
+        }
+        steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+    }
     // Timer events due by now (D64) join the device causes.
     hs.devices.sync_timers(hs.intc.clock);
     let causes = std::mem::take(&mut hs.devices.irq_causes);

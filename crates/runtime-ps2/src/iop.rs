@@ -142,7 +142,26 @@ pub struct HleIop {
     pub audsrv: crate::audsrv::Audsrv,
     /// CDVD servers (D91); the disc image itself is `files.cd`.
     pub cdvd: crate::cdvd::Cdvd,
+    /// EE clock of the SIF DMA being handled (set by the syscall, D92).
+    pub clock: u64,
+    /// Answers that complete later (D92 CD timing), sorted by due clock
+    /// (FIFO on ties): released by [`HleIop::take_due`].
+    pub delayed: VecDeque<Delayed>,
+    /// Set by a served call that completes later: its due clock.
+    defer: Option<u64>,
 }
+
+/// A delayed RPC completion: at `due` the EE writes land, then the packet
+/// (RPC_END) is queued for delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delayed {
+    pub due: u64,
+    pub ee_writes: Vec<(u32, Vec<u8>)>,
+    pub packet: Vec<u8>,
+}
+
+/// Delayed completions kept at most (more are answered at once).
+const MAX_DELAYED: usize = 64;
 
 /// A FILEIO host-file write job: fd, then (head bytes, EE address, length).
 pub type FileWriteJob = (i32, (Vec<u8>, u32, u32));
@@ -150,6 +169,13 @@ pub type FileWriteJob = (i32, (Vec<u8>, u32, u32));
 fn word(p: &[u8], i: usize) -> u32 {
     p.get(i * 4..i * 4 + 4)
         .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// SIF_CMD_RPC_END answering request `req`: rec_id, pkt_addr, rpc_id and
+/// cd are echoed, then the request's cid, the server and buffer.
+fn rpc_end_packet(req: &[u8], cid: u32, sd: u32, buf: u32) -> Vec<u8> {
+    let (rec, pkt, rpc, cd) = (word(req, 4), word(req, 5), word(req, 6), word(req, 7));
+    packet(SIF_CMD_RPC_END, &[rec, pkt, rpc, cd, cid, sd, buf, 0])
 }
 
 /// Builds an IOP → EE command packet (`payload` follows the 16-byte header).
@@ -202,6 +228,8 @@ impl HleIop {
                 let slot = sd.wrapping_sub(HLE_SERVER_BASE) / HLE_SERVER_STRIDE;
                 let sid = self.servers.get(slot as usize).copied().unwrap_or(0);
                 let (func, recvbuf, recv_size) = (word(p, 8), word(p, 10), word(p, 11));
+                let mark = self.ee_writes.len();
+                self.defer = None;
                 match self.serve(sid, func, sd + 0x100, word(p, 9)) {
                     Some(reply) => {
                         let n = (4 * reply.len()).min(recv_size as usize);
@@ -212,7 +240,22 @@ impl HleIop {
                     }
                     None => self.count_unimplemented(sid, func),
                 }
-                self.rpc_end(p, SIF_CMD_RPC_CALL, sd, 0);
+                let end = rpc_end_packet(p, SIF_CMD_RPC_CALL, sd, 0);
+                match self.defer.take() {
+                    Some(due) if self.delayed.len() < MAX_DELAYED => {
+                        let ee_writes = self.ee_writes.split_off(mark);
+                        let at = self.delayed.partition_point(|d| d.due <= due);
+                        self.delayed.insert(
+                            at,
+                            Delayed {
+                                due,
+                                ee_writes,
+                                packet: end,
+                            },
+                        );
+                    }
+                    _ => self.send(end),
+                }
             }
             // Other-data packet: ..., recvbuf, src (IOP), dest (EE), size.
             SIF_CMD_RPC_RDATA => {
@@ -414,10 +457,12 @@ impl HleIop {
                 let clock = crate::fileio::clock_at(self.pads.vsyncs * 1001 / 60_000);
                 let n = send_size.min(HLE_SERVER_STRIDE - 0x100);
                 let data: Vec<u8> = (0..n).map(|i| self.read8(args.wrapping_add(i))).collect();
+                self.cdvd.now = self.clock;
                 let s = self
                     .cdvd
                     .serve(self.files.cd.as_ref(), clock, sid, func, &data)?;
                 self.ee_writes.extend(s.ee_writes);
+                self.defer = s.due;
                 Some(s.reply)
             }
             _ => None,
@@ -502,11 +547,25 @@ impl HleIop {
     /// SIF_CMD_RPC_END answering request `req`: rec_id, pkt_addr, rpc_id
     /// and cd are echoed, then the request's cid, the server and buffer.
     fn rpc_end(&mut self, req: &[u8], cid: u32, sd: u32, buf: u32) {
-        let (rec, pkt, rpc, cd) = (word(req, 4), word(req, 5), word(req, 6), word(req, 7));
-        self.send(packet(
-            SIF_CMD_RPC_END,
-            &[rec, pkt, rpc, cd, cid, sd, buf, 0],
-        ));
+        self.send(rpc_end_packet(req, cid, sd, buf));
+    }
+
+    /// Clock of the first delayed completion (`u64::MAX` if none).
+    pub fn next_due(&self) -> u64 {
+        self.delayed.front().map_or(u64::MAX, |d| d.due)
+    }
+
+    /// Removes the delayed completions due at `now`, in order; the caller
+    /// applies their EE writes and then queues their packets with
+    /// [`HleIop::queue`].
+    pub fn take_due(&mut self, now: u64) -> Vec<Delayed> {
+        let n = self.delayed.partition_point(|d| d.due <= now);
+        self.delayed.drain(..n).collect()
+    }
+
+    /// Queues a packet for delivery to the EE.
+    pub fn queue(&mut self, p: Vec<u8>) {
+        self.send(p);
     }
 
     /// The rebooted IOP forgets the EE buffer, its RPC state, bound servers,
@@ -530,10 +589,19 @@ impl HleIop {
             audsrv: std::mem::take(&mut self.audsrv).after_iop_reboot(),
             // Run-report counters of the CDVD servers survive; the drive's
             // error state does not.
-            cdvd: crate::cdvd::Cdvd {
-                error: 0,
-                ..std::mem::take(&mut self.cdvd)
+            // The timing setting is the host's (D92); head, queue and
+            // stream belong to the IOP.
+            cdvd: {
+                let c = std::mem::take(&mut self.cdvd);
+                crate::cdvd::Cdvd {
+                    timing: c.timing,
+                    sectors_read: c.sectors_read,
+                    reads: c.reads,
+                    searches: c.searches,
+                    ..Default::default()
+                }
             },
+            clock: self.clock,
             reboots: self.reboots + 1,
             ..HleIop::default()
         };
@@ -849,6 +917,7 @@ mod tests {
         std::fs::write(&p, crate::iso9660::build(&[("DIR/F.BIN", &file)])).unwrap();
         let mut iop = HleIop::default();
         iop.files.cd = Some(crate::iso9660::CdImage::open(&p).unwrap());
+        iop.cdvd.timing = CdTiming::Instant;
         let sf = bind(&mut iop, SID_CD_SEARCHFILE);
         // EE libcdvd's SearchFilePkt: 32 bytes, name[256], dest (0x124 bytes).
         let mut pkt = vec![0u8; 0x124];
@@ -883,6 +952,80 @@ mod tests {
         iop.finish_reboot();
         assert_eq!((iop.cdvd.error, iop.cdvd.sectors_read), (0, 2));
         assert!(iop.files.cd.is_some());
+    }
+
+    /// D92 timing: a read is served at once but its data and RPC_END wait
+    /// for seek + transfer time; a sequential read has no seek; commands
+    /// queue behind each other; non-disc calls answer at once meanwhile.
+    #[test]
+    fn cdvd_read_completes_after_seek_and_transfer() {
+        use crate::cdvd::*;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.iso");
+        let file: Vec<u8> = (0..9000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&p, crate::iso9660::build(&[("F.BIN", &file)])).unwrap();
+        let mut iop = HleIop::default();
+        let img = crate::iso9660::CdImage::open(&p).unwrap();
+        let lsn = search(&img, b"\\F.BIN;1").unwrap().lba;
+        iop.files.cd = Some(img);
+        assert_eq!(iop.cdvd.timing, CdTiming::Real);
+        let nc = bind(&mut iop, SID_CD_NCMD);
+        let sc = bind(&mut iop, SID_CD_SCMD);
+        iop.pending.clear();
+        iop.clock = 1000;
+        call(
+            &mut iop,
+            nc,
+            NCMD_READ,
+            &[lsn, 2, 0x20_0000, 0, 0, 0x6000],
+            0,
+            0,
+        );
+        assert!(iop.ee_writes.is_empty() && iop.pending.is_empty());
+        let t = sector_clocks(false);
+        let due1 = 1000 + FAR_SEEK_CLOCKS + 2 * t;
+        assert_eq!(iop.next_due(), due1);
+        // A second, sequential read queues behind the first: no seek.
+        call(
+            &mut iop,
+            nc,
+            NCMD_READ,
+            &[lsn + 2, 1, 0x30_0000, 0, 0, 0],
+            0,
+            0,
+        );
+        let due2 = due1 + t;
+        // A far one after that seeks.
+        call(&mut iop, nc, NCMD_READ, &[16, 1, 0x40_0000, 0, 0, 0], 0, 0);
+        let due3 = due2 + NEAR_SEEK_CLOCKS + t;
+        let dues: Vec<u64> = iop.delayed.iter().map(|d| d.due).collect();
+        assert_eq!(dues, [due1, due2, due3]);
+        // S-commands answer at once while reads are in flight.
+        call(&mut iop, sc, SCMD_GETDISKTYPE, &[], 0x3000, 4);
+        assert_eq!(reply(&mut iop).1, [DISK_PS2CD]);
+        assert!(iop.take_due(due1 - 1).is_empty());
+        let d = iop.take_due(due1);
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            (d[0].ee_writes[0].0, &d[0].ee_writes[0].1[..4096]),
+            (0x20_0000, &file[..4096])
+        );
+        assert_eq!(d[0].ee_writes[1], (0x6000, 4096u32.to_le_bytes().to_vec()));
+        assert_eq!(word(&d[0].packet, 2), SIF_CMD_RPC_END);
+        assert_eq!(iop.take_due(u64::MAX).len(), 2);
+        assert_eq!(iop.next_due(), u64::MAX);
+        // Instant timing answers at once.
+        iop.cdvd.timing = CdTiming::Instant;
+        call(&mut iop, nc, NCMD_READ, &[lsn, 1, 0x20_0000, 0, 0, 0], 0, 0);
+        assert!(iop.delayed.is_empty() && !iop.ee_writes.is_empty() && !iop.pending.is_empty());
+        // A reboot drops delayed answers and keeps the timing setting.
+        iop.cdvd.timing = CdTiming::Real;
+        call(&mut iop, nc, NCMD_READ, &[lsn, 1, 0x20_0000, 0, 0, 0], 0, 0);
+        assert_eq!(iop.delayed.len(), 1);
+        iop.finish_reboot();
+        assert!(iop.delayed.is_empty());
+        assert_eq!(iop.cdvd.timing, CdTiming::Real);
+        assert_eq!(iop.cdvd.head, None);
     }
 
     #[test]
