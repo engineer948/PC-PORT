@@ -611,3 +611,166 @@ fn lq_sq_through_vu1_data_window() {
     let r = m.run_interp(1_000);
     assert_eq!(r.outcome, Outcome::Exited(0x1234_5678));
 }
+
+/// D92 CD timing end to end: bind cdvdfsv NCMD, `sceCdRead` one sector
+/// (NOWAIT, like libcdvd), then `SleepThread`; the SIF0 DMAC handler counts
+/// IOP answers and wakes the thread on the second (the read's RPC_END).
+/// Real timing: the data is not in RAM right after the call, the idle EE
+/// skips to the completion (few instructions, several VSyncs of guest time).
+/// Instant timing: data at once, no VSync passes.
+#[test]
+fn cd_read_completes_later_and_wakes_a_sleeping_thread() {
+    use pc_port_runtime_ps2::cdvd::{CdTiming, SID_CD_NCMD};
+    use pc_port_runtime_ps2::hle::{
+        HLE_IOP_CMD_BUFFER, SYS_ADD_DMAC_HANDLER, SYS_ENABLE_DMAC, SYS_SIF_SET_DMA, SYS_SIF_SET_REG,
+    };
+    use pc_port_runtime_ps2::iop::HLE_SERVER_BASE;
+    use pc_port_runtime_ps2::threads::{SYS_GET_THREAD_ID, SYS_I_WAKEUP_THREAD, SYS_SLEEP_THREAD};
+    const A2: u8 = 6;
+    const T2: u8 = 10;
+    const T3: u8 = 11;
+    const T4: u8 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("d.iso");
+    let file: Vec<u8> = (0..2048u32).map(|i| (i * 7 + 3) as u8).collect();
+    std::fs::write(
+        &iso,
+        pc_port_runtime_ps2::iso9660::build(&[("F.BIN", &file)]),
+    )
+    .unwrap();
+    let image = pc_port_runtime_ps2::iso9660::CdImage::open(&iso).unwrap();
+    let lsn = pc_port_runtime_ps2::cdvd::search(&image, b"\\F.BIN;1")
+        .unwrap()
+        .lba;
+    let mut data = vec![0u8; 0x1800];
+    let put = |d: &mut Vec<u8>, at: usize, w: u32| d[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    let xfer = |d: &mut Vec<u8>, at: usize, src: u32, dest: u32, size: u32| {
+        put(d, at, src);
+        put(d, at + 4, dest);
+        put(d, at + 8, size);
+    };
+    put(&mut data, 0x00, DATA + 0x40); // cmd_data.pktbuf
+    xfer(&mut data, 0x10, DATA + 0x100, HLE_IOP_CMD_BUFFER, 36); // bind
+    xfer(&mut data, 0x20, DATA + 0x200, HLE_SERVER_BASE + 0x100, 24); // read args
+    xfer(&mut data, 0x30, DATA + 0x140, HLE_IOP_CMD_BUFFER, 56); // call
+    put(&mut data, 0x100, 36);
+    put(&mut data, 0x108, 0x8000_0009);
+    put(&mut data, 0x120, SID_CD_NCMD);
+    put(&mut data, 0x140, 56);
+    put(&mut data, 0x148, 0x8000_000A);
+    put(&mut data, 0x160, 1); // NCMD_READ
+    put(&mut data, 0x164, 24);
+    put(&mut data, 0x170, 1); // rmode NOWAIT
+    put(&mut data, 0x174, HLE_SERVER_BASE);
+    for (i, w) in [lsn, 1, DATA + 0x1000, 0, 0, 0].into_iter().enumerate() {
+        put(&mut data, 0x200 + 4 * i, w);
+    }
+    let lui_data = |rt: u8| Op::Lui { rt, imm: 0x0020 };
+    let lw = |rt: u8, off: i16| Op::Mem {
+        op: Mem::Lw,
+        rt,
+        base: T1,
+        imm: off,
+    };
+    let sw = |rt: u8, off: i16| Op::Mem {
+        op: Mem::Sw,
+        rt,
+        base: T1,
+        imm: off,
+    };
+    let handler = CODE + 4 * 60;
+    let mut ops = vec![
+        li(A0, 5),
+        Op::Lui {
+            rt: A1,
+            imm: (handler >> 16) as u16,
+        },
+        imm(AluImm::Ori, A1, A1, (handler & 0xFFFF) as u16 as i16),
+        li(A2, 0),
+        li(V1, SYS_ADD_DMAC_HANDLER as i16),
+        SYSCALL,
+        li(A0, 5),
+        li(V1, SYS_ENABLE_DMAC as i16),
+        SYSCALL,
+        Op::Lui {
+            rt: A0,
+            imm: 0x8000,
+        },
+        imm(AluImm::Ori, A0, A0, 1),
+        lui_data(A1),
+        li(V1, SYS_SIF_SET_REG as i16),
+        SYSCALL,
+        li(V1, SYS_GET_THREAD_ID as i16),
+        SYSCALL,
+        lui_data(T1),
+        sw(2, 0xC4), // thread id (v0)
+        lui_data(A0),
+        imm(AluImm::Ori, A0, A0, 0x10),
+        li(A1, 1),
+        li(V1, SYS_SIF_SET_DMA as i16),
+        SYSCALL, // bind → answer 1
+        lui_data(A0),
+        imm(AluImm::Ori, A0, A0, 0x20),
+        li(A1, 2),
+        li(V1, SYS_SIF_SET_DMA as i16),
+        SYSCALL, // read call
+        lui_data(T1),
+        lw(T3, 0x1000), // data right after the call
+        li(V1, SYS_SLEEP_THREAD as i16),
+        SYSCALL,
+        lui_data(T1),
+        lw(T4, 0x1000), // data after the wakeup
+        sw(T3, 0xD0),
+        sw(T4, 0xD4),
+        lw(A0, 0xC0), // answers seen
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    ops.resize(60, NOP);
+    // handler: count; on the 2nd answer iWakeupThread(id).
+    ops.extend([
+        lui_data(T1),
+        lw(T2, 0xC0),
+        imm(AluImm::Addiu, T2, T2, 1),
+        sw(T2, 0xC0),
+        li(T0, 2),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: T2,
+            rt: T0,
+            off: 4,
+        },
+        NOP,
+        lw(A0, 0xC4),
+        li(V1, SYS_I_WAKEUP_THREAD as i16),
+        SYSCALL,
+        Op::Jr { rs: 31 },
+        NOP,
+    ]);
+    let word0 = u32::from_le_bytes([file[0], file[1], file[2], file[3]]);
+    for timing in [CdTiming::Real, CdTiming::Instant] {
+        let mut m = machine(&ops, &data);
+        m.cd_image = Some(image.clone());
+        m.cd_timing = timing;
+        let r = m.run_interp(100_000);
+        assert_eq!(r.outcome, Outcome::Exited(2), "{timing:?} {r:?}");
+        assert!(r.rpc_calls.is_empty(), "{:?}", r.rpc_calls);
+        let rd = |a: u32| {
+            let a = a as usize;
+            u32::from_le_bytes([0, 1, 2, 3].map(|i| m.state.mem[a + i]))
+        };
+        assert_eq!(rd(DATA + 0xD4), word0, "{timing:?}");
+        assert!(r.steps < 1000, "{timing:?}: {}", r.steps);
+        match timing {
+            // Far seek (80 ms) + one CD sector ≈ 4.9 VSyncs of guest time.
+            CdTiming::Real => {
+                assert_eq!(rd(DATA + 0xD0), 0);
+                assert_eq!(r.vblanks, 4, "{r:?}");
+            }
+            CdTiming::Instant => {
+                assert_eq!(rd(DATA + 0xD0), word0);
+                assert_eq!(r.vblanks, 0);
+            }
+        }
+    }
+}

@@ -303,6 +303,7 @@ fn syscall_inner(
                     let p: Vec<u8> = (0..len as u32)
                         .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
                         .collect();
+                    hs.iop.clock = hs.intc.clock;
                     hs.iop.command(&p);
                     // FILEIO tty writes: the guest's printf output, shown like
                     // the debug print (same cap).

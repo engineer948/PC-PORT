@@ -7,7 +7,7 @@
 //! numbers, packet layouts, result codes); no ps2sdk code. Reads complete at
 //! once (instant DMA, like FILEIO D42) or after the D92 timing model.
 
-use crate::iso9660::{CdImage, DirEntry, SECTOR};
+use crate::iso9660::{CdImage, DirEntry, SectorFormat, SECTOR};
 
 /// When disc commands complete (D92).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,10 +76,12 @@ pub const SID_CD_DISKREADY: u32 = 0x8000_059A;
 
 pub const NCMD_READ: u32 = 1;
 pub const NCMD_DVDREAD: u32 = 3;
+pub const NCMD_GETTOC: u32 = 4;
 pub const NCMD_SEEK: u32 = 5;
 pub const NCMD_STANDBY: u32 = 6;
 pub const NCMD_STOP: u32 = 7;
 pub const NCMD_PAUSE: u32 = 8;
+pub const NCMD_STREAM: u32 = 9;
 pub const NCMD_DISKREADY: u32 = 14;
 
 pub const SCMD_READCLOCK: u32 = crate::fileio::CD_SCMD_READCLOCK;
@@ -89,6 +91,9 @@ pub const SCMD_TRAYREQ: u32 = 5;
 pub const SCMD_STATUS: u32 = 12;
 pub const SCMD_BREAK: u32 = 22;
 pub const SCMD_MMODE: u32 = 34;
+pub const SCMD_READDVDDUALINFO: u32 = 39;
+/// Bytes GETTOC sends to `eedest`.
+pub const TOC_BYTES: usize = 0x810;
 
 /// `sceCdDiskReady` results.
 pub const CD_COMPLETE: u32 = 2;
@@ -130,9 +135,20 @@ pub struct CdSearch {
     pub found: bool,
 }
 
-/// Drive state that lives in the IOP (reset with it).
+/// Drive state that lives in the IOP (reset with it, except `timing` and
+/// the run-report counters).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cdvd {
+    /// Host setting (D92): real or instant command completion.
+    pub timing: CdTiming,
+    /// Guest clock of the call being served (set by the IOP before `serve`).
+    pub now: u64,
+    /// Sector after the last one read (`None` = unknown: far seek).
+    pub head: Option<u32>,
+    /// Clock at which the drive finishes its queued commands.
+    pub busy_until: u64,
+    /// EE stream (`sceCdSt*`, D92).
+    pub stream: crate::cdvd_stream::Stream,
     /// Last N-command error (`sceCdGetError`).
     pub error: u32,
     /// Sectors read so far (run report).
@@ -147,13 +163,16 @@ pub struct Cdvd {
 pub struct Served {
     pub reply: Vec<u32>,
     pub ee_writes: Vec<(u32, Vec<u8>)>,
+    /// Guest clock at which the call completes (D92): its EE writes and
+    /// RPC_END wait until then. `None` = at once.
+    pub due: Option<u64>,
 }
 
 impl Served {
     fn words(reply: Vec<u32>) -> Option<Served> {
         Some(Served {
             reply,
-            ee_writes: Vec::new(),
+            ..Served::default()
         })
     }
 }
@@ -202,6 +221,13 @@ pub fn cdl_file(e: &DirEntry) -> [u8; 36] {
 /// file name on its first 12 bytes (so the `;1` is needed unless the name
 /// is longer than 12 bytes). `None` = not found (or a disc error).
 pub fn search(image: &CdImage, path: &[u8]) -> Option<DirEntry> {
+    search_layer(image, path, 0)
+}
+
+/// [`search`] on layer `layer` of a dual-layer image (D92); the returned
+/// `lba` is an absolute image sector.
+pub fn search_layer(image: &CdImage, path: &[u8], layer: u32) -> Option<DirEntry> {
+    let image = &image.layer(layer)?;
     let rest = path.strip_prefix(b"\\")?;
     let comps: Vec<&[u8]> = rest.split(|&b| b == b'\\').collect();
     let (file, dirs) = comps.split_last()?;
@@ -243,6 +269,14 @@ impl Cdvd {
             (SID_CD_DISKREADY, _) | (SID_CD_NCMD, NCMD_DISKREADY) => Served::words(vec![ready]),
             (SID_CD_SEARCHFILE, _) => Some(self.search_file(image, args)),
             (SID_CD_NCMD, NCMD_READ | NCMD_DVDREAD) => Some(self.read(image, func, args)),
+            (SID_CD_NCMD, NCMD_SEEK) if image.is_some() => {
+                self.error = ERR_NONE;
+                let lbn = word(args, 0);
+                let start = self.start();
+                let due = start + seek_clocks(self.head, lbn);
+                self.head = Some(lbn);
+                Some(self.timed(vec![1], Vec::new(), due))
+            }
             (SID_CD_NCMD, NCMD_SEEK | NCMD_STANDBY | NCMD_STOP | NCMD_PAUSE) => {
                 self.error = if image.is_some() {
                     ERR_NONE
@@ -250,6 +284,21 @@ impl Cdvd {
                     ERR_NODISC
                 };
                 Served::words(vec![u32::from(image.is_some())])
+            }
+            (SID_CD_NCMD, NCMD_GETTOC) => Some(self.get_toc(image, args)),
+            (SID_CD_NCMD, NCMD_STREAM) => {
+                let r = self.stream.call(image, self.now, self.timing, args);
+                Some(Served {
+                    reply: vec![r.reply],
+                    ee_writes: r.ee_writes,
+                    due: None,
+                })
+            }
+            (SID_CD_SCMD, SCMD_READDVDDUALINFO) => {
+                let l1 = image
+                    .filter(|i| disk_type(Some(i)) == DISK_PS2DVD)
+                    .and_then(|i| i.layer1);
+                Served::words(vec![1, u32::from(l1.is_some()), l1.unwrap_or(0)])
             }
             (SID_CD_SCMD, SCMD_READCLOCK) => {
                 let w = |i: usize| word(&clock, i);
@@ -266,6 +315,52 @@ impl Cdvd {
             (SID_CD_SCMD, SCMD_BREAK | SCMD_MMODE) => Served::words(vec![1]),
             _ => None,
         }
+    }
+
+    /// Start clock of a new disc command: after the queued ones.
+    fn start(&self) -> u64 {
+        self.now.max(self.busy_until)
+    }
+
+    /// Records a command finishing at `due`; `None` with instant timing.
+    fn finish(&mut self, due: u64) -> Option<u64> {
+        match self.timing {
+            CdTiming::Instant => None,
+            CdTiming::Real => {
+                self.busy_until = due;
+                (due > self.now).then_some(due)
+            }
+        }
+    }
+
+    fn timed(&mut self, reply: Vec<u32>, ee_writes: Vec<(u32, Vec<u8>)>, due: u64) -> Served {
+        let due = self.finish(due);
+        Served {
+            reply,
+            ee_writes,
+            due,
+        }
+    }
+
+    /// GETTOC: reply {1, isdvd}, 0x810 TOC bytes to `eedest` (send word 0).
+    /// Only the DVD dual-layer fields cdvdman reads are filled (D92):
+    /// byte 14 = 0x20 (parallel dual layer), bytes 21..24 = big-endian
+    /// `layer1_start + 0x30000 - 1`. Everything else is 0 (UNVERIFIED).
+    fn get_toc(&mut self, image: Option<&CdImage>, args: &[u8]) -> Served {
+        let Some(i) = image else {
+            self.error = ERR_NODISC;
+            return Served::words(vec![0, 0]).unwrap_or_default();
+        };
+        self.error = ERR_NONE;
+        let dvd = disk_type(Some(i)) == DISK_PS2DVD;
+        let mut toc = vec![0u8; TOC_BYTES];
+        if let (true, Some(l1)) = (dvd, i.layer1) {
+            toc[14] = 0x20;
+            let v = l1.wrapping_add(0x30000 - 1).to_be_bytes();
+            toc[21..24].copy_from_slice(&v[1..4]);
+        }
+        let due = self.start() + NEAR_SEEK_CLOCKS;
+        self.timed(vec![1, u32::from(dvd)], vec![(word(args, 0), toc)], due)
     }
 
     /// Search packet: sceCdlFILE (32), [attributes (4)], path[256], eedest,
@@ -285,8 +380,7 @@ impl Cdvd {
             .copied()
             .collect();
         let dest = word(args, path_at + 256);
-        // Dual-layer search (layer 1) is item 21: not found.
-        let found = image.filter(|_| layer == 0).and_then(|i| search(i, &path));
+        let found = image.and_then(|i| search_layer(i, &path, layer));
         if self.searches.len() < MAX_SEARCH_LOG {
             self.searches.push(CdSearch {
                 path: path.clone(),
@@ -295,7 +389,7 @@ impl Cdvd {
         }
         let mut s = Served {
             reply: vec![u32::from(found.is_some())],
-            ee_writes: Vec::new(),
+            ..Served::default()
         };
         if let Some(e) = found {
             let n = if path_at == 32 { 32 } else { 36 };
@@ -312,21 +406,27 @@ impl Cdvd {
         let (remain, pos_dest) = (word(args, 16), word(args, 20));
         let mut s = Served {
             reply: vec![1],
-            ee_writes: Vec::new(),
+            ..Served::default()
         };
-        let bytes = sectors as u64 * SECTOR as u64;
-        let result = match image {
-            None => Err(ERR_NODISC),
-            // CD sector formats 2328/2340 need raw sectors: not served yet.
-            // PS2 DVDs always read 2048-byte sectors (cdvdfsv forces it).
-            Some(i) if pattern != 0 && func == NCMD_READ && disk_type(Some(i)) == DISK_PS2CD => {
-                Err(ERR_PRM)
-            }
-            Some(_) if bytes > MAX_READ_BYTES => Err(ERR_ILI),
-            Some(i) if lbn as u64 + sectors as u64 > i.sectors as u64 => Err(ERR_IPI),
-            Some(i) => {
+        // PS2 DVDs always read 2048-byte sectors (cdvdfsv forces it); CDs
+        // take datapattern 0/1/2 = 2048/2328/2340 (D92).
+        let dvd = image.is_some_and(|i| disk_type(Some(i)) == DISK_PS2DVD);
+        let format = match pattern {
+            _ if dvd || func != NCMD_READ => Some(SectorFormat::S2048),
+            0 => Some(SectorFormat::S2048),
+            1 => Some(SectorFormat::S2328),
+            2 => Some(SectorFormat::S2340),
+            _ => None,
+        };
+        let bytes = sectors as u64 * format.map_or(SECTOR, |f| f.bytes()) as u64;
+        let result = match (image, format) {
+            (None, _) => Err(ERR_NODISC),
+            (_, None) => Err(ERR_PRM),
+            (Some(_), _) if bytes > MAX_READ_BYTES => Err(ERR_ILI),
+            (Some(i), _) if lbn as u64 + sectors as u64 > i.sectors as u64 => Err(ERR_IPI),
+            (Some(i), Some(f)) => {
                 let mut data = Vec::with_capacity(bytes as usize);
-                i.read(lbn, sectors, &mut data)
+                i.read_format(lbn, sectors, f, &mut data)
                     .map(|_| data)
                     .map_err(|_| ERR_READ)
             }
@@ -339,6 +439,10 @@ impl Cdvd {
                 if !data.is_empty() {
                     s.ee_writes.push((buf, data));
                 }
+                let start = self.start();
+                let due = start + seek_clocks(self.head, lbn) + sectors as u64 * sector_clocks(dvd);
+                self.head = Some(lbn + sectors);
+                s.due = self.finish(due);
                 bytes as u32
             }
             Err(e) => {
