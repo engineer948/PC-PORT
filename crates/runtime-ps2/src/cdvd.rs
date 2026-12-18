@@ -5,9 +5,66 @@
 //!
 //! Clean-room from public ps2sdk libcdvd facts (server ids, function
 //! numbers, packet layouts, result codes); no ps2sdk code. Reads complete at
-//! once (instant DMA, like FILEIO D42); the timing model is SCHEDULE item 21.
+//! once (instant DMA, like FILEIO D42) or after the D92 timing model.
 
 use crate::iso9660::{CdImage, DirEntry, SECTOR};
+
+/// When disc commands complete (D92).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CdTiming {
+    /// Seek + transfer time in guest clocks (default).
+    #[default]
+    Real,
+    /// Every command completes at once (D91 behaviour).
+    Instant,
+}
+
+impl CdTiming {
+    pub fn parse(s: &str) -> Option<CdTiming> {
+        match s {
+            "real" => Some(CdTiming::Real),
+            "instant" => Some(CdTiming::Instant),
+            _ => None,
+        }
+    }
+}
+
+/// EE clocks per second (VSync interval × 59.94 Hz).
+pub const EE_HZ: u64 = crate::intc::VSYNC_INTERVAL * 60_000 / 1001;
+/// Drive speeds in 2048-byte sectors per second: CD 24× (75 × 24), DVD ≈ 4×.
+pub const CD_SECTORS_PER_SEC: u64 = 1800;
+pub const DVD_SECTORS_PER_SEC: u64 = 2700;
+/// Seek times: near (≤ [`NEAR_SEEK_SECTORS`]), far base, far cap.
+pub const NEAR_SEEK_SECTORS: u32 = 4096;
+pub const NEAR_SEEK_CLOCKS: u64 = EE_HZ * 2 / 1000;
+pub const FAR_SEEK_CLOCKS: u64 = EE_HZ * 80 / 1000;
+pub const MAX_SEEK_CLOCKS: u64 = EE_HZ * 150 / 1000;
+/// Sectors in 1 GB (the far-seek distance unit).
+const SEEK_UNIT_SECTORS: u64 = (1 << 30) / SECTOR as u64;
+
+/// Guest clocks to transfer one sector.
+pub fn sector_clocks(dvd: bool) -> u64 {
+    EE_HZ
+        / if dvd {
+            DVD_SECTORS_PER_SEC
+        } else {
+            CD_SECTORS_PER_SEC
+        }
+}
+
+/// Guest clocks to move the head from `head` (the sector after the last one
+/// read; `None` = unknown, e.g. after a reset) to `lbn`.
+pub fn seek_clocks(head: Option<u32>, lbn: u32) -> u64 {
+    match head {
+        Some(h) if h == lbn => 0,
+        Some(h) if h.abs_diff(lbn) <= NEAR_SEEK_SECTORS => NEAR_SEEK_CLOCKS,
+        Some(h) => {
+            let units = h.abs_diff(lbn) as u64 / SEEK_UNIT_SECTORS;
+            (FAR_SEEK_CLOCKS + units * EE_HZ / 1000).min(MAX_SEEK_CLOCKS)
+        }
+        None => FAR_SEEK_CLOCKS,
+    }
+}
 
 pub const SID_CD_INIT: u32 = 0x8000_0592;
 /// S-commands (clock, disk type, error, status, tray, ...).
@@ -387,6 +444,8 @@ mod tests {
                 is_dir: true,
                 date: [0; 7],
             },
+            layer1: None,
+            base: 0,
         };
         assert_eq!(disk_type(None), DISK_NONE);
         assert_eq!(disk_type(Some(&mk(MAX_CD_SECTORS))), DISK_PS2CD);

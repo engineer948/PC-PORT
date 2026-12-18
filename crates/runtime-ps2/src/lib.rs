@@ -21,6 +21,7 @@
 
 pub mod audsrv;
 pub mod cdvd;
+pub mod cdvd_stream;
 pub mod devices;
 pub mod diverge;
 pub mod fileio;

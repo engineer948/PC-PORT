@@ -1576,3 +1576,44 @@ All register/cause/format details below are from memory of public PS2 hardware d
   CLI `probe --cd` works; the MCP `run_probe` tool has no `cd` parameter (needs its own security review). Real
   cdvdman caches only the first sector of a directory (≤ 64 entries); the HLE searches the whole directory.
 
+
+## D92 — 2026-12-18 — CDVD 2: read timing, streaming, GETTOC, 2328/2340 sectors, dual layer (SCHEDULE 21)
+Facts (ids, packet layouts, command numbers, TOC byte positions) from ps2sdk `ee/rpc/cdvd/src/ncmd.c`,
+`iop/cdvd/cdvdfsv/src/cdvdfsv.c`, `iop/cdvd/cdvdman/src/cdvdman.c`, `iop/cdvd/cdvdstm/src/cdvdstm.c` (AFL-2.0, commit
+f59ffda0, scan-injection clean; facts only, no code copied). Drive speeds and seek times are our own rough numbers.
+- **Read timing model (`cdvd::timing`):** a non-streaming N-command that touches the disc (READ, DVDREAD, SEEK, GETTOC)
+  answers after `seek + transfer` guest clocks: transfer = sectors × (CD: 1/1800 s = 24×; DVD: 1/2700 s ≈ 4×);
+  seek = 0 when `lbn` is the sector after the last one read (sequential), else 2 ms within 4096 sectors, else
+  80 ms (+1 ms per 1 GB of distance, capped at 150 ms). Clock = EE clocks (`VSYNC_INTERVAL` × 60000/1001 per second).
+  The call is served at once (data computed, errors known) but its EE writes **and** its RPC_END wait in
+  `HleIop::delayed` (sorted by due clock, FIFO on ties) until the clock passes; `next_event` includes the first due
+  clock, so an idle EE (every thread waits on `sceCdSync`) skips straight to it — free in wall time — and a polling
+  EE sees `sceCdSync(1)` busy until then. `service_interrupts` releases due entries and delivers them. Deterministic
+  (guest clock only), so headless/`--unthrottled`/chunked runs stay identical. `--cd-timing instant` (CLI +
+  settings `cd_timing`) keeps D91's instant answers. Default **`real`**. The IOP needs "now": `HleIop::clock` is
+  set by the SIF DMA syscall before each command. An IOP reboot drops delayed entries (like `pending`).
+- **Streaming (`cdvd_stream.rs`, NCMD 9 = devctl 0x4396 of cdvdstm's EE stream):** send = {lbn/size, sectors/banks,
+  buf, cmd, rmode}; cmds 1 START(lbn), 2 READ(n, ee buf) → reply `sectors | err << 16`, 3 STOP, 4 SEEK(lbn),
+  5 INIT(total sectors, banks, IOP buf), 6 STAT → readable sectors, 7 PAUSE, 8 RESUME, 9 SEEKF(lbn) → 1. Model: the
+  ring is not stored (the image is read-only, so the bytes are read from it when the EE takes them); state =
+  banks × chunk (= total / banks) sectors, next drive lsn, filled banks, offset in the current bank, fill clock.
+  While started and not paused, a bank fills every `chunk × sector time` (instant timing: all at once) up to
+  `banks` banks or the end of the disc; READ copies min(n, readable) sectors straight to EE memory (instant DMA,
+  replies immediately — cdvdstm answers READ at once too, the EE loops for blocking mode). Before INIT or after
+  STOP: READ → 0. End of disc with an empty ring: 0 sectors, error 0x38 (EOM, UNVERIFIED). Overrun/retry
+  details of cdvdstm (gp bank, 0x111 retry error) are not modelled.
+- **GETTOC (NCMD 4):** reply {1, isdvd}; 0x810 bytes to `eedest` (word 0 of send). DVD: byte 14 = 0x20 for a dual-
+  layer image (PTP), bytes 21..23 = big-endian `layer1_start + 0x30000 − 1` (cdvdman's `l1start` inverse); all else
+  0. CD: a one-track data TOC is not needed by cdvdman → zeros except a minimal header (UNVERIFIED either way).
+- **2328/2340-byte sectors (datapattern 1/2, CD only; DVD forces 2048 as before):** raw `.bin` images return the raw
+  sector from byte 24 (2328: subheader-less user data + EDC/ECC) / byte 12 (2340: header + subheader + data +
+  EDC/ECC); cooked `.iso` images synthesize header (BCD MSF of lsn + 150, mode 2), subheader (0,0,8,0 twice = form
+  1 data) and zero EDC/ECC (UNVERIFIED: no EDC/ECC computation). The read position reply counts these bytes.
+- **Dual layer (DVD-9 images):** `iso9660::CdImage::layer1` = start of layer 1 if the image is larger than layer 0's
+  PVD volume size and a PVD ("CD001") sits at `volume_sectors − 16 + 16` or `volume_sectors + 16`; layer 1 is then a
+  second volume whose LBAs are relative to its start. SEARCHFILE with layer 1 searches it and returns `lsn +
+  layer1_start` (UNVERIFIED on a real disc). SCMD 39 READDVDDUALINFO replies {1, on_dual, layer1_start} (0/0 for
+  CDs and single-layer DVDs).
+- **Rejected:** storing the ring in IOP RAM (nothing on the EE side reads it; HLE IOP RAM is only an RPC
+  staging area), per-sector events (one delayed entry per call is enough), a wall-clock timing model (breaks
+  determinism and chunked-run equality, D71/D74).

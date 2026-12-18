@@ -65,6 +65,33 @@ pub struct CdImage {
     /// Volume space size from the PVD.
     pub volume_sectors: u32,
     pub root: DirEntry,
+    /// First sector of layer 1 on a dual-layer DVD image (D92), else `None`.
+    pub layer1: Option<u32>,
+    /// Sector added to every LBA stored in this volume's records (0 for layer
+    /// 0; `layer1` for the view returned by [`CdImage::layer`]). `DirEntry::lba`
+    /// is always an absolute image sector.
+    pub base: u32,
+}
+
+/// Sector formats of a CD read (`sceCdRMode::datapattern`, D92).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectorFormat {
+    /// 2048 bytes of user data (datapattern 0).
+    S2048,
+    /// 2328 bytes: raw sector from byte 24 (datapattern 1).
+    S2328,
+    /// 2340 bytes: raw sector from byte 12 (datapattern 2).
+    S2340,
+}
+
+impl SectorFormat {
+    pub fn bytes(self) -> usize {
+        match self {
+            SectorFormat::S2048 => 2048,
+            SectorFormat::S2328 => 2328,
+            SectorFormat::S2340 => 2340,
+        }
+    }
 }
 
 fn io_err(e: std::io::Error) -> IsoError {
@@ -213,7 +240,30 @@ impl CdImage {
             sectors,
             volume_sectors,
             root,
+            layer1: None,
+            base: 0,
         })
+    }
+
+    /// Volume of layer `n` (0 = this one; 1 = the second layer of a dual-layer
+    /// image, its LBAs made absolute). `None` = no such layer (D92).
+    pub fn layer(&self, n: u32) -> Option<CdImage> {
+        let _ = n;
+        todo!("D92 agent: dual-layer volumes")
+    }
+
+    /// Appends `count` sectors from `lbn` in `format` (D92): 2048 = [`CdImage::read`];
+    /// 2328/2340 = slices of the raw 2352-byte sector (raw images) or a
+    /// synthesized one (cooked images: header, form-1 subheader, zero EDC/ECC).
+    pub fn read_format(
+        &self,
+        lbn: u32,
+        count: u32,
+        format: SectorFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IsoError> {
+        let _ = (lbn, count, format, out);
+        todo!("D92 agent: 2328/2340 sector formats")
     }
 
     /// Appends `count` logical sectors from `lbn` to `out`.
