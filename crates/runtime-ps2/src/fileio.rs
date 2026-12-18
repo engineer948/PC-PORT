@@ -159,8 +159,19 @@ pub struct FileOpen {
     pub result: i32,
 }
 
+/// Backing store of an open file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Src {
+    /// A host file (`path` / `base` are used).
+    Host,
+    /// An extent of the disc image (D91): first sector; `size` is the length.
+    Image { lba: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenFile {
+    /// Where the bytes come from.
+    src: Src,
     /// Canonical host path and the canonical root it must stay inside
     /// (both re-checked on every access).
     path: PathBuf,
@@ -187,6 +198,9 @@ pub struct HostFiles {
     /// Writable overlay (D69); `None` = the file system is read-only
     /// (-EROFS). Created on the first change.
     pub save_root: Option<PathBuf>,
+    /// Disc image (D91): with one, `cdrom0:` reads the image instead of the
+    /// asset root, and the CDVD servers answer from it.
+    pub cd: Option<crate::iso9660::CdImage>,
     open: Vec<Option<OpenFile>>,
     dirs: Vec<Option<OpenDir>>,
     pub opens: Vec<FileOpen>,
@@ -206,6 +220,12 @@ enum Dev {
 
 /// Splits a guest path into its device class and checked components.
 fn parse(name: &[u8]) -> Result<(Dev, Vec<String>), i32> {
+    parse_with(name, false)
+}
+
+/// [`parse`]; `keep_version` keeps a trailing `;…` of a `cdrom0:` path
+/// (needed by the disc image lookup, where `F.BIN;1` is the identifier).
+fn parse_with(name: &[u8], keep_version: bool) -> Result<(Dev, Vec<String>), i32> {
     let (device, rest) = match name.iter().position(|&b| b == b':') {
         Some(i) => (&name[..i], &name[i + 1..]),
         None => (&b""[..], name),
@@ -220,7 +240,7 @@ fn parse(name: &[u8]) -> Result<(Dev, Vec<String>), i32> {
         return Err(ENOENT); // memory card, ROM, HDD: not mapped (yet)
     }
     let mut rest = rest;
-    if cd {
+    if cd && !keep_version {
         if let Some(i) = rest.iter().rposition(|&b| b == b';') {
             rest = &rest[..i]; // ISO 9660 version suffix ";1"
         }
@@ -291,6 +311,19 @@ fn stat_of(md: &std::fs::Metadata) -> [u8; IO_STAT_SIZE] {
     st
 }
 
+/// io_stat_t of a disc image entry (same layout as [`stat_of`]).
+fn image_stat(dir: bool, size: u32) -> [u8; IO_STAT_SIZE] {
+    let mode = if dir { FIO_SO_IFDIR } else { FIO_SO_IFREG } | FIO_SO_RWX;
+    let size = if dir { 0 } else { size };
+    let mut st = [0u8; IO_STAT_SIZE];
+    st[0..4].copy_from_slice(&mode.to_le_bytes());
+    st[8..12].copy_from_slice(&size.to_le_bytes());
+    for t in 0..3 {
+        st[12 + 8 * t..20 + 8 * t].copy_from_slice(&STAT_TIME);
+    }
+    st
+}
+
 /// Name usable as a directory entry (same character rules as guest paths).
 fn listable(name: &str) -> bool {
     !name.is_empty()
@@ -330,6 +363,32 @@ impl HostFiles {
             }
         }
         Err(err)
+    }
+
+    /// Directory entry of a `cdrom0:` path in the disc image (D91). Components
+    /// are exact (case-sensitive); the last one is tried as given and, if it
+    /// does not end in `;1`, with `;1` appended. The device root is the root
+    /// directory. `Err(ENOENT)` = missing, `Err(EACCES)` = image error.
+    fn image_entry(&self, name: &[u8]) -> Result<crate::iso9660::DirEntry, i32> {
+        let cd = self.cd.as_ref().ok_or(ENOENT)?;
+        let comps = parse_with(name, true)?.1;
+        let mut raw: Vec<Vec<u8>> = comps.iter().map(|c| c.as_bytes().to_vec()).collect();
+        let find = |raw: &[Vec<u8>]| {
+            let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+            cd.lookup(&refs).map_err(|_| EACCES)
+        };
+        if let Some(e) = find(&raw)? {
+            return Ok(e);
+        }
+        if let Some(last) = raw.last_mut() {
+            if !last.ends_with(b";1") {
+                last.extend_from_slice(b";1");
+                if let Some(e) = find(&raw)? {
+                    return Ok(e);
+                }
+            }
+        }
+        Err(ENOENT)
     }
 
     /// Canonical save root, created if needed; `EROFS` without one.
@@ -399,13 +458,32 @@ impl HostFiles {
         }
         let (dev, comps) = parse(name)?;
         let changes = access != FIO_O_RDONLY || mode & (FIO_O_CREAT | FIO_O_TRUNC) != 0;
-        let file = if changes {
+        let file = if dev == Dev::Cd && self.cd.is_some() {
+            if changes {
+                return Err(EROFS);
+            }
+            let e = self.image_entry(name)?;
+            if e.is_dir {
+                return Err(ENOENT);
+            }
+            OpenFile {
+                src: Src::Image { lba: e.lba },
+                path: PathBuf::new(),
+                base: PathBuf::new(),
+                size: e.size as u64,
+                pos: 0,
+                read: true,
+                write: false,
+                append: false,
+            }
+        } else if changes {
             self.open_for_change(dev, &comps, mode)?
         } else {
             let path = self.lookup(&comps, false)?;
             let size = std::fs::metadata(&path).map_err(|_| ENOENT)?.len();
             let base = self.base_of(&path).ok_or(EACCES)?;
             OpenFile {
+                src: Src::Host,
                 path,
                 base,
                 size,
@@ -472,6 +550,7 @@ impl HostFiles {
         let size = std::fs::metadata(&path).map_err(|_| ENOENT)?.len();
         let access = mode & 3;
         Ok(OpenFile {
+            src: Src::Host,
             path,
             base,
             size,
@@ -557,8 +636,17 @@ impl HostFiles {
     /// io_stat_t of a host file or directory (the device root, e.g.
     /// `mass:/`, is the root folder). Times are the fixed clock.
     pub fn getstat(&self, name: &[u8]) -> Result<[u8; IO_STAT_SIZE], i32> {
+        if self.is_image_path(name) {
+            let e = self.image_entry(name)?;
+            return Ok(image_stat(e.is_dir, e.size));
+        }
         let path = self.lookup(&parse(name)?.1, true)?;
         Ok(stat_of(&std::fs::metadata(&path).map_err(|_| ENOENT)?))
+    }
+
+    /// True for a `cdrom0:` path while a disc image is set.
+    fn is_image_path(&self, name: &[u8]) -> bool {
+        self.cd.is_some() && matches!(parse(name), Ok((Dev::Cd, _)))
     }
 
     /// Reads up to `size` bytes at the file position; `Err` = errno.
@@ -571,6 +659,21 @@ impl HostFiles {
         let n = size.min(f.size.saturating_sub(f.pos));
         if n == 0 {
             return Ok(Vec::new());
+        }
+        if let Src::Image { lba } = f.src {
+            let (pos, slot) = (f.pos, (fd - FD_BASE) as usize);
+            let cd = self.cd.as_ref().ok_or(EBADF)?;
+            let first = pos / 2048;
+            let last = (pos + n - 1) / 2048;
+            let mut buf = Vec::new();
+            cd.read(lba + first as u32, (last - first + 1) as u32, &mut buf)
+                .map_err(|_| EINVAL)?;
+            let skip = (pos % 2048) as usize;
+            let out = buf.get(skip..skip + n as usize).ok_or(EINVAL)?.to_vec();
+            if let Some(Some(f)) = self.open.get_mut(slot) {
+                f.pos += n;
+            }
+            return Ok(out);
         }
         // Re-check confinement: the file may have been swapped for a link.
         let canon = std::fs::canonicalize(&f.path).map_err(|_| ENOENT)?;
@@ -611,6 +714,9 @@ impl HostFiles {
     pub fn mkdir(&mut self, name: &[u8]) -> i32 {
         let r = (|| {
             let (dev, comps) = parse(name)?;
+            if dev == Dev::Cd && self.cd.is_some() {
+                return Err(EROFS);
+            }
             if self.lookup(&comps, true).is_ok() {
                 return Err(EEXIST);
             }
@@ -626,6 +732,9 @@ impl HostFiles {
     pub fn remove(&mut self, name: &[u8], dir: bool) -> i32 {
         let r = (|| {
             let (dev, comps) = parse(name)?;
+            if dev == Dev::Cd && self.cd.is_some() {
+                return Err(EROFS);
+            }
             let path = self.lookup(&comps, true)?;
             let (target, _) = self.save_path(dev, &comps)?;
             if path != target {
@@ -646,6 +755,9 @@ impl HostFiles {
     /// by name). Returns a directory fd or negative errno.
     pub fn dopen(&mut self, name: &[u8]) -> i32 {
         let r = (|| {
+            if self.is_image_path(name) {
+                return self.dopen_image(name);
+            }
             let comps = parse(name)?.1;
             self.lookup(&comps, true)?; // exists somewhere
             let mut entries: Vec<(String, [u8; IO_STAT_SIZE])> = Vec::new();
@@ -682,6 +794,35 @@ impl HostFiles {
             Ok(DFD_BASE + i as i32)
         })();
         r.unwrap_or_else(|e| -e)
+    }
+
+    /// dopen on a directory of the disc image: entries without `.`/`..`,
+    /// the `;1` removed, sorted by name.
+    fn dopen_image(&mut self, name: &[u8]) -> Result<i32, i32> {
+        let e = self.image_entry(name)?;
+        if !e.is_dir {
+            return Err(ENOTDIR);
+        }
+        let cd = self.cd.as_ref().ok_or(ENOENT)?;
+        let list = cd.list(&e).map_err(|_| EACCES)?;
+        let mut entries = Vec::new();
+        for ent in list {
+            if ent.name == [0] || ent.name == [1] {
+                continue;
+            }
+            let id = ent.name.strip_suffix(b";1").unwrap_or(&ent.name);
+            let Ok(n) = std::str::from_utf8(id) else {
+                continue;
+            };
+            if !listable(n) || entries.len() >= MAX_DIR_ENTRIES {
+                continue;
+            }
+            entries.push((n.to_owned(), image_stat(ent.is_dir, ent.size)));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let i = slot(&mut self.dirs)?;
+        self.dirs[i] = Some(OpenDir { entries, next: 0 });
+        Ok(DFD_BASE + i as i32)
     }
 
     fn dir(&mut self, fd: i32) -> Result<&mut OpenDir, i32> {
@@ -1331,5 +1472,145 @@ mod tests {
         );
         let t = 3837 * 86_400 + 12 * 3600 + 34 * 60 + 56;
         assert_eq!(clock_at(t), [0, 0x56, 0x34, 0x12, 0, 0x04, 0x07, 0x10]);
+    }
+
+    // ---- D91: cdrom0: on a disc image ---------------------------------------
+
+    /// Known multi-sector content: byte i = (i * 7 + 3) mod 251.
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| ((i * 7 + 3) % 251) as u8).collect()
+    }
+
+    /// Host fixture with an image holding `GAME/BIG.BIN` (5000 bytes),
+    /// `GAME/SUB/X.TXT`, `ROOT.TXT`; the asset root has `top.txt` and `DATA/F.BIN`.
+    fn with_image(tag: &str) -> HostFiles {
+        let d = dir(&format!("cd-{tag}"));
+        let img = crate::iso9660::build(&[
+            ("GAME/BIG.BIN", &pattern(5000)),
+            ("GAME/SUB/X.TXT", b"xx"),
+            ("ROOT.TXT", b"root"),
+        ]);
+        let p = d.join("disc.iso");
+        std::fs::write(&p, img).unwrap();
+        HostFiles {
+            root: Some(d),
+            cd: Some(crate::iso9660::CdImage::open(&p).unwrap()),
+            ..HostFiles::default()
+        }
+    }
+
+    #[test]
+    fn image_open_read_seek_close() {
+        let mut h = with_image("rw");
+        let pat = pattern(5000);
+        let fd = h.open(b"cdrom0:\\GAME\\BIG.BIN;1", 1);
+        assert_eq!(fd, FD_BASE);
+        assert_eq!(h.read(fd, 10).unwrap(), &pat[..10]);
+        // Crosses the sector boundary at 2048.
+        assert_eq!(h.lseek(fd, 2040, 0), 2040);
+        assert_eq!(h.read(fd, 20).unwrap(), &pat[2040..2060]);
+        // Spans three sectors.
+        assert_eq!(h.lseek(fd, 2047, 0), 2047);
+        assert_eq!(h.read(fd, 2100).unwrap(), &pat[2047..4147]);
+        // Past EOF: short read, then empty.
+        assert_eq!(h.lseek(fd, -3, 2), 4997);
+        assert_eq!(h.read(fd, 100).unwrap(), &pat[4997..]);
+        assert_eq!(h.read(fd, 100).unwrap(), b"");
+        assert_eq!(h.lseek(fd, 9999, 0), 9999);
+        assert_eq!(h.read(fd, 100).unwrap(), b"");
+        assert_eq!(h.lseek(fd, 0, 0), 0);
+        assert_eq!(h.read(fd, 5000).unwrap(), pat);
+        assert_eq!(h.write(fd, 4), -EBADF);
+        assert_eq!(h.close(fd), 0);
+        assert_eq!(h.close(fd), -EBADF);
+        assert_eq!(h.read(fd, 1), Err(EBADF));
+        assert_eq!(h.opens.len(), 1);
+    }
+
+    #[test]
+    fn image_name_rules_are_exact() {
+        let mut h = with_image("names");
+        for ok in [
+            &b"cdrom0:\\GAME\\BIG.BIN;1"[..],
+            b"cdrom0:\\GAME\\BIG.BIN",
+            b"cdrom0:GAME/BIG.BIN",
+            b"cdfs:/GAME/BIG.BIN;1",
+        ] {
+            let fd = h.open(ok, 1);
+            assert!(fd >= FD_BASE, "{}", String::from_utf8_lossy(ok));
+            assert_eq!(h.close(fd), 0);
+        }
+        for bad in [
+            &b"cdrom0:\\GAME\\big.bin"[..],
+            b"cdrom0:\\game\\BIG.BIN",
+            b"cdrom0:\\GAME\\BIG.BIN;2",
+            b"cdrom0:\\GAME\\MISSING.BIN",
+            b"cdrom0:\\ROOT.TXT\\X", // file used as a directory
+            b"cdrom0:\\GAME",        // a directory is not openable
+        ] {
+            assert_eq!(h.open(bad, 1), -ENOENT, "{}", String::from_utf8_lossy(bad));
+        }
+        // The host asset root is not visible through cdrom0: any more.
+        assert_eq!(h.open(b"cdrom0:top.txt", 1), -ENOENT);
+        assert_eq!(h.open(b"cdrom0:\\GAME\\..\\ROOT.TXT", 1), -EACCES);
+    }
+
+    #[test]
+    fn image_is_read_only() {
+        let mut h = with_image("ro");
+        for mode in [2, 3, 0x0201, 0x0401, 0x0102, 0x0001 | 0x0200] {
+            assert_eq!(h.open(b"cdrom0:\\ROOT.TXT", mode), -EROFS, "{mode:#x}");
+            assert_eq!(h.open(b"cdrom0:\\NEW.TXT", mode), -EROFS, "{mode:#x}");
+        }
+        assert_eq!(h.mkdir(b"cdrom0:\\NEWDIR"), -EROFS);
+        assert_eq!(h.remove(b"cdrom0:\\ROOT.TXT", false), -EROFS);
+    }
+
+    #[test]
+    fn image_getstat_and_listing() {
+        let mut h = with_image("stat");
+        let f = h.getstat(b"cdrom0:\\GAME\\BIG.BIN;1").unwrap();
+        assert_eq!(f[0..4], (FIO_SO_IFREG | FIO_SO_RWX).to_le_bytes());
+        assert_eq!(f[8..12], 5000u32.to_le_bytes());
+        assert_eq!(f[12..20], STAT_TIME);
+        assert_eq!(h.getstat(b"cdrom0:\\GAME\\BIG.BIN").unwrap(), f);
+        for d in [&b"cdrom0:\\GAME"[..], b"cdrom0:", b"cdrom0:\\", b"cdfs:/"] {
+            let st = h.getstat(d).unwrap();
+            assert_eq!(st[0..4], (FIO_SO_IFDIR | FIO_SO_RWX).to_le_bytes());
+            assert_eq!(st[8..12], 0u32.to_le_bytes());
+        }
+        assert_eq!(h.getstat(b"cdrom0:\\game"), Err(ENOENT));
+        assert_eq!(h.getstat(b"cdrom0:\\NOPE"), Err(ENOENT));
+        // Listing: no ".", "..", no ";1", sorted.
+        assert_eq!(list(&mut h, b"cdrom0:\\"), ["GAME", "ROOT.TXT"]);
+        assert_eq!(list(&mut h, b"cdrom0:\\GAME"), ["BIG.BIN", "SUB"]);
+        assert_eq!(list(&mut h, b"cdrom0:\\GAME\\SUB"), ["X.TXT"]);
+        assert_eq!(h.dopen(b"cdrom0:\\ROOT.TXT"), -ENOTDIR);
+        assert_eq!(h.dopen(b"cdrom0:\\NOPE"), -ENOENT);
+    }
+
+    #[test]
+    fn host_paths_still_use_the_asset_root_with_an_image() {
+        let mut h = with_image("host");
+        let fd = h.open(b"host:DATA/F.BIN", 1);
+        assert!(fd >= FD_BASE);
+        assert_eq!(h.read(fd, 100).unwrap(), b"0123456789");
+        assert_eq!(h.read(fd, 100).unwrap(), b"");
+        assert!(h.getstat(b"host:top.txt").is_ok());
+        assert_eq!(list(&mut h, b"host:"), ["DATA", "disc.iso", "top.txt"]);
+    }
+
+    #[test]
+    fn without_an_image_cdrom_reads_the_asset_root() {
+        let mut h = HostFiles {
+            root: Some(dir("nocd")),
+            ..HostFiles::default()
+        };
+        let fd = h.open(b"cdrom0:\\DATA\\F.BIN;1", 1);
+        assert!(fd >= FD_BASE);
+        assert_eq!(h.read(fd, 4).unwrap(), b"0123");
+        assert!(h.getstat(b"cdrom0:top.txt").is_ok());
+        // Writing stays refused (EROFS) as before.
+        assert_eq!(h.open(b"cdrom0:\\DATA\\F.BIN", 2), -EROFS);
     }
 }

@@ -20,12 +20,15 @@
 //! is not executed correctly yet (stores to code only change data reads).
 
 pub mod audsrv;
+pub mod cdvd;
+pub mod cdvd_stream;
 pub mod devices;
 pub mod diverge;
 pub mod fileio;
 pub mod hle;
 pub mod intc;
 pub mod iop;
+pub mod iso9660;
 pub mod libhle;
 pub mod native;
 pub mod native_run;
@@ -121,6 +124,8 @@ pub struct Machine {
     pub host_root: Option<std::path::PathBuf>,
     /// Writable save directory for FILEIO (D69); `None` = read-only.
     pub save_root: Option<std::path::PathBuf>,
+    /// User-supplied disc image for the CDVD servers and `cdrom0:` (D91).
+    pub cd_image: Option<iso9660::CdImage>,
 }
 
 impl Machine {
@@ -159,6 +164,7 @@ impl Machine {
             lib_patches,
             host_root: None,
             save_root: None,
+            cd_image: None,
         })
     }
 
@@ -228,6 +234,7 @@ impl Session {
         let mut hs = hle::HleState::default();
         hs.iop.files.root = machine.host_root.clone();
         hs.iop.files.save_root = machine.save_root.clone();
+        hs.iop.files.cd = machine.cd_image.clone();
         Session {
             hs,
             stdout: Vec::new(),

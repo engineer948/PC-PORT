@@ -739,3 +739,123 @@ fn native_run_uses_library() {
         .collect();
     assert!(learned.is_empty(), "{learned:?}");
 }
+
+// ---- D91: disc images ------------------------------------------------------
+
+fn cnf(boot: &str) -> Vec<u8> {
+    format!("{boot}\r\nVER = 1.00\r\nVMODE = NTSC\r\n").into_bytes()
+}
+
+fn run_args(path: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .arg("run")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn run_with_cd_image_works_and_bad_cd_is_a_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("t.elf");
+    std::fs::write(&elf_path, elf(0)).unwrap();
+    let iso = dir.path().join("d.iso");
+    std::fs::write(
+        &iso,
+        pc_port_runtime_ps2::iso9660::build(&[("A.TXT", b"a")]),
+    )
+    .unwrap();
+    let o = run_args(&elf_path, &["--cd", iso.to_str().unwrap()]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\\x1b[2J\n");
+
+    let missing = dir.path().join("nope.iso");
+    let o = run_args(&elf_path, &["--cd", missing.to_str().unwrap()]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("--cd") && err.contains("nope.iso"), "{err}");
+
+    let junk = dir.path().join("junk.iso");
+    std::fs::write(&junk, vec![7u8; 100_000]).unwrap();
+    let o = run_args(&elf_path, &["--cd", junk.to_str().unwrap()]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not an ISO 9660"));
+}
+
+#[test]
+fn run_boots_the_elf_named_by_system_cnf() {
+    let dir = tempfile::tempdir().unwrap();
+    let direct = run(&elf(3), true);
+    let iso = dir.path().join("game.iso");
+    let image = |boot: &str| {
+        pc_port_runtime_ps2::iso9660::build(&[
+            ("SYSTEM.CNF", &cnf(boot)),
+            ("GAME/MAIN.ELF", &elf(3)),
+        ])
+    };
+    for boot in [
+        "BOOT2 = cdrom0:\\GAME\\MAIN.ELF;1",
+        "BOOT2=cdrom0:\\GAME\\MAIN.ELF",
+    ] {
+        std::fs::write(&iso, image(boot)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+            .args(["--json", "run"])
+            .arg(&iso)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let a: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let b: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
+        assert_eq!(a["outcome"], "exited with status 3");
+        for k in ["outcome", "stdout", "unimplemented_syscalls", "steps"] {
+            assert_eq!(a[k], b[k], "{k}");
+        }
+        assert!(String::from_utf8_lossy(&o.stderr).contains("disc: booting"));
+    }
+    // Plain output equals the direct run too.
+    let o = run_args(&iso, &[]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\\x1b[2J\n");
+
+    // Errors.
+    let bad = |files: &[(&str, &[u8])], needle: &str| {
+        std::fs::write(&iso, pc_port_runtime_ps2::iso9660::build(files)).unwrap();
+        let o = run_args(&iso, &[]);
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(err.contains(needle), "{err}");
+        assert!(!err.contains('\x1b'), "{err:?}");
+    };
+    bad(&[("A.TXT", b"x")], "no SYSTEM.CNF");
+    let ps1 = cnf("BOOT = cdrom:\\SLUS_000.01;1");
+    bad(&[("SYSTEM.CNF", &ps1)], "not a PS2 disc");
+    let missing = cnf("BOOT2 = cdrom0:\\GAME\\NOPE.ELF;1");
+    bad(&[("SYSTEM.CNF", &missing)], "not on the disc");
+    let wrong_case = cnf("BOOT2 = cdrom0:\\game\\main.elf;1");
+    bad(
+        &[("SYSTEM.CNF", &wrong_case), ("GAME/MAIN.ELF", &elf(0))],
+        "not on the disc",
+    );
+    let hostile = cnf("BOOT2 = cdrom0:\\\u{1b}[2JX.ELF;1");
+    bad(&[("SYSTEM.CNF", &hostile)], "plain text");
+    let not_elf = cnf("BOOT2 = cdrom0:\\A.TXT;1");
+    bad(&[("SYSTEM.CNF", &not_elf), ("A.TXT", b"text")], "");
+}
+
+#[test]
+fn disc_with_native_is_rejected_and_cd_with_disc_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("game.iso");
+    let c = cnf("BOOT2 = cdrom0:\\MAIN.ELF;1");
+    std::fs::write(
+        &iso,
+        pc_port_runtime_ps2::iso9660::build(&[("SYSTEM.CNF", &c), ("MAIN.ELF", &elf(0))]),
+    )
+    .unwrap();
+    let o = run_args(&iso, &["--native"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--native does not support disc images"));
+    let o = run_args(&iso, &["--cd", iso.to_str().unwrap()]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("disc image already"));
+}
