@@ -556,6 +556,107 @@ mod tests {
         assert_eq!(disk_type(Some(&mk(MAX_CD_SECTORS + 1))), DISK_PS2DVD);
     }
 
+    fn fake_image(sectors: u32, layer1: Option<u32>) -> CdImage {
+        CdImage {
+            path: "x.iso".into(),
+            layout: Layout::Cooked,
+            sectors,
+            volume_sectors: sectors,
+            root: DirEntry {
+                name: vec![0],
+                lba: 18,
+                size: 2048,
+                is_dir: true,
+                date: [0; 7],
+            },
+            layer1,
+            base: 0,
+        }
+    }
+
+    /// D92 GETTOC: reply {1, isdvd}, 0x810 bytes to eedest; a dual-layer DVD
+    /// sets byte 14 = 0x20 and bytes 21..24 so that cdvdman's
+    /// `toc[23] + toc[22] << 8 + toc[21] << 16 - 0x30000 + 1` = layer1 start.
+    /// READDVDDUALINFO agrees. Timed: the answer waits for a near seek.
+    #[test]
+    fn gettoc_and_dual_info() {
+        let mut cd = Cdvd {
+            now: 500,
+            ..Cdvd::default()
+        };
+        let dual = fake_image(2_000_000, Some(1_234_567));
+        let r = cd
+            .serve(
+                Some(&dual),
+                CLOCK,
+                SID_CD_NCMD,
+                NCMD_GETTOC,
+                &le(&[0x7000, 0, 0]),
+            )
+            .unwrap();
+        assert_eq!(r.reply, [1, 1]);
+        assert_eq!(r.due, Some(500 + NEAR_SEEK_CLOCKS));
+        let (dest, toc) = &r.ee_writes[0];
+        assert_eq!((*dest, toc.len()), (0x7000, TOC_BYTES));
+        assert_eq!(toc[14], 0x20);
+        let l1 = toc[23] as u32 + ((toc[22] as u32) << 8) + ((toc[21] as u32) << 16) - 0x30000 + 1;
+        assert_eq!(l1, 1_234_567);
+        assert_eq!(toc.iter().filter(|&&b| b != 0).count(), 4);
+        let info = |cd: &mut Cdvd, i: &CdImage| {
+            cd.serve(Some(i), CLOCK, SID_CD_SCMD, SCMD_READDVDDUALINFO, &[])
+                .unwrap()
+                .reply
+        };
+        assert_eq!(info(&mut cd, &dual), [1, 1, 1_234_567]);
+        // Single-layer DVD and CD: no dual flag; CD TOC says not a DVD.
+        let single = fake_image(2_000_000, None);
+        assert_eq!(info(&mut cd, &single), [1, 0, 0]);
+        let cdi = fake_image(1000, Some(500));
+        assert_eq!(info(&mut cd, &cdi), [1, 0, 0]);
+        cd.timing = CdTiming::Instant;
+        let r = cd
+            .serve(
+                Some(&cdi),
+                CLOCK,
+                SID_CD_NCMD,
+                NCMD_GETTOC,
+                &le(&[0x7000, 0, 0]),
+            )
+            .unwrap();
+        assert_eq!((r.reply.as_slice(), r.due), ([1, 0].as_slice(), None));
+        assert!(r.ee_writes[0].1.iter().all(|&b| b == 0));
+        // No disc: error, nothing written.
+        let r = cd
+            .serve(None, CLOCK, SID_CD_NCMD, NCMD_GETTOC, &le(&[0x7000, 0, 0]))
+            .unwrap();
+        assert_eq!(
+            (r.reply.as_slice(), r.ee_writes.len()),
+            ([0, 0].as_slice(), 0)
+        );
+        assert_eq!(cd.error, ERR_NODISC);
+    }
+
+    /// D92 timing numbers by hand: CD 24× = 1800 sectors/s, DVD 2700/s;
+    /// seeks 0 (sequential) / 2 ms (≤ 4096 sectors) / 80 ms + 1 ms per GB,
+    /// capped at 150 ms; unknown head = 80 ms.
+    #[test]
+    fn timing_known_values() {
+        assert_eq!(EE_HZ, 294_905_094);
+        assert_eq!(sector_clocks(false), EE_HZ / 1800);
+        assert_eq!(sector_clocks(true), EE_HZ / 2700);
+        assert_eq!(seek_clocks(Some(100), 100), 0);
+        assert_eq!(seek_clocks(Some(100), 100 + 4096), EE_HZ * 2 / 1000);
+        assert_eq!(seek_clocks(Some(100 + 4097), 100), EE_HZ * 80 / 1000);
+        assert_eq!(seek_clocks(None, 0), EE_HZ * 80 / 1000);
+        // 3 GB away: 80 + 3 ms.
+        let gb = (1u32 << 30) / 2048;
+        assert_eq!(
+            seek_clocks(Some(0), 3 * gb),
+            EE_HZ * 80 / 1000 + 3 * (EE_HZ / 1000)
+        );
+        assert_eq!(seek_clocks(Some(0), u32::MAX), EE_HZ * 150 / 1000);
+    }
+
     #[test]
     fn no_disc_answers() {
         let mut cd = Cdvd::default();
