@@ -318,7 +318,6 @@ mod tests {
         }
     }
 
-    #[test]
     /// A resting stick a little off centre (drift) reads as exactly centred;
     /// full tilt still gives 0/255; just outside the dead zone is near centre.
     #[test]
