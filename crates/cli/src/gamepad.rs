@@ -114,6 +114,20 @@ fn axis_byte(v: f32) -> u8 {
     b as u8
 }
 
+/// Dead zone of each stick axis: worn or cheap sticks rest a few percent off
+/// centre, which a PS2 game reads as a held stick (the camera drifts).
+pub const STICK_DEADZONE: f32 = 0.2;
+
+/// Applies [`STICK_DEADZONE`] per axis (PS2 sticks are square, so a diagonal
+/// still reaches both corners): |v| ≤ dead zone → 0, the rest rescaled so
+/// full tilt stays 1. NaN counts as centred.
+fn deadzone(v: f32) -> f32 {
+    if v.is_nan() {
+        return 0.0;
+    }
+    v.signum() * ((v.abs() - STICK_DEADZONE).max(0.0) / (1.0 - STICK_DEADZONE))
+}
+
 /// Map a gamepad snapshot to the PS2 pad input.
 pub fn to_pad_input(s: &PadState) -> PadInput {
     let mut pressed = 0u16;
@@ -132,10 +146,10 @@ pub fn to_pad_input(s: &PadState) -> PadInput {
         buttons: !pressed,
         // [right_x, right_y, left_x, left_y]; PS2 up = 0, gilrs up = +1.
         sticks: [
-            axis_byte(s.right.0),
-            axis_byte(-s.right.1),
-            axis_byte(s.left.0),
-            axis_byte(-s.left.1),
+            axis_byte(deadzone(s.right.0)),
+            axis_byte(-deadzone(s.right.1)),
+            axis_byte(deadzone(s.left.0)),
+            axis_byte(-deadzone(s.left.1)),
         ],
     }
 }
@@ -302,6 +316,24 @@ mod tests {
         for (v, want) in cases {
             assert_eq!(axis_byte(v), want, "{v}");
         }
+    }
+
+    #[test]
+    /// A resting stick a little off centre (drift) reads as exactly centred;
+    /// full tilt still gives 0/255; just outside the dead zone is near centre.
+    #[test]
+    fn stick_drift_is_centred() {
+        let mut s = PadState {
+            right: (0.05, 0.15),
+            left: (-0.12, 0.2),
+            ..PadState::default()
+        };
+        assert_eq!(to_pad_input(&s).sticks, [0x80; 4]);
+        s.right = (0.0, 1.0);
+        s.left = (-1.0, 0.0);
+        assert_eq!(to_pad_input(&s).sticks, [0x80, 0, 0, 0x80]);
+        s.right = (0.0, 0.3); // (0.3 - 0.2) / 0.8 = 0.125 -> 128 - 16
+        assert_eq!(to_pad_input(&s).sticks[1], 112);
     }
 
     #[test]
