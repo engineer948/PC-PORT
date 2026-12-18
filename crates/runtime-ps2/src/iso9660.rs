@@ -369,14 +369,14 @@ impl CdImage {
                 Layout::Raw { .. } => {
                     buf.resize(n as usize * RAW_SECTOR, 0);
                     read_at(&self.path, first as u64 * RAW_SECTOR as u64, &mut buf)?;
-                    for raw in buf.chunks_exact(RAW_SECTOR) {
+                    for raw in buf.as_chunks::<RAW_SECTOR>().0 {
                         out.extend_from_slice(&raw[from..]);
                     }
                 }
                 Layout::Cooked => {
                     buf.clear();
                     read_sectors(&self.path, Layout::Cooked, first, n, &mut buf)?;
-                    for (i, data) in buf.chunks_exact(SECTOR).enumerate() {
+                    for (i, data) in buf.as_chunks::<SECTOR>().0.iter().enumerate() {
                         let raw = synth_raw_sector(first as u64 + i as u64, data);
                         out.extend_from_slice(&raw[from..]);
                     }

@@ -14,8 +14,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
-- **Run `cargo fmt --all` after every scripted edit** and lint with CI's toolchain (`cargo +stable clippy
-  --workspace --all-targets -- -D warnings`) before each push. Constant-size `chunks_exact` → use `as_chunks`.
+- **Run `cargo fmt --all` after every scripted edit**; `rustup update stable` THEN `cargo +stable clippy --workspace
+  --all-targets -- -D warnings` (an old local stable missed `chunks_exact` → `as_chunks`, PR #73). Merge only on exit 0.
 - **`arch-mips::fuzz` only branches forward** (2026-12-14, D83): random programs never loop, so back edges were only
   covered by hand-written tests. Loop-specific code (clock checks) needs its own generator (`tests/clock.rs`).
 - **A test that compares whole register files breaks when the register file grows:** new pseudo-registers (`clk`)
