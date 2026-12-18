@@ -46,13 +46,13 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Vulkan renderer (D82/D88 done):** owner's RTX 5060: frame ~185 ms before D87–D89 (EE interpreter 70 %, GS replay
    ~35 ms, VIF/VU1 ~20 ms). Ask the owner for the `renderer vulkan:` and FPS lines before choosing the next lever.
-3. **Big tasks: `docs/SCHEDULE.md`** (first item not `done`; 12 waits for the owner) → **item 22 memory card:**
-   mcserv/mcman RPC HLE on host files (open/read/write/close/seek, getdir, mkdir/delete, format/getinfo, port/slot 0/1)
-   in a writable folder next to the port (like the D69 save overlay; DECISIONS first: folder layout, 8 MB card size,
-   what "formatted" means, icon.sys passthrough). Facts: ps2sdk `ee/rpc/memorycard/src/libmc.c` + `iop/memorycard/
-   mcserv` (AFL-2.0, facts only, quarantine + scan-injection first, CREDITS). Untrusted guest paths: no `..`,
-   bounded sizes, never outside the card folder (reuse `HostFiles` rules + their symlink tests). Save tests: write →
-   reboot → read back; two slots independent. D92 leftovers: READCHAIN/READIOPMEM/CDDA, `cd_timing` settings key.
+3. **Big tasks: `docs/SCHEDULE.md`** → **item 21b hardware-truth tests (owner, first):** build ps2autotests from source
+   (`.quarantine/ps2autotests`, ISC; open ps2sdk toolchain; never run the prebuilt `.elf`s), diff `pc-port run` stdout
+   with `.expected`, fix FPU/VU0/VU1/EE mismatches. **TyraCraft repro (2026-12-18, interpreter, no native):** ELF +
+   ASSETS from github.com/Wellinator/tyracraft releases v0.86.140 (sha256 = D29), empty save dir, `--pad-script
+   "$(cat scripts/tyracraft-newworld.pad.txt)"` (owner's menu path + Create → new world): world visible at VSync
+   1290, blocks gone by 1320, clouds below the horizon by 2000 (view rises; small stick offsets change nothing). RAM diff 3.12G–3.30G insns: only a slow yaw matrix
+   at 0x771380 changes. Menu Steve's face shows hair over the face. Then item 22 (memory card).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
