@@ -82,6 +82,8 @@ fn cfc2_value(st: &GuestState, rd: u8) -> u32 {
         20 => st.reg(crate::VU0_R) as u32,
         21 => st.reg(crate::VU0_I) as u32,
         22 => st.reg(crate::VU0_Q) as u32,
+        27 => st.reg(crate::VU0_CMSAR0) as u32,
+        31 => st.reg(crate::VU0_CMSAR1) as u32,
         _ => 0,
     }
 }
@@ -99,6 +101,7 @@ fn ctc2(st: &mut GuestState, rd: u8, v: u32) {
         20 => put(st, crate::VU0_R, v & crate::VU0_R_MASK),
         21 => put(st, crate::VU0_I, v),
         22 => put(st, crate::VU0_Q, v),
+        27 => put(st, crate::VU0_CMSAR0, v & 0xFFFF),
         _ => {}
     }
 }

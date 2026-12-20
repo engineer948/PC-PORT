@@ -733,6 +733,8 @@ impl Lifter {
                     20 => self.b.get_reg(crate::VU0_R, Ty::I32),
                     21 => self.b.get_reg(crate::VU0_I, Ty::I32),
                     22 => self.b.get_reg(crate::VU0_Q, Ty::I32),
+                    27 => self.b.get_reg(crate::VU0_CMSAR0, Ty::I32),
+                    31 => self.b.get_reg(crate::VU0_CMSAR1, Ty::I32),
                     _ => self.k32(0),
                 };
                 let v = self.sx64(v);
@@ -1620,6 +1622,10 @@ impl Lifter {
             }
             21 => self.b.set_reg(crate::VU0_I, v),
             22 => self.b.set_reg(crate::VU0_Q, v),
+            27 => {
+                let r = self.bin_k32(BinOp::And, v, 0xFFFF);
+                self.b.set_reg(crate::VU0_CMSAR0, r);
+            }
             _ => {}
         }
     }

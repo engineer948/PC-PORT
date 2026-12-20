@@ -541,6 +541,20 @@ impl Vif1 {
                 vu.start(pc);
             }
         }
+        self.execute(vu, out);
+    }
+
+    /// CTC2 to CMSAR1 (EE-started VU1 microprogram): like MSCAL but without
+    /// touching TOP/ITOP or the double buffer (VIF is not involved). `pc` is
+    /// a byte address. Runs synchronously to the E-bit end.
+    pub fn start_vu1_direct(&mut self, vu: &mut Vu, pc: u32, out: &mut Vec<VifOut>) {
+        vu.start(pc);
+        self.execute(vu, out);
+    }
+
+    /// Runs the started unit to its end (or the budget) and collects XGKICK
+    /// packets; shared by MSCAL/MSCNT and CMSAR1 starts.
+    fn execute(&mut self, vu: &mut Vu, out: &mut Vec<VifOut>) {
         self.vu_runs += 1;
         let budget = if self.vu_budget == 0 {
             VU1_STEP_BUDGET

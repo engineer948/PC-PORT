@@ -364,6 +364,18 @@ impl Devices {
         self.prof_out(prof);
     }
 
+    /// EE-started VU1 microprogram (CTC2 to CMSAR1): runs `devices.vu1`
+    /// synchronously from byte address `pc` to its E-bit end and forwards
+    /// XGKICK output to the GIF. Stops are recorded in `vif1.vu_stop`.
+    pub fn start_vu1(&mut self, pc: u32) {
+        let prof = self.prof_in(crate::profile::Cat::VifVu1);
+        let mut out = Vec::new();
+        self.vif1.start_vu1_direct(&mut self.vu1, pc, &mut out);
+        self.vif1_out_many(out);
+        self.gs_events();
+        self.prof_out(prof);
+    }
+
     /// [`Devices::vif1_out`] with the GIF qwords sent in one piece.
     fn vif1_out_many(&mut self, out: Vec<crate::vif::VifOut>) {
         let qs: Vec<[u8; 16]> = out

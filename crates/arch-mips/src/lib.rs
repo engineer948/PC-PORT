@@ -145,6 +145,12 @@ pub const CLK: RegId = RegId(225);
 /// continuing, so the runtime can deliver interrupts. The oracle never reads
 /// it (it has no loops to leave); differential tests keep it at `u64::MAX`.
 pub const CLK_LIMIT: RegId = RegId(226);
+/// VU0 CMSAR0 (`vi27`, 16 bits): start address (in 8-byte units) used by
+/// `VCALLMSR`; plain storage for CTC2/CFC2 register 27.
+pub const VU0_CMSAR0: RegId = RegId(227);
+/// VU0 CMSAR1 (`vi31`, 16 bits): last VU1 start address; written by the
+/// runtime when it serves `CTC2 rt, $31`, read by CFC2 register 31.
+pub const VU0_CMSAR1: RegId = RegId(228);
 /// Valid bits of status, MAC, clip and R.
 pub const VU0_STATUS_MASK: u32 = 0xFFF;
 pub const VU0_MAC_MASK: u32 = 0xFFFF;
@@ -281,6 +287,12 @@ impl MipsArch {
                 ty: Ty::I64,
             });
         }
+        for name in ["vu0cmsar0", "vu0cmsar1"] {
+            regs.push(RegDesc {
+                name: name.into(),
+                ty: Ty::I32,
+            });
+        }
         MipsArch {
             rf: RegFile { regs, pc: PC },
             mm: MemModel::new(MEM_SIZE, Endian::Little),
@@ -355,6 +367,8 @@ impl Arch for MipsArch {
             (VU0_MAC, VU0_MAC_MASK),
             (VU0_CLIP, VU0_CLIP_MASK),
             (VU0_R, VU0_R_MASK),
+            (VU0_CMSAR0, 0xFFFF),
+            (VU0_CMSAR1, 0xFFFF),
             (SA, mmi2::SA_MASK),
         ] {
             let v = state.reg(r) & m as u64;
