@@ -1189,6 +1189,32 @@ mod fpu_sem {
         assert_eq!(f(&c, 4), 0x4040_0000); // 3.0
     }
 
+    /// Real-PS2 values (ps2autotests cpu/ee_fpu/muldiv, D93): an overflowing
+    /// product is the MADD/MSUB result itself; the accumulator is ignored.
+    #[test]
+    fn madd_msub_overflowing_product_wins() {
+        let mut c = Cpu::new(&[
+            fop(Fpu::Madd, 6, 1, 1),  // -max + (max·max = +max) -> +max
+            fop(Fpu::Msub, 7, 1, 1),  // -max - (+max) -> -max
+            fop(Fpu::Madda, 0, 1, 2), // ACC = -max + (max·-max = -max) -> -max
+            fop(Fpu::Msuba, 0, 3, 3), // ACC = -max - (2^128·2^128) -> -max
+        ]);
+        setf(&mut c, 1, 0x7FFF_FFFF);
+        setf(&mut c, 2, 0xFFFF_FFFF);
+        setf(&mut c, 3, 0x7F80_0000);
+        c.st.regs[FACC.0 as usize] = 0xFFFF_FFFF;
+        c.ok();
+        assert_eq!(f(&c, 6), 0x7FFF_FFFF);
+        c.ok();
+        assert_eq!(f(&c, 7), 0xFFFF_FFFF);
+        c.st.regs[FACC.0 as usize] = 0x7FFF_FFFF;
+        c.ok();
+        assert_eq!(c.st.reg(FACC) as u32, 0xFFFF_FFFF);
+        c.st.regs[FACC.0 as usize] = 0x7F80_0000;
+        c.ok();
+        assert_eq!(c.st.reg(FACC) as u32, 0xFFFF_FFFF);
+    }
+
     #[test]
     fn accumulator_ops() {
         // ACC = 1.0 * 2.0 (mula) = 2.0; madda +1.5*2.25 (3.375) = 5.375;
@@ -1251,20 +1277,26 @@ mod fpu_sem {
         ]);
         setf(&mut c, 1, ONE);
         setf(&mut c, 2, 0x4000_0000);
-        c.st.regs[FCR31.0 as usize] = 0x0000_0F81; // junk in other bits
+        // Flag bits (readable) plus junk that CFC1 masks off (D93: reads are
+        // `fcr31 & 0x0083C078 | 0x01000001`).
+        c.st.regs[FCR31.0 as usize] = 0x0001_4F88;
         c.ok();
         c.ok();
-        assert_eq!(c.r(V0), 0x0080_0F81, "c.eq.s sets C, keeps other bits");
+        assert_eq!(c.r(V0), 0x0181_4009, "c.eq.s sets C, keeps other bits");
         c.ok();
         c.ok();
-        assert_eq!(c.r(3), 0x0080_0F81);
+        assert_eq!(c.r(3), 0x0181_4009);
         c.ok();
         c.ok();
-        assert_eq!(c.r(6), 0x0000_0F81, "c.le.s false clears C");
+        assert_eq!(c.r(6), 0x0101_4009, "c.le.s false clears C");
         c.ok();
         c.ok();
         c.ok();
-        assert_eq!(c.r(7), 0x0000_0F81);
+        assert_eq!(c.r(7), 0x0101_4009);
+        assert_eq!(
+            c.st.regs[FCR31.0 as usize], 0x0001_4F88,
+            "unreadable bits are kept"
+        );
     }
 
     #[test]
@@ -1272,19 +1304,30 @@ mod fpu_sem {
         let mut c = Cpu::new(&[
             Op::Ctc1 { rt: A0, fs: 31 },
             Op::Cfc1 { rt: V0, fs: 31 },
-            Op::Ctc1 { rt: A0, fs: 5 }, // ignored
-            Op::Cfc1 { rt: 3, fs: 5 },  // reads 0
+            Op::Ctc1 { rt: A0, fs: 5 }, // ignored (fs < 16)
+            Op::Cfc1 { rt: 3, fs: 5 },  // fs 0..15 read FCR0
             Op::Cfc1 { rt: A1, fs: 0 }, // FCR0 constant
+            Op::Ctc1 { rt: 7, fs: 20 }, // fs 16..31 = FCR31
+            Op::Cfc1 { rt: 6, fs: 17 },
         ]);
-        c.set(A0, 0xFFFF_FFFF_8080_0001);
+        // Real-PS2 values (ps2autotests cpu/ee_fpu/fcr + transfer, D93).
+        c.set(A0, 0xFFFF_FFFF_FFFF_FFFF);
+        c.set(7, 0x0000_007C);
         c.set(3, 99);
         for _ in 0..5 {
             c.ok();
         }
-        assert_eq!(c.st.regs[FCR31.0 as usize], 0x8080_0001);
-        assert_eq!(c.r(V0), 0xFFFF_FFFF_8080_0001, "cfc1 sign-extends");
-        assert_eq!(c.r(3), 0);
-        assert_eq!(c.r(A1), 0x2E00);
+        assert_eq!(c.st.regs[FCR31.0 as usize], 0xFFFF_FFFF);
+        assert_eq!(
+            c.r(V0),
+            0x0183_C079,
+            "cfc1 masks: & 0x0083C078 | 0x01000001"
+        );
+        assert_eq!(c.r(3), 0x2E30);
+        assert_eq!(c.r(A1), 0x2E30);
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(6), 0x0100_0079);
     }
 
     /// `bc1x` at 0x1000 (off 3 -> 0x1010) with the C bit preset; the slot does
@@ -1654,16 +1697,17 @@ mod vu_sem {
         // 1.0 + 2^-24 (0x33800000) = 1 + 2^-24 -> 1.0 (not rounded up);
         // 1.0 + 2^-23 (0x34000000) = 0x3F800001 exactly;
         // 1.0 - 2^-24 (0xB3800000) = 0x3F7FFFFF exactly;
-        // 1.0 - 2^-25 (0xB3000000) = 0.1111..1b (25 ones) truncates to 0x3F7FFFFF
-        // (round-to-nearest would give 1.0).
+        // 1.0 - 1.25·2^-24 (0xB3A00000) = 1 - 2^-24 - 2^-26 truncates to
+        // 0x3F7FFFFE (round-to-nearest would give 0x3F7FFFFF). (An operand 25+
+        // exponents smaller is dropped entirely, D93: 1.0 - 2^-25 = 1.0.)
         let r = one(
             VuArith::Add,
             VuSrc::Vec,
             XYZW,
             [ONE; 4],
-            [0x3380_0000, 0x3400_0000, 0xB380_0000, 0xB300_0000],
+            [0x3380_0000, 0x3400_0000, 0xB380_0000, 0xB3A0_0000],
         );
-        assert_eq!(r, [ONE, 0x3F80_0001, 0x3F7F_FFFF, 0x3F7F_FFFF]);
+        assert_eq!(r, [ONE, 0x3F80_0001, 0x3F7F_FFFF, 0x3F7F_FFFE]);
         // 1.5 * (1 + 2^-23) = 1.5 + 2^-23 + 2^-24: truncation gives 0x3FC00001,
         // IEEE nearest-even would give 0x3FC00002.
         let r = one(
@@ -1734,6 +1778,14 @@ mod vu_sem {
         }
         c.ok();
         c.r(T0)
+    }
+    /// Real-PS2 reads (ps2autotests cpu/vu0_macro/transfer, D93): vi19 and
+    /// vi24 are constants, vi26 = TPC storage.
+    #[test]
+    fn cfc2_constant_registers_and_tpc() {
+        assert_eq!(cfc2(19, &[]), 0x2E30);
+        assert_eq!(cfc2(24, &[]), 0x0C0C);
+        assert_eq!(cfc2(26, &[(pc_port_arch_mips::VU0_TPC, 0x1F)]), 0x1F);
     }
     fn ctc2(rd: u8, v: u64, setup: &[(RegId, u64)]) -> Cpu {
         let mut c = Cpu::new(&[Op::Ctc2 {
@@ -1881,8 +1933,8 @@ mod vu_sem {
         assert_eq!(getr(&c, VU0_STATUS), 0x820);
         // Field selection and truncation: vf1 = (1,2,3,4), vf2 = (5,6,7,8);
         // vdiv Q, vf1w, vf2y = 4/6 = 2/3 = 1.0101..b * 2^-1: 23 fraction bits
-        // 0101 0101 0101 0101 0101 010 = 0x2AAAAA, exponent 126 -> 0x3F2AAAAA
-        // (round to nearest would give 0x3F2AAAAB). The old I/D (0x30) are
+        // 0101 0101 0101 0101 0101 010|1.. -> rounded to nearest 0x2AAAAB,
+        // exponent 126 -> 0x3F2AAAAB (DIV rounds to nearest, D93). The old I/D (0x30) are
         // replaced by 0; Z/S/U/O (0xF) and the sticky bits (0xFC0) stay.
         let c = flagged(
             div_op(1, 3, 2, 1),
@@ -1891,7 +1943,7 @@ mod vu_sem {
             0,
             0xFFF,
         );
-        assert_eq!(getr(&c, VU0_Q), 0x3F2A_AAAA);
+        assert_eq!(getr(&c, VU0_Q), 0x3F2A_AAAB);
         assert_eq!(getr(&c, VU0_STATUS), 0xFCF);
         // Exact: vf1.y = 6 over vf2.w = 2 = 3.
         let c = flagged(
@@ -2371,8 +2423,8 @@ mod vu_sem {
         // vi registers read zero-extended (16 bits).
         assert_eq!(cfc2(3, &[(vi(3), 0x8001)]), 0x8001);
         assert_eq!(cfc2(15, &[(vi(15), 0xFFFF)]), 0xFFFF);
-        // Unmapped control registers read 0 (the destination is overwritten).
-        for rd in [19u8, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+        // Other control registers read 0 here (19/24 are constants, D93).
+        for rd in [23u8, 25, 26, 27, 28, 29, 30, 31] {
             assert_eq!(cfc2(rd, &[]), 0, "rd {rd}");
         }
     }
@@ -2437,5 +2489,181 @@ mod vu_sem {
         c.set(A0, 0x1234);
         c.traps(TRAP_VU);
         assert_eq!(TRAP_VU, 0x102);
+    }
+
+    // ---- VU0 data memory and R ops (D93): values written out by hand ----
+    const VM: usize = 0x4000; // VU0 memory 0x1100_4000 in the 64 KiB test memory
+    fn vmem(op: VuMemOp, dest: u8, vf: u8, vi_: u8) -> Op {
+        Op::VuMem {
+            op,
+            dest,
+            vf,
+            vi: vi_,
+        }
+    }
+    fn put_q(c: &mut Cpu, qw: usize, v: [u32; 4]) {
+        for (i, x) in v.iter().enumerate() {
+            c.st.mem[VM + qw * 16 + i * 4..][..4].copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    fn get_q(c: &Cpu, qw: usize) -> [u32; 4] {
+        let mut o = [0u32; 4];
+        for (i, x) in o.iter_mut().enumerate() {
+            *x = u32::from_le_bytes(c.st.mem[VM + qw * 16 + i * 4..][..4].try_into().unwrap());
+        }
+        o
+    }
+
+    #[test]
+    fn viswr_stores_zero_extended_into_every_selected_word() {
+        let mut c = Cpu::new(&[vmem(VuMemOp::Iswr, 0b1010, 1, 2)]); // .xz
+        setr(&mut c, vi(1), 0xBEEF);
+        setr(&mut c, vi(2), 3);
+        put_q(&mut c, 3, JUNK);
+        c.ok();
+        assert_eq!(get_q(&c, 3), [0xBEEF, 0xDEAD_0002, 0xBEEF, 0xDEAD_0004]);
+        assert_eq!(getr(&c, vi(2)), 3);
+    }
+
+    #[test]
+    fn vilwr_reads_low_half_of_first_selected_word() {
+        // x word 0xAAAA0001, y 0xBBBB0002, z 0xCCCC1234, w 0xDDDD0003.
+        for (dest, want) in [
+            (0b1000u8, 0x0001u64), // .x
+            (0b0100, 0x0002),      // .y
+            (0b0011, 0x1234),      // .zw -> z is first
+            (0b0001, 0x0003),      // .w
+        ] {
+            let mut c = Cpu::new(&[vmem(VuMemOp::Ilwr, dest, 1, 2)]);
+            setr(&mut c, vi(1), 0x7777);
+            setr(&mut c, vi(2), 5);
+            put_q(
+                &mut c,
+                5,
+                [0xAAAA_0001, 0xBBBB_0002, 0xCCCC_1234, 0xDDDD_0003],
+            );
+            c.ok();
+            assert_eq!(getr(&c, vi(1)), want, "dest {dest:#b}");
+        }
+        // dest = 0 selects nothing: vi keeps its value. vi0 target is dropped.
+        let mut c = Cpu::new(&[vmem(VuMemOp::Ilwr, 0, 1, 2), vmem(VuMemOp::Ilwr, 0xF, 0, 2)]);
+        setr(&mut c, vi(1), 0x7777);
+        setr(&mut c, vi(2), 5);
+        run(&mut c, 2);
+        assert_eq!(getr(&c, vi(1)), 0x7777);
+    }
+
+    #[test]
+    fn vu0_memory_address_wraps_in_4k() {
+        // vi = 0x401 -> (0x401 * 16) & 0xFFF = 0x10 = qword 1.
+        let mut c = Cpu::new(&[vmem(VuMemOp::Lqi, 0xF, 1, 2)]);
+        setr(&mut c, vi(2), 0x401);
+        put_q(&mut c, 1, [1, 2, 3, 4]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [1, 2, 3, 4]);
+        assert_eq!(getr(&c, vi(2)), 0x402);
+    }
+
+    #[test]
+    fn vlqi_loads_selected_fields_then_increments() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Lqi, 0b1001, 1, 2), // .xw
+            vmem(VuMemOp::Lqi, 0xF, 0, 3),    // vf0 target: write ignored, vi3 still ++
+            vmem(VuMemOp::Lqi, 0xF, 4, 0),    // is = 0: reads qword 0, vi0 unchanged
+        ]);
+        setv(&mut c, 1, JUNK);
+        setr(&mut c, vi(2), 7);
+        setr(&mut c, vi(3), 0xFFFF);
+        put_q(&mut c, 7, [10, 11, 12, 13]);
+        put_q(&mut c, 0, [20, 21, 22, 23]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [10, 0xDEAD_0002, 0xDEAD_0003, 13]);
+        assert_eq!(getr(&c, vi(2)), 8);
+        c.ok();
+        assert_eq!(getr(&c, vi(3)), 0); // 16-bit wrap
+        c.ok();
+        assert_eq!(getv(&c, 4), [20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn vsqi_stores_selected_fields_then_increments() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Sqi, 0b0110, 1, 2), // .yz
+            vmem(VuMemOp::Sqi, 0xF, 1, 0),    // it = 0: stores at qword 0, no increment
+        ]);
+        setv(&mut c, 1, [1, 2, 3, 4]);
+        setr(&mut c, vi(2), 9);
+        put_q(&mut c, 9, JUNK);
+        c.ok();
+        assert_eq!(get_q(&c, 9), [0xDEAD_0001, 2, 3, 0xDEAD_0004]);
+        assert_eq!(getr(&c, vi(2)), 10);
+        c.ok();
+        assert_eq!(get_q(&c, 0), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn vlqd_vsqd_pre_decrement() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Lqd, 0xF, 1, 2),
+            vmem(VuMemOp::Sqd, 0b1000, 1, 2), // .x
+            vmem(VuMemOp::Lqd, 0xF, 3, 0),    // is = 0: reads qword 0, never changes
+        ]);
+        setr(&mut c, vi(2), 4);
+        put_q(&mut c, 3, [5, 6, 7, 8]);
+        put_q(&mut c, 2, JUNK);
+        put_q(&mut c, 0, [9, 9, 9, 9]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [5, 6, 7, 8]); // qword 3, not 4
+        assert_eq!(getr(&c, vi(2)), 3);
+        c.ok(); // vi2 -> 2, store x of vf1 (= 5) into qword 2
+        assert_eq!(getr(&c, vi(2)), 2);
+        assert_eq!(get_q(&c, 2), [5, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004]);
+        c.ok();
+        assert_eq!(getv(&c, 3), [9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn r_ops() {
+        use pc_port_arch_mips::isa::VuROp;
+        let r = |op, dest, ft, fs, fsf| Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        };
+        // vrinit R, vf1.y: only the low 23 bits count.
+        let mut c = Cpu::new(&[r(VuROp::Init, 0, 0, 1, 1)]);
+        setv(&mut c, 1, [0, 0xFFFF_FFFF, 0, 0]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_R), 0x7F_FFFF);
+        // vrxor R, vf1.z: R = 0x7FFFFF ^ 0x0000FF = 0x7FFF00.
+        let mut c = Cpu::new(&[r(VuROp::Xor, 0, 0, 1, 2)]);
+        setv(&mut c, 1, [0, 0, 0xFF00_00FF, 0]);
+        setr(&mut c, VU0_R, 0x7F_FFFF);
+        c.ok();
+        assert_eq!(getr(&c, VU0_R), 0x7F_FF00);
+        // vrget.xw vf2: 1.0 | R in x and w only.
+        let mut c = Cpu::new(&[r(VuROp::Get, 0b1001, 2, 0, 0)]);
+        setv(&mut c, 2, JUNK);
+        setr(&mut c, VU0_R, 0x12_3456);
+        c.ok();
+        assert_eq!(
+            getv(&c, 2),
+            [0x3F92_3456, 0xDEAD_0002, 0xDEAD_0003, 0x3F92_3456]
+        );
+        // vrnext: new bit0 = bit4 ^ bit22; R = (R << 1 | bit0) & 0x7FFFFF.
+        for (old, new) in [
+            (1u64, 2u64),
+            (0x10, 0x21),
+            (0x40_0000, 1),
+            (0x40_0010, 0x20),
+        ] {
+            let mut c = Cpu::new(&[r(VuROp::Next, 0xF, 2, 0, 0)]);
+            setr(&mut c, VU0_R, old);
+            c.ok();
+            assert_eq!(getr(&c, VU0_R), new, "R {old:#x}");
+            assert_eq!(getv(&c, 2), [0x3F80_0000 | new as u32; 4]);
+        }
     }
 }

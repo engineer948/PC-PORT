@@ -41,6 +41,7 @@ pub mod spu2;
 pub mod threads;
 pub mod timers;
 pub mod vif;
+pub mod vuexec;
 
 use pc_port_arch_mips::{gpr, interp, MipsArch, DS, NPC, PC, TRAP_SYSCALL};
 use pc_port_core::{Arch, CodeImage, StepResult};
@@ -481,6 +482,13 @@ pub fn interp_loop(
                     Err(o) => return (LoopEnd::Done(o), steps),
                 }
             }
+            StepResult::Trap(pc_port_arch_mips::TRAP_VU) => {
+                // EE-started VU microprogram, run synchronously.
+                if let Err(code) = vuexec::serve(image, st, rf, &mut hs.devices) {
+                    let pc = st.reg(PC) as u32;
+                    return (LoopEnd::Done(Outcome::Trap { code, pc }), steps);
+                }
+            }
             StepResult::Trap(code) => {
                 let pc = st.reg(PC) as u32;
                 return (LoopEnd::Done(Outcome::Trap { code, pc }), steps);
@@ -737,6 +745,14 @@ fn call_handler(
             StepResult::Trap(TRAP_SYSCALL) => {
                 if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
                     break Err(Outcome::Exited(s));
+                }
+            }
+            StepResult::Trap(pc_port_arch_mips::TRAP_VU) => {
+                if let Err(code) = vuexec::serve(image, st, rf, &mut hs.devices) {
+                    break Err(Outcome::Trap {
+                        code,
+                        pc: st.reg(PC) as u32,
+                    });
                 }
             }
             StepResult::Trap(code) => {

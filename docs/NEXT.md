@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-18, after D92)
+## Where we are (2026-12-20, after D93)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -13,17 +13,8 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
   mode, `PortRt`, tests `port-rt/tests/{native,native_reports}.rs`. Open: a native non-SYSCALL trap stops in C
   without writing the report; COP0 Count in native code only updates when the runtime runs; the bus clock `clk + 1`
   in `port.rs`/`native_run.rs::Host::at` is untested at a VSync/timer boundary (diverge checks the lifter's `clk`).
-- **`diverge` (D85, SCHEDULE 19 done):** `runtime-ps2/src/diverge.rs` (`Checked`, `run`), MCP `tools::diverge` +
-  server tool, CLI `pc-port diverge <elf> [--check-from N --fast-forward interp|native --every N --max-checks N
-  --pad-script …] [--json]`; tests `runtime-ps2/tests/diverge{,_lib}.rs`, `mcp/tests/diverge.rs`, `cli/tests/diverge.rs`.
-  Security review open items (D85): M2 `diverge` library build has no size/time budget (cap C bytes/functions + one
-  overall deadline), L1 cancel flag for `diverge` (reuse D90's `RequestContext` pattern from `run_probe`), L2 private
-  cache growth + capped compiler output. L3/L4/L5 fixed in D90.
-- **MCP debug tools (D90):** `run_probe`/`disasm`/prompt (`mcp/src/{server,tools}.rs`, `runtime-ps2/src/probe.rs`).
-- **CDVD 1 (D91):** `runtime-ps2/src/iso9660.rs` (reader + `build` test writer), `cdvd.rs` (servers, `Cdvd::serve`),
-  FILEIO `cdrom0:` on `HostFiles::cd`, CLI `run --cd`, `run <image>` (`cli/src/disc.rs`), `probe --cd` (CLI only).
-  **CDVD 2 (D92):** `cdvd::CdTiming`, `Served::due` → `HleIop::delayed` (released in `service_interrupts`),
-  `cdvd_stream.rs`, `iso9660::{layer, read_format, build_dual}`, `run --cd-timing`; no real libcdvd client test.
+- **`diverge` (D85), MCP debug tools (D90), CDVD 1/2 (D91/D92):** see STATUS + DECISIONS; open D85 review items
+  M2 (diverge build budget), L1 (cancel flag), L2 (cache growth); no real libcdvd client test yet.
 - **`run --native` (D84):** `native_run.rs` (Session loop), `nativelib.rs` (load/build/cache), `native.rs`
   (`emit_native_library_parts`, split > 2000 functions), CLI `--native/--native-dir/--native-rebuild/--cc`; tests
   `runtime-ps2/tests/native_lib.rs`, `cli/tests/run_ps2.rs`. **First thing with the ELF (or ask the owner):**
@@ -46,17 +37,23 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Vulkan renderer (D82/D88 done):** owner's RTX 5060: frame ~185 ms before D87–D89 (EE interpreter 70 %, GS replay
    ~35 ms, VIF/VU1 ~20 ms). Ask the owner for the `renderer vulkan:` and FPS lines before choosing the next lever.
-3. **Big tasks: `docs/SCHEDULE.md`** → **item 21b hardware-truth tests (owner, first):** build ps2autotests from source
-   (`.quarantine/ps2autotests`, ISC; open ps2sdk toolchain; never run the prebuilt `.elf`s), diff `pc-port run` stdout
-   with `.expected`, fix FPU/VU0/VU1/EE mismatches. **TyraCraft repro (2026-12-18, interpreter, no native):** ELF +
-   ASSETS from github.com/Wellinator/tyracraft releases v0.86.140 (sha256 = D29), empty save dir, `--pad-script
-   "$(cat scripts/tyracraft-newworld.pad.txt)"` (owner's menu path + Create → new world): world visible at VSync
-   1290, blocks gone by 1320, clouds below the horizon by 2000 (view rises; small stick offsets change nothing). RAM diff 3.12G–3.30G insns: only a slow yaw matrix
-   at 0x771380 changes. Menu Steve's face shows hair over the face. + PCSX2 interpreter defs (license per file).
-   Then 21c (one-click native: static vtable/jump-table discovery + background learner), then 22 (memory card).
+3. **Big tasks: `docs/SCHEDULE.md`** → **item 21b continues (partial, D93):** harness works —
+   `scripts/ps2autotests/build.sh .quarantine/ps2autotests /tmp/at` (clone github.com/unknownbrackets/ps2autotests
+   @97469ff first; needs `dockerd` running, image `ps2dev/ps2dev:v1.1` by digest from Docker Hub) then
+   `scripts/ps2autotests/run.sh /tmp/at` or `PCPORT_PS2AUTOTESTS=/tmp/at cargo test --release -p pc-port --test
+   ps2autotests` (known failures: `scripts/ps2autotests/known-failures.txt`; CI job `hardware-truth`). Fix next, in
+   this order (data + hypotheses in D93 "Still open"): (a) FCR31 cause/sticky flags (new IR flag ops; fcr test);
+   (b) branch in a delay slot (oracle pc/npc + lifter, `cpu/ee/branchdelay`, `ee_fpu/branchdelay`); (c) MUL Booth
+   quirk + RSQRT last bit (`ee_fpu/muldiv`, `sqrt`); (d) VU Q/FMAC timing + stalls (`vu/lower/fdivdelay`), EFU ops
+   (`vu/lower/efu`); (e) build more suites (`kernel/ee/*`, `dma/*`, `memory/ee` — add them to build.sh's SUITES,
+   check their Makefiles' extra sources/libs). Then re-check the **TyraCraft repro** (2026-12-18, interpreter): ELF +
+   ASSETS v0.86.140 (sha256 = D29), empty save dir, `--pad-script "$(cat scripts/tyracraft-newworld.pad.txt)"`: world
+   at VSync 1290, blocks gone by 1320, view rises by 2000 — the FPU changes of D93 (DIV/SQRT rounding, add drop,
+   MAX/MIN zeros) may change this. Then 21c (one-click native), 21d, 21e, 22 (memory card).
 4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
-5. Leftovers: VIF0, VU0 microprograms, ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog), FPU flags.
+5. Leftovers: VIF0, VU0/VU1 pipeline timing (only clip latency modelled), native code still traps on VCALLMS/CTC2
+   CMSAR1 (D93), ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog).
 
 ## Accelerators (owner 2026-12-01): A Ghidra spec ✓ · B `diverge` ✓ (D85) · C syscall name table · D incremental
 rebuild cache · E ps2sdk samples in CI · G `missing_report` · H MCP fix workflow (D20).

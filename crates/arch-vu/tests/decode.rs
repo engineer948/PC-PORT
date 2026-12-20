@@ -82,6 +82,8 @@ fn from_ee(op: &Op) -> Common {
         Op::VuIaddi { .. } => Common::MacroOnly("viaddi"),
         Op::VuCallms { .. } => Common::MacroOnly("vcallms"),
         Op::VuCallmsr => Common::MacroOnly("vcallmsr"),
+        Op::VuMem { .. } => Common::MacroOnly("vilwr/viswr/vlqi/vsqi/vlqd/vsqd"),
+        Op::VuR { .. } => Common::MacroOnly("vrnext/vrget/vrinit/vrxor"),
         Op::Reserved(_) => Common::Reserved,
         ref o => panic!("unexpected EE op for a COP2 CO word: {o:?}"),
     }

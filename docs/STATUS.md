@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-18 (D92 **CDVD 2**: read timing model in guest clocks, `sceCdSt*` streaming, GETTOC, 2328/2340-byte sectors, dual-layer DVD images)._
+_Last updated: 2026-12-20 (D93 **hardware-truth tests**: ps2autotests built from source, compared with real-PS2 output — 22/30 pass; FPU/VU fixes)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -67,22 +67,20 @@ lifter flushes counts before terminators and memory ops → checked by every dif
 `clk >= clk_limit`, an exit = an oracle prefix, property-tested); lifted loads/stores go through the `Devices` bus
 (`PCP_BUS_LOAD/STORE`, Rust decides), the C dispatcher calls `pcp_rt_service` (interrupts, DMA-end, threads, idle)
 when due; `PCPORT_REPORT` → `report_lines` equal to `pc-port run` on 5 device/interrupt programs. TyraCraft not built natively yet.
-**`run --native` (D84, owner request):** the ELF's lifted code is built once into a shared library
-(`pcport-native/` next to the ELF, keyed by ELF + patched image + generated C) and the `Session` runs it
-(`native_run.rs`: events before entry, chunk-limited `clk_limit`, SYSCALL/interp/handlers as in `interp_loop`) →
-window, pads, audio, assets/saves, `--renderer vulkan`, `--frame-at` all work with native code. Tested on guest
-programs (reports equal in one run and in chunks); **never run on TyraCraft** (no ELF here).
-**Native ports 2 DONE (D85, SCHEDULE 19):** `runtime-ps2/src/diverge.rs` wraps the lifted code: each checked native
-run is repeated by the reference interpreter from a copy of the same state (device accesses recorded and replayed,
-clock-exact); stop, registers (not `clk_limit`) and all RAM must match → first `Divergence` (kind, entry, clocks, reg/RAM/
-device diffs). `pc-port diverge <elf>` + MCP `diverge` (private temp library dir, caps, one call at a time, untrusted
-stdout tail/symbol). Real-library tests: 5 clean programs, 3 corrupted-C bugs found at the right run. Opus security
-review: H1 (concurrent runs shared the library's host global) + M1 fixed; M2/L1–L5 open. **Not run on TyraCraft yet.**
-**Hybrid runtime DONE (parts 1–3, D26):** `runtime-ps2` runs ELFs on the interpreter with syscall HLE (`pc-port
-run`); `pc-port build <elf>` lifts every function (+ resume points) into one C file with a dispatcher `main`,
-compiled with clang, linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged to
-`<port>.fallback.txt` and lifted by the next build); native == interpreter on hand-built ELFs; shipped in every
-release package with a `pc-port self-test` job.
+**`run --native` (D84):** lifted code built once into a shared library (`pcport-native/`, keyed by ELF + C) and run
+by the `Session` (`native_run.rs`) with window, pads, audio, Vulkan, `--frame-at`; **never run on TyraCraft**.
+**Native ports 2 DONE (D85):** `runtime-ps2/src/diverge.rs` re-runs each checked native run on the interpreter
+(device accesses replayed, clock-exact) → first `Divergence`; `pc-port diverge` + MCP `diverge`. Security review:
+H1 + M1 fixed, M2/L1/L2 open. **Not run on TyraCraft yet.**
+**Hybrid runtime DONE (D26):** `pc-port run` (interpreter + syscall HLE); `pc-port build <elf>` → C + dispatcher
+`main` linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged, lifted next build).
+**Hardware-truth tests (D93, SCHEDULE 21b partial):** ps2autotests (ISC) built from source with gcc 3.2.3 (`ps2dev/ps2dev:v1.1`
+in Docker, `scripts/ps2autotests/`), stdout compared with the real-PS2 `.expected` (libc-printing normalised):
+**22/30 pass** — all `cpu/ee` but branchdelay, all `cpu/ee_simd` (MMI bit-exact), `ee_fpu` arithmetic/branch/compare/
+convert/transfer, `vu0_macro`, `vu/lower` branch/integer/random, `vu/upper/clip`. Fixed from the data: DIV/SQRT round to
+nearest, far-smaller addend dropped, MAX/MIN ±0, MADD overflow, FCR0/FCR31 reads, VU0 microprograms + CMSAR1, VU clip
+latency, TPC, VILWR family + R ops. Open: FCR31 flags, branch in delay slot, MUL/RSQRT last bit, VU Q timing, EFU,
+COP0 perf counters. `cargo test -p pc-port --test ps2autotests` (env `PCPORT_PS2AUTOTESTS`), CI job `hardware-truth`.
 **Phase 0 — core: complete.** CI green on 4 OSes + lint. v0.1.0 pre-release (2026-12-01).
 
 ## North star: TyraCraft (owner's prebuilt ELF, D28/D29) — each stop became the next task
@@ -106,7 +104,7 @@ release package with a `pc-port self-test` job.
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (1016 passed, 5 ignored, 2026-12-18 D92; 990 on 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (1037 passed, 5 ignored, 2026-12-20 D93; 1016 on 2026-12-18 D92; 990 on 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -117,9 +115,9 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
-- FPU arithmetic done (D49: `Inst::Fp`, PS2 soft-float in Rust + C, bit-exact, FCR31 flags not modelled); VU0 macro
-  mode done except VU0 data-memory ops (VLQI/VSQI/VLQD/VSQD/VILWR/VISWR), R ops, BC2x (D54); VCALLMS/VCALLMSR and
-  CTC2 $vi31 stop with trap 0x102 (no VU microcode yet); flag model UNVERIFIED; VU1 started only by VIF1 MSCAL (VU0 microprograms not run); no indirect-jump IR terminator.
+- FPU arithmetic done (D49 + D93 real-PS2 fixes; FCR31 flags not modelled, MUL/RSQRT last-bit quirks open); VU0 macro
+  mode complete except BC2x (D54/D93); VU0 microprograms + CMSAR1 run synchronously in the interpreter (D93), native
+  code still traps on them; VU pipeline timing only for the clip flag (Q/FMAC stalls open); no indirect-jump IR terminator.
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO (D42/D69), CDVD on disc images (D91/D92; no READCHAIN/CDDA);
   writes only into the save overlay (D69), no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); EE timers T0..T3 (D64, no gate modes), EI/DI
@@ -144,7 +142,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+37. 2026-12-20 (SCHEDULE 21b partial, no ELF) — D93: Opus: toolchain/harness scripts, FPU semantics from real-PS2
+    data, clip latency; Sonnet ×3: cargo harness + CI job, VU0 microprograms/CMSAR1, VILWR family + R ops. 22/30.
 36. 2026-12-18 (SCHEDULE 21, no ELF) — D92: Opus: design + timing core (delayed RPC completions) + wiring/e2e tests;
     Sonnet ×2: iso9660 dual layer + sector formats, stream model. Stream word-index bug found by Opus test; mutations checked.
-35. 2026-12-17 (SCHEDULE 20, no ELF) — D91: Opus: design (ps2sdk facts) + cdvd RPC core + tests; Sonnet ×2: ISO 9660
-    reader/writer, FILEIO `cdrom0:` + CLI `--cd`/boot from image. Tests re-run (990), mutations checked.

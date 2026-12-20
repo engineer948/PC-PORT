@@ -48,6 +48,10 @@ pub enum Kind {
     VuNop(bool),
     VuMtir,
     VuMfir,
+    /// VU0 data memory (D93).
+    VuMem(isa::VuMemOp),
+    /// VU0 R register ops (D93).
+    VuR(isa::VuROp),
     VuIalu(VuIalu),
     VuIaddi,
     /// Trap `TRAP_VU` (no microcode yet).
@@ -96,7 +100,7 @@ pub enum Kind {
 /// All instruction kinds (step-1 scope plus the VU0 macro forms).
 pub fn all_kinds() -> Vec<Kind> {
     use Kind as K;
-    let mut v = Vec::with_capacity(368);
+    let mut v = Vec::with_capacity(378);
     v.extend(
         [
             Alu3::Add,
@@ -213,6 +217,26 @@ pub fn all_kinds() -> Vec<Kind> {
     v.push(K::VuClip);
     v.extend([VuDiv::Div, VuDiv::Sqrt, VuDiv::Rsqrt].map(K::VuDiv));
     v.extend([K::VuNop(false), K::VuNop(true), K::VuMtir, K::VuMfir]);
+    v.extend(
+        [
+            isa::VuMemOp::Ilwr,
+            isa::VuMemOp::Iswr,
+            isa::VuMemOp::Lqi,
+            isa::VuMemOp::Sqi,
+            isa::VuMemOp::Lqd,
+            isa::VuMemOp::Sqd,
+        ]
+        .map(K::VuMem),
+    );
+    v.extend(
+        [
+            isa::VuROp::Next,
+            isa::VuROp::Get,
+            isa::VuROp::Init,
+            isa::VuROp::Xor,
+        ]
+        .map(K::VuR),
+    );
     v.extend([VuIalu::Add, VuIalu::Sub, VuIalu::And, VuIalu::Or].map(K::VuIalu));
     v.extend([K::VuIaddi, K::VuCallms, K::VuCallmsr, K::Cfc2, K::Ctc2]);
     v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc1));
@@ -338,6 +362,16 @@ impl Kind {
             Kind::VuNop(true) => "vwaitq",
             Kind::VuMtir => "vmtir",
             Kind::VuMfir => "vmfir",
+            Kind::VuMem(isa::VuMemOp::Ilwr) => "vilwr",
+            Kind::VuMem(isa::VuMemOp::Iswr) => "viswr",
+            Kind::VuMem(isa::VuMemOp::Lqi) => "vlqi",
+            Kind::VuMem(isa::VuMemOp::Sqi) => "vsqi",
+            Kind::VuMem(isa::VuMemOp::Lqd) => "vlqd",
+            Kind::VuMem(isa::VuMemOp::Sqd) => "vsqd",
+            Kind::VuR(isa::VuROp::Next) => "vrnext",
+            Kind::VuR(isa::VuROp::Get) => "vrget",
+            Kind::VuR(isa::VuROp::Init) => "vrinit",
+            Kind::VuR(isa::VuROp::Xor) => "vrxor",
             Kind::VuIalu(VuIalu::Add) => "viadd",
             Kind::VuIalu(VuIalu::Sub) => "visub",
             Kind::VuIalu(VuIalu::And) => "viand",
@@ -482,6 +516,26 @@ impl Kind {
                 ft: vfreg(rng),
                 is: vireg(rng),
             },
+            Kind::VuMem(op) => Op::VuMem {
+                op,
+                dest: rng.below(16) as u8,
+                vf: if matches!(op, isa::VuMemOp::Ilwr | isa::VuMemOp::Iswr) {
+                    vireg(rng)
+                } else {
+                    vfreg(rng)
+                },
+                vi: vireg(rng),
+            },
+            Kind::VuR(op) => {
+                let init = matches!(op, isa::VuROp::Init | isa::VuROp::Xor);
+                Op::VuR {
+                    op,
+                    dest: if init { 0 } else { rng.below(16) as u8 },
+                    ft: if init { 0 } else { vfreg(rng) },
+                    fs: if init { vfreg(rng) } else { 0 },
+                    fsf: if init { rng.below(4) as u8 } else { 0 },
+                }
+            }
             Kind::VuIalu(op) => isa::vu_ialu(op, vireg(rng), vireg(rng), vireg(rng)),
             Kind::VuIaddi => Op::VuIaddi {
                 it: vireg(rng),
@@ -735,6 +789,8 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::VuNop(_)
                     | Kind::VuMtir
                     | Kind::VuMfir
+                    | Kind::VuMem(_)
+                    | Kind::VuR(_)
                     | Kind::VuIalu(_)
                     | Kind::VuIaddi
                     | Kind::VuCallms
@@ -872,11 +928,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 368);
+        assert_eq!(k.len(), 378);
         let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 368);
+        assert_eq!(names.len(), 378);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {

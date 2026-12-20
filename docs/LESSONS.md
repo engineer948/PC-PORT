@@ -3,14 +3,18 @@
 Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete obsolete entries.
 
 ## Gotchas
+- **ps2autotests need gcc 3.2.3 (`ps2dev/ps2dev:v1.1`), not the current toolchain** (D93): gcc 15 keeps `u128` in
+  two GPRs, so 128-bit results are garbage; v1.1 newlib reads `_impure_ptr` via gp, and a thread created with
+  `gp_reg = 0` makes `printf` print nothing (no error). Docker Hub works from the session, ghcr.io/apk mirrors do not.
+- **Real-PS2 FPU facts that contradict "everything truncates"** (D93): DIV/SQRT round to nearest; MUL(1.0, x) with
+  x mantissa all ones gives x − 1 ulp only when 1.0 is fs (Booth-style, open); a 25+-exponent-smaller addend vanishes.
 - **C integer promotion:** `uint16_t * uint16_t` promotes to signed `int` and can overflow (UB). Generated C does all arithmetic on `uint64_t` and truncates afterwards. Signed compares use the sign-bit-flip trick, sign extension uses `(x ^ s) - s` — no signed types anywhere in generated code.
 - **rmcp 3.x API:** server info type is `ServerInfo` (= `InitializeResult`) built with `ServerInfo::new(caps).with_server_info(..).with_instructions(..)`; content type is `ContentBlock::text`; tool macros `#[tool_router]`/`#[tool]`/`#[tool_handler]`; transport `rmcp::transport::stdio()`.
 - **Random states must be valid:** register values must fit their type (an `i1` register holding 15 broke the IR evaluator). `difftest::random_state` debug-asserts this.
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` in source yields a real hidden char (take only High findings from
-  decoded variants); writing `\u200B` via tools can emit the raw char — write `\u{200B}`, scan docs before committing.
+- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` yields a real hidden char; write `\u{200B}`, never the raw char.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
@@ -46,13 +50,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   reading vf0's storage instead of the constant passed. Hard-wired registers have their own difftest
   (`hard_wired_registers_all_layers`) — extend it for every new hard-wired/special register.
 - Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
-  semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
-- **CI waiting:** use `scripts/ci-wait.sh` (required checks only). Hand-written loops that waited for *all* checks
-  ran 10–20 min longer because the Flatpak job hung on "Install flatpak tooling" (network) and macOS jobs were
-  cancelled after 15 min without a runner (`steps: []`). Neither is a code failure.
-- **`ci-wait.sh` exit 4 on a code commit ≠ docs-only:** PR #29 (2026-12-02) got its first CI run only ~15 min after
-  the push (GitHub queue delay). Exit 4 means "merge" only when `git diff --stat origin/main` is docs-only; otherwise
-  wait again with `ci-wait.sh` — the late run then caught a real macOS failure.
+  semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented; a new COP2 `Op` also needs an arm
+  in `arch-vu/tests/decode.rs` (exhaustive EE↔VU cross-check).
+- **CI waiting:** only `scripts/ci-wait.sh` (required checks; hand loops waited 10–20 min on a hung Flatpak job or
+  runner-less cancels). Exit 4 = "merge" only when the diff is docs-only (a late run once caught a macOS failure).
 - **Tests must not depend on host files:** a symlink test pointing at `/etc/hostname` passed on Linux, but macOS has
   no such file (dangling link → ENOENT instead of EACCES). Create every fixture the test needs.
 - **Check a project's whole toolchain, not only its license:** Tyra (PS2 engine) builds with a prebuilt `vcl` binary
@@ -116,8 +117,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `every_opcode_all_layers`) tops out near 600 cases per kind in memory here (Sonnet report).
 - **Trace an HLE server's requests before guessing** (D67): a temporary `eprintln!` of the request words showed
   TyraCraft's exact libpad sequence (OPEN, INFO_MODE table -1/0/1, then CUREXID) in one run; remove it before commit.
-- PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66).
-- `Cpu::set_hilo` in the arch-mips test helpers covers HI/LO only; set HI1/LO1 registers directly.
+- PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66). `Cpu::set_hilo` (arch-mips tests) covers HI/LO only.
 
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).

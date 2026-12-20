@@ -67,6 +67,14 @@ pub struct Vu {
     pub mac: u32,
     pub status: u32,
     pub clip: u32,
+    /// Clip-flag pipeline (D93, real-PS2 `vu/upper/clip`): a CLIP result is
+    /// chained into the next CLIP at once (`clip`), but FCGET/FCAND/FCEQ/FCOR
+    /// see it only 4 pairs later. Entries = (pair index it becomes visible,
+    /// value); `clip_vis` = the visible value while entries are pending.
+    pub(crate) clip_q: std::collections::VecDeque<(u64, u32)>,
+    pub(crate) clip_vis: u32,
+    /// Pairs executed (pipeline clock for `clip_q`).
+    pub(crate) pairs: u64,
     /// Byte address of the next pair in micro memory (multiple of 8).
     pub pc: u32,
     /// Byte address of the pair after `pc` (a branch delay slot sets it to
@@ -140,6 +148,9 @@ impl Vu {
             mac: 0,
             status: 0,
             clip: 0,
+            clip_q: std::collections::VecDeque::new(),
+            clip_vis: 0,
+            pairs: 0,
             pc: 0,
             npc: 8,
             top: 0,
@@ -207,11 +218,42 @@ impl Vu {
         self.npc = self.next_pc(self.pc);
         self.running = true;
         self.end_pending = false;
+        self.clip_q.clear();
     }
 
     /// The pair address after `pc` (wraps in micro memory).
     fn next_pc(&self, pc: u32) -> u32 {
         pc.wrapping_add(8) & (self.micro.len() as u32 - 1)
+    }
+
+    /// Clip flag as the flag-test lower ops see it (4-pair latency, D93).
+    pub(crate) fn clip_visible(&self) -> u32 {
+        if self.clip_q.is_empty() {
+            self.clip
+        } else {
+            self.clip_vis
+        }
+    }
+
+    /// Start of a pair: pending clip results whose latency has passed
+    /// become visible.
+    pub(crate) fn clip_tick(&mut self) {
+        while let Some(&(at, v)) = self.clip_q.front() {
+            if at > self.pairs {
+                break;
+            }
+            self.clip_vis = v;
+            self.clip_q.pop_front();
+        }
+    }
+
+    /// A CLIP result: live at once, visible to flag tests 4 pairs later.
+    pub(crate) fn clip_write(&mut self, c: u32) {
+        if self.clip_q.is_empty() {
+            self.clip_vis = self.clip;
+        }
+        self.clip_q.push_back((self.pairs + 4, c));
+        self.clip = c;
     }
 
     /// The R register as a float in [1, 2).
@@ -249,6 +291,7 @@ impl Vu {
             Pre::Reserved => return Err(Stop::Reserved { pc, upper: uw }),
             Pre::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
         };
+        self.clip_tick();
         let effect = self.upper(upper);
         // The lower op runs before `effect` is applied, so it sees the
         // pre-pair registers and the upper result wins on the same vf.
@@ -257,6 +300,7 @@ impl Vu {
             None => None,
         };
         self.apply(effect);
+        self.pairs += 1;
         if uw & isa::BIT_I != 0 {
             self.i = lw;
         }
@@ -575,12 +619,14 @@ impl Vu {
             Lower::Flag { op, it, is, imm } => {
                 let m = self.vi(is) as u32;
                 let (clip, st, mac) = (
-                    self.clip & 0xFF_FFFF,
+                    self.clip_visible() & 0xFF_FFFF,
                     self.status & 0xFFF,
                     self.mac & 0xFFFF,
                 );
                 let r = match op {
                     FlagOp::Fcset => {
+                        // Immediate; drops pending CLIP results (UNVERIFIED).
+                        self.clip_q.clear();
                         self.clip = imm & 0xFF_FFFF;
                         return None;
                     }
@@ -689,7 +735,7 @@ impl Vu {
             self.status = status;
         }
         if let Some(c) = e.clip {
-            self.clip = c;
+            self.clip_write(c);
         }
     }
 

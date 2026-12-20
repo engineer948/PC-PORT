@@ -82,6 +82,11 @@ fn cfc2_value(st: &GuestState, rd: u8) -> u32 {
         20 => st.reg(crate::VU0_R) as u32,
         21 => st.reg(crate::VU0_I) as u32,
         22 => st.reg(crate::VU0_Q) as u32,
+        19 => crate::VU0_CR19_VALUE,
+        24 => crate::VU0_CR24_VALUE,
+        26 => st.reg(crate::VU0_TPC) as u32,
+        27 => st.reg(crate::VU0_CMSAR0) as u32,
+        31 => st.reg(crate::VU0_CMSAR1) as u32,
         _ => 0,
     }
 }
@@ -99,6 +104,7 @@ fn ctc2(st: &mut GuestState, rd: u8, v: u32) {
         20 => put(st, crate::VU0_R, v & crate::VU0_R_MASK),
         21 => put(st, crate::VU0_I, v),
         22 => put(st, crate::VU0_Q, v),
+        27 => put(st, crate::VU0_CMSAR0, v & 0xFFFF),
         _ => {}
     }
 }
@@ -447,15 +453,16 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             set_gpr(st, rt, sx32(v));
         }
         Op::Cfc1 { rt, fs } => {
-            let v = match fs {
-                31 => st.reg(crate::FCR31) as u32,
-                0 => crate::FCR0_VALUE,
-                _ => 0,
+            // D93: fs 0..15 read FCR0, 16..31 read FCR31 (masked).
+            let v = if fs < 16 {
+                crate::FCR0_VALUE
+            } else {
+                st.reg(crate::FCR31) as u32 & crate::FCR31_READ_MASK | crate::FCR31_READ_ONES
             };
             set_gpr(st, rt, sx32(v as u64));
         }
         Op::Ctc1 { rt, fs } => {
-            if fs == 31 {
+            if fs >= 16 {
                 set(st, crate::FCR31, gpr(st, rt) as u32 as u64);
             }
         }
@@ -505,6 +512,88 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let (lo, hi) = vf(st, ft);
             let (lo, hi) = vu::to_halves(vu::merge(vu::from_halves(lo, hi), [v; 4], dest));
             set_vf(st, ft, lo, hi);
+        }
+        Op::VuMem {
+            op,
+            dest,
+            vf: t,
+            vi: r,
+        } => {
+            use isa::VuMemOp as M;
+            // Pre-decrement (LQD/SQD) before the access, post-increment
+            // (LQI/SQI) after it; register 0 never changes (D93).
+            if matches!(op, M::Lqd | M::Sqd) && r & 15 != 0 {
+                let v = vi(st, r).wrapping_sub(1);
+                set_vi(st, r, v);
+            }
+            let a = (isa::VU0_MEM_BASE + ((vi(st, r) as u32 * 16) & 0xFFF)) as u64;
+            match op {
+                M::Ilwr | M::Iswr => {
+                    if let Some(l) = (0..4).find(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0) {
+                        if op == M::Ilwr {
+                            let w = m.read(st, a + 4 * l as u64, 4);
+                            set_vi(st, t, w as u16);
+                        } else {
+                            let v = vi(st, t) as u64;
+                            for l in (0..4).filter(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0)
+                            {
+                                m.write(st, a + 4 * l as u64, 4, v);
+                            }
+                        }
+                    }
+                }
+                M::Sqi | M::Sqd => {
+                    let (lo, hi) = vf(st, t);
+                    let v = pc_port_ir::ps2vu::from_halves(lo, hi);
+                    for l in (0..4).filter(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0) {
+                        m.write(st, a + 4 * l as u64, 4, v[l] as u64);
+                    }
+                }
+                M::Lqi | M::Lqd => {
+                    let (lo, hi) = (m.read(st, a, 8), m.read(st, a + 8, 8));
+                    let (olo, ohi) = vf(st, t);
+                    let (lo, hi) = pc_port_ir::ps2vu::to_halves(pc_port_ir::ps2vu::merge(
+                        pc_port_ir::ps2vu::from_halves(olo, ohi),
+                        pc_port_ir::ps2vu::from_halves(lo, hi),
+                        dest,
+                    ));
+                    set_vf(st, t, lo, hi);
+                }
+            }
+            if matches!(op, M::Lqi | M::Sqi) && r & 15 != 0 {
+                let v = vi(st, r).wrapping_add(1);
+                set_vi(st, r, v);
+            }
+        }
+        Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        } => {
+            use pc_port_ir::ps2vu as vu;
+            let rv = st.reg(crate::VU0_R) as u32;
+            let (lo, hi) = vf(st, fs);
+            let x = vu::from_halves(lo, hi)[fsf as usize & 3] & 0x7F_FFFF;
+            match op {
+                isa::VuROp::Init => st.regs[crate::VU0_R.0 as usize] = x as u64,
+                isa::VuROp::Xor => st.regs[crate::VU0_R.0 as usize] = ((rv ^ x) & 0x7F_FFFF) as u64,
+                isa::VuROp::Next | isa::VuROp::Get => {
+                    let rv = if op == isa::VuROp::Next {
+                        let n = isa::vu_rnext(rv);
+                        st.regs[crate::VU0_R.0 as usize] = n as u64;
+                        n
+                    } else {
+                        rv
+                    };
+                    let f = 0x3F80_0000 | rv;
+                    let (olo, ohi) = vf(st, ft);
+                    let (lo, hi) =
+                        vu::to_halves(vu::merge(vu::from_halves(olo, ohi), [f; 4], dest));
+                    set_vf(st, ft, lo, hi);
+                }
+            }
         }
         Op::VuIalu { op, id, is, it } => {
             let (a, b) = (vi(st, is), vi(st, it));
@@ -778,6 +867,24 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
     Ok(())
 }
 
+/// MADD/MSUB(A): `acc ± fs·ft`; an overflowing product (±max) is the result
+/// itself, the accumulator is not added (real-PS2 output, D93).
+fn madd(acc: u32, a: u32, b: u32, sub: bool) -> u32 {
+    use pc_port_ir::ps2float as pf;
+    let (p, f) = pf::mul_flags(a, b);
+    if f & pf::FLAG_O != 0 {
+        if sub {
+            p ^ 0x8000_0000
+        } else {
+            p
+        }
+    } else if sub {
+        pf::sub(acc, p)
+    } else {
+        pf::add(acc, p)
+    }
+}
+
 /// FPU arithmetic on bit patterns (`pc_port_ir::ps2float`).
 fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
     use pc_port_ir::ps2float as pf;
@@ -807,10 +914,10 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
         Fpu::Adda => set_acc(st, pf::add(a, b)),
         Fpu::Suba => set_acc(st, pf::sub(a, b)),
         Fpu::Mula => set_acc(st, pf::mul(a, b)),
-        Fpu::Madd => dst(st, pf::add(acc, pf::mul(a, b))),
-        Fpu::Msub => dst(st, pf::sub(acc, pf::mul(a, b))),
-        Fpu::Madda => set_acc(st, pf::add(acc, pf::mul(a, b))),
-        Fpu::Msuba => set_acc(st, pf::sub(acc, pf::mul(a, b))),
+        Fpu::Madd => dst(st, madd(acc, a, b, false)),
+        Fpu::Msub => dst(st, madd(acc, a, b, true)),
+        Fpu::Madda => set_acc(st, madd(acc, a, b, false)),
+        Fpu::Msuba => set_acc(st, madd(acc, a, b, true)),
         Fpu::CvtWS => dst(st, pf::cvt_w_s(a)),
         Fpu::CvtSW => dst(st, pf::cvt_s_w(a)),
         Fpu::Max => dst(st, pf::max(a, b)),

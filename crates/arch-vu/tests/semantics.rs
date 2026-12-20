@@ -499,3 +499,33 @@ fn microprogram_dot_product() {
     assert_eq!(v.vf[4], [f(32.0), 0, 0, 0]);
     assert_eq!(v.vf[31], [0; 4]);
 }
+
+/// Real-PS2 `vu/upper/clip` "Multi test" (ps2autotests, D93): CLIP results
+/// chain at once, but FCGET sees each one only 4 pairs later.
+#[test]
+fn clip_flag_reaches_fcget_four_pairs_later() {
+    let mut v = Vu::new(VuKind::Vu1);
+    v.vf[1] = fv(2.0, 2.0, 2.0, 0.0); // +x +y +z vs |vf0.w| = 1 -> 0x15
+    v.vf[2] = fv(-2.0, -2.0, -2.0, 0.0); // -x -y -z -> 0x2A
+    let fcget = |it: u32| 0x3800_0000 | it << 16;
+    let clip = |fs: u8| encode_upper(&Upper::Clip { fs, ft: 0 });
+    let nop = encode_upper(&Upper::Nop);
+    let prog = [
+        (fcget(1), clip(1)),
+        (fcget(2), clip(2)),
+        (fcget(3), nop),
+        (fcget(4), nop),
+        (fcget(5), nop),
+        (fcget(6), nop),
+        (fcget(7), nop | pc_port_arch_vu::isa::BIT_E),
+        (LOWER_NOP, nop),
+    ];
+    for (k, &(l, u)) in prog.iter().enumerate() {
+        v.put_pair(k as u32 * 8, l, u);
+    }
+    v.start(0);
+    assert_eq!(v.run(100), pc_port_arch_vu::Stop::Ended);
+    let got: Vec<u16> = (1..=7).map(|n| v.vi[n]).collect();
+    assert_eq!(got, [0, 0, 0, 0, 0x15, 0x56A, 0x56A]);
+    assert_eq!(v.clip, 0x56A, "the live value chains immediately");
+}

@@ -478,9 +478,16 @@ fn clip_then_fcand() {
         v.vf[1] = [f(3.0), f(-3.0), f(2.0), 0];
         v.vf[2] = [0, 0, 0, f(2.0)];
         let clip = encode_upper(&Upper::Clip { fs: 1, ft: 2 });
+        // FCAND sees the CLIP result 4 pairs later (D93): 3 NOP pairs between.
         run(
             &mut v,
-            &[(NOP_L, clip), (flag24(0x12, imm), NOP_U)], // FCAND vi1
+            &[
+                (NOP_L, clip),
+                (NOP_L, NOP_U),
+                (NOP_L, NOP_U),
+                (NOP_L, NOP_U),
+                (flag24(0x12, imm), NOP_U), // FCAND vi1
+            ],
         );
         assert_eq!(v.clip, 9);
         assert_eq!(v.vi[1], exp, "imm {imm:#x}");
