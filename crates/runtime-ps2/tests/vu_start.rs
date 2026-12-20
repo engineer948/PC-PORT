@@ -131,6 +131,8 @@ fn vcallms_runs_vu0_and_copies_registers_back() {
     assert_eq!(m.state.reg(vi(5)), 7);
     assert_eq!(word(&m, 0), 0, "VPU_STAT reads 0 after the call");
     assert_eq!(word(&m, 4), 11.0f32.to_bits(), "SQ visible at 0x11004000");
+    // E bit on pair 3, delay pair 4: TPC = 5 (D93).
+    assert_eq!(m.state.reg(pc_port_arch_mips::VU0_TPC), 5);
 }
 
 #[test]

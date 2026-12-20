@@ -1779,6 +1779,14 @@ mod vu_sem {
         c.ok();
         c.r(T0)
     }
+    /// Real-PS2 reads (ps2autotests cpu/vu0_macro/transfer, D93): vi19 and
+    /// vi24 are constants, vi26 = TPC storage.
+    #[test]
+    fn cfc2_constant_registers_and_tpc() {
+        assert_eq!(cfc2(19, &[]), 0x2E30);
+        assert_eq!(cfc2(24, &[]), 0x0C0C);
+        assert_eq!(cfc2(26, &[(pc_port_arch_mips::VU0_TPC, 0x1F)]), 0x1F);
+    }
     fn ctc2(rd: u8, v: u64, setup: &[(RegId, u64)]) -> Cpu {
         let mut c = Cpu::new(&[Op::Ctc2 {
             rt: A0,

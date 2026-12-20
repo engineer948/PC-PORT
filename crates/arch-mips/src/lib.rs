@@ -151,6 +151,13 @@ pub const VU0_CMSAR0: RegId = RegId(227);
 /// VU0 CMSAR1 (`vi31`, 16 bits): last VU1 start address; written by the
 /// runtime when it serves `CTC2 rt, $31`, read by CFC2 register 31.
 pub const VU0_CMSAR1: RegId = RegId(228);
+/// VU0 TPC (`vi26`, 16 bits): pair index after the last VU0 microprogram's
+/// end (E-bit pair + its delay pair); written by the runtime (D93).
+pub const VU0_TPC: RegId = RegId(229);
+/// CFC2 `vi19` / `vi24` read constants on a real PS2 (ps2autotests
+/// `cpu/vu0_macro/transfer`, D93); writes are ignored.
+pub const VU0_CR19_VALUE: u32 = 0x2E30;
+pub const VU0_CR24_VALUE: u32 = 0x0C0C;
 /// Valid bits of status, MAC, clip and R.
 pub const VU0_STATUS_MASK: u32 = 0xFFF;
 pub const VU0_MAC_MASK: u32 = 0xFFFF;
@@ -287,7 +294,7 @@ impl MipsArch {
                 ty: Ty::I64,
             });
         }
-        for name in ["vu0cmsar0", "vu0cmsar1"] {
+        for name in ["vu0cmsar0", "vu0cmsar1", "vu0tpc"] {
             regs.push(RegDesc {
                 name: name.into(),
                 ty: Ty::I32,
@@ -369,6 +376,7 @@ impl Arch for MipsArch {
             (VU0_R, VU0_R_MASK),
             (VU0_CMSAR0, 0xFFFF),
             (VU0_CMSAR1, 0xFFFF),
+            (VU0_TPC, 0xFFFF),
             (SA, mmi2::SA_MASK),
         ] {
             let v = state.reg(r) & m as u64;

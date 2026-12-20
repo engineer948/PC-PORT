@@ -116,6 +116,12 @@ fn run_vu0(st: &mut GuestState, rf: &RegFile, dev: &mut Devices, addr: u32) -> R
     dev.vu0.start(addr);
     let stop = dev.vu0.run(VU_STEP_BUDGET);
     store_vu0(&dev.vu0, st, rf);
+    // TPC = pair index where VU0 stopped (after the E-bit delay pair; D93).
+    st.set_reg(
+        rf,
+        pc_port_arch_mips::VU0_TPC,
+        ((dev.vu0.pc / 8) & 0xFFFF) as u64,
+    );
     match stop {
         // StepLimit: the unit is left "running" and the EE goes on (a test
         // starts VU1 at an empty micro memory, which never ends).

@@ -9,10 +9,6 @@ cpu/ee_fpu/fcr
 cpu/ee_fpu/muldiv
 cpu/ee_fpu/sqrt
 cpu/vu0_macro/integer
-cpu/vu0_macro/transfer
-vu/lower/branch
 vu/lower/efu
 vu/lower/fdivdelay
-vu/lower/integer
-vu/lower/random
 vu/upper/clip
