@@ -2490,4 +2490,180 @@ mod vu_sem {
         c.traps(TRAP_VU);
         assert_eq!(TRAP_VU, 0x102);
     }
+
+    // ---- VU0 data memory and R ops (D96): values written out by hand ----
+    const VM: usize = 0x4000; // VU0 memory 0x1100_4000 in the 64 KiB test memory
+    fn vmem(op: VuMemOp, dest: u8, vf: u8, vi_: u8) -> Op {
+        Op::VuMem {
+            op,
+            dest,
+            vf,
+            vi: vi_,
+        }
+    }
+    fn put_q(c: &mut Cpu, qw: usize, v: [u32; 4]) {
+        for (i, x) in v.iter().enumerate() {
+            c.st.mem[VM + qw * 16 + i * 4..][..4].copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    fn get_q(c: &Cpu, qw: usize) -> [u32; 4] {
+        let mut o = [0u32; 4];
+        for (i, x) in o.iter_mut().enumerate() {
+            *x = u32::from_le_bytes(c.st.mem[VM + qw * 16 + i * 4..][..4].try_into().unwrap());
+        }
+        o
+    }
+
+    #[test]
+    fn viswr_stores_zero_extended_into_every_selected_word() {
+        let mut c = Cpu::new(&[vmem(VuMemOp::Iswr, 0b1010, 1, 2)]); // .xz
+        setr(&mut c, vi(1), 0xBEEF);
+        setr(&mut c, vi(2), 3);
+        put_q(&mut c, 3, JUNK);
+        c.ok();
+        assert_eq!(get_q(&c, 3), [0xBEEF, 0xDEAD_0002, 0xBEEF, 0xDEAD_0004]);
+        assert_eq!(getr(&c, vi(2)), 3);
+    }
+
+    #[test]
+    fn vilwr_reads_low_half_of_first_selected_word() {
+        // x word 0xAAAA0001, y 0xBBBB0002, z 0xCCCC1234, w 0xDDDD0003.
+        for (dest, want) in [
+            (0b1000u8, 0x0001u64), // .x
+            (0b0100, 0x0002),      // .y
+            (0b0011, 0x1234),      // .zw -> z is first
+            (0b0001, 0x0003),      // .w
+        ] {
+            let mut c = Cpu::new(&[vmem(VuMemOp::Ilwr, dest, 1, 2)]);
+            setr(&mut c, vi(1), 0x7777);
+            setr(&mut c, vi(2), 5);
+            put_q(
+                &mut c,
+                5,
+                [0xAAAA_0001, 0xBBBB_0002, 0xCCCC_1234, 0xDDDD_0003],
+            );
+            c.ok();
+            assert_eq!(getr(&c, vi(1)), want, "dest {dest:#b}");
+        }
+        // dest = 0 selects nothing: vi keeps its value. vi0 target is dropped.
+        let mut c = Cpu::new(&[vmem(VuMemOp::Ilwr, 0, 1, 2), vmem(VuMemOp::Ilwr, 0xF, 0, 2)]);
+        setr(&mut c, vi(1), 0x7777);
+        setr(&mut c, vi(2), 5);
+        run(&mut c, 2);
+        assert_eq!(getr(&c, vi(1)), 0x7777);
+    }
+
+    #[test]
+    fn vu0_memory_address_wraps_in_4k() {
+        // vi = 0x401 -> (0x401 * 16) & 0xFFF = 0x10 = qword 1.
+        let mut c = Cpu::new(&[vmem(VuMemOp::Lqi, 0xF, 1, 2)]);
+        setr(&mut c, vi(2), 0x401);
+        put_q(&mut c, 1, [1, 2, 3, 4]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [1, 2, 3, 4]);
+        assert_eq!(getr(&c, vi(2)), 0x402);
+    }
+
+    #[test]
+    fn vlqi_loads_selected_fields_then_increments() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Lqi, 0b1001, 1, 2), // .xw
+            vmem(VuMemOp::Lqi, 0xF, 0, 3),    // vf0 target: write ignored, vi3 still ++
+            vmem(VuMemOp::Lqi, 0xF, 4, 0),    // is = 0: reads qword 0, vi0 unchanged
+        ]);
+        setv(&mut c, 1, JUNK);
+        setr(&mut c, vi(2), 7);
+        setr(&mut c, vi(3), 0xFFFF);
+        put_q(&mut c, 7, [10, 11, 12, 13]);
+        put_q(&mut c, 0, [20, 21, 22, 23]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [10, 0xDEAD_0002, 0xDEAD_0003, 13]);
+        assert_eq!(getr(&c, vi(2)), 8);
+        c.ok();
+        assert_eq!(getr(&c, vi(3)), 0); // 16-bit wrap
+        c.ok();
+        assert_eq!(getv(&c, 4), [20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn vsqi_stores_selected_fields_then_increments() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Sqi, 0b0110, 1, 2), // .yz
+            vmem(VuMemOp::Sqi, 0xF, 1, 0),    // it = 0: stores at qword 0, no increment
+        ]);
+        setv(&mut c, 1, [1, 2, 3, 4]);
+        setr(&mut c, vi(2), 9);
+        put_q(&mut c, 9, JUNK);
+        c.ok();
+        assert_eq!(get_q(&c, 9), [0xDEAD_0001, 2, 3, 0xDEAD_0004]);
+        assert_eq!(getr(&c, vi(2)), 10);
+        c.ok();
+        assert_eq!(get_q(&c, 0), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn vlqd_vsqd_pre_decrement() {
+        let mut c = Cpu::new(&[
+            vmem(VuMemOp::Lqd, 0xF, 1, 2),
+            vmem(VuMemOp::Sqd, 0b1000, 1, 2), // .x
+            vmem(VuMemOp::Lqd, 0xF, 3, 0),    // is = 0: reads qword 0, never changes
+        ]);
+        setr(&mut c, vi(2), 4);
+        put_q(&mut c, 3, [5, 6, 7, 8]);
+        put_q(&mut c, 2, JUNK);
+        put_q(&mut c, 0, [9, 9, 9, 9]);
+        c.ok();
+        assert_eq!(getv(&c, 1), [5, 6, 7, 8]); // qword 3, not 4
+        assert_eq!(getr(&c, vi(2)), 3);
+        c.ok(); // vi2 -> 2, store x of vf1 (= 5) into qword 2
+        assert_eq!(getr(&c, vi(2)), 2);
+        assert_eq!(get_q(&c, 2), [5, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004]);
+        c.ok();
+        assert_eq!(getv(&c, 3), [9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn r_ops() {
+        use pc_port_arch_mips::isa::VuROp;
+        let r = |op, dest, ft, fs, fsf| Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        };
+        // vrinit R, vf1.y: only the low 23 bits count.
+        let mut c = Cpu::new(&[r(VuROp::Init, 0, 0, 1, 1)]);
+        setv(&mut c, 1, [0, 0xFFFF_FFFF, 0, 0]);
+        c.ok();
+        assert_eq!(getr(&c, VU0_R), 0x7F_FFFF);
+        // vrxor R, vf1.z: R = 0x7FFFFF ^ 0x0000FF = 0x7FFF00.
+        let mut c = Cpu::new(&[r(VuROp::Xor, 0, 0, 1, 2)]);
+        setv(&mut c, 1, [0, 0, 0xFF00_00FF, 0]);
+        setr(&mut c, VU0_R, 0x7F_FFFF);
+        c.ok();
+        assert_eq!(getr(&c, VU0_R), 0x7F_FF00);
+        // vrget.xw vf2: 1.0 | R in x and w only.
+        let mut c = Cpu::new(&[r(VuROp::Get, 0b1001, 2, 0, 0)]);
+        setv(&mut c, 2, JUNK);
+        setr(&mut c, VU0_R, 0x12_3456);
+        c.ok();
+        assert_eq!(
+            getv(&c, 2),
+            [0x3F92_3456, 0xDEAD_0002, 0xDEAD_0003, 0x3F92_3456]
+        );
+        // vrnext: new bit0 = bit4 ^ bit22; R = (R << 1 | bit0) & 0x7FFFFF.
+        for (old, new) in [
+            (1u64, 2u64),
+            (0x10, 0x21),
+            (0x40_0000, 1),
+            (0x40_0010, 0x20),
+        ] {
+            let mut c = Cpu::new(&[r(VuROp::Next, 0xF, 2, 0, 0)]);
+            setr(&mut c, VU0_R, old);
+            c.ok();
+            assert_eq!(getr(&c, VU0_R), new, "R {old:#x}");
+            assert_eq!(getv(&c, 2), [0x3F80_0000 | new as u32; 4]);
+        }
+    }
 }

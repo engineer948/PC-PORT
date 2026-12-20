@@ -148,6 +148,70 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
             imm: -3,
         },
         Op::VuCallms { imm: 0x24 },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Ilwr,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Iswr,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Lqi,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Sqi,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Lqd,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuMem {
+            op: pc_port_arch_mips::isa::VuMemOp::Sqd,
+            dest: 0b1010,
+            vf: 3,
+            vi: 4,
+        },
+        Op::VuR {
+            op: pc_port_arch_mips::isa::VuROp::Next,
+            dest: 5,
+            ft: 3,
+            fs: 0,
+            fsf: 0,
+        },
+        Op::VuR {
+            op: pc_port_arch_mips::isa::VuROp::Get,
+            dest: 9,
+            ft: 3,
+            fs: 0,
+            fsf: 0,
+        },
+        Op::VuR {
+            op: pc_port_arch_mips::isa::VuROp::Init,
+            dest: 0,
+            ft: 0,
+            fs: 3,
+            fsf: 2,
+        },
+        Op::VuR {
+            op: pc_port_arch_mips::isa::VuROp::Xor,
+            dest: 0,
+            ft: 0,
+            fs: 3,
+            fsf: 1,
+        },
         Op::VuCallmsr,
         Op::Cfc2 {
             rt: 2,
@@ -233,7 +297,8 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // + 32 MMI part 1 + plzcw (D65) = 304.
     // D66: + mult1/multu1/madd1/maddu1/div1/divu1 + pmfhl.slw/sh + 28 perm
     // + 6 immediate shifts + 17 hi/lo + qfsrv + mfsa/mtsa/mtsab/mtsah = 368.
-    assert_eq!(names.len(), 368, "{names:?}");
+    // D96: + vilwr/viswr/vlqi/vsqi/vlqd/vsqd + vrnext/vrget/vrinit/vrxor = 378.
+    assert_eq!(names.len(), 378, "{names:?}");
 }
 
 #[test]
@@ -382,9 +447,7 @@ fn reserved_words() {
         0x4BE2_09FF,    // VCLIPw with dest xyzw (only xyz decodes, D54)
         0x4B82_09FF,    // VCLIPw with dest xy
         0x4BE0_02BF,    // special2 index 0x2B (VMAX is special1 only; no VMAXA)
-        0x4A00_037C,    // special2 0x34 VLQI (VU0 data memory, not implemented)
-        0x4A00_03FE,    // special2 0x3E VILWR
-        0x4A00_043C,    // special2 0x40 VRNEXT (R ops not implemented)
+        0x4A00_047C,    // special2 0x44 (past VRXOR; no VU0 macro op, D96)
         0x4842_8002,    // CFC2-form with a stray bit 1
         0x48C4_8004,    // CTC2-form with a stray bit 2
         0x4A00_002E,    // VOPMSUB with dest != xyz (D51)

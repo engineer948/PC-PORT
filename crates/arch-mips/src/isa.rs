@@ -403,12 +403,100 @@ fn vu_decode(w: u32) -> Option<Op> {
                 ft,
                 is: fs & 15,
             },
+            // VU0 data memory (D96): vf/vi roles differ per op.
+            0x34 | 0x36 => Op::VuMem {
+                op: if code == 0x34 {
+                    VuMemOp::Lqi
+                } else {
+                    VuMemOp::Lqd
+                },
+                dest,
+                vf: ft,
+                vi: fs & 15,
+            },
+            0x35 | 0x37 => Op::VuMem {
+                op: if code == 0x35 {
+                    VuMemOp::Sqi
+                } else {
+                    VuMemOp::Sqd
+                },
+                dest,
+                vf: fs,
+                vi: ft & 15,
+            },
+            0x3E | 0x3F => Op::VuMem {
+                op: if code == 0x3E {
+                    VuMemOp::Ilwr
+                } else {
+                    VuMemOp::Iswr
+                },
+                dest,
+                vf: ft & 15,
+                vi: fs & 15,
+            },
+            0x40 | 0x41 => Op::VuR {
+                op: if code == 0x40 {
+                    VuROp::Next
+                } else {
+                    VuROp::Get
+                },
+                dest,
+                ft,
+                fs: 0,
+                fsf: 0,
+            },
+            0x42 | 0x43 => Op::VuR {
+                op: if code == 0x42 {
+                    VuROp::Init
+                } else {
+                    VuROp::Xor
+                },
+                dest: 0,
+                ft: 0,
+                fs,
+                fsf,
+            },
             _ => return None,
         }
     })
 }
 
 pub use pc_port_ir::ps2vu::VuDiv;
+
+/// VU0 data-memory ops of the macro-mode stream (D96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VuMemOp {
+    /// `VILWR.dest vi[it], (vi[is])`
+    Ilwr,
+    /// `VISWR.dest vi[it], (vi[is])`
+    Iswr,
+    /// `VLQI.dest vf[ft], (vi[is]++)`
+    Lqi,
+    /// `VSQI.dest vf[fs], (vi[it]++)`
+    Sqi,
+    /// `VLQD.dest vf[ft], (--vi[is])`
+    Lqd,
+    /// `VSQD.dest vf[fs], (--vi[it])`
+    Sqd,
+}
+
+/// VU0 random-number ops (R register, D96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VuROp {
+    Next,
+    Get,
+    Init,
+    Xor,
+}
+
+/// Base of VU0 data memory in the EE physical address space.
+pub const VU0_MEM_BASE: u32 = 0x1100_4000;
+
+/// One RNEXT step of the 23-bit R register (same taps as `arch-vu` `rnext`).
+pub fn vu_rnext(r: u32) -> u32 {
+    let bit = ((r >> 4) ^ (r >> 22)) & 1;
+    ((r << 1) | bit) & 0x7F_FFFF
+}
 
 /// Lane-wise VU0 move/convert ops (special2 table, `ft.dest = f(fs)`, D54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -927,6 +1015,24 @@ pub enum Op {
         dest: u8,
         ft: u8,
         is: u8,
+    },
+    /// VU0 data memory op (D96). `vi` = address register (`is` for
+    /// ILWR/ISWR/LQI/LQD, `it` for SQI/SQD); `vf` = the vf register (`ft`
+    /// for LQI/LQD, `fs` for SQI/SQD) or, for ILWR/ISWR, the vi register `it`.
+    VuMem {
+        op: VuMemOp,
+        dest: u8,
+        vf: u8,
+        vi: u8,
+    },
+    /// `VRNEXT/VRGET.dest ft` (fs, fsf = 0) or `VRINIT/VRXOR fs.fsf`
+    /// (dest, ft = 0) (D96).
+    VuR {
+        op: VuROp,
+        dest: u8,
+        ft: u8,
+        fs: u8,
+        fsf: u8,
     },
     /// `VIADD/VISUB/VIAND/VIOR id, is, it` (16 bits).
     VuIalu {
@@ -1572,6 +1678,29 @@ pub fn encode(op: &Op) -> u32 {
         Op::VuNop { waitq } => cop2_co(true, if waitq { 0x3B } else { 0x2F }, 0, 0, 0, 0),
         Op::VuMtir { it, fs, fsf } => cop2_co(true, 0x3C, fsf as u32 & 3, it as u32, fs as u32, 0),
         Op::VuMfir { dest, ft, is } => cop2_co(true, 0x3D, dest as u32, ft as u32, is as u32, 0),
+        Op::VuMem { op, dest, vf, vi } => {
+            let (code, ft, fs) = match op {
+                VuMemOp::Lqi => (0x34, vf, vi),
+                VuMemOp::Sqi => (0x35, vi, vf),
+                VuMemOp::Lqd => (0x36, vf, vi),
+                VuMemOp::Sqd => (0x37, vi, vf),
+                VuMemOp::Ilwr => (0x3E, vf, vi),
+                VuMemOp::Iswr => (0x3F, vf, vi),
+            };
+            cop2_co(true, code, dest as u32, ft as u32, fs as u32, 0)
+        }
+        Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        } => match op {
+            VuROp::Next => cop2_co(true, 0x40, dest as u32, ft as u32, 0, 0),
+            VuROp::Get => cop2_co(true, 0x41, dest as u32, ft as u32, 0, 0),
+            VuROp::Init => cop2_co(true, 0x42, fsf as u32 & 3, 0, fs as u32, 0),
+            VuROp::Xor => cop2_co(true, 0x43, fsf as u32 & 3, 0, fs as u32, 0),
+        },
         Op::VuIalu { op, id, is, it } => {
             let code = match op {
                 VuIalu::Add => 0x30,
@@ -2030,6 +2159,32 @@ pub fn disasm(op: &Op, pc: u64) -> String {
             )
         }
         Op::VuMfir { dest, ft, is } => format!("vmfir.{} $vf{ft}, $vi{is}", vu_dest_name(dest)),
+        Op::VuMem { op, dest, vf, vi } => {
+            let d = vu_dest_name(dest);
+            match op {
+                VuMemOp::Ilwr => format!("vilwr.{d} $vi{vf}, ($vi{vi})"),
+                VuMemOp::Iswr => format!("viswr.{d} $vi{vf}, ($vi{vi})"),
+                VuMemOp::Lqi => format!("vlqi.{d} $vf{vf}, ($vi{vi}++)"),
+                VuMemOp::Sqi => format!("vsqi.{d} $vf{vf}, ($vi{vi}++)"),
+                VuMemOp::Lqd => format!("vlqd.{d} $vf{vf}, (--$vi{vi})"),
+                VuMemOp::Sqd => format!("vsqd.{d} $vf{vf}, (--$vi{vi})"),
+            }
+        }
+        Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        } => {
+            let l = ["x", "y", "z", "w"][fsf as usize & 3];
+            match op {
+                VuROp::Next => format!("vrnext.{} $vf{ft}, R", vu_dest_name(dest)),
+                VuROp::Get => format!("vrget.{} $vf{ft}, R", vu_dest_name(dest)),
+                VuROp::Init => format!("vrinit R, $vf{fs}{l}"),
+                VuROp::Xor => format!("vrxor R, $vf{fs}{l}"),
+            }
+        }
         Op::VuIalu { op, id, is, it } => {
             let m = match op {
                 VuIalu::Add => "viadd",

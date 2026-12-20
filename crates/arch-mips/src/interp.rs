@@ -513,6 +513,88 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let (lo, hi) = vu::to_halves(vu::merge(vu::from_halves(lo, hi), [v; 4], dest));
             set_vf(st, ft, lo, hi);
         }
+        Op::VuMem {
+            op,
+            dest,
+            vf: t,
+            vi: r,
+        } => {
+            use isa::VuMemOp as M;
+            // Pre-decrement (LQD/SQD) before the access, post-increment
+            // (LQI/SQI) after it; register 0 never changes (D96).
+            if matches!(op, M::Lqd | M::Sqd) && r & 15 != 0 {
+                let v = vi(st, r).wrapping_sub(1);
+                set_vi(st, r, v);
+            }
+            let a = (isa::VU0_MEM_BASE + ((vi(st, r) as u32 * 16) & 0xFFF)) as u64;
+            match op {
+                M::Ilwr | M::Iswr => {
+                    if let Some(l) = (0..4).find(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0) {
+                        if op == M::Ilwr {
+                            let w = m.read(st, a + 4 * l as u64, 4);
+                            set_vi(st, t, w as u16);
+                        } else {
+                            let v = vi(st, t) as u64;
+                            for l in (0..4).filter(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0)
+                            {
+                                m.write(st, a + 4 * l as u64, 4, v);
+                            }
+                        }
+                    }
+                }
+                M::Sqi | M::Sqd => {
+                    let (lo, hi) = vf(st, t);
+                    let v = pc_port_ir::ps2vu::from_halves(lo, hi);
+                    for l in (0..4).filter(|&l| dest & pc_port_ir::ps2vu::lane_bit(l) != 0) {
+                        m.write(st, a + 4 * l as u64, 4, v[l] as u64);
+                    }
+                }
+                M::Lqi | M::Lqd => {
+                    let (lo, hi) = (m.read(st, a, 8), m.read(st, a + 8, 8));
+                    let (olo, ohi) = vf(st, t);
+                    let (lo, hi) = pc_port_ir::ps2vu::to_halves(pc_port_ir::ps2vu::merge(
+                        pc_port_ir::ps2vu::from_halves(olo, ohi),
+                        pc_port_ir::ps2vu::from_halves(lo, hi),
+                        dest,
+                    ));
+                    set_vf(st, t, lo, hi);
+                }
+            }
+            if matches!(op, M::Lqi | M::Sqi) && r & 15 != 0 {
+                let v = vi(st, r).wrapping_add(1);
+                set_vi(st, r, v);
+            }
+        }
+        Op::VuR {
+            op,
+            dest,
+            ft,
+            fs,
+            fsf,
+        } => {
+            use pc_port_ir::ps2vu as vu;
+            let rv = st.reg(crate::VU0_R) as u32;
+            let (lo, hi) = vf(st, fs);
+            let x = vu::from_halves(lo, hi)[fsf as usize & 3] & 0x7F_FFFF;
+            match op {
+                isa::VuROp::Init => st.regs[crate::VU0_R.0 as usize] = x as u64,
+                isa::VuROp::Xor => st.regs[crate::VU0_R.0 as usize] = ((rv ^ x) & 0x7F_FFFF) as u64,
+                isa::VuROp::Next | isa::VuROp::Get => {
+                    let rv = if op == isa::VuROp::Next {
+                        let n = isa::vu_rnext(rv);
+                        st.regs[crate::VU0_R.0 as usize] = n as u64;
+                        n
+                    } else {
+                        rv
+                    };
+                    let f = 0x3F80_0000 | rv;
+                    let (olo, ohi) = vf(st, ft);
+                    let (lo, hi) =
+                        vu::to_halves(vu::merge(vu::from_halves(olo, ohi), [f; 4], dest));
+                    set_vf(st, ft, lo, hi);
+                }
+            }
+        }
         Op::VuIalu { op, id, is, it } => {
             let (a, b) = (vi(st, is), vi(st, it));
             let r = match op {

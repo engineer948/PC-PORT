@@ -699,6 +699,14 @@ impl Lifter {
                 let (lo, hi) = self.pack_lanes(l);
                 self.set_vf(ft, lo, hi);
             }
+            Op::VuMem { op, dest, vf, vi } => self.vu_mem(op, dest, vf, vi),
+            Op::VuR {
+                op,
+                dest,
+                ft,
+                fs,
+                fsf,
+            } => self.vu_r(op, dest, ft, fs, fsf),
             Op::VuIalu { op, id, is, it } => {
                 let a = self.vi(is);
                 let b = self.vi(it);
@@ -1406,6 +1414,115 @@ impl Lifter {
             self.b.set_reg(crate::VACC_HI, hi);
         } else {
             self.set_vf(fd, lo, hi);
+        }
+    }
+
+    /// VU0 data-memory ops; mirrors `interp` (D96).
+    fn vu_mem(&mut self, op: isa::VuMemOp, dest: u8, t: u8, r: u8) {
+        use isa::VuMemOp as M;
+        use pc_port_ir::ps2vu::lane_bit;
+        let one = self.b.konst(Ty::I16, 1);
+        if matches!(op, M::Lqd | M::Sqd) && r & 15 != 0 {
+            let v = self.vi(r);
+            let v = self.b.bin(BinOp::Sub, v, one);
+            self.set_vi(r, v);
+        }
+        let v16 = self.vi(r);
+        let v = self.b.cast(CastOp::Zext, v16, Ty::I32);
+        let v = self.bin_k32(BinOp::Shl, v, 4);
+        let v = self.bin_k32(BinOp::And, v, 0xFFF);
+        let a = self.bin_k32(BinOp::Add, v, isa::VU0_MEM_BASE);
+        let lane_addr = |s: &mut Lifter, l: usize| s.bin_k32(BinOp::Add, a, 4 * l as u32);
+        match op {
+            M::Ilwr | M::Iswr => {
+                if let Some(l) = (0..4).find(|&l| dest & lane_bit(l) != 0) {
+                    if op == M::Ilwr {
+                        let la = lane_addr(self, l);
+                        let w = self.load(Ty::I32, la);
+                        let w = self.b.cast(CastOp::Trunc, w, Ty::I16);
+                        self.set_vi(t, w);
+                    } else {
+                        let x = self.vi(t);
+                        let x = self.b.cast(CastOp::Zext, x, Ty::I32);
+                        for l in (0..4).filter(|&l| dest & lane_bit(l) != 0) {
+                            let la = lane_addr(self, l);
+                            self.store(la, x);
+                        }
+                    }
+                }
+            }
+            M::Sqi | M::Sqd => {
+                let (lo, hi) = self.vf(t);
+                let lanes = self.lanes(lo, hi);
+                for l in (0..4).filter(|&l| dest & lane_bit(l) != 0) {
+                    let la = lane_addr(self, l);
+                    self.store(la, lanes[l]);
+                }
+            }
+            M::Lqi | M::Lqd => {
+                let a_hi = self.bin_k32(BinOp::Add, a, 8);
+                let lo = self.load(Ty::I64, a);
+                let hi = self.load(Ty::I64, a_hi);
+                let new = self.lanes(lo, hi);
+                let (olo, ohi) = self.vf(t);
+                let mut l = self.lanes(olo, ohi);
+                for (i, x) in l.iter_mut().enumerate() {
+                    if dest & lane_bit(i) != 0 {
+                        *x = new[i];
+                    }
+                }
+                let (lo, hi) = self.pack_lanes(l);
+                self.set_vf(t, lo, hi);
+            }
+        }
+        if matches!(op, M::Lqi | M::Sqi) && r & 15 != 0 {
+            let v = self.vi(r);
+            let v = self.b.bin(BinOp::Add, v, one);
+            self.set_vi(r, v);
+        }
+    }
+
+    /// VRNEXT/VRGET/VRINIT/VRXOR; mirrors `interp` (D96).
+    fn vu_r(&mut self, op: isa::VuROp, dest: u8, ft: u8, fs: u8, fsf: u8) {
+        let rv = self.b.get_reg(crate::VU0_R, Ty::I32);
+        match op {
+            isa::VuROp::Init | isa::VuROp::Xor => {
+                let (lo, hi) = self.vf(fs);
+                let x = self.lanes(lo, hi)[fsf as usize & 3];
+                let x = self.bin_k32(BinOp::And, x, 0x7F_FFFF);
+                let n = if op == isa::VuROp::Xor {
+                    let n = self.b.bin(BinOp::Xor, rv, x);
+                    self.bin_k32(BinOp::And, n, 0x7F_FFFF)
+                } else {
+                    x
+                };
+                self.b.set_reg(crate::VU0_R, n);
+            }
+            isa::VuROp::Next | isa::VuROp::Get => {
+                let rv = if op == isa::VuROp::Next {
+                    let b4 = self.bin_k32(BinOp::LShr, rv, 4);
+                    let b22 = self.bin_k32(BinOp::LShr, rv, 22);
+                    let bit = self.b.bin(BinOp::Xor, b4, b22);
+                    let bit = self.bin_k32(BinOp::And, bit, 1);
+                    let sh = self.bin_k32(BinOp::Shl, rv, 1);
+                    let n = self.or32(sh, bit);
+                    let n = self.bin_k32(BinOp::And, n, 0x7F_FFFF);
+                    self.b.set_reg(crate::VU0_R, n);
+                    n
+                } else {
+                    rv
+                };
+                let f = self.bin_k32(BinOp::Or, rv, 0x3F80_0000);
+                let (olo, ohi) = self.vf(ft);
+                let mut l = self.lanes(olo, ohi);
+                for (i, x) in l.iter_mut().enumerate() {
+                    if dest & pc_port_ir::ps2vu::lane_bit(i) != 0 {
+                        *x = f;
+                    }
+                }
+                let (lo, hi) = self.pack_lanes(l);
+                self.set_vf(ft, lo, hi);
+            }
         }
     }
 
