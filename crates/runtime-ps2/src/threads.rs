@@ -43,6 +43,10 @@ pub const SYS_SLEEP_THREAD: i32 = 0x32;
 pub const SYS_WAKEUP_THREAD: i32 = 0x33;
 pub const SYS_I_WAKEUP_THREAD: i32 = -0x34;
 pub const SYS_CANCEL_WAKEUP_THREAD: i32 = 0x35;
+pub const SYS_SUSPEND_THREAD: i32 = 0x37;
+pub const SYS_I_SUSPEND_THREAD: i32 = -0x38;
+pub const SYS_RESUME_THREAD: i32 = 0x39;
+pub const SYS_I_RESUME_THREAD: i32 = -0x3a;
 pub const SYS_I_CANCEL_WAKEUP_THREAD: i32 = -0x36;
 pub const SYS_CREATE_SEMA: i32 = 0x40;
 pub const SYS_DELETE_SEMA: i32 = 0x41;
@@ -58,6 +62,8 @@ pub const SYS_I_DELETE_SEMA: i32 = -0x49;
 pub const THS_RUN: u32 = 0x01;
 pub const THS_READY: u32 = 0x02;
 pub const THS_WAIT: u32 = 0x04;
+/// Suspended; together with [`THS_WAIT`] (0x0C) = waiting and suspended.
+pub const THS_SUSPEND: u32 = 0x08;
 pub const THS_DORMANT: u32 = 0x10;
 /// `ee_thread_status_t.waitType`: 1 = sleeping, 2 = semaphore.
 const WAIT_SLEEP: u32 = 1;
@@ -75,7 +81,7 @@ pub const THREAD_EXIT: u32 = 0xFFFF_FFE0;
 const ERR: u32 = u32::MAX; // -1
 
 /// Every syscall number handled here (others fall through to the HLE).
-pub const THREAD_CALLS: [i32; 32] = [
+pub const THREAD_CALLS: [i32; 36] = [
     SYS_CREATE_THREAD,
     SYS_DELETE_THREAD,
     SYS_START_THREAD,
@@ -98,6 +104,10 @@ pub const THREAD_CALLS: [i32; 32] = [
     SYS_I_WAKEUP_THREAD,
     SYS_CANCEL_WAKEUP_THREAD,
     SYS_I_CANCEL_WAKEUP_THREAD,
+    SYS_SUSPEND_THREAD,
+    SYS_I_SUSPEND_THREAD,
+    SYS_RESUME_THREAD,
+    SYS_I_RESUME_THREAD,
     SYS_CREATE_SEMA,
     SYS_DELETE_SEMA,
     SYS_I_DELETE_SEMA,
@@ -195,23 +205,35 @@ pub struct Deadlock;
 struct Mem<'a> {
     st: &'a mut GuestState,
     mask: u64,
+    /// Scratchpad (0x7000_0000..+16 KiB), separate from main RAM.
+    spr: &'a mut [u8],
 }
+
+const SPR_BASE: u32 = 0x7000_0000;
 
 impl Mem<'_> {
     fn r32(&self, a: u32) -> u32 {
-        u32::from_le_bytes(
-            [0, 1, 2, 3].map(|i| self.st.mem[(a.wrapping_add(i) as u64 & self.mask) as usize]),
-        )
+        u32::from_le_bytes([0, 1, 2, 3].map(|i| {
+            let x = a.wrapping_add(i);
+            match x.wrapping_sub(SPR_BASE) as usize {
+                o if o < self.spr.len() => self.spr[o],
+                _ => self.st.mem[(x as u64 & self.mask) as usize],
+            }
+        }))
     }
     fn w32(&mut self, a: u32, v: u32) {
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {
-            self.st.mem[(a.wrapping_add(i as u32) as u64 & self.mask) as usize] = b;
+            let x = a.wrapping_add(i as u32);
+            match x.wrapping_sub(SPR_BASE) as usize {
+                o if o < self.spr.len() => self.spr[o] = b,
+                _ => self.st.mem[(x as u64 & self.mask) as usize] = b,
+            }
         }
     }
 }
 
 /// Names of [`THREAD_CALLS`], same order (our own static strings).
-const NAMES: [&str; 32] = [
+const NAMES: [&str; 36] = [
     "CreateThread",
     "DeleteThread",
     "StartThread",
@@ -234,6 +256,10 @@ const NAMES: [&str; 32] = [
     "iWakeupThread",
     "CancelWakeupThread",
     "iCancelWakeupThread",
+    "SuspendThread",
+    "iSuspendThread",
+    "ResumeThread",
+    "iResumeThread",
     "CreateSema",
     "DeleteSema",
     "iDeleteSema",
@@ -358,10 +384,15 @@ impl Threads {
         }
     }
 
+    /// Ends `tid`'s wait: READY, or SUSPEND if it was waiting-suspended.
     fn make_ready(&mut self, tid: u32) {
         let seq = self.next_seq();
         if let Some(t) = self.get(tid) {
-            t.status = THS_READY;
+            t.status = if t.status & THS_SUSPEND != 0 {
+                THS_SUSPEND
+            } else {
+                THS_READY
+            };
             t.wait = Wait::None;
             t.seq = seq;
         }
@@ -386,6 +417,7 @@ impl Threads {
         st: &mut GuestState,
         rf: &RegFile,
         mask: u64,
+        spr: &mut [u8],
     ) -> Option<()> {
         let arg = |st: &GuestState, n: u8| st.reg(gpr(4 + n)) as u32;
         let (a0, a1) = (arg(st, 0), arg(st, 1));
@@ -395,8 +427,19 @@ impl Threads {
         }
         self.ensure_init();
         let me = self.live;
+        // A thread that suspended itself keeps running (hardware, observed by
+        // ps2autotests thread/suspend): the SUSPEND bit is only visible until
+        // its next kernel call other than status queries.
+        if !matches!(
+            num,
+            SYS_REFER_THREAD_STATUS | SYS_I_REFER_THREAD_STATUS | SYS_GET_THREAD_ID
+        ) {
+            if let Some(t) = self.get(me).filter(|t| t.status == THS_SUSPEND) {
+                t.status = THS_RUN;
+            }
+        }
         let v0 = match num {
-            SYS_CREATE_THREAD => self.create_thread(&Mem { st, mask }, a0),
+            SYS_CREATE_THREAD => self.create_thread(&Mem { st, mask, spr }, a0),
             SYS_DELETE_THREAD => match self.get(a0) {
                 Some(t) if t.status == THS_DORMANT && a0 != me => {
                     self.threads[a0 as usize] = None;
@@ -408,6 +451,7 @@ impl Threads {
             SYS_EXIT_THREAD | SYS_EXIT_DELETE_THREAD => {
                 if let Some(t) = self.get(me) {
                     t.status = THS_DORMANT;
+                    t.prio = t.init_prio;
                 }
                 if num == SYS_EXIT_DELETE_THREAD && me != MAIN_THREAD {
                     self.threads[me as usize] = None;
@@ -416,14 +460,41 @@ impl Threads {
                 0
             }
             SYS_TERMINATE_THREAD | SYS_I_TERMINATE_THREAD => {
-                if a0 == me || self.get(a0).is_none() {
+                if a0 == me || self.get(a0).is_none_or(|t| t.status == THS_DORMANT) {
                     ERR
                 } else {
                     self.release(st, rf, a0, ERR);
                     if let Some(t) = self.get(a0) {
                         t.status = THS_DORMANT;
+                        t.prio = t.init_prio;
+                        t.wakeups = 0;
                     }
                     a0
+                }
+            }
+            SYS_SUSPEND_THREAD | SYS_I_SUSPEND_THREAD => {
+                let id = self.resolve(a0);
+                match self.get(id) {
+                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 => {
+                        t.status |= THS_SUSPEND;
+                        t.status &= !(THS_RUN | THS_READY);
+                        id
+                    }
+                    _ => ERR,
+                }
+            }
+            SYS_RESUME_THREAD | SYS_I_RESUME_THREAD => {
+                let seq = self.next_seq();
+                match self.get(a0) {
+                    Some(t) if t.status & THS_SUSPEND != 0 && t.status != THS_DORMANT => {
+                        t.status &= !THS_SUSPEND;
+                        if t.status == 0 {
+                            t.status = THS_READY;
+                            t.seq = seq;
+                        }
+                        a0
+                    }
+                    _ => ERR,
                 }
             }
             SYS_CHANGE_THREAD_PRIORITY | SYS_I_CHANGE_THREAD_PRIORITY => {
@@ -466,7 +537,7 @@ impl Threads {
             }
             SYS_RELEASE_WAIT_THREAD | SYS_I_RELEASE_WAIT_THREAD => {
                 match self.get(a0).map(|t| t.status) {
-                    Some(THS_WAIT) => {
+                    Some(THS_WAIT | 0x0C) => {
                         self.release(st, rf, a0, ERR);
                         a0
                     }
@@ -484,7 +555,7 @@ impl Threads {
                                 Wait::Sleep => (WAIT_SLEEP, 0),
                                 Wait::Sema(s) => (WAIT_SEMA, s),
                             };
-                            let mut m = Mem { st, mask };
+                            let mut m = Mem { st, mask, spr };
                             let f = [
                                 t.status,
                                 t.entry,
@@ -520,6 +591,7 @@ impl Threads {
             }
             SYS_WAKEUP_THREAD | SYS_I_WAKEUP_THREAD => match self.get(a0).map(|t| t.wait) {
                 Some(_) if a0 == me && num == SYS_WAKEUP_THREAD => ERR,
+                Some(_) if self.get(a0).is_some_and(|t| t.status == THS_DORMANT) => ERR,
                 Some(Wait::Sleep) => {
                     self.make_ready(a0);
                     self.set_v0(st, rf, a0, a0);
@@ -540,7 +612,7 @@ impl Threads {
                 }
             }
             SYS_CREATE_SEMA => {
-                let m = Mem { st, mask };
+                let m = Mem { st, mask, spr };
                 let (max, init) = (m.r32(a0 + 4), m.r32(a0 + 8));
                 let (attr, option) = (m.r32(a0 + 16), m.r32(a0 + 20));
                 let sema = Sema {
@@ -618,7 +690,7 @@ impl Threads {
             },
             SYS_REFER_SEMA_STATUS | SYS_I_REFER_SEMA_STATUS => match self.sema(a0).cloned() {
                 Some(s) => {
-                    let mut m = Mem { st, mask };
+                    let mut m = Mem { st, mask, spr };
                     let f = [
                         s.count,
                         s.max,
@@ -719,6 +791,7 @@ impl Threads {
         let me = self.live;
         if let Some(t) = self.get(me) {
             t.status = THS_DORMANT;
+            t.prio = t.init_prio;
         }
     }
 
@@ -728,21 +801,24 @@ impl Threads {
         if self.live == 0 {
             return Ok(());
         }
-        let runnable = |t: &Thread| t.status == THS_RUN || t.status == THS_READY;
+        let live = self.live;
+        // The running thread stays eligible even right after suspending itself.
+        let runnable = |id: u32, t: &Thread| {
+            t.status == THS_RUN || t.status == THS_READY || (id == live && t.status == THS_SUSPEND)
+        };
         let Some(best_prio) = self
             .threads
             .iter()
-            .flatten()
-            .filter(|t| runnable(t))
+            .enumerate()
+            .filter_map(|(i, t)| t.as_ref().filter(|t| runnable(i as u32, t)))
             .map(|t| t.prio)
             .min()
         else {
             return Err(Deadlock);
         };
-        let live = self.live;
         let live_ok = self
             .get(live)
-            .is_some_and(|t| runnable(t) && t.prio == best_prio);
+            .is_some_and(|t| runnable(live, t) && t.prio == best_prio);
         let next = if live_ok && !self.yielded {
             live
         } else {
@@ -750,7 +826,7 @@ impl Threads {
                 .filter(|&i| {
                     self.threads[i as usize]
                         .as_ref()
-                        .is_some_and(|t| runnable(t) && t.prio == best_prio)
+                        .is_some_and(|t| runnable(i, t) && t.prio == best_prio)
                 })
                 .min_by_key(|&i| self.threads[i as usize].as_ref().map_or(0, |t| t.seq))
                 .expect("a runnable thread exists")
@@ -770,7 +846,9 @@ impl Threads {
             self.switches += 1;
         }
         if let Some(t) = self.get(next) {
-            t.status = THS_RUN;
+            if t.status == THS_READY {
+                t.status = THS_RUN;
+            }
         }
         Ok(())
     }
@@ -808,7 +886,7 @@ mod tests {
             self.st.set_reg(&self.rf, gpr(5), a1 as u64);
             assert!(self
                 .th
-                .syscall(num, &mut self.st, &self.rf, self.mask)
+                .syscall(num, &mut self.st, &self.rf, self.mask, &mut [])
                 .is_some());
             let v0 = self.st.reg(gpr(2)) as u32 as i32;
             self.th.dispatch(&mut self.st).expect("no deadlock");
@@ -850,7 +928,7 @@ mod tests {
         let mut t = T::new();
         t.call(SYS_CHANGE_THREAD_PRIORITY, 0, 5);
         let a = t.thread(1);
-        assert_eq!(t.call(SYS_WAKEUP_THREAD, a, 0), a as i32); // dormant: counted
+        assert_eq!(t.call(SYS_WAKEUP_THREAD, a, 0), -1); // dormant: refused (hardware)
         t.call(SYS_START_THREAD, a, 0); // StartThread clears the count
         assert_eq!(t.th.live(), a, "priority 1 preempts priority 5");
         t.call(SYS_SLEEP_THREAD, 0, 0);

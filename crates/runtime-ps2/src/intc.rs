@@ -14,6 +14,8 @@ use pc_port_ir::{GuestState, RegFile};
 
 pub const SYS_ADD_INTC_HANDLER: i32 = 0x10;
 pub const SYS_REMOVE_INTC_HANDLER: i32 = 0x11;
+/// `RemoveDmacHandler(channel, id)` (handled by the HLE, shares [`Chain`]).
+pub const SYS_REMOVE_DMAC_HANDLER: i32 = 19;
 pub const SYS_ENABLE_INTC: i32 = 0x14;
 pub const SYS_DISABLE_INTC: i32 = 0x15;
 pub const SYS_I_ENABLE_INTC: i32 = -0x1a;
@@ -58,10 +60,94 @@ pub struct Handler {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Intc {
+/// Ordered interrupt-handler list shared by INTC and DMAC handlers.
+///
+/// `next` of `Add*Handler` (observed on hardware by ps2autotests
+/// `kernel/ee/interrupt/*`): 0 = front of the cause's chain, an id of an
+/// existing handler of the same cause = just before that handler, anything
+/// else (-1) = back. A handler returning a negative value (as s32) stops
+/// the rest of the chain for that interrupt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Chain {
     handlers: Vec<Handler>,
     next_id: u32,
+}
+
+impl Chain {
+    pub fn len(&self) -> usize {
+        self.handlers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+
+    /// Adds a handler (see the type docs for `next`); returns its id (> 0).
+    pub fn add(&mut self, cause: u32, addr: u32, arg: u32, next: u32, enabled: bool) -> u32 {
+        self.next_id += 1;
+        let h = Handler {
+            id: self.next_id,
+            cause,
+            addr,
+            arg,
+            enabled,
+        };
+        let pos = if next == 0 {
+            self.handlers.iter().position(|x| x.cause == cause)
+        } else {
+            self.handlers
+                .iter()
+                .position(|x| x.cause == cause && x.id == next)
+        };
+        match pos {
+            Some(i) => self.handlers.insert(i, h),
+            None => self.handlers.push(h),
+        }
+        self.next_id
+    }
+
+    /// Removes handler `id` of `cause`; false if there is none.
+    pub fn remove(&mut self, cause: u32, id: u32) -> bool {
+        let n = self.handlers.len();
+        self.handlers.retain(|h| !(h.cause == cause && h.id == id));
+        self.handlers.len() != n
+    }
+
+    /// Enables/disables handler `id` of `cause`; false if there is none.
+    pub fn set_enabled(&mut self, cause: u32, id: u32, on: bool) -> bool {
+        match self
+            .handlers
+            .iter_mut()
+            .find(|h| h.cause == cause && h.id == id)
+        {
+            Some(h) => {
+                h.enabled = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Enables/disables every handler of `cause`.
+    pub fn set_cause_enabled(&mut self, cause: u32, on: bool) {
+        for h in self.handlers.iter_mut().filter(|h| h.cause == cause) {
+            h.enabled = on;
+        }
+    }
+
+    /// Enabled handlers of `cause` in chain order: (address, argument).
+    pub fn enabled(&self, cause: u32) -> Vec<(u32, u32)> {
+        self.handlers
+            .iter()
+            .filter(|h| h.cause == cause && h.enabled)
+            .map(|h| (h.addr, h.arg))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intc {
+    chain: Chain,
     /// Bit n = cause n enabled (`_EnableIntc`).
     pub mask: u32,
     pub gs_imr: u64,
@@ -78,8 +164,7 @@ pub struct Intc {
 impl Default for Intc {
     fn default() -> Self {
         Intc {
-            handlers: Vec::new(),
-            next_id: 0,
+            chain: Chain::default(),
             mask: 0,
             gs_imr: GS_IMR_RESET,
             clock: 0,
@@ -153,11 +238,7 @@ impl Intc {
         if self.mask & (1 << cause) == 0 {
             return Vec::new();
         }
-        self.handlers
-            .iter()
-            .filter(|h| h.cause == cause && h.enabled)
-            .map(|h| (h.addr, h.arg))
-            .collect()
+        self.chain.enabled(cause)
     }
 
     /// Handles an interrupt-controller syscall (sets `v0`); `None` = not one.
@@ -167,25 +248,20 @@ impl Intc {
         let bit = |c: u32| if c <= MAX_CAUSE { 1u32 << c } else { 0 };
         let v0: u64 = match num {
             // AddIntcHandler(cause, handler, next) and AddIntcHandler2(..., arg):
-            // `next` (a2) = position in the chain, ignored (appended).
+            // `next` (a2) positions the handler, see [`Chain`].
             SYS_ADD_INTC_HANDLER => {
-                if a0 > MAX_CAUSE || self.handlers.len() >= MAX_HANDLERS {
+                if a0 > MAX_CAUSE || self.chain.len() >= MAX_HANDLERS {
                     u32::MAX as i32 as i64 as u64
                 } else {
-                    self.next_id += 1;
-                    self.handlers.push(Handler {
-                        id: self.next_id,
-                        cause: a0,
-                        addr: a1,
-                        arg: a3,
-                        enabled: true,
-                    });
-                    self.next_id as u64
+                    self.chain.add(a0, a1, a3, a(2), true) as u64
                 }
             }
             SYS_REMOVE_INTC_HANDLER => {
-                self.handlers.retain(|h| !(h.cause == a0 && h.id == a1));
-                0
+                if self.chain.remove(a0, a1) {
+                    0
+                } else {
+                    u32::MAX as i32 as i64 as u64
+                }
             }
             // Returns 1 if the state changed, else 0.
             SYS_ENABLE_INTC | SYS_I_ENABLE_INTC => {
@@ -203,16 +279,10 @@ impl Intc {
             | SYS_DISABLE_INTC_HANDLER
             | SYS_I_DISABLE_INTC_HANDLER => {
                 let on = num.abs() == SYS_ENABLE_INTC_HANDLER;
-                match self
-                    .handlers
-                    .iter_mut()
-                    .find(|h| h.cause == a0 && h.id == a1)
-                {
-                    Some(h) => {
-                        h.enabled = on;
-                        0
-                    }
-                    None => u32::MAX as i32 as i64 as u64,
+                if self.chain.set_enabled(a0, a1, on) {
+                    0
+                } else {
+                    u32::MAX as i32 as i64 as u64
                 }
             }
             SYS_GS_GET_IMR | SYS_I_GS_GET_IMR => self.gs_imr,
@@ -231,6 +301,7 @@ pub fn name(num: i32) -> Option<&'static str> {
     Some(match num {
         SYS_ADD_INTC_HANDLER => "AddIntcHandler",
         SYS_REMOVE_INTC_HANDLER => "RemoveIntcHandler",
+        SYS_REMOVE_DMAC_HANDLER => "RemoveDmacHandler",
         SYS_ENABLE_INTC => "_EnableIntc",
         SYS_DISABLE_INTC => "_DisableIntc",
         SYS_I_ENABLE_INTC => "_iEnableIntc",
