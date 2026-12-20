@@ -128,3 +128,44 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad,pc-port/audio -- -D warnings
+
+  # Hardware-truth tests (DECISIONS D93): ps2autotests built from source in Docker,
+  # run in `pc-port run`, compared with output recorded on a real PS2.
+  # Informational: not part of any required check.
+  hardware-truth:
+    name: hardware-truth (ps2autotests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libudev and ALSA headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libasound2-dev
+
+      - name: Fetch ps2autotests (pinned)
+        run: |
+          git clone https://github.com/unknownbrackets/ps2autotests .ps2autotests
+          git -C .ps2autotests checkout 97469ff
+
+      - name: Build test ELFs (Docker, ps2dev)
+        run: scripts/ps2autotests/build.sh .ps2autotests "$RUNNER_TEMP/ps2at"
+
+      - name: Build pc-port
+        run: cargo build --release -p pc-port
+
+      - name: Compare with real-PS2 output
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          PCPORT_PS2AUTOTESTS="$RUNNER_TEMP/ps2at" \
+            cargo test --release -p pc-port --test ps2autotests -- --nocapture
+
+      - name: Readable per-test log
+        if: always()
+        run: scripts/ps2autotests/run.sh "$RUNNER_TEMP/ps2at" target/release/pc-port || true

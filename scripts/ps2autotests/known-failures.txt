@@ -1,0 +1,20 @@
+# ps2autotests tests that are known to fail in pc-port (DECISIONS D93).
+# One test name per line (path under src/tests/, no extension); '#' starts a comment.
+# crates/cli/tests/ps2autotests.rs: a listed test may fail; an unlisted test must pass;
+# a listed test that passes fails the harness ("remove <name> from known-failures.txt").
+cpu/ee/branchdelay
+cpu/ee_cop0/performance
+cpu/ee_fpu/arithmetic
+cpu/ee_fpu/branchdelay
+cpu/ee_fpu/fcr
+cpu/ee_fpu/muldiv
+cpu/ee_fpu/sqrt
+cpu/ee_fpu/transfer
+cpu/vu0_macro/integer
+cpu/vu0_macro/transfer
+vu/lower/branch
+vu/lower/efu
+vu/lower/fdivdelay
+vu/lower/integer
+vu/lower/random
+vu/upper/clip
