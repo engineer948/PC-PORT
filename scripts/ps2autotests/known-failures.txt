@@ -11,4 +11,3 @@ cpu/ee_fpu/sqrt
 cpu/vu0_macro/integer
 vu/lower/efu
 vu/lower/fdivdelay
-vu/upper/clip

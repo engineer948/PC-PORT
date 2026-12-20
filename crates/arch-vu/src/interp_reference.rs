@@ -94,6 +94,7 @@ impl Vu {
                 l => Some(l),
             }
         };
+        self.clip_tick();
         let effect = self.upper_ref(upper);
         // The lower op runs before `effect` is applied, so it sees the
         // pre-pair registers and the upper result wins on the same vf.
@@ -102,6 +103,7 @@ impl Vu {
             None => None,
         };
         self.apply_ref(effect);
+        self.pairs += 1;
         if uw & isa::BIT_I != 0 {
             self.i = lw;
         }
@@ -371,12 +373,13 @@ impl Vu {
             Lower::Flag { op, it, is, imm } => {
                 let m = self.vi(is) as u32;
                 let (clip, st, mac) = (
-                    self.clip & 0xFF_FFFF,
+                    self.clip_visible() & 0xFF_FFFF,
                     self.status & 0xFFF,
                     self.mac & 0xFFFF,
                 );
                 let r = match op {
                     FlagOp::Fcset => {
+                        self.clip_q.clear();
                         self.clip = imm & 0xFF_FFFF;
                         return None;
                     }
@@ -485,7 +488,7 @@ impl Vu {
             self.status = status;
         }
         if let Some(c) = e.clip {
-            self.clip = c;
+            self.clip_write(c);
         }
     }
 }

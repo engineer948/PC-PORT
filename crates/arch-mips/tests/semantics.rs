@@ -2423,8 +2423,8 @@ mod vu_sem {
         // vi registers read zero-extended (16 bits).
         assert_eq!(cfc2(3, &[(vi(3), 0x8001)]), 0x8001);
         assert_eq!(cfc2(15, &[(vi(15), 0xFFFF)]), 0xFFFF);
-        // Unmapped control registers read 0 (the destination is overwritten).
-        for rd in [19u8, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+        // Other control registers read 0 here (19/24 are constants, D93).
+        for rd in [23u8, 25, 26, 27, 28, 29, 30, 31] {
             assert_eq!(cfc2(rd, &[]), 0, "rd {rd}");
         }
     }
