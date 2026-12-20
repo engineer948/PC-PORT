@@ -1623,3 +1623,28 @@ f59ffda0, scan-injection clean; facts only, no code copied). Drive speeds and se
   agent draft used word 0; caught only by the serve-level test). CLI: `run --cd-timing real|instant` (no settings-file
   key yet). The e2e guest test (`tests/run.rs` `cd_read_completes_later…`) sleeps on `SleepThread` and is woken
   by the read's RPC_END: real timing ≈ 4 VSyncs of guest time in < 1000 instructions, instant 0.
+
+## D93 — 2026-12-20 — Hardware-truth tests: ps2autotests built from source, compared with real-PS2 output (SCHEDULE 21b)
+Source: github.com/unknownbrackets/ps2autotests commit 97469ff (ISC, `LICENSE.md`; scan-injection: only false
+positives — a code comment "new instruction" and long whitespace runs). No code of it enters our tree; the
+`.expected` files (stdout of each test on a real PS2) are the oracle. The upstream prebuilt `.elf`s are deleted
+from the build copy and never run (CLAUDE.md rule 4).
+- **Toolchain = `ps2dev/ps2dev:v1.1` (Docker Hub, pinned by digest): gcc 3.2.3 + 2020 ps2sdk.** Rejected the current
+  image (gcc 15): it keeps a `u128` in two 64-bit GPRs (no `lq`/`sq`), so every 128-bit register result printed by
+  `cpu/ee` and `cpu/ee_simd` is meaningless, and its gas refuses the o32 names `$t4..$t7`, `vi05`, two-operand
+  `divu1`, `jalr $8,$8`. gcc 3.2.3 is the generation the tests were written for: all sources build unchanged except
+  one patch (`port.py`, on a throw-away copy): the test thread gets `gp_reg = &_gp`, because this newlib reaches
+  `_impure_ptr` gp-relative and `common-ee.cpp` passes gp 0 (with gp 0 `printf` silently prints nothing). The image
+  has no `make`; `inner-build.sh` mirrors `common/common-ee.mk` and links with the toolchain's default crt0 (the 2014
+  `crt0-ee.s` needs symbols this ps2sdk no longer has). Offline build (`--network none`).
+- **Comparison (`norm.py`):** only libc printing is normalised — nan/inf → `NaN` (the 2014 printf printed every
+  exponent-255 value as NaN) and `hex/decimal` pairs → `hex/<F>` (the decimal renders the hex word beside it; the old
+  printf rounds big values differently). Hex words are compared exactly.
+- **Harness:** `scripts/ps2autotests/build.sh <checkout> <dir>` + `run.sh <dir>` (PASS/FAIL per test, diffs in
+  `<dir>/results`); `cargo test -p pc-port-cli --test ps2autotests` runs the same comparison when
+  `PCPORT_PS2AUTOTESTS=<dir>` is set (skipped otherwise) against `scripts/ps2autotests/known-failures.txt`: a listed
+  test may fail, an unlisted one must pass, a listed one that passes fails the test (keep the list honest). CI job
+  `hardware-truth` (ubuntu, not a required check) clones the pinned commit, builds, runs it.
+- **First run (before fixes):** 14/30 pass — all of `cpu/ee` except `branchdelay`, all of `cpu/ee_simd` (MMI is right
+  bit for bit), `ee_fpu` branch/compare/convert. Failing: FPU rounding/flags/FCR, branch in a delay slot, VU0
+  microprograms (`VCALLMS`, `CMSAR1` start) not implemented, COP0 performance counters.
