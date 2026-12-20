@@ -559,14 +559,16 @@ fn interrupt_bits_stall_until_stc_and_the_dma_resumes() {
     d.write(&mut mem, ch + 0x10, 4, STREAM_AT as u64);
     d.write(&mut mem, ch + 0x20, 4, (w.len() / 4) as u64);
     d.write(&mut mem, ch, 4, 0x101);
-    // Stalled after the first NOP: STR stays set, STAT.VIS + INT, cause 5.
-    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0x100);
+    // Stalled after the first NOP, STAT.VIS + INT, cause 5. The whole
+    // packet fits the VIF FIFO, so the DMA completes anyway (real PS2,
+    // intstall test) with the rest held in the VIF.
+    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0, "DMA done");
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
     assert_eq!(rd(&mut d, &mut mem, 0) & 0xC00, 0xC00);
     assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
     assert_eq!(d.vif1.base, 0, "BASE not reached yet");
-    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
     let mut stalls = 1;
-    while d.read(&mut mem, ch, 4).unwrap() & 0x100 != 0 {
+    while d.vif1.stalled() {
         d.write(&mut mem, REGS + 0x10, 4, 8); // FBRST.STC
         if d.vif1.stalled() {
             stalls += 1;
@@ -574,16 +576,9 @@ fn interrupt_bits_stall_until_stc_and_the_dma_resumes() {
         }
         assert!(stalls < 20);
     }
-    // NOP, BASE, OFFSET, MARK, STROW, MPG. MPG's stall is in the last
-    // qword: the DMA ends with MSCAL + one padding word held in the VIF.
+    // NOP, BASE, OFFSET, STROW, MPG, MSCAL stall; MARK(i) only raises the
+    // interrupt (real PS2, intstall test).
     assert_eq!(stalls, 6);
-    assert!(d.vif1.stalled());
-    assert_eq!((d.vif1.held.len(), d.vif1.vu_runs), (2, 0));
-    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
-    d.write(&mut mem, REGS + 0x10, 4, 8); // MSCAL runs, stalls (7th)
-    assert!(d.vif1.stalled());
-    assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
-    d.write(&mut mem, REGS + 0x10, 4, 8);
     assert_eq!(rd(&mut d, &mut mem, 0) & 0xC00, 0, "STC clears VIS/INT");
     assert_eq!(d.dma_transfers[DMA_VIF1], 1);
     let v = &d.vif1;
@@ -593,4 +588,57 @@ fn interrupt_bits_stall_until_stc_and_the_dma_resumes() {
     assert_eq!(d.vu1.data_read(0x155 * 16, 4), 7);
     assert_eq!(v.ofst, 0x10);
     assert_eq!(rd(&mut d, &mut mem, 0xA0), 0x155);
+}
+
+#[test]
+fn stalled_vif_fifo_overflow_suspends_the_dma_until_stc() {
+    // The FIFO holds 16 qwords (64 words) beyond the stalling code: the DMA
+    // pushes the stalled qword plus 16 more (17 qwords), then it suspends with STR set and resumes after STC.
+    let (mut d, mut mem) = setup();
+    let mut w = vec![0x8000_0000u32, 0, 0, 0];
+    w.extend(std::iter::repeat_n(0, 4 * 29));
+    put_words(&mut mem, STREAM_AT, &w);
+    let ch = DMA_CHANNELS[DMA_VIF1];
+    d.write(&mut mem, ch + 0x10, 4, STREAM_AT as u64);
+    d.write(&mut mem, ch + 0x20, 4, 30);
+    d.write(&mut mem, ch, 4, 0x101);
+    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0x100);
+    assert_eq!(
+        d.read(&mut mem, ch + 0x10, 4),
+        Some(STREAM_AT as u64 + 16 * 17)
+    );
+    assert_eq!(d.read(&mut mem, ch + 0x20, 4), Some(13));
+    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
+    d.write(&mut mem, REGS + 0x10, 4, 8);
+    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0);
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
+    assert!(!d.vif1.stalled());
+}
+
+#[test]
+fn mark_with_ibit_sets_int_and_cause_but_does_not_stall() {
+    let (mut d, mut mem) = setup();
+    let w = vec![
+        0x8000_0000 | code(0x07, 0, 0xBEEF),
+        code(0x20, 0, 0),
+        0xCCCC_CCCC,
+        0,
+    ];
+    dma_normal(&mut d, &mut mem, &w);
+    assert!(!d.vif1.stalled());
+    assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
+    assert_eq!(rd(&mut d, &mut mem, 0) & 0xC40, 0x840);
+    assert_eq!(rd(&mut d, &mut mem, 0x70), 0xCCCC_CCCC);
+}
+
+#[test]
+fn stalled_vif_reports_decode_state_and_fbrst_rst_drops_held_words() {
+    let (mut d, mut mem) = setup();
+    let w = vec![0x8000_0000, code(0x20, 0, 0), 0xAAAA_AAAA, 0];
+    dma_normal(&mut d, &mut mem, &w);
+    assert_eq!(rd(&mut d, &mut mem, 0), 0xC02);
+    assert_eq!(rd(&mut d, &mut mem, 0x70), 0, "STMASK still held");
+    d.write(&mut mem, REGS + 0x10, 4, 1); // FBRST.RST
+    assert_eq!(rd(&mut d, &mut mem, 0), 0);
+    assert!(d.vif1.held.is_empty());
 }

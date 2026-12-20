@@ -23,9 +23,6 @@ fn code(cmd: u32, num: u32, imm: u32) -> u32 {
 fn mark(v: u32) -> u32 {
     code(0x07, 0, v)
 }
-fn mark_i(v: u32) -> u32 {
-    code(0x07, 0, v) | I_BIT
-}
 
 fn setup() -> (Devices, Vec<u8>) {
     (Devices::default(), vec![0u8; MEM])
@@ -205,7 +202,7 @@ fn err_me1_turns_reserved_codes_into_nops() {
 fn err_mii_ignores_i_bits() {
     let (mut d, mut mem) = setup();
     d.write(&mut mem, VIF1_REGS + 0x20, 4, 1); // MII
-    fifo_word(&mut d, &mut mem, mark_i(1));
+    fifo_word(&mut d, &mut mem, I_BIT);
     fifo_word(&mut d, &mut mem, mark(2));
     assert_eq!(d.vif1.mark, 2);
     assert!(!d.vif1.stalled());
@@ -215,8 +212,8 @@ fn err_mii_ignores_i_bits() {
     // control: without MII the i-bit stalls after the command, raises
     // cause 5, and STC replays the held word.
     let (mut d, mut mem) = setup();
-    fifo_word(&mut d, &mut mem, mark_i(1));
-    assert_eq!(d.vif1.mark, 1, "the command itself completes");
+    // (a MARK with the i-bit does not stall on the real PS2, so NOP|i)
+    fifo_word(&mut d, &mut mem, I_BIT);
     assert!(d.vif1.stalled());
     assert_eq!(d.irq_causes & 1 << 5, 1 << 5);
     assert_eq!(
@@ -224,7 +221,7 @@ fn err_mii_ignores_i_bits() {
         STAT_INT | STAT_VIS
     );
     fifo_word(&mut d, &mut mem, mark(2));
-    assert_eq!(d.vif1.mark, 1, "word held during the stall");
+    assert_eq!(d.vif1.mark, 0, "word held during the stall");
     stc(&mut d, &mut mem);
     assert_eq!(d.vif1.mark, 2);
     assert!(!d.vif1.stalled());
@@ -260,12 +257,12 @@ fn chain_start(d: &mut Devices, mem: &mut [u8], at: usize, segs: &[Seg]) {
 }
 
 fn cnt_chain(ibit: bool) -> Vec<Seg> {
-    let first = if ibit { mark_i(0x11) } else { mark(0x11) };
+    let first = if ibit { I_BIT } else { 0 };
     vec![
         seg(
             1,
             [0, code(0x03, 0, 0x20)],
-            vec![first, code(0x02, 0, 0x10), mark(0x44), 0],
+            vec![first, mark(0x11), code(0x02, 0, 0x10), mark(0x44)],
         ),
         seg(7, [0, mark(0x55)], vec![]),
     ]
@@ -279,15 +276,15 @@ fn chain_stall_in_cnt_data_then_stc_equals_no_ibit() {
 
     let (mut b, mut mb) = setup();
     chain_start(&mut b, &mut mb, 0x2000, &cnt_chain(true));
-    // stalled after the MARK|i: STR still set, the rest of the qword
-    // (OFFSET, MARK 0x44) not yet consumed, the next tag not read.
-    assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0x100);
+    // stalled at the NOP|i: the FIFO takes the whole chain (real PS2), so
+    // the DMA is done, but MARK/OFFSET stay held in the VIF.
+    assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0);
     assert!(b.vif1.stalled());
     assert_eq!(b.irq_causes & 1 << 5, 1 << 5);
-    assert_eq!(b.vif1.mark, 0x11);
+    assert_eq!(b.vif1.mark, 0);
     assert_eq!(b.vif1.base, 0x20, "tag VIFcode BASE ran before the data");
     assert_eq!(b.vif1.ofst, 0, "OFFSET still held");
-    assert_eq!(b.dma_transfers[DMA_VIF1], 0);
+    assert_eq!(b.dma_transfers[DMA_VIF1], 1);
 
     stc(&mut b, &mut mb);
     assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0);
@@ -315,12 +312,13 @@ fn end_chain(end_data: Vec<u32>) -> Vec<Seg> {
 fn chain_stall_in_end_tag_does_not_read_further_tags() {
     let (mut d, mut mem) = setup();
     // two qwords of data: the stall happens in the first one
-    let data = vec![mark_i(0x33), mark(0x66), 0, 0, mark(0x77), 0, 0, 0];
+    let data = vec![mark(0x33), I_BIT, mark(0x66), 0, mark(0x77), 0, 0, 0];
     chain_start(&mut d, &mut mem, 0x2000, &end_chain(data));
-    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0x100);
+    // the end tag finishes the DMA even though the VIF stalls
+    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0);
     assert_eq!(d.vif1.mark, 0x33);
     assert!(d.vif1.stalled());
-    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
 
     stc(&mut d, &mut mem);
     assert_eq!(d.vif1.mark, 0x77, "held word and the 2nd qword both run");
@@ -335,7 +333,7 @@ fn chain_stall_in_last_qword_of_end_tag_ends_without_further_tags() {
     // still set during the stall is not pinned down by the spec, but after
     // STC the held word must run and the garbage tag must never be read.
     let (mut d, mut mem) = setup();
-    let data = vec![mark_i(0x33), mark(0x66), 0, 0];
+    let data = vec![mark(0x33), I_BIT, mark(0x66), 0];
     chain_start(&mut d, &mut mem, 0x2000, &end_chain(data));
     assert_eq!(d.vif1.mark, 0x33);
     assert!(d.vif1.stalled());

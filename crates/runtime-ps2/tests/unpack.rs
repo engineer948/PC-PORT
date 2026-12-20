@@ -389,13 +389,16 @@ fn mask_col_index_follows_cycle_position_capped_at_3() {
 fn mask_protect_keeps_old_data_across_cycle() {
     // First fill qwords 0..2 with 0x77, then masked unpack with WL=2:
     // p0 all protect (0xFF), p1 all data (0). n=0 protected, n=1 written.
+    // A write with every field masked reads no element (real PS2, the
+    // ps2autotests unpack test shows it for COL fields), so the first data
+    // element goes to n=1.
     let mut w = vec![unpack(0, 0, false, 3, 0), 0x77, 0x77, 0x77];
     w.push(stcycl(2, 2));
     w.extend(stmask(0x0000_00FF));
     w.extend([unpack(0, 0, true, 2, 0), 5, 6]);
     let d = run(&w);
     assert_eq!(q(&d, 0), [0x77; 4]); // protected
-    assert_eq!(q(&d, 1), [6; 4]); // data (the second element, n=1)
+    assert_eq!(q(&d, 1), [5; 4]); // data (the first element, n=1)
     assert_eq!(q(&d, 2), [0x77; 4]);
 }
 

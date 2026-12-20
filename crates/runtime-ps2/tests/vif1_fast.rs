@@ -34,7 +34,8 @@ fn code(cmd: u32, num: u32, imm: u32) -> u32 {
 /// Random VIFcodes with their data words.
 fn stream(r: &mut Rng) -> Vec<u32> {
     let (mut cl, mut wl) = (1u32, 1u32);
-    let mut w = vec![code(0x01, 0, 0x0101)];
+    let mut mask = 0u32;
+    let mut w = vec![code(0x01, 0, 0x0101), code(0x20, 0, 0), 0];
     for _ in 0..60 {
         let ibit = if r.below(8) == 0 { 0x8000_0000 } else { 0 };
         match r.below(10) {
@@ -42,7 +43,10 @@ fn stream(r: &mut Rng) -> Vec<u32> {
                 (cl, wl) = (r.below(5) as u32, r.below(5) as u32);
                 w.push(ibit | code(0x01, 0, wl << 8 | cl));
             }
-            1 => w.extend([ibit | code(0x20, 0, 0), r.next() as u32]),
+            1 => {
+                mask = r.next() as u32;
+                w.extend([ibit | code(0x20, 0, 0), mask]);
+            }
             2 => {
                 w.push(ibit | code(0x30 + r.below(2) as u32, 0, 0));
                 w.extend((0..4).map(|_| r.next() as u32));
@@ -87,8 +91,17 @@ fn stream(r: &mut Rng) -> Vec<u32> {
                 let imm =
                     r.below(0x400) as u32 | (r.below(2) as u32) << 14 | (r.below(2) as u32) << 15;
                 w.push(ibit | code(0x60 | m << 4 | vn << 2 | vl, num, imm));
-                let (ecl, ewl) = if cl == 0 || wl == 0 { (1, 1) } else { (cl, wl) };
-                let reads = (0..num).filter(|&n| !(ecl < ewl && n % ewl >= ecl)).count() as u32;
+                // A write reads no element when it fills (CL < WL) or when
+                // all four of its fields are masked (real PS2 rules).
+                let reads = (0..num)
+                    .filter(|&n| {
+                        let p = if wl == 0 { n.min(3) } else { (n % wl).min(3) };
+                        let fill = wl != 0 && cl < wl && n % wl >= cl;
+                        let all_masked =
+                            m == 1 && (0..4).all(|c| (mask >> (2 * (4 * p + c))) & 3 != 0);
+                        !(fill || all_masked)
+                    })
+                    .count() as u32;
                 let eb = if vl == 3 {
                     2
                 } else {
