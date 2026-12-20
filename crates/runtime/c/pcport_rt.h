@@ -134,8 +134,10 @@ static inline uint32_t pcp_f_addf(uint32_t a, uint32_t b, uint32_t *fl) {
     } else {
         s1 = sb; e1 = eb; m1 = mb; s2 = sa; e2 = ea; m2 = ma;
     }
-    big = m1 << 32;
     d = (unsigned)(e1 - e2);
+    /* D93: a far smaller operand is dropped entirely (no sticky bit). */
+    if (d >= 25) return s1 | ((uint32_t)e1 << 23) | ((uint32_t)m1 & UINT32_C(0x7FFFFF));
+    big = m1 << 32;
     wide = m2 << 32;
     if (d >= 64) {
         small = 1;
@@ -177,12 +179,30 @@ static inline uint32_t pcp_f_mulou(uint32_t a, uint32_t b) {
     return fl;
 }
 
+/* Like pcp_f_norm for v with more than 24 significant bits, rounded to
+ * nearest, ties to even; sticky = non-zero bits below v (D93). */
+static inline uint32_t pcp_f_norm_rn(uint32_t s, int e, uint64_t v, int k, int sticky) {
+    uint32_t fl;
+    int p = pcp_f_top(v), sh = p - 23;
+    uint64_t m = v >> sh, rest = v & ((UINT64_C(1) << sh) - 1), half = UINT64_C(1) << (sh - 1);
+    if (rest > half || (rest == half && (sticky || (m & 1)))) m += 1;
+    e += p - 23 - k;
+    if (m == (UINT64_C(1) << 24)) {
+        m >>= 1;
+        e += 1;
+    }
+    return pcp_f_packf(s, e, m, &fl);
+}
+
 static inline uint32_t pcp_f_div(uint32_t a, uint32_t b) {
     uint32_t s = (a ^ b) & PCP_F_SIGN;
     int ea = pcp_f_exp(a), eb = pcp_f_exp(b);
+    uint64_t n, y;
     if (eb == 0) return s | UINT32_C(0x7FFFFFFF);
     if (ea == 0) return s;
-    return pcp_f_norm(s, ea - eb + 127, (pcp_f_man(a) << 25) / pcp_f_man(b), 2);
+    n = pcp_f_man(a) << 40;
+    y = pcp_f_man(b);
+    return pcp_f_norm_rn(s, ea - eb + 127, n / y, 17, n % y != 0);
 }
 
 /* Floor of the square root, bit by bit. */
@@ -212,7 +232,10 @@ static inline uint32_t pcp_f_sqrt(uint32_t a, uint32_t b_unused) {
         m <<= 1;
         ue -= 1;
     }
-    return pcp_f_norm(0, ue / 2 + 127, pcp_isqrt(m << 23), 0);
+    {
+        uint64_t v = m << 39, r = pcp_isqrt(v);
+        return pcp_f_norm_rn(0, ue / 2 + 127, r, 8, r * r != v);
+    }
 }
 
 static inline uint32_t pcp_f_rsqrt(uint32_t a, uint32_t b) { return pcp_f_div(a, pcp_f_sqrt(b, b)); }
@@ -250,7 +273,14 @@ static inline uint64_t pcp_f_key(uint32_t x) {
 static inline uint32_t pcp_f_ceq(uint32_t a, uint32_t b) { return pcp_f_key(a) == pcp_f_key(b); }
 static inline uint32_t pcp_f_clt(uint32_t a, uint32_t b) { return pcp_f_key(a) < pcp_f_key(b); }
 static inline uint32_t pcp_f_cle(uint32_t a, uint32_t b) { return pcp_f_key(a) <= pcp_f_key(b); }
-static inline uint32_t pcp_f_max(uint32_t a, uint32_t b) { return pcp_f_key(b) > pcp_f_key(a) ? b : a; }
-static inline uint32_t pcp_f_min(uint32_t a, uint32_t b) { return pcp_f_key(b) < pcp_f_key(a) ? b : a; }
+/* MAX.S / MIN.S: sign-magnitude integer order, -0 < +0 (D93). */
+static inline uint32_t pcp_f_max(uint32_t a, uint32_t b) {
+    int32_t x = (int32_t)a, y = (int32_t)b;
+    return (uint32_t)((x < 0 && y < 0) ? (x < y ? x : y) : (x > y ? x : y));
+}
+static inline uint32_t pcp_f_min(uint32_t a, uint32_t b) {
+    int32_t x = (int32_t)a, y = (int32_t)b;
+    return (uint32_t)((x < 0 && y < 0) ? (x > y ? x : y) : (x < y ? x : y));
+}
 
 #endif /* PCPORT_RT_H */

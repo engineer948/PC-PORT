@@ -153,7 +153,12 @@ pub const VU0_R_MASK: u32 = 0x7F_FFFF;
 /// FCR31 condition bit.
 pub const FCR31_C: u32 = 1 << 23;
 /// FCR0 (implementation/revision) as read by `cfc1 rt, $0` (UNVERIFIED).
-pub const FCR0_VALUE: u32 = 0x2E00;
+pub const FCR0_VALUE: u32 = 0x2E30;
+/// FCR31 bits a CFC1 returns (C, cause I/D/O/U, sticky SI/SD/SO/SU) — the
+/// rest reads as [`FCR31_READ_ONES`] (real-PS2 output, D93).
+pub const FCR31_READ_MASK: u32 = 0x0083_C078;
+/// FCR31 bits that always read as 1 (D93).
+pub const FCR31_READ_ONES: u32 = 0x0100_0001;
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
 

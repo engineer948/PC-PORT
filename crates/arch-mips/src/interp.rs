@@ -447,15 +447,16 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             set_gpr(st, rt, sx32(v));
         }
         Op::Cfc1 { rt, fs } => {
-            let v = match fs {
-                31 => st.reg(crate::FCR31) as u32,
-                0 => crate::FCR0_VALUE,
-                _ => 0,
+            // D93: fs 0..15 read FCR0, 16..31 read FCR31 (masked).
+            let v = if fs < 16 {
+                crate::FCR0_VALUE
+            } else {
+                st.reg(crate::FCR31) as u32 & crate::FCR31_READ_MASK | crate::FCR31_READ_ONES
             };
             set_gpr(st, rt, sx32(v as u64));
         }
         Op::Ctc1 { rt, fs } => {
-            if fs == 31 {
+            if fs >= 16 {
                 set(st, crate::FCR31, gpr(st, rt) as u32 as u64);
             }
         }
@@ -778,6 +779,25 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
     Ok(())
 }
 
+/// MADD/MSUB(A): `acc ± fs·ft`; an overflowing product (±max) is the result
+/// itself, the accumulator is not added (real-PS2 output, D93).
+fn madd(acc: u32, a: u32, b: u32, sub: bool) -> u32 {
+    use pc_port_ir::ps2float as pf;
+    let (p, f) = pf::mul_flags(a, b);
+    if f & pf::FLAG_O != 0 {
+        if sub {
+            p ^ 0x8000_0000
+        } else {
+            p
+        }
+    } else if sub {
+        pf::sub(acc, p)
+    } else {
+        pf::add(acc, p)
+    }
+}
+
+
 /// FPU arithmetic on bit patterns (`pc_port_ir::ps2float`).
 fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
     use pc_port_ir::ps2float as pf;
@@ -807,10 +827,10 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
         Fpu::Adda => set_acc(st, pf::add(a, b)),
         Fpu::Suba => set_acc(st, pf::sub(a, b)),
         Fpu::Mula => set_acc(st, pf::mul(a, b)),
-        Fpu::Madd => dst(st, pf::add(acc, pf::mul(a, b))),
-        Fpu::Msub => dst(st, pf::sub(acc, pf::mul(a, b))),
-        Fpu::Madda => set_acc(st, pf::add(acc, pf::mul(a, b))),
-        Fpu::Msuba => set_acc(st, pf::sub(acc, pf::mul(a, b))),
+        Fpu::Madd => dst(st, madd(acc, a, b, false)),
+        Fpu::Msub => dst(st, madd(acc, a, b, true)),
+        Fpu::Madda => set_acc(st, madd(acc, a, b, false)),
+        Fpu::Msuba => set_acc(st, madd(acc, a, b, true)),
         Fpu::CvtWS => dst(st, pf::cvt_w_s(a)),
         Fpu::CvtSW => dst(st, pf::cvt_s_w(a)),
         Fpu::Max => dst(st, pf::max(a, b)),

@@ -578,16 +578,21 @@ impl Lifter {
                 self.b.set_reg(crate::fpr(fs), v);
             }
             Op::Cfc1 { rt, fs } => {
-                let v = match fs {
-                    31 => self.b.get_reg(crate::FCR31, Ty::I32),
-                    0 => self.k32(crate::FCR0_VALUE),
-                    _ => self.k32(0),
+                // D93: fs 0..15 read FCR0, 16..31 read FCR31 (masked).
+                let v = if fs < 16 {
+                    self.k32(crate::FCR0_VALUE)
+                } else {
+                    let f = self.b.get_reg(crate::FCR31, Ty::I32);
+                    let m = self.k32(crate::FCR31_READ_MASK);
+                    let f = self.b.bin(BinOp::And, f, m);
+                    let ones = self.k32(crate::FCR31_READ_ONES);
+                    self.b.bin(BinOp::Or, f, ones)
                 };
                 let v = self.sx64(v);
                 self.set_gpr(rt, v);
             }
             Op::Ctc1 { rt, fs } => {
-                if fs == 31 {
+                if fs >= 16 {
                     let v = self.gpr32(rt);
                     self.b.set_reg(crate::FCR31, v);
                 }
@@ -2401,7 +2406,20 @@ impl Lifter {
             Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
                 let p = self.b.fp(FpOp::Mul, fsv, ftv);
                 let sub = matches!(op, Fpu::Msub | Fpu::Msuba);
-                let v = self.b.fp(if sub { FpOp::Sub } else { FpOp::Add }, acc, p);
+                let sum = self.b.fp(if sub { FpOp::Sub } else { FpOp::Add }, acc, p);
+                // D93: an overflowing product (±max) is the result itself.
+                let ou = self.b.fp(FpOp::MulOu, fsv, ftv);
+                let two = self.k32(2);
+                let o = self.b.bin(BinOp::And, ou, two);
+                let zero = self.k32(0);
+                let ovf = self.b.cmp(Cond::Ne, o, zero);
+                let pv = if sub {
+                    let sign = self.k32(0x8000_0000);
+                    self.b.bin(BinOp::Xor, p, sign)
+                } else {
+                    p
+                };
+                let v = self.b.select(ovf, pv, sum);
                 if matches!(op, Fpu::Madd | Fpu::Msub) {
                     dst(self, v)
                 } else {

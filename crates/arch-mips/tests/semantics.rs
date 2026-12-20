@@ -1189,6 +1189,32 @@ mod fpu_sem {
         assert_eq!(f(&c, 4), 0x4040_0000); // 3.0
     }
 
+    /// Real-PS2 values (ps2autotests cpu/ee_fpu/muldiv, D93): an overflowing
+    /// product is the MADD/MSUB result itself; the accumulator is ignored.
+    #[test]
+    fn madd_msub_overflowing_product_wins() {
+        let mut c = Cpu::new(&[
+            fop(Fpu::Madd, 6, 1, 1),  // -max + (max·max = +max) -> +max
+            fop(Fpu::Msub, 7, 1, 1),  // -max - (+max) -> -max
+            fop(Fpu::Madda, 0, 1, 2), // ACC = -max + (max·-max = -max) -> -max
+            fop(Fpu::Msuba, 0, 3, 3), // ACC = -max - (2^128·2^128) -> -max
+        ]);
+        setf(&mut c, 1, 0x7FFF_FFFF);
+        setf(&mut c, 2, 0xFFFF_FFFF);
+        setf(&mut c, 3, 0x7F80_0000);
+        c.st.regs[FACC.0 as usize] = 0xFFFF_FFFF;
+        c.ok();
+        assert_eq!(f(&c, 6), 0x7FFF_FFFF);
+        c.ok();
+        assert_eq!(f(&c, 7), 0xFFFF_FFFF);
+        c.st.regs[FACC.0 as usize] = 0x7FFF_FFFF;
+        c.ok();
+        assert_eq!(c.st.reg(FACC) as u32, 0xFFFF_FFFF);
+        c.st.regs[FACC.0 as usize] = 0x7F80_0000;
+        c.ok();
+        assert_eq!(c.st.reg(FACC) as u32, 0xFFFF_FFFF);
+    }
+
     #[test]
     fn accumulator_ops() {
         // ACC = 1.0 * 2.0 (mula) = 2.0; madda +1.5*2.25 (3.375) = 5.375;
@@ -1251,20 +1277,23 @@ mod fpu_sem {
         ]);
         setf(&mut c, 1, ONE);
         setf(&mut c, 2, 0x4000_0000);
-        c.st.regs[FCR31.0 as usize] = 0x0000_0F81; // junk in other bits
+        // Flag bits (readable) plus junk that CFC1 masks off (D93: reads are
+        // `fcr31 & 0x0083C078 | 0x01000001`).
+        c.st.regs[FCR31.0 as usize] = 0x0001_4F88;
         c.ok();
         c.ok();
-        assert_eq!(c.r(V0), 0x0080_0F81, "c.eq.s sets C, keeps other bits");
+        assert_eq!(c.r(V0), 0x0181_4009, "c.eq.s sets C, keeps other bits");
         c.ok();
         c.ok();
-        assert_eq!(c.r(3), 0x0080_0F81);
+        assert_eq!(c.r(3), 0x0181_4009);
         c.ok();
         c.ok();
-        assert_eq!(c.r(6), 0x0000_0F81, "c.le.s false clears C");
+        assert_eq!(c.r(6), 0x0101_4009, "c.le.s false clears C");
         c.ok();
         c.ok();
         c.ok();
-        assert_eq!(c.r(7), 0x0000_0F81);
+        assert_eq!(c.r(7), 0x0101_4009);
+        assert_eq!(c.st.regs[FCR31.0 as usize], 0x0001_4F88, "unreadable bits are kept");
     }
 
     #[test]
@@ -1272,19 +1301,26 @@ mod fpu_sem {
         let mut c = Cpu::new(&[
             Op::Ctc1 { rt: A0, fs: 31 },
             Op::Cfc1 { rt: V0, fs: 31 },
-            Op::Ctc1 { rt: A0, fs: 5 }, // ignored
-            Op::Cfc1 { rt: 3, fs: 5 },  // reads 0
+            Op::Ctc1 { rt: A0, fs: 5 }, // ignored (fs < 16)
+            Op::Cfc1 { rt: 3, fs: 5 },  // fs 0..15 read FCR0
             Op::Cfc1 { rt: A1, fs: 0 }, // FCR0 constant
+            Op::Ctc1 { rt: 7, fs: 20 }, // fs 16..31 = FCR31
+            Op::Cfc1 { rt: 6, fs: 17 },
         ]);
-        c.set(A0, 0xFFFF_FFFF_8080_0001);
+        // Real-PS2 values (ps2autotests cpu/ee_fpu/fcr + transfer, D93).
+        c.set(A0, 0xFFFF_FFFF_FFFF_FFFF);
+        c.set(7, 0x0000_007C);
         c.set(3, 99);
         for _ in 0..5 {
             c.ok();
         }
-        assert_eq!(c.st.regs[FCR31.0 as usize], 0x8080_0001);
-        assert_eq!(c.r(V0), 0xFFFF_FFFF_8080_0001, "cfc1 sign-extends");
-        assert_eq!(c.r(3), 0);
-        assert_eq!(c.r(A1), 0x2E00);
+        assert_eq!(c.st.regs[FCR31.0 as usize], 0xFFFF_FFFF);
+        assert_eq!(c.r(V0), 0x0183_C079, "cfc1 masks: & 0x0083C078 | 0x01000001");
+        assert_eq!(c.r(3), 0x2E30);
+        assert_eq!(c.r(A1), 0x2E30);
+        c.ok();
+        c.ok();
+        assert_eq!(c.r(6), 0x0100_0079);
     }
 
     /// `bc1x` at 0x1000 (off 3 -> 0x1010) with the C bit preset; the slot does
@@ -1654,16 +1690,17 @@ mod vu_sem {
         // 1.0 + 2^-24 (0x33800000) = 1 + 2^-24 -> 1.0 (not rounded up);
         // 1.0 + 2^-23 (0x34000000) = 0x3F800001 exactly;
         // 1.0 - 2^-24 (0xB3800000) = 0x3F7FFFFF exactly;
-        // 1.0 - 2^-25 (0xB3000000) = 0.1111..1b (25 ones) truncates to 0x3F7FFFFF
-        // (round-to-nearest would give 1.0).
+        // 1.0 - 1.25·2^-24 (0xB3A00000) = 1 - 2^-24 - 2^-26 truncates to
+        // 0x3F7FFFFE (round-to-nearest would give 0x3F7FFFFF). (An operand 25+
+        // exponents smaller is dropped entirely, D93: 1.0 - 2^-25 = 1.0.)
         let r = one(
             VuArith::Add,
             VuSrc::Vec,
             XYZW,
             [ONE; 4],
-            [0x3380_0000, 0x3400_0000, 0xB380_0000, 0xB300_0000],
+            [0x3380_0000, 0x3400_0000, 0xB380_0000, 0xB3A0_0000],
         );
-        assert_eq!(r, [ONE, 0x3F80_0001, 0x3F7F_FFFF, 0x3F7F_FFFF]);
+        assert_eq!(r, [ONE, 0x3F80_0001, 0x3F7F_FFFF, 0x3F7F_FFFE]);
         // 1.5 * (1 + 2^-23) = 1.5 + 2^-23 + 2^-24: truncation gives 0x3FC00001,
         // IEEE nearest-even would give 0x3FC00002.
         let r = one(
@@ -1881,8 +1918,8 @@ mod vu_sem {
         assert_eq!(getr(&c, VU0_STATUS), 0x820);
         // Field selection and truncation: vf1 = (1,2,3,4), vf2 = (5,6,7,8);
         // vdiv Q, vf1w, vf2y = 4/6 = 2/3 = 1.0101..b * 2^-1: 23 fraction bits
-        // 0101 0101 0101 0101 0101 010 = 0x2AAAAA, exponent 126 -> 0x3F2AAAAA
-        // (round to nearest would give 0x3F2AAAAB). The old I/D (0x30) are
+        // 0101 0101 0101 0101 0101 010|1.. -> rounded to nearest 0x2AAAAB,
+        // exponent 126 -> 0x3F2AAAAB (DIV rounds to nearest, D93). The old I/D (0x30) are
         // replaced by 0; Z/S/U/O (0xF) and the sticky bits (0xFC0) stay.
         let c = flagged(
             div_op(1, 3, 2, 1),
@@ -1891,7 +1928,7 @@ mod vu_sem {
             0,
             0xFFF,
         );
-        assert_eq!(getr(&c, VU0_Q), 0x3F2A_AAAA);
+        assert_eq!(getr(&c, VU0_Q), 0x3F2A_AAAB);
         assert_eq!(getr(&c, VU0_STATUS), 0xFCF);
         // Exact: vf1.y = 6 over vf2.w = 2 = 3.
         let c = flagged(

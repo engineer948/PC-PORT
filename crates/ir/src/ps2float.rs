@@ -11,11 +11,18 @@
 //! against hardware):
 //! - no NaN / infinity: exponent 255 is an ordinary exponent;
 //! - denormal inputs (exponent 0) are ±0 (sign kept);
-//! - results are rounded toward zero (truncated) to 24 significant bits;
+//! - add/sub/mul results are rounded toward zero (truncated) to 24
+//!   significant bits; DIV and SQRT round to nearest (ties to even) — D93,
+//!   checked against real-PS2 output (ps2autotests `cpu/ee_fpu`);
+//! - add/sub: an operand whose exponent is 25 or more below the other one's
+//!   contributes nothing (the larger operand is returned unchanged; D93);
 //! - overflow saturates to ±max (`sign | 0x7FFF_FFFF`), underflow gives ±0;
 //! - an exact zero sum is +0 unless both operands are -0;
 //! - x / 0 gives ±max with the sign of `sign(x) ^ sign(0)` (also for 0 / 0);
-//! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b) with both steps truncated.
+//! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b), both steps rounded to
+//!   nearest (hardware differs in some last-bit cases, D93);
+//! - MAX/MIN compare the bit patterns as sign-magnitude integers (-0 < +0,
+//!   denormals by value; D93).
 //!
 //! FCR31 exception flags are not modelled. `add_flags` / `mul_flags` report
 //! underflow/overflow of the final pack step for the VU MAC flags (D54).
@@ -97,8 +104,13 @@ pub fn add_flags(a: u32, b: u32) -> (u32, u32) {
     };
     // 32 extra low bits; bits shifted out of the smaller operand are jammed
     // into bit 0 (sticky), which keeps truncation exact.
-    let big = m1 << 32;
     let d = (e1 - e2) as u32;
+    // D93 (real-PS2 output): a far smaller operand is dropped entirely —
+    // no sticky bit, so `max - 1` stays `max`.
+    if d >= 25 {
+        return (s1 | (e1 as u32) << 23 | (m1 as u32 & 0x7F_FFFF), 0);
+    }
+    let big = m1 << 32;
     let wide = m2 << 32;
     let small = if d >= 64 {
         1
@@ -142,9 +154,30 @@ pub fn div(a: u32, b: u32) -> u32 {
     let Some(x) = ma else {
         return s;
     };
-    // q = floor(x · 2^25 / y) ∈ (2^24, 2^26); its bit 25 has weight
-    // 2^(ea - eb) (x / y ∈ (1/2, 2)).
-    norm(s, ea - eb + 127, (x << 25) / y, 2)
+    // q = floor(x · 2^40 / y) ∈ (2^39, 2^41); its bit 40 has weight
+    // 2^(ea - eb) (x / y ∈ (1/2, 2)). Rounded to nearest (D93).
+    let n = x << 40;
+    norm_rn(s, ea - eb + 127, n / y, 17, n % y != 0)
+}
+
+/// Like [`norm`] for `v` with more than 24 significant bits, but rounded to
+/// nearest, ties to even; `sticky` = non-zero bits below `v` (D93).
+fn norm_rn(s: u32, e: i32, v: u64, k: i32, sticky: bool) -> u32 {
+    let p = top(v);
+    debug_assert!(p > 23);
+    let sh = p - 23;
+    let mut m = v >> sh;
+    let rest = v & ((1u64 << sh) - 1);
+    let half = 1u64 << (sh - 1);
+    if rest > half || (rest == half && (sticky || m & 1 == 1)) {
+        m += 1;
+    }
+    let mut e = e + (p - 23 - k);
+    if m == 1 << 24 {
+        m >>= 1;
+        e += 1;
+    }
+    pack_f(s, e, m).0
 }
 
 /// Floor of the square root (bit by bit, as in `pcp_isqrt`).
@@ -177,9 +210,11 @@ pub fn sqrt(a: u32) -> u32 {
         m <<= 1;
         ue -= 1;
     }
-    // sqrt(m · 2^-23) · 2^23 = sqrt(m · 2^23) ∈ [2^23, 2^24·√2).
-    let r = isqrt(m << 23);
-    norm(0, ue / 2 + 127, r, 0)
+    // sqrt(m · 2^-23) · 2^31 = sqrt(m · 2^39) ∈ [2^31, 2^32·√2): 8 extra
+    // bits, rounded to nearest (D93).
+    let v = m << 39;
+    let r = isqrt(v);
+    norm_rn(0, ue / 2 + 127, r, 8, r * r != v)
 }
 
 pub fn rsqrt(a: u32, b: u32) -> u32 {
@@ -243,20 +278,16 @@ pub fn c_le(a: u32, b: u32) -> bool {
     key(a) <= key(b)
 }
 
-/// MAX.S / MIN.S: one operand's bit pattern; `a` on ties.
+/// MAX.S / MIN.S: one operand's bit pattern, compared as sign-magnitude
+/// integers (two negatives: the smaller pattern is the larger value), so
+/// -0 < +0 and denormals keep their order (D93, real-PS2 output).
 pub fn max(a: u32, b: u32) -> u32 {
-    if key(b) > key(a) {
-        b
-    } else {
-        a
-    }
+    let (x, y) = (a as i32, b as i32);
+    (if x < 0 && y < 0 { x.min(y) } else { x.max(y) }) as u32
 }
 pub fn min(a: u32, b: u32) -> u32 {
-    if key(b) < key(a) {
-        b
-    } else {
-        a
-    }
+    let (x, y) = (a as i32, b as i32);
+    (if x < 0 && y < 0 { x.max(y) } else { x.min(y) }) as u32
 }
 
 #[cfg(test)]
@@ -303,13 +334,13 @@ mod tests {
     /// Truncation instead of round-to-nearest.
     #[test]
     fn results_are_truncated() {
-        // 1/3: IEEE nearest is 0x3EAAAAAB; truncated is ...AA.
-        assert_eq!(div(ONE, f(3.0)), 0x3EAA_AAAA);
-        // 2/3 likewise (nearest 0x3F2AAAAB).
-        assert_eq!(div(TWO, f(3.0)), 0x3F2A_AAAA);
-        // 1 - 2^-30: nearest gives 1.0, truncation the largest float below 1.
-        assert_eq!(sub(ONE, f(2f32.powi(-30))), 0x3F7F_FFFF);
-        // 1 + 2^-30 stays 1.0.
+        // DIV rounds to nearest (D93): 1/3 = 0x3EAAAAAB, 2/3 = 0x3F2AAAAB.
+        assert_eq!(div(ONE, f(3.0)), 0x3EAA_AAAB);
+        assert_eq!(div(TWO, f(3.0)), 0x3F2A_AAAB);
+        // 1 - 1.25·2^-24 truncates to 0x3F7FFFFE (nearest: ...FF).
+        assert_eq!(sub(ONE, 0x33A0_0000), 0x3F7F_FFFE);
+        // 1 ± 2^-30: an operand 25+ exponents smaller is dropped (D93).
+        assert_eq!(sub(ONE, f(2f32.powi(-30))), ONE);
         assert_eq!(add(ONE, f(2f32.powi(-30))), ONE);
         // 16777217 is not representable: truncated to 16777216.
         assert_eq!(cvt_s_w(16_777_217), f(16_777_216.0));
@@ -353,8 +384,13 @@ mod tests {
     fn max_min_and_compares_order_signed_values() {
         assert_eq!(max(f(-1.0), f(-2.0)), f(-1.0));
         assert_eq!(min(f(-1.0), f(-2.0)), f(-2.0));
-        assert_eq!(max(0, SIGN), 0); // tie → a
-        assert_eq!(max(SIGN, 0), SIGN);
+        // -0 < +0 for MAX/MIN (D93, real PS2).
+        assert_eq!(max(0, SIGN), 0);
+        assert_eq!(max(SIGN, 0), 0);
+        assert_eq!(min(0, SIGN), SIGN);
+        assert_eq!(min(SIGN, 0), SIGN);
+        // Denormals keep their order.
+        assert_eq!(max(0, 1), 1);
         assert!(c_le(f(-0.0), 0) && c_le(0, f(-0.0)));
         assert!(!c_lt(f(3.0), f(3.0)));
     }
@@ -379,7 +415,6 @@ mod tests {
             let (fa, fb) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
             for (op, exact, got) in [
                 ("mul", fa * fb, mul(a, b)),
-                ("div", fa / fb, div(a, b)),
                 ("add", fa + fb, add(a, b)),
             ] {
                 if exact == 0.0 {
@@ -394,6 +429,42 @@ mod tests {
                 );
                 assert_eq!(g.is_sign_negative(), exact < 0.0, "{op} sign");
             }
+        }
+    }
+
+    /// Values printed by a real PS2 (ps2autotests `cpu/ee_fpu`, D93).
+    #[test]
+    fn real_ps2_values() {
+        // A far smaller operand is dropped: max - 1 = max, 2^128(1+ulp) - 1.
+        assert_eq!(sub(MAX, ONE), MAX);
+        assert_eq!(add(0xFFFF_FFFF, ONE), 0xFFFF_FFFF);
+        assert_eq!(sub(0x7F80_0001, ONE), 0x7F80_0001);
+        assert_eq!(sub(ONE, 0x7F80_0001), 0xFF80_0001);
+        // DIV and SQRT round to nearest.
+        assert_eq!(div(ONE, 0x3FFF_FFFF), 0x3F00_0001);
+        assert_eq!(sqrt(0x3FFF_FFFF), 0x3FB5_04F3);
+        assert_eq!(sqrt(MAX), 0x5FB5_04F3);
+        assert_eq!(sqrt(0xDEAD_BEEF), 0x4F15_2108);
+        assert_eq!(rsqrt(ONE, f(25.0)), 0x3E4C_CCCD);
+        // MAX/MIN on signed zeros.
+        assert_eq!(max(SIGN, 0), 0);
+        assert_eq!(min(0, SIGN), SIGN);
+    }
+
+    /// DIV/SQRT: the nearest float (checked against f64).
+    #[test]
+    fn div_sqrt_round_to_nearest() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mk = |v: u64| ((v as u32) & 0x807F_FFFF) | (120 + (v >> 40) as u32 % 21) << 23;
+            let (a, b) = (mk(x), mk(x.rotate_left(23)));
+            let q = (f32::from_bits(a) as f64 / f32::from_bits(b) as f64) as f32;
+            assert_eq!(div(a, b), q.to_bits(), "div {a:#x} {b:#x}");
+            let r = (f32::from_bits(a & 0x7FFF_FFFF) as f64).sqrt() as f32;
+            assert_eq!(sqrt(a), r.to_bits(), "sqrt {a:#x}");
         }
     }
 }
