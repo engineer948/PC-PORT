@@ -521,7 +521,7 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         } => {
             use isa::VuMemOp as M;
             // Pre-decrement (LQD/SQD) before the access, post-increment
-            // (LQI/SQI) after it; register 0 never changes (D96).
+            // (LQI/SQI) after it; register 0 never changes (D93).
             if matches!(op, M::Lqd | M::Sqd) && r & 15 != 0 {
                 let v = vi(st, r).wrapping_sub(1);
                 set_vi(st, r, v);

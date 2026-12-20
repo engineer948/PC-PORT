@@ -297,7 +297,7 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // + 32 MMI part 1 + plzcw (D65) = 304.
     // D66: + mult1/multu1/madd1/maddu1/div1/divu1 + pmfhl.slw/sh + 28 perm
     // + 6 immediate shifts + 17 hi/lo + qfsrv + mfsa/mtsa/mtsab/mtsah = 368.
-    // D96: + vilwr/viswr/vlqi/vsqi/vlqd/vsqd + vrnext/vrget/vrinit/vrxor = 378.
+    // D93: + vilwr/viswr/vlqi/vsqi/vlqd/vsqd + vrnext/vrget/vrinit/vrxor = 378.
     assert_eq!(names.len(), 378, "{names:?}");
 }
 
@@ -447,7 +447,7 @@ fn reserved_words() {
         0x4BE2_09FF,    // VCLIPw with dest xyzw (only xyz decodes, D54)
         0x4B82_09FF,    // VCLIPw with dest xy
         0x4BE0_02BF,    // special2 index 0x2B (VMAX is special1 only; no VMAXA)
-        0x4A00_047C,    // special2 0x44 (past VRXOR; no VU0 macro op, D96)
+        0x4A00_047C,    // special2 0x44 (past VRXOR; no VU0 macro op, D93)
         0x4842_8002,    // CFC2-form with a stray bit 1
         0x48C4_8004,    // CTC2-form with a stray bit 2
         0x4A00_002E,    // VOPMSUB with dest != xyz (D51)

@@ -48,9 +48,9 @@ pub enum Kind {
     VuNop(bool),
     VuMtir,
     VuMfir,
-    /// VU0 data memory (D96).
+    /// VU0 data memory (D93).
     VuMem(isa::VuMemOp),
-    /// VU0 R register ops (D96).
+    /// VU0 R register ops (D93).
     VuR(isa::VuROp),
     VuIalu(VuIalu),
     VuIaddi,

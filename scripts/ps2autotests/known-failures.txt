@@ -8,6 +8,5 @@ cpu/ee_fpu/branchdelay
 cpu/ee_fpu/fcr
 cpu/ee_fpu/muldiv
 cpu/ee_fpu/sqrt
-cpu/vu0_macro/integer
 vu/lower/efu
 vu/lower/fdivdelay

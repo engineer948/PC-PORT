@@ -403,7 +403,7 @@ fn vu_decode(w: u32) -> Option<Op> {
                 ft,
                 is: fs & 15,
             },
-            // VU0 data memory (D96): vf/vi roles differ per op.
+            // VU0 data memory (D93): vf/vi roles differ per op.
             0x34 | 0x36 => Op::VuMem {
                 op: if code == 0x34 {
                     VuMemOp::Lqi
@@ -463,7 +463,7 @@ fn vu_decode(w: u32) -> Option<Op> {
 
 pub use pc_port_ir::ps2vu::VuDiv;
 
-/// VU0 data-memory ops of the macro-mode stream (D96).
+/// VU0 data-memory ops of the macro-mode stream (D93).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VuMemOp {
     /// `VILWR.dest vi[it], (vi[is])`
@@ -480,7 +480,7 @@ pub enum VuMemOp {
     Sqd,
 }
 
-/// VU0 random-number ops (R register, D96).
+/// VU0 random-number ops (R register, D93).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VuROp {
     Next,
@@ -1016,7 +1016,7 @@ pub enum Op {
         ft: u8,
         is: u8,
     },
-    /// VU0 data memory op (D96). `vi` = address register (`is` for
+    /// VU0 data memory op (D93). `vi` = address register (`is` for
     /// ILWR/ISWR/LQI/LQD, `it` for SQI/SQD); `vf` = the vf register (`ft`
     /// for LQI/LQD, `fs` for SQI/SQD) or, for ILWR/ISWR, the vi register `it`.
     VuMem {
@@ -1026,7 +1026,7 @@ pub enum Op {
         vi: u8,
     },
     /// `VRNEXT/VRGET.dest ft` (fs, fsf = 0) or `VRINIT/VRXOR fs.fsf`
-    /// (dest, ft = 0) (D96).
+    /// (dest, ft = 0) (D93).
     VuR {
         op: VuROp,
         dest: u8,

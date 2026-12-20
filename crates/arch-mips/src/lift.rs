@@ -1417,7 +1417,7 @@ impl Lifter {
         }
     }
 
-    /// VU0 data-memory ops; mirrors `interp` (D96).
+    /// VU0 data-memory ops; mirrors `interp` (D93).
     fn vu_mem(&mut self, op: isa::VuMemOp, dest: u8, t: u8, r: u8) {
         use isa::VuMemOp as M;
         use pc_port_ir::ps2vu::lane_bit;
@@ -1482,7 +1482,7 @@ impl Lifter {
         }
     }
 
-    /// VRNEXT/VRGET/VRINIT/VRXOR; mirrors `interp` (D96).
+    /// VRNEXT/VRGET/VRINIT/VRXOR; mirrors `interp` (D93).
     fn vu_r(&mut self, op: isa::VuROp, dest: u8, ft: u8, fs: u8, fsf: u8) {
         let rv = self.b.get_reg(crate::VU0_R, Ty::I32);
         match op {

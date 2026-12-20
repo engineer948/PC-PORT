@@ -14,8 +14,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` in source yields a real hidden char (take only High findings from
-  decoded variants); writing `\u200B` via tools can emit the raw char — write `\u{200B}`, scan docs before committing.
+- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` yields a real hidden char; write `\u{200B}`, never the raw char.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
@@ -51,7 +50,8 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   reading vf0's storage instead of the constant passed. Hard-wired registers have their own difftest
   (`hard_wired_registers_all_layers`) — extend it for every new hard-wired/special register.
 - Instruction counts are hard-coded in fuzz.rs (×2), decode.rs and difftest.rs; reserved-word examples in decode.rs and
-  semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented.
+  semantics.rs (`reserved_traps_ri`) must be moved when an opcode gets implemented; a new COP2 `Op` also needs an arm
+  in `arch-vu/tests/decode.rs` (exhaustive EE↔VU cross-check).
 - **CI waiting:** only `scripts/ci-wait.sh` (required checks; hand loops waited 10–20 min on a hung Flatpak job or
   runner-less cancels). Exit 4 = "merge" only when the diff is docs-only (a late run once caught a macOS failure).
 - **Tests must not depend on host files:** a symlink test pointing at `/etc/hostname` passed on Linux, but macOS has

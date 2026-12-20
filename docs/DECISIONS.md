@@ -1656,7 +1656,9 @@ from the build copy and never run (CLAUDE.md rule 4).
   `fp_max`, GPL-3.0+); MADD/MSUB(A): an overflowing product is the result. VU: CLIP chains at once but FCGET/FCAND/
   FCEQ/FCOR see it 4 pairs later (`Vu::clip_q`, pair clock; FCSET immediate + clears the queue, UNVERIFIED). VU0
   microprograms (VCALLMS/VCALLMSR) and CTC2 CMSAR1 run synchronously (`runtime-ps2/src/vuexec.rs`, Sonnet);
-  TPC (`vi26`, new RegId 229) = pair index after the end; CFC2 vi19 = 0x2E30, vi24 = 0x0C0C constants.
+  TPC (`vi26`, new RegId 229) = pair index after the end; CFC2 vi19 = 0x2E30, vi24 = 0x0C0C constants. Macro-mode
+  VILWR/VISWR/VLQI/VSQI/VLQD/VSQD (VU0 data memory, address `(vi·16) & 0xFFF`, no VU1-register window) and
+  VRNEXT/VRGET/VRINIT/VRXOR (arch-vu's LFSR) now decode (378 instructions; Sonnet). Result: **22/30 pass.**
 - **Still open (data in the `.expected` files):** MUL(1.0, x) with x's mantissa all ones gives x − 1 ulp only when
   1.0 is fs (Booth-recoded ft with dropped low columns? 3·3 = 9 stays exact); RSQRT last bit (neither div∘sqrt nor
   exact rounding fits all 30 lines); FCR31 cause/sticky flags (I/D on div-by-zero and sqrt(−x), O on overflow, no U

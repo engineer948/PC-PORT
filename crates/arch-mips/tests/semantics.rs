@@ -2491,7 +2491,7 @@ mod vu_sem {
         assert_eq!(TRAP_VU, 0x102);
     }
 
-    // ---- VU0 data memory and R ops (D96): values written out by hand ----
+    // ---- VU0 data memory and R ops (D93): values written out by hand ----
     const VM: usize = 0x4000; // VU0 memory 0x1100_4000 in the 64 KiB test memory
     fn vmem(op: VuMemOp, dest: u8, vf: u8, vi_: u8) -> Op {
         Op::VuMem {
