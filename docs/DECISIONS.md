@@ -1648,3 +1648,19 @@ from the build copy and never run (CLAUDE.md rule 4).
 - **First run (before fixes):** 14/30 pass — all of `cpu/ee` except `branchdelay`, all of `cpu/ee_simd` (MMI is right
   bit for bit), `ee_fpu` branch/compare/convert. Failing: FPU rounding/flags/FCR, branch in a delay slot, VU0
   microprograms (`VCALLMS`, `CMSAR1` start) not implemented, COP0 performance counters.
+- **Semantics changed from real-PS2 output (oracle + lifter + `pcport_rt.h`, all three equal by the difftests):**
+  FCR0 = 0x2E30; CFC1 fs 0..15 → FCR0, 16..31 → `fcr31 & 0x0083C078 | 0x01000001`; CTC1 fs ≥ 16 writes FCR31.
+  `ps2float` (shared by FPU and VU, D51): DIV and SQRT round to nearest-even (all 43 `div`/`sqrt` lines; one case
+  each tells truncation apart); add/sub drop an operand ≥ 25 exponents smaller (no sticky: `max − 1 = max`; only
+  d ≥ 127 is proven, the threshold 25 is a guess); MAX/MIN compare sign-magnitude integers (-0 < +0, idea from PCSX2
+  `fp_max`, GPL-3.0+); MADD/MSUB(A): an overflowing product is the result. VU: CLIP chains at once but FCGET/FCAND/
+  FCEQ/FCOR see it 4 pairs later (`Vu::clip_q`, pair clock; FCSET immediate + clears the queue, UNVERIFIED). VU0
+  microprograms (VCALLMS/VCALLMSR) and CTC2 CMSAR1 run synchronously (`runtime-ps2/src/vuexec.rs`, Sonnet);
+  TPC (`vi26`, new RegId 229) = pair index after the end; CFC2 vi19 = 0x2E30, vi24 = 0x0C0C constants.
+- **Still open (data in the `.expected` files):** MUL(1.0, x) with x's mantissa all ones gives x − 1 ulp only when
+  1.0 is fs (Booth-recoded ft with dropped low columns? 3·3 = 9 stays exact); RSQRT last bit (neither div∘sqrt nor
+  exact rounding fits all 30 lines); FCR31 cause/sticky flags (I/D on div-by-zero and sqrt(−x), O on overflow, no U
+  from DIV) — needs flag IR ops; branch in a delay slot (classic pc/npc semantics: B2 in B1's slot runs one
+  instruction at B1's target, then goes to B2's target) — oracle + lifter + difftest; VU Q/FMAC pipeline timing with
+  stalls (`vu/lower/fdivdelay`: DIV result visible 7 pairs later, stalls on a second DIV/WAITQ/FMAC hazard); EFU ops;
+  COP0 performance counters.
