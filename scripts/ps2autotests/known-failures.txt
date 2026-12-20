@@ -4,12 +4,10 @@
 # a listed test that passes fails the harness ("remove <name> from known-failures.txt").
 cpu/ee/branchdelay
 cpu/ee_cop0/performance
-cpu/ee_fpu/arithmetic
 cpu/ee_fpu/branchdelay
 cpu/ee_fpu/fcr
 cpu/ee_fpu/muldiv
 cpu/ee_fpu/sqrt
-cpu/ee_fpu/transfer
 cpu/vu0_macro/integer
 cpu/vu0_macro/transfer
 vu/lower/branch

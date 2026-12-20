@@ -1293,7 +1293,10 @@ mod fpu_sem {
         c.ok();
         c.ok();
         assert_eq!(c.r(7), 0x0101_4009);
-        assert_eq!(c.st.regs[FCR31.0 as usize], 0x0001_4F88, "unreadable bits are kept");
+        assert_eq!(
+            c.st.regs[FCR31.0 as usize], 0x0001_4F88,
+            "unreadable bits are kept"
+        );
     }
 
     #[test]
@@ -1315,7 +1318,11 @@ mod fpu_sem {
             c.ok();
         }
         assert_eq!(c.st.regs[FCR31.0 as usize], 0xFFFF_FFFF);
-        assert_eq!(c.r(V0), 0x0183_C079, "cfc1 masks: & 0x0083C078 | 0x01000001");
+        assert_eq!(
+            c.r(V0),
+            0x0183_C079,
+            "cfc1 masks: & 0x0083C078 | 0x01000001"
+        );
         assert_eq!(c.r(3), 0x2E30);
         assert_eq!(c.r(A1), 0x2E30);
         c.ok();

@@ -413,10 +413,7 @@ mod tests {
         for _ in 0..20_000 {
             let (a, b) = (next(), next());
             let (fa, fb) = (f32::from_bits(a) as f64, f32::from_bits(b) as f64);
-            for (op, exact, got) in [
-                ("mul", fa * fb, mul(a, b)),
-                ("add", fa + fb, add(a, b)),
-            ] {
+            for (op, exact, got) in [("mul", fa * fb, mul(a, b)), ("add", fa + fb, add(a, b))] {
                 if exact == 0.0 {
                     continue;
                 }

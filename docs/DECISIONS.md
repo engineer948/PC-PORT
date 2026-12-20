@@ -1641,7 +1641,7 @@ from the build copy and never run (CLAUDE.md rule 4).
   exponent-255 value as NaN) and `hex/decimal` pairs → `hex/<F>` (the decimal renders the hex word beside it; the old
   printf rounds big values differently). Hex words are compared exactly.
 - **Harness:** `scripts/ps2autotests/build.sh <checkout> <dir>` + `run.sh <dir>` (PASS/FAIL per test, diffs in
-  `<dir>/results`); `cargo test -p pc-port-cli --test ps2autotests` runs the same comparison when
+  `<dir>/results`); `cargo test -p pc-port --test ps2autotests` runs the same comparison when
   `PCPORT_PS2AUTOTESTS=<dir>` is set (skipped otherwise) against `scripts/ps2autotests/known-failures.txt`: a listed
   test may fail, an unlisted one must pass, a listed one that passes fails the test (keep the list honest). CI job
   `hardware-truth` (ubuntu, not a required check) clones the pinned commit, builds, runs it.

@@ -797,7 +797,6 @@ fn madd(acc: u32, a: u32, b: u32, sub: bool) -> u32 {
     }
 }
 
-
 /// FPU arithmetic on bit patterns (`pc_port_ir::ps2float`).
 fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
     use pc_port_ir::ps2float as pf;
