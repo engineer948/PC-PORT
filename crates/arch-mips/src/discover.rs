@@ -86,7 +86,13 @@ pub fn discover_from(
         if has_slot {
             // The delay slot belongs to this function (even if another entry).
             let slot = (pc as u32).wrapping_add(4) as u64;
-            if *budget > 0 && isa::fetch(image, slot).is_some() && seen.insert(slot) {
+            let slot_word = isa::fetch(image, slot);
+            if slot_word.is_some_and(|w| isa::decode(w).is_branch()) {
+                // A branch in the slot (D94) is walked like any branch; a
+                // chain may also continue right after this branch's targets.
+                work.push(slot);
+                work.extend(succ.iter().map(|&t| (t as u32).wrapping_add(4) as u64));
+            } else if *budget > 0 && slot_word.is_some() && seen.insert(slot) {
                 *budget -= 1;
             }
         }
