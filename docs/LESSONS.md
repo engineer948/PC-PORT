@@ -119,6 +119,18 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   TyraCraft's exact libpad sequence (OPEN, INFO_MODE table -1/0/1, then CUREXID) in one run; remove it before commit.
 - PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66). `Cpu::set_hilo` (arch-mips tests) covers HI/LO only.
 
+- **Branch chains through delay slots** (D94): the fuzzer already generates adjacent branches; once the trap was gone
+  it found `bgezal` (links even when not taken) + `jalr ra` into the function + `jr` in its slot in seconds. Lifter
+  `goto(n + 4)` after an outer target needs that address as a block leader ("not a block leader" lift error).
+- **Python first for hardware-data hypotheses** (D94): a 40-line script scanning all `.expected` lines of an op
+  (Booth drop column 0..24, RSQRT rounding combos) settles in a minute what Rust round trips take an hour for.
+- **Some `.expected` lines print code addresses** (`jalr: non-ra`): our gcc 3.2.3 build has another layout →
+  `norm.py ADDRESS_LINES` (also in the cargo harness); check such a value by hand with `pc-port disasm`.
+- **PCSX2 master's FPU MUL/RSQRT are plain host float ops** (2026-12-21, `pcsx2/FPU.cpp`): no help for last-bit
+  quirks; sparse clone `--filter=blob:none --sparse` + `sparse-checkout set --no-cone /path` fetches one file.
+- **The EE scratchpad is not guest RAM** (D94 agent): syscalls writing to a user pointer must special-case
+  0x7000_0000.. (`devices.scratchpad`) or they corrupt RAM at offset 0.
+
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
 - Don't let generated C rely on implementation-defined behaviour (signed right shift, signed overflow, out-of-range signed conversion).
@@ -134,7 +146,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   failed calls return -1 (real kernel error codes not checked); initial thread `sp` = stack top & ~15 (the real
   kernel may reserve a context area). Verify with a hardware test homebrew.
 - **Interrupts (D44):** VSync = 4.92M instructions assumes 1 instruction per cycle (real EE IPC is lower, so guest
-  frames are "faster" than hardware); handler chain return values ignored; `_EnableIntc` return value (1 = changed)
+  frames are "faster" than hardware); `_EnableIntc` return value (1 = changed)
   and GS IMR reset value 0x7F00 from memory. Verify with a hardware test homebrew.
 - **GS textures (D45):** texel = floor(u) without a −0.5 offset, TFX formulas (`>> 7`), HIGHLIGHT alpha, blend
   rounding (arithmetic shift of negative products) are from memory; compare with a hardware capture or a second
@@ -152,7 +164,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   before touching the code.
 - **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
   initialized". Read it first when a run stops — it says what the game was doing.
-- MCP client config paths in README (Claude Desktop, Cursor) were written from memory by a subagent — verify against official docs.
 - **Chain the gates with `&&` before `git push`** (2026-12-08): a `clippy; commit; push` line pushed a commit that
   failed `chunks_exact_to_as_chunks` — `;` does not stop on failure. Write `fmt && clippy && test && commit && push`.
 - **Branch/delay-slot mutants are caught only by programs that branch over code with side effects**: both "no delay
@@ -174,8 +185,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   its own base commit, which predated the orchestrator's VIF1 changes; after the cherry-pick a runtime-ps2 test that
   used XGKICK as its "unimplemented" fixture failed. Re-run the workspace after every cherry-pick. When an op gets
   implemented, grep all tests for its raw words (e.g. `special2(0x6C` / `0x0EFC`) — ESIN 0x7C is the new fixture.
-- My own brief gave a wrong example word (0x8000_1B3C for XGKICK; right: `0x8000_06FC | is << 11`). Compute brief
-  example words with the formula, don't hand-concatenate field values.
 - **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
   VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.
 - **Vulkan in the session (2026-12-11):** `apt-get update && apt-get install -y mesa-vulkan-drivers vulkan-tools
@@ -203,8 +212,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.
 - **Agent worktrees live in `.claude/worktrees/` inside the repo** (gitignored): cherry-pick the agent's commit by
   sha; the agent's own fmt/clippy may report errors from the shared base commit.
-- **macOS file systems are case-insensitive** (D69 CI): a "missing file" fixture `TOP.TXT` next to `top.txt` exists
-  there. Missing-file test names must differ in more than case.
 - **Hashing a checked-out text file breaks on Windows** (D70 CI): autocrlf turns LF into CRLF. `.gitattributes`
   pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
 - **Windows cannot create `*`, `?`, tab in file names** (D69 CI): fixtures for "odd names are skipped" are
@@ -224,7 +231,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GLSL hex literals without `u` are signed** (D72): `int64_t(0xFFFFFFFF)` is −1, so `clamp(z, 0, …)` saturated
   every interpolated Z to 0xFFFFFFFF. Write `0xFFFFFFFFu`. Both found in minutes by switching random-scene features
   on one at a time (`TEST`, `ABE`, prim type) — do that before reading shader code.
-- **Restore mutants from a commit, not the index** (D72, again D79): `git checkout -- f` after editing uncommitted
+- **Restore mutants from a commit, not the index** (D72, again D79; `grep -c` that a sed mutant applied, D76): `git checkout -- f` after editing uncommitted
   code in `f` throws those edits away too. Commit (or stage) own edits before mutating a file.
 - **Shared-code replay tests are circular** (D72): `xfer` replay == `Gs` proves recorder/replayer consistency only;
   bugs inside `xfer` need known-value tests (only those caught the DIR mutant).
@@ -235,8 +242,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   HLE value a program may poll for change (clocks, counters, status words) must change with guest time. The run
   report's `threads`/`semas` dump separates "everyone waits" (deadlock) from "main thread busy" (polling) at once.
 - **Callers in a stripped ELF:** search PT_LOAD for the `jal` word `0x0c000000 | (target >> 2)` + `pc-port disasm`.
-- **Agents may re-send their final report many times** while a background job of theirs lingers (D73 gamepad
-  agent: 6 identical hand-backs). Once the commit is taken, stop the agent with TaskStop.
 - **gilrs needs libudev headers on Linux** (libudev-sys via pkg-config): CI/release install `libudev-dev`
   (Fedora: `systemd-devel`); without the `gamepad` feature nothing changes for contributors.
 - **IOP → EE callbacks are SIF RPC in reverse** (D75): ps2sdk audsrv's fill-buffer callback is the IOP *binding and
@@ -246,8 +251,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   that sets `readpos = writepos` gets `available() == 0` (equal heads = full), not an empty ring.
 - **Current stable clippy wants `as_chunks::<N>().0` over `chunks_exact(N)`** (`chunks_exact_to_as_chunks`, D75);
   cpal 0.18 made `SampleRate`/`ChannelCount` plain integers and uses `cpal::Error` everywhere (older examples break).
-- **Check that a sed mutant applied** (D76): a pattern with the wrong indentation matched nothing, and the
-  "surviving mutant" was the unchanged file. `grep -c` the mutated text before running the tests.
 - **Window smoke test with keys works in the container** (D79): `apt-get install -y xvfb libxkbcommon-x11-0
   mesa-vulkan-drivers xdotool imagemagick`, `Xvfb :99 &`, start `run --window`, then `xdotool windowactivate`/
   `windowfocus` the window **before** `xdotool key --window $W F1` (without focus the keys are lost), `import -window
@@ -266,9 +269,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   1/(1 + 4·lobe) ≈ 4× at sharpness 0 → bound per sharpness, not a flat ±2. Random 8-bit noise has neighbours with
   exactly equal luma, where EASU's direction analysis divides rounding noise: CPU and GPU may pick different
   directions (diffs up to ~50 in small clusters) — test noise by "few bytes over the bound", edges/gradients exactly.
-- **Symmetry tests miss orientation bugs:** a sign flip in EASU's rotation (`off·(-dy, dx)` → `off·(dy, dx)`) passed
-  mirror/transpose tests (a reflected frame is also symmetric); only a pinned diagonal-edge row caught it.
-- FSR's `APrxMedRcpF1(1)` ≈ 0.9969 → RCAS turns white 255 into 254 even with lobe 0 (the original does too).
 - **lavapipe hides memory-type mistakes** (D82): one memory type has every flag there. On discrete GPUs a
   HOST_VISIBLE buffer is system RAM (shader atomics over PCIe, 380 ms/frame) and CPU writes into mapped BAR memory
   crashed the NVIDIA driver. Keep shader buffers DEVICE_LOCAL and unmapped; stage through host memory.
