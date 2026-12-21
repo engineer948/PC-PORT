@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-20 (D93 **hardware-truth tests**: ps2autotests built from source, compared with real-PS2 output — 22/30 pass; FPU/VU fixes)._
+_Last updated: 2026-12-21 (D94 **hardware truth 2**: 47/52 ps2autotests suites match a real PS2 — delay-slot branches, FCR31 flags, FPU Booth MUL, EE thread rules, SPR DMA, VIF0)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -74,13 +74,14 @@ by the `Session` (`native_run.rs`) with window, pads, audio, Vulkan, `--frame-at
 H1 + M1 fixed, M2/L1/L2 open. **Not run on TyraCraft yet.**
 **Hybrid runtime DONE (D26):** `pc-port run` (interpreter + syscall HLE); `pc-port build <elf>` → C + dispatcher
 `main` linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged, lifted next build).
-**Hardware-truth tests (D93, SCHEDULE 21b partial):** ps2autotests (ISC) built from source with gcc 3.2.3 (`ps2dev/ps2dev:v1.1`
-in Docker, `scripts/ps2autotests/`), stdout compared with the real-PS2 `.expected` (libc-printing normalised):
-**22/30 pass** — all `cpu/ee` but branchdelay, all `cpu/ee_simd` (MMI bit-exact), `ee_fpu` arithmetic/branch/compare/
-convert/transfer, `vu0_macro`, `vu/lower` branch/integer/random, `vu/upper/clip`. Fixed from the data: DIV/SQRT round to
-nearest, far-smaller addend dropped, MAX/MIN ±0, MADD overflow, FCR0/FCR31 reads, VU0 microprograms + CMSAR1, VU clip
-latency, TPC, VILWR family + R ops. Open: FCR31 flags, branch in delay slot, MUL/RSQRT last bit, VU Q timing, EFU,
-COP0 perf counters. `cargo test -p pc-port --test ps2autotests` (env `PCPORT_PS2AUTOTESTS`), CI job `hardware-truth`.
+**Hardware-truth tests (D93/D94, SCHEDULE 21b partial):** ps2autotests (ISC) built from source with gcc 3.2.3
+(`ps2dev/ps2dev:v1.1` in Docker, `scripts/ps2autotests/`), stdout compared with the real-PS2 `.expected` (libc printing
+and build-dependent code addresses normalised): **47/52 pass** — all of `cpu/ee` (incl. branch in a delay slot),
+`cpu/ee_simd`, `ee_fpu` but sqrt (RSQRT last bit), `vu0_macro`, `vu/upper`, `vu/lower` but efu/fdivdelay, `kernel/ee/
+thread` + `interrupt` (D94 Sonnet), `memory/ee`, `dma/spr`, `dma/vif` (VIF0 added), `dma/dmac/tagintr`. D94 semantics:
+classic pc/npc branch chains + BC1 quirk (oracle, lifter with slot dispatch, discovery), FCR31 cause/sticky flags,
+FPU MUL with a Booth dropped column (`fp.mulb`; drop column 1 chosen, 1..22 fit). Open: RSQRT, VU Q/FMAC timing, EFU,
+COP0 perf counters, BC0F/BC0T. `cargo test -p pc-port --test ps2autotests` (env `PCPORT_PS2AUTOTESTS`), CI job `hardware-truth`.
 **Phase 0 — core: complete.** CI green on 4 OSes + lint. v0.1.0 pre-release (2026-12-01).
 
 ## North star: TyraCraft (owner's prebuilt ELF, D28/D29) — each stop became the next task
@@ -104,7 +105,7 @@ COP0 perf counters. `cargo test -p pc-port --test ps2autotests` (env `PCPORT_PS2
 Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--frame|--pc-histogram-from|--peek|--fpu-watch-from`.
 
 ## What works (verified locally on Linux, clang 18+)
-- `cargo build --workspace`, `cargo test --workspace` (1037 passed, 5 ignored, 2026-12-20 D93; 1016 on 2026-12-18 D92; 990 on 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
+- `cargo build --workspace`, `cargo test --workspace` (1072 passed, 5 ignored, 2026-12-21 D94; 1037 on 2026-12-20 D93; 1016 on 2026-12-18 D92; 990 on 2026-12-17 D91; 904 on 2026-12-15 D85; 874 on 2026-12-14 D83 (no Vulkan driver: gpu-vk tests skip); 855 with lavapipe D81; 773 with `--features pc-port/gamepad,pc-port/audio` before D77; ignored: perf + long fuzz), `cargo clippy -D warnings`, `cargo fmt --check`.
 - **IR** (`crates/ir`): i1..i64 types, block-local SSA, builder, validator, evaluator with total semantics.
 - **C generator** (`crates/codegen-c` + `crates/runtime/c/pcport_rt.h`): UB-free C11; batch test harness.
 - **Difftest** (`crates/difftest`): oracle ↔ IR evaluator ↔ compiled C; reports first register/memory diff.
@@ -115,11 +116,11 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 - **CLI** `pc-port`: `analyze`, `show-function`, `test`, `progress`, `scan-injection`, `run` (PS2 ELF, interpreter), `build` (PS2 ELF → native executable), `self-test`, `disasm` (any address), `toy-asm`, `mcp`; `--json`.
 
 ## What does not work / not done
-- FPU arithmetic done (D49 + D93 real-PS2 fixes; FCR31 flags not modelled, MUL/RSQRT last-bit quirks open); VU0 macro
+- FPU arithmetic done (D49 + D93/D94 real-PS2 fixes incl. FCR31 flags and Booth MUL; RSQRT last bit open); VU0 macro
   mode complete except BC2x (D54/D93); VU0 microprograms + CMSAR1 run synchronously in the interpreter (D93), native
   code still traps on them; VU pipeline timing only for the clip flag (Q/FMAC stalls open); no indirect-jump IR terminator.
 - HLE IOP: servers LOADFILE (fn 0/6), IOP heap (fn 1/2) (D41), FILEIO (D42/D69), CDVD on disc images (D91/D92; no READCHAIN/CDDA);
-  writes only into the save overlay (D69), no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; no suspend/event flags/alarms). INTC + VSync from a deterministic instruction clock
+  writes only into the save overlay (D69), no memory card, no IOP CPU (IRX code never runs); native ports have no host root. Threads + semaphores real (D43; suspend/resume + handler order D94; no event flags/alarms). INTC + VSync from a deterministic instruction clock
   (D44; idle waits skip to the next VSync); DMA-end interrupts run enabled DMAC handlers (D55); EE timers T0..T3 (D64, no gate modes), EI/DI
   ignored, no interrupts in native code.
 - GS renderer: textures + alpha blending (D45), depth + alpha test (D46), every memory layout + CLUT (CSM1) +
@@ -142,7 +143,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+38. 2026-12-21 (SCHEDULE 21b partial, no ELF) — D94: Opus: delay-slot branches (oracle/lifter/discovery), FCR31
+    flags, Booth MUL; Sonnet ×2: EE thread/INTC rules, SPR DMA + VIF0. 25 → 47/52.
 37. 2026-12-20 (SCHEDULE 21b partial, no ELF) — D93: Opus: toolchain/harness scripts, FPU semantics from real-PS2
     data, clip latency; Sonnet ×3: cargo harness + CI job, VU0 microprograms/CMSAR1, VILWR family + R ops. 22/30.
-36. 2026-12-18 (SCHEDULE 21, no ELF) — D92: Opus: design + timing core (delayed RPC completions) + wiring/e2e tests;
-    Sonnet ×2: iso9660 dual layer + sector formats, stream model. Stream word-index bug found by Opus test; mutations checked.

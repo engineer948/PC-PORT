@@ -87,8 +87,12 @@ fn stream(r: &mut Rng) -> Vec<u32> {
                 let imm =
                     r.below(0x400) as u32 | (r.below(2) as u32) << 14 | (r.below(2) as u32) << 15;
                 w.push(ibit | code(0x60 | m << 4 | vn << 2 | vl, num, imm));
-                let (ecl, ewl) = if cl == 0 || wl == 0 { (1, 1) } else { (cl, wl) };
-                let reads = (0..num).filter(|&n| !(ecl < ewl && n % ewl >= ecl)).count() as u32;
+                // CL = WL = 0 takes data for every write; WL = 0 alone is an
+                // infinite write cycle (only the first CL writes take data).
+                let ewl = if wl == 0 { u32::MAX } else { wl };
+                let reads = (0..num)
+                    .filter(|&n| (cl == 0 && wl == 0) || !(cl < ewl && n % ewl >= cl))
+                    .count() as u32;
                 let eb = if vl == 3 {
                     2
                 } else {

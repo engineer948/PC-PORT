@@ -164,6 +164,17 @@ pub const VU0_MAC_MASK: u32 = 0xFFFF;
 pub const VU0_CLIP_MASK: u32 = 0xFF_FFFF;
 pub const VU0_R_MASK: u32 = 0x7F_FFFF;
 /// FCR31 condition bit.
+/// FCR31 cause + sticky bits of the R5900 FPU exception flags (D94): each
+/// constant is `cause | sticky` (U 0x4000|0x8, O 0x8000|0x10, D 0x10000|0x20,
+/// I 0x20000|0x40), the layout the FCR31 read mask shows.
+pub const FCR31_FLAG_U: u32 = 0x4008;
+pub const FCR31_FLAG_O: u32 = 0x8010;
+pub const FCR31_FLAG_D: u32 = 0x1_0020;
+pub const FCR31_FLAG_I: u32 = 0x2_0040;
+/// Cause bits cleared by ADD/SUB/MUL/MADD-family ops (O, U) and by
+/// DIV/SQRT/RSQRT (D, I) before they set their own (D94).
+pub const FCR31_CAUSE_OU: u32 = 0xC000;
+pub const FCR31_CAUSE_DI: u32 = 0x3_0000;
 pub const FCR31_C: u32 = 1 << 23;
 /// FCR0 (implementation/revision) as read by `cfc1 rt, $0` (UNVERIFIED).
 pub const FCR0_VALUE: u32 = 0x2E30;

@@ -5,9 +5,7 @@ mod common;
 
 use common::*;
 use pc_port_arch_mips::isa::*;
-use pc_port_arch_mips::{
-    MipsArch, DS, NPC, PC, TRAP_ADEL, TRAP_FETCH, TRAP_SYSCALL, TRAP_UNPREDICTABLE,
-};
+use pc_port_arch_mips::{MipsArch, DS, NPC, PC, TRAP_ADEL, TRAP_FETCH, TRAP_SYSCALL};
 use pc_port_core::{Arch, StepResult};
 use pc_port_ir::{Endian, GuestState, Ty};
 
@@ -345,26 +343,36 @@ fn fetch_outside_code() {
     c.traps(TRAP_FETCH);
 }
 
+/// D94: a branch in a delay slot is not a trap; classic pc/npc rules. The
+/// slot of the inner branch is the instruction at the outer target.
 #[test]
-fn branch_in_delay_slot_is_unpredictable() {
-    for slot in [
-        Op::Br2 {
-            op: Br2::Beq,
-            rs: ZERO,
-            rt: ZERO,
-            off: 5,
-        },
-        Op::Br1 {
-            op: Br1::Bgezal,
-            rs: ZERO,
-            off: 5,
-        },
-        Op::J {
-            link: true,
-            index: 0x900,
-        },
-        Op::Jr { rs: RA_N },
-        Op::Jalr { rd: RA_N, rs: T0 },
+fn branch_in_delay_slot_uses_classic_pc_npc() {
+    for (slot, taken_target) in [
+        (
+            Op::Br2 {
+                op: Br2::Beq,
+                rs: ZERO,
+                rt: ZERO,
+                off: 5,
+            },
+            Some(0x1004 + 4 + 20),
+        ),
+        (
+            Op::Br2 {
+                op: Br2::Bne,
+                rs: ZERO,
+                rt: ZERO,
+                off: 5,
+            },
+            None,
+        ),
+        (
+            Op::J {
+                link: true,
+                index: 0x900,
+            },
+            Some(0x2400),
+        ),
     ] {
         let mut c = Cpu::new(&[
             Op::J {
@@ -374,10 +382,45 @@ fn branch_in_delay_slot_is_unpredictable() {
             slot,
         ]);
         c.ok();
-        assert_eq!(c.ds(), 1);
-        c.traps(TRAP_UNPREDICTABLE);
         assert_eq!((c.pc(), c.npc(), c.ds()), (0x1004, 0x2000, 1));
+        c.ok(); // the inner branch: no trap
+        match taken_target {
+            // Taken: one instruction at the outer target, then the inner one.
+            Some(t) => assert_eq!((c.pc(), c.npc(), c.ds()), (0x2000, t, 1)),
+            // Not taken: continue at the outer target (as a slot).
+            None => assert_eq!((c.pc(), c.npc(), c.ds()), (0x2000, 0x2004, 1)),
+        }
     }
+    // A jal in the slot links pc + 8 of itself.
+    let mut c = Cpu::new(&[
+        Op::J {
+            link: false,
+            index: 0x800,
+        },
+        Op::J {
+            link: true,
+            index: 0x900,
+        },
+    ]);
+    c.ok();
+    c.ok();
+    assert_eq!(c.r(RA_N), 0x100C);
+    // A not-taken likely branch in the slot skips the outer target.
+    let mut c = Cpu::new(&[
+        Op::J {
+            link: false,
+            index: 0x800,
+        },
+        Op::Br2 {
+            op: Br2::Bnel,
+            rs: ZERO,
+            rt: ZERO,
+            off: 5,
+        },
+    ]);
+    c.ok();
+    c.ok();
+    assert_eq!((c.pc(), c.npc(), c.ds()), (0x2004, 0x2008, 0));
 }
 
 #[test]

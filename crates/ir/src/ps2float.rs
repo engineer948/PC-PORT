@@ -24,8 +24,11 @@
 //! - MAX/MIN compare the bit patterns as sign-magnitude integers (-0 < +0,
 //!   denormals by value; D93).
 //!
-//! FCR31 exception flags are not modelled. `add_flags` / `mul_flags` report
-//! underflow/overflow of the final pack step for the VU MAC flags (D54).
+//! - the FPU's MUL (not the VU's) uses [`mul_booth`]: its multiplier can lose
+//!   a carry of a dropped low column (D94).
+//!
+//! `add_flags` / `mul_flags` report underflow/overflow of the final pack step
+//! (VU MAC flags D54, FPU FCR31 flags D94).
 
 const SIGN: u32 = 0x8000_0000;
 
@@ -140,6 +143,56 @@ pub fn mul_flags(a: u32, b: u32) -> (u32, u32) {
     let s = sa ^ sb;
     match (ma, mb) {
         (Some(x), Some(y)) => norm_f(s, ea + eb - 127, x * y, 23),
+        _ => (s, 0),
+    }
+}
+
+/// Columns of each partial product below this one are not computed by the
+/// R5900 FPU multiplier (D94; see [`mul_booth`]).
+pub const BOOTH_DROP: u32 = 1;
+
+/// The FPU multiplier's significand product (D94, model): radix-4 Booth
+/// recoding of `y` (the `ft` significand), partial products of `x` in two's
+/// complement (inverted multiple + "hot one"), with every column below
+/// [`BOOTH_DROP`] dropped — so a negative partial product can lose its carry.
+/// Real-PS2 data (ps2autotests `cpu/ee_fpu/muldiv`, 72 MUL lines):
+/// 1.0 × 0x3FFFFFFF = 0x3FFFFFFE but 0x3FFFFFFF × 1.0 exact; every drop
+/// column 1..=22 fits all lines, 0 (exact) and ≥ 23 do not; 1 is the
+/// smallest change (UNVERIFIED choice).
+pub fn booth_product(x: u64, y: u64) -> u64 {
+    let bit = |n: i32| if n < 0 { 0 } else { ((y >> n) & 1) as i64 };
+    let keep = !((1u64 << BOOTH_DROP) - 1);
+    let mut tot = 0u64;
+    for i in 0..13i32 {
+        let d = -2 * bit(2 * i + 1) + bit(2 * i) + bit(2 * i - 1);
+        if d == 0 {
+            continue;
+        }
+        let mag = (d.unsigned_abs() * x) << (2 * i);
+        let one = 1u64 << (2 * i);
+        let (row, hot) = if d > 0 {
+            (mag, 0)
+        } else {
+            (mag.wrapping_neg().wrapping_sub(one), one)
+        };
+        let hot = if hot & keep != 0 { hot } else { 0 };
+        tot = tot.wrapping_add(row & keep).wrapping_add(hot);
+    }
+    tot
+}
+
+/// FPU MUL (D94): like [`mul`], with the multiplier's [`booth_product`].
+pub fn mul_booth(a: u32, b: u32) -> u32 {
+    mul_booth_flags(a, b).0
+}
+
+/// [`mul_booth`] and its flags ([`FLAG_U`] / [`FLAG_O`]).
+pub fn mul_booth_flags(a: u32, b: u32) -> (u32, u32) {
+    let (sa, ea, ma) = parts(a);
+    let (sb, eb, mb) = parts(b);
+    let s = sa ^ sb;
+    match (ma, mb) {
+        (Some(x), Some(y)) => norm_f(s, ea + eb - 127, booth_product(x, y), 23),
         _ => (s, 0),
     }
 }
@@ -293,6 +346,42 @@ pub fn min(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D94: real-PS2 FPU MUL values (ps2autotests `cpu/ee_fpu/muldiv`).
+    #[test]
+    fn booth_mul_real_ps2_values() {
+        assert_eq!(mul_booth(0x3F80_0000, 0x3FFF_FFFF), 0x3FFF_FFFE);
+        assert_eq!(mul_booth(0x3FFF_FFFF, 0x3F80_0000), 0x3FFF_FFFF);
+        assert_eq!(mul_booth(0x3F80_0000, 0x7FFF_FFFF), 0x7FFF_FFFE);
+        assert_eq!(mul_booth(0x3F80_0000, 0xFFFF_FFFF), 0xFFFF_FFFE);
+        assert_eq!(mul_booth(0x7FFF_FFFF, 0x3F80_0000), 0x7FFF_FFFF);
+        assert_eq!(mul_booth(0x4040_0000, 0x4040_0000), 0x4110_0000);
+        assert_eq!(mul_booth(0x3F80_0000, 0x3F80_0000), 0x3F80_0000);
+        assert_eq!(mul_booth(0x4000_0000, 0x4000_0000), 0x4080_0000);
+        // Overflow still saturates and flags.
+        assert_eq!(
+            mul_booth_flags(0x7F7F_FFFF, 0x7F7F_FFFF),
+            (0x7FFF_FFFF, FLAG_O)
+        );
+    }
+
+    /// The Booth product never exceeds the exact one and differs from it
+    /// only by lost low carries (a few units of 2^BOOTH_DROP).
+    #[test]
+    fn booth_product_is_close_to_exact() {
+        let mut x: u64 = 0x80_0001;
+        for i in 0..20_000u64 {
+            x = (x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 + i))
+                >> 1;
+            let a = (x & 0x7F_FFFF) | 0x80_0000;
+            let b = ((x >> 24) & 0x7F_FFFF) | 0x80_0000;
+            let e = a * b;
+            let p = booth_product(a, b);
+            assert!(p <= e && e - p <= 13 << BOOTH_DROP, "{a:#x} {b:#x}");
+        }
+    }
 
     const ONE: u32 = 0x3F80_0000;
     const TWO: u32 = 0x4000_0000;

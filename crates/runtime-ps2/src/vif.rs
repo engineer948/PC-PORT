@@ -115,6 +115,8 @@ pub enum VifOut {
 /// VIF1 state (D62, D63).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Vif1 {
+    /// This is VIF0 (no DIRECT/MSKPATH3/BASE/OFFSET, drives VU0).
+    pub is0: bool,
     pending: Pending,
     /// Partial qword of DIRECT data.
     buf: Vec<u8>,
@@ -167,6 +169,14 @@ pub struct Vif1 {
 }
 
 impl Vif1 {
+    /// A VIF0 (power-on state).
+    pub fn new_vif0() -> Self {
+        Vif1 {
+            is0: true,
+            ..Vif1::default()
+        }
+    }
+
     /// Feeds one word. VU1 is started/continued through `vu`; GIF qwords
     /// are pushed to `out`. While stalled (i-bit) the word is held.
     pub fn word(&mut self, w: u32, vu: &mut Vu, out: &mut Vec<VifOut>) {
@@ -373,6 +383,13 @@ impl Vif1 {
             0x07 => {
                 self.mark = imm as u16;
                 self.mark_flag = true;
+                if self.ibit {
+                    // MARK with the i-bit raises the interrupt but does not
+                    // stall the VIF (dma/vif/intstall, real PS2).
+                    self.ibit = false;
+                    self.int_flag = true;
+                    self.irq = true;
+                }
             }
             0x14 | 0x15 | 0x17 => self.run_vu(vu, (cmd != 0x17).then_some(imm * 8), out),
             0x20 => self.pending = Pending::Mask,
@@ -429,17 +446,29 @@ impl Vif1 {
         }
     }
 
-    /// Effective (CL, WL): 0 in either means 1/1 (D63).
+    /// Effective (CL, WL). WL = 0 acts as an infinite write cycle: writes
+    /// go to consecutive qwords and the mask row index is the write number
+    /// (capped at 3) — real-PS2 output of dma/vif/stcycl (D93). CL = 0 with
+    /// WL > 0 makes every write a filling write.
     fn cycle(&self) -> (u32, u32) {
-        if self.cl == 0 || self.wl == 0 {
-            (1, 1)
-        } else {
-            (self.cl as u32, self.wl as u32)
-        }
+        (
+            self.cl as u32,
+            if self.wl == 0 {
+                u32::MAX
+            } else {
+                self.wl as u32
+            },
+        )
     }
 
-    /// Whether write `n` is a filling write (no element read, D63).
+    /// Whether write `n` is a filling write (no element read, D63). The
+    /// power-on CYCLE (CL = WL = 0) reads like CL = WL = 1: every write
+    /// takes data. Otherwise WL = 0 means only the first CL writes take data
+    /// (dma/vif/unpack: STCYCL(1, 0) writes 256 qwords from no data).
     fn is_fill(&self, n: u32) -> bool {
+        if self.cl == 0 && self.wl == 0 {
+            return false;
+        }
         let (cl, wl) = self.cycle();
         cl < wl && n % wl >= cl
     }
@@ -517,6 +546,12 @@ impl Vif1 {
                         self.row[c] = self.row[c].wrapping_add(d[c]);
                         self.row[c]
                     }
+                    3 => {
+                        // Mode 3 (reserved): data is written as is and
+                        // becomes the new row (dma/vif/stmod, real PS2).
+                        self.row[c] = d[c];
+                        d[c]
+                    }
                     _ => d[c],
                 },
                 (0 | 1, _) => self.row[c],
@@ -574,6 +609,22 @@ impl Vif1 {
         out.extend(vu.gif_out.drain(..).map(VifOut::Gif));
     }
 
+    /// NUM register: writes of the current UNPACK still to do (0 when none).
+    fn num_left(&self) -> u32 {
+        match self.pending {
+            // VIF0's NUM is 8 bits (256 reads as 0), VIF1's is wider.
+            Pending::Unpack { .. } => {
+                let left = self.unpack.num - self.unpack.n;
+                if self.is0 {
+                    left & 0xFF
+                } else {
+                    left
+                }
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether the VIF is between commands (no data words outstanding).
     pub fn idle(&self) -> bool {
         self.pending == Pending::Code
@@ -588,6 +639,7 @@ impl Vif1 {
     /// budget is a host setting and is kept).
     pub fn reset(&mut self) {
         *self = Vif1 {
+            is0: self.is0,
             vu_budget: self.vu_budget,
             reference: self.reference,
             ..Vif1::default()
@@ -608,8 +660,11 @@ impl Vif1 {
     /// Register values for the EE view (D62): (offset from 0x1000_3C00,
     /// value).
     pub fn registers(&self) -> Vec<(u32, u32)> {
-        let stat = (!self.idle() as u32) // VPS: waiting for data (simplified)
-            | if self.mark_flag { STAT_MRK } else { 0 }
+        let stat = if self.int_stall {
+            2 // VPS: decoding (stalled after an i-bit command)
+        } else {
+            !self.idle() as u32 // VPS: waiting for data (simplified)
+        } | if self.mark_flag { STAT_MRK } else { 0 }
             | if self.dbf { STAT_DBF } else { 0 }
             | if self.int_stall { STAT_VIS } else { 0 }
             | if self.int_flag { STAT_INT } else { 0 }
@@ -620,6 +675,7 @@ impl Vif1 {
             (0x30, self.mark as u32),
             (0x40, self.cl as u32 | (self.wl as u32) << 8),
             (0x50, self.mode as u32),
+            (0x60, self.num_left()),
             (0x70, self.mask),
             (0x80, self.code),
             (0x90, self.itops as u32),

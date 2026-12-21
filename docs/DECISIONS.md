@@ -1666,3 +1666,54 @@ from the build copy and never run (CLAUDE.md rule 4).
   instruction at B1's target, then goes to B2's target) — oracle + lifter + difftest; VU Q/FMAC pipeline timing with
   stalls (`vu/lower/fdivdelay`: DIV result visible 7 pairs later, stalls on a second DIV/WAITQ/FMAC hazard); EFU ops;
   COP0 performance counters.
+
+## D94 — 2026-12-21 — Hardware truth 2: branches in delay slots, FCR31 flags, FPU Booth multiplier, EE kernel thread rules (SCHEDULE 21b)
+Data: ps2autotests `.expected` (real PS2), same harness as D93. 25/52 → see STATUS for the count after this run.
+- **Branch in a delay slot = classic pc/npc, no trap** (oracle `interp::branch`, lifter, discovery). The slot of a
+  branch is the instruction at `npc`, so `beq T1; beq T2` (both taken) runs one instruction at T1, then goes to T2
+  (real: chain of four `beq` ends at target 2; `bc1tl` chain too). **Quirk:** a taken non-likely BC1T/BC1F whose slot
+  holds a branch acts as not taken (real: chain of four `bc1t` ends at target 4); only BC1-in-BC1 was measured, the
+  rule "any branch in the slot" is our generalisation (UNVERIFIED). `TRAP_UNPREDICTABLE` is no longer raised.
+  Lifter: `lift_branch_in_slot` (outer target static, recursive, depth ≤ 8, deeper → `ds = 1` exit for the runtime's
+  interpreter), `lift_branch_in_dyn_slot` (outer `jr`/`jalr`: the instruction at the dynamic target runs through a new
+  **slot dispatch** — `pc` = address to run as a slot, `npc` = where to go after; one extra lifted copy per instruction,
+  only in functions that need it); leaders after every static target when some branch sits in a slot; discovery walks a
+  branch in a slot like any branch. The quirk with a dynamic slot address checks only the function's own branches (a
+  branch outside the function there is assumed absent — UNVERIFIED corner). Rejected: exiting to the interpreter before
+  every inner branch (breaks the difftest contract "run until pc leaves the function"; the fuzzer found
+  `bgezal` link + `jalr ra` + `jr` in its slot within minutes).
+- **FCR31 flags** (`interp::fpu_flags`, mirrored in `Lifter::fpu_flags`; constants `FCR31_FLAG_*` = cause | sticky):
+  real: 0/0 and sqrt(−x) → I, x/0 → D, overflowing ADD/MUL (also 0x7F800001 + itself) → O, DIV underflow → nothing.
+  Ours (UNVERIFIED beyond that): ADD/SUB/MUL/MADD family clear the O/U cause bits and set O/U from the `ps2float` pack
+  step (MADD: product overflow wins, else the add's flags + product underflow); DIV/SQRT/RSQRT clear I/D and set them
+  (RSQRT: negative root → I, else DIV rules); sticky bits only accumulate; compares/moves/CVT/MAX/MIN leave FCR31.
+  No new IR op: `fp.addou`/`fp.mulou` + integer IR.
+- **FPU MUL = Booth multiplier with a dropped column** (`ps2float::booth_product`, `mul_booth`; IR `fp.mulb`/`fp.mulbou`,
+  C `pcp_f_mulb*`): radix-4 Booth recoding of the `ft` significand, two's-complement partial products of `fs`, columns
+  below `BOOTH_DROP` dropped → a negative partial product can lose its carry. Explains 1.0 × 0x3FFFFFFF = 0x3FFFFFFE
+  while 0x3FFFFFFF × 1.0 is exact (also MADD/MSUB). A Python scan over all 72 MUL lines: every drop column 1..=22 fits,
+  0 (exact) and ≥ 23 do not → we chose 1, the smallest change for ordinary products (UNVERIFIED; more data would pin it).
+  The VU keeps the exact product (its suites pass with it). PCSX2 master (checked file `pcsx2/FPU.cpp`, GPL-3.0+) uses
+  a plain host multiply here, so nothing was taken from it.
+- **RSQRT still open:** no combination of RN/RZ/RU for the sqrt and divide steps, nor a single rounding, fits all 39
+  lines (best: sqrt RN + divide RZ fails only 1/√25 = 0x3E4CCCCD).
+- **EE kernel (Sonnet, `threads.rs`/`hle.rs`/`intc.rs`/`lib.rs`):** Suspend/iSuspend/Resume/iResumeThread (0x37..0x3A)
+  with a separate `suspended` flag (status 0x08 ready/run + suspended, 0x0C wait + suspended); error returns (-1) of
+  Suspend/Resume/Wakeup/Terminate on dormant/self/invalid threads; TerminateThread/ExitThread reset the current
+  priority to the initial one and clear wait/suspend/wakeups; ReferThreadStatus may write into the scratchpad and
+  accepts NULL; AddIntcHandler/AddDmacHandler `next`: 0 = front, −1 = back, an id = before it; RemoveDmacHandler (19);
+  a handler returning a negative value stops the rest of its chain (INTC, DMAC, SIF0). **UNVERIFIED model:** a thread
+  that suspends itself with nothing else runnable keeps running and its suspension lapses at its next syscall other
+  than GetThreadId/ReferThreadStatus (`Threads::note_syscall`) — fits the data, the real mechanism is unknown.
+- **DMA/VIF (Sonnet, `devices.rs`, new `devices/spr.rs`, `vif.rs`):** scratchpad DMA ch 8/9: SADR bits 4..13 advance
+  and wrap at 16 KiB, MADR bit 31 not stored; D_SQWC = SQWC bits 0..7 / TQWC bits 16..23; interleave moves TQWC, skips
+  SQWC qwords of RAM only. Chain tags (all channels): REFE moves TADR past the tag, END leaves it on the tag, CHCR
+  16..31 = last tag's upper half. **VIF0** added as a second instance of the VIF state machine (registers above;
+  VIF0-only command restrictions not modelled, UNVERIFIED). VIF DMA: a stalled VIF still lets the DMA fill its FIFO
+  (16 qwords VIF1, 8 VIF0) — small transfers end (STR clear, DMA interrupt) during the stall; STAT.VPS = 2 while
+  stalled; MARK with the i-bit raises the interrupt without stalling; STMOD 3 writes data and makes it the new row;
+  CYCLE WL = 0 = endless write cycle (only the first CL writes take data); NUM register = UNPACK writes left (8-bit on
+  VIF0); GIF_STAT bit 1 = MSKPATH3, bit 0 = M3R. Old VIF1 tests that assumed per-qword suspension were rewritten.
+- **Result: 47/52 ps2autotests pass** (was 25 this morning, D93's 22/30 on the first 30). Open: `cpu/ee_fpu/sqrt`
+  (RSQRT), `vu/lower/fdivdelay` (Q pipeline), `vu/lower/efu`, `cpu/ee_cop0/performance`, `dma/dmac/cpcond` (needs
+  BC0F/BC0T reading DMAC CPCOND = `(~PCR.CPC | STAT.CIS) & 0x3FF == 0x3FF`, fits the 6 expected lines).

@@ -41,9 +41,11 @@ crates/
                iop (HLE IOP: SIF commands, RPC, reboot, IOP RAM + RPC servers LOADFILE/heap D41; replies run the program's DMAC handler nested, D32/D37; pad = padman HLE servers, old 0x8000010f + new 0x80000100 protocol, per-VSync pad records, D67/D73; CD clock follows guest VSyncs, D74; audsrv = PCM ring → 48 kHz stereo frames per SPU2 block + IOP → EE fill-buffer callback RPC, `Session::take_audio`, D71/D75; ADPCM voices play on `spu2` = minimal SPU2: 2 MiB sound RAM, 2×24 voices, PS-ADPCM decode, pitch, L/R volume, loop/ENDX, mixed into the same blocks, D76),
                devices (interp::Bus impl: scratchpad, EE/GS registers, DMAC; GIF → gpu-ps2, D38; VU0/VU1 memories
                at 0x1100_0000..0x1101_0000 → arch-vu `Vu`, D59; DMA ch 1 + FIFO 0x1000_5000 → vif, D62/D63; VIF1 register writes,
-               ch-1 DMA suspend on i-bit stall, PATH3 mask holds GIF DMA; `irq_causes` → intc),
+               ch-1 DMA suspend on i-bit stall (after the FIFO fills, D94), PATH3 mask holds GIF DMA; `irq_causes` → intc;
+               VIF0 = second `vif` instance (DMA ch 0, FIFO 0x1000_4000, regs 0x1000_3800, VU0, INTC 4, D94);
+               devices/spr = scratchpad DMA ch 8/9 incl. interleave + chain, D94),
                timers (EE T0..T3 on the instruction clock, lazy; INTC causes 9..12; `lib::next_event` = min(VSync, timer), D64),
-               vif (VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
+               vif (VIF0/VIF1 VIFcode state machine: MPG/MSCAL run `devices.vu0`/`vu1` at once, UNPACK → VU1 data, DIRECT + XGKICK → GIF),
                libhle (signature-matched stubs for hardware-only SDK functions, D40),
                profile (opt-in wall time per subsystem, `Devices.profile`, gpu-ps2 `GsTiming`; `run --profile`, D77),
                native (lift all → one C file + dispatcher main → clang + pcport_rt; codegen bus mode: device addresses → `pcp_rt_bus_read/write`, D83), port (PortRt: RAM, HLE, fallback, device bus, `service` = interrupts/DMA-end/thread switch when `clk >= clk_limit`, `$PCPORT_REPORT`, D83)

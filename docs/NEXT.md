@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-20, after D93)
+## Where we are (2026-12-21, after D94)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -37,20 +37,23 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
       and the CD clock agree (ratio test); FPU `max − tiny` (D80 open note).
 2. **Vulkan renderer (D82/D88 done):** owner's RTX 5060: frame ~185 ms before D87–D89 (EE interpreter 70 %, GS replay
    ~35 ms, VIF/VU1 ~20 ms). Ask the owner for the `renderer vulkan:` and FPS lines before choosing the next lever.
-3. **Big tasks: `docs/SCHEDULE.md`** → **item 21b continues (partial, D93):** harness works —
-   `scripts/ps2autotests/build.sh .quarantine/ps2autotests /tmp/at` (clone github.com/unknownbrackets/ps2autotests
-   @97469ff first; needs `dockerd` running, image `ps2dev/ps2dev:v1.1` by digest from Docker Hub) then
+3. **Big tasks: `docs/SCHEDULE.md`** → **item 21b continues (partial, D93/D94; 47/52 pass):** harness —
+   clone github.com/unknownbrackets/ps2autotests @97469ff into `.quarantine/`, start `dockerd` (background), then
+   `scripts/ps2autotests/build.sh .quarantine/ps2autotests /tmp/at` (image `ps2dev/ps2dev:v1.1` by digest, ~5 min) and
    `scripts/ps2autotests/run.sh /tmp/at` or `PCPORT_PS2AUTOTESTS=/tmp/at cargo test --release -p pc-port --test
-   ps2autotests` (known failures: `scripts/ps2autotests/known-failures.txt`; CI job `hardware-truth`). Fix next, in
-   this order (data + hypotheses in D93 "Still open"): (a) FCR31 cause/sticky flags (new IR flag ops; fcr test);
-   (b) branch in a delay slot (oracle pc/npc + lifter, `cpu/ee/branchdelay`, `ee_fpu/branchdelay`); (c) MUL Booth
-   quirk + RSQRT last bit (`ee_fpu/muldiv`, `sqrt`); (d) VU Q/FMAC timing + stalls (`vu/lower/fdivdelay`), EFU ops
-   (`vu/lower/efu`); (e) build more suites (`kernel/ee/*`, `dma/*`, `memory/ee` — add them to build.sh's SUITES,
-   check their Makefiles' extra sources/libs). Then re-check the **TyraCraft repro** (2026-12-18, interpreter): ELF +
-   ASSETS v0.86.140 (sha256 = D29), empty save dir, `--pad-script "$(cat scripts/tyracraft-newworld.pad.txt)"`: world
-   at VSync 1290, blocks gone by 1320, view rises by 2000 — the FPU changes of D93 (DIV/SQRT rounding, add drop,
-   MAX/MIN zeros) may change this. Then 21c (one-click native), 21d, 21e, 22 (memory card).
-4. Syscalls seen (unimplemented, return 0): RemoveDmacHandler 19, Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
+   ps2autotests` (`known-failures.txt` = the 5 open ones). Next, in order: (a) BC0F/BC0T(L) (`dma/dmac/cpcond`): COP0
+   branch on DMAC CPCOND = `(~PCR.CPC | STAT.CIS) & 0x3FF == 0x3FF` — oracle reads PCR 0x1000E020 / STAT 0x1000E010
+   through the bus, lifter emits the same two loads (bus mode in native code), decode/encode/disasm + fuzz kind;
+   (b) VU Q/FMAC pipeline (`vu/lower/fdivdelay`: DIV result visible 7 pairs later, WAITQ/second DIV stall) + EFU
+   (`vu/lower/efu`: ESIN/EATAN/EEXP + timing); (c) RSQRT last bit (`ee_fpu/sqrt`: no rounding combination fits, D94 —
+   try a reciprocal-sqrt table/iteration model in Python first, `/tmp/claude-0/py`-style); (d) COP0 perf counters;
+   (e) more suites (iop/*, kernel/ee other dirs) once the EE ones are clean. Then re-check the **TyraCraft repro**
+   (2026-12-18, interpreter): ELF + ASSETS v0.86.140 (sha256 = D29), empty save dir, `--pad-script "$(cat
+   scripts/tyracraft-newworld.pad.txt)"`: world at VSync 1290, blocks gone by 1320, view rises by 2000 — D93/D94 FPU
+   changes (rounding, Booth MUL, flags) and the VIF stall/FIFO model may change it. Then 21c, 21d, 21e, 22.
+   UNVERIFIED models to remember: self-suspend lapses at the next syscall (D94), BC1 quirk generalisation, Booth drop
+   column 1, VIF0 command restrictions, FCR31 U flag on ADD/MUL.
+4. Syscalls seen (unimplemented, return 0): Set/GetOsdConfigParam 74/75, GetOsdConfigParam2
    111, Copy 90, GetEntryAddress 91, sceSifStopDma 107, SetSyscall 116 — check whether the post-popup loop needs one.
 5. Leftovers: VIF0, VU0/VU1 pipeline timing (only clip latency modelled), native code still traps on VCALLMS/CTC2
    CMSAR1 (D93), ESIN/EATAN*/EEXP, timers (D64), GS (mipmaps, CSM2, DATE, fog).

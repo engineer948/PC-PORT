@@ -32,7 +32,7 @@ use crate::isa::{
 };
 use crate::{
     CLK, CLK_LIMIT, DS, HI, LO, NPC, PC, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_OV, TRAP_RI,
-    TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
+    TRAP_SYSCALL, TRAP_TR,
 };
 use pc_port_core::{CodeImage, FunctionInfo, LiftError};
 use pc_port_ir::{
@@ -84,6 +84,17 @@ pub fn lift_mutated(
     }
     let entry = f.entry as u32;
     let leaders = leaders(&ops, entry);
+    let mut branch_at = BTreeSet::new();
+    for (&a, op) in &ops {
+        if op.is_branch() {
+            let cands = [Some(a.wrapping_add(4)), static_target(op, a)];
+            for c in cands.into_iter().flatten() {
+                if crate::interp::slot_is_branch(image, c) {
+                    branch_at.insert(c);
+                }
+            }
+        }
+    }
 
     let mut lf = Lifter {
         b: FunctionBuilder::new(f.c_name(), f.entry),
@@ -96,6 +107,9 @@ pub fn lift_mutated(
         mutation,
         pending: 0,
         loop_checks: BTreeMap::new(),
+        branch_at,
+        slot_depth: 0,
+        slot_dispatch: None,
     };
     // Entry block must be block 0.
     let order: Vec<u32> = std::iter::once(entry)
@@ -124,6 +138,7 @@ pub fn lift_mutated(
             break;
         }
     }
+    lf.lift_slot_dispatch()?;
     lf.finish_deferred();
     Ok(lf.b.finish())
 }
@@ -146,6 +161,9 @@ fn static_target(op: &Op, pc: u32) -> Option<u32> {
 fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
     let mut l = BTreeSet::from([entry]);
     let mut dynamic = false;
+    let has_slot_branch = ops
+        .iter()
+        .any(|(&a, o)| o.is_branch() && ops.get(&a.wrapping_add(4)).is_some_and(|s| s.is_branch()));
     for (&a, op) in ops {
         if op.is_branch() {
             if let Some(t) = static_target(op, a) {
@@ -156,6 +174,14 @@ fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
             let after = a.wrapping_add(8);
             if ops.contains_key(&after) {
                 l.insert(after);
+            }
+            // A branch chain through delay slots may continue right after
+            // any static target (D94: e.g. a not-taken branch in a slot).
+            // (Only when some branch sits in a slot.)
+            if let Some(t) = static_target(op, a) {
+                if has_slot_branch && ops.contains_key(&t.wrapping_add(4)) {
+                    l.insert(t.wrapping_add(4));
+                }
             }
             dynamic |= matches!(op, Op::Jr { .. } | Op::Jalr { .. });
         }
@@ -240,7 +266,20 @@ struct Lifter {
     pending: u64,
     /// Loop-exit checks by back-edge target (D83).
     loop_checks: BTreeMap<u32, BlockId>,
+    /// Addresses (slots and static targets of the function's branches) whose
+    /// instruction in the image is a branch, also outside the function (for
+    /// the BC1 delay-slot quirk, D94).
+    branch_at: BTreeSet<u32>,
+    /// Nesting of branches lifted inside delay slots (D94).
+    slot_depth: u32,
+    /// Root of the "run the instruction at `pc` as a delay slot, then go to
+    /// `npc`" dispatch (both in registers; D94), and its per-address blocks.
+    slot_dispatch: Option<BlockId>,
 }
+
+/// Branch chains (a branch in the slot of a branch in the slot of ...) deeper
+/// than this exit to the runtime with the exact oracle state (D94).
+const MAX_SLOT_DEPTH: u32 = 8;
 
 impl Lifter {
     // ---- small helpers -------------------------------------------------
@@ -417,6 +456,51 @@ impl Lifter {
         p
     }
 
+    /// Root of the slot dispatch (D94): `pc` holds the address to run as a
+    /// delay slot, `npc` where to go afterwards.
+    fn slot_dispatch(&mut self) -> BlockId {
+        if let Some(b) = self.slot_dispatch {
+            return b;
+        }
+        let b = self.b.new_block(None);
+        self.slot_dispatch = Some(b);
+        b
+    }
+
+    /// Emits the slot dispatch if used: one block per instruction that lifts
+    /// it as a delay slot (`npc` in the register) and continues at the
+    /// dynamic `npc`; a `pc` outside the function exits with `ds = 1`.
+    fn lift_slot_dispatch(&mut self) -> Result<(), LiftError> {
+        let Some(root) = self.slot_dispatch else {
+            return Ok(());
+        };
+        let addrs: Vec<u32> = self.ops.keys().copied().collect();
+        let mut hits = BTreeMap::new();
+        for &a in &addrs {
+            let bb = self.b.new_block(Some(a as u64));
+            hits.insert(a, bb);
+            self.b.switch_to(bb);
+            let op = self.ops[&a];
+            let at = At {
+                pc: a,
+                slot: Some(Npc::Reg),
+            };
+            if self.lift_op(&op, at)? {
+                self.pending += 1;
+                let d = self.dispatch();
+                self.term(Terminator::Jump(d));
+            }
+        }
+        let miss = self.b.new_block(None);
+        self.b.switch_to(miss);
+        let p = self.b.get_reg(PC, Ty::I32);
+        let d = self.b.konst(Ty::I1, 1);
+        self.b.set_reg(DS, d);
+        self.term(Terminator::Exit { next_pc: p });
+        self.build_search(root, PC, &addrs, &hits, miss);
+        Ok(())
+    }
+
     fn finish_deferred(&mut self) {
         for d in std::mem::take(&mut self.deferred) {
             match d {
@@ -452,7 +536,8 @@ impl Lifter {
                 then_bb: dyn_exit,
                 else_bb: search,
             });
-            self.build_dispatch(search, &addrs, dyn_exit);
+            let hits = self.blocks.clone();
+            self.build_search(search, NPC, &addrs, &hits, dyn_exit);
             // Dynamic exit: pc = npc (the target), npc = pc + 4, ds = 0.
             self.b.switch_to(dyn_exit);
             let t = self.b.get_reg(NPC, Ty::I32);
@@ -467,14 +552,21 @@ impl Lifter {
     }
 
     /// Binary search over the (sorted, non-empty) instruction addresses on the
-    /// target held in `npc`.
-    fn build_dispatch(&mut self, bb: BlockId, addrs: &[u32], miss: BlockId) {
+    /// address held in register `reg` (`npc` or `pc`), jumping to `hits[a]`.
+    fn build_search(
+        &mut self,
+        bb: BlockId,
+        reg: RegId,
+        addrs: &[u32],
+        hits: &BTreeMap<u32, BlockId>,
+        miss: BlockId,
+    ) {
         self.b.switch_to(bb);
-        let t = self.b.get_reg(NPC, Ty::I32);
+        let t = self.b.get_reg(reg, Ty::I32);
         if let [a] = addrs {
             let c = self.k32(*a);
             let eq = self.b.cmp(Cond::Eq, t, c);
-            let hit = self.blocks[a];
+            let hit = hits[a];
             self.term(Terminator::Branch {
                 cond: eq,
                 then_bb: hit,
@@ -492,8 +584,8 @@ impl Lifter {
             then_bb: l,
             else_bb: r,
         });
-        self.build_dispatch(l, &addrs[..mid], miss);
-        self.build_dispatch(r, &addrs[mid..], miss);
+        self.build_search(l, reg, &addrs[..mid], hits, miss);
+        self.build_search(r, reg, &addrs[mid..], hits, miss);
     }
 
     // ---- instructions ------------------------------------------------
@@ -502,10 +594,24 @@ impl Lifter {
     /// block was terminated (control flow handled completely).
     fn lift_op(&mut self, op: &Op, at: At) -> Result<bool, LiftError> {
         if op.is_branch() {
-            if at.slot.is_some() {
-                self.trap_now(TRAP_UNPREDICTABLE, at);
-            } else {
-                self.lift_branch(op, at.pc)?;
+            match at.slot {
+                None => self.lift_branch(op, at.pc)?,
+                Some(Npc::Const(n)) if self.slot_depth < MAX_SLOT_DEPTH => {
+                    self.slot_depth += 1;
+                    let r = self.lift_branch_in_slot(op, at.pc, n);
+                    self.slot_depth -= 1;
+                    r?;
+                }
+                // The outer target is dynamic: run this branch, then leave
+                // to that target with the oracle's exact state.
+                Some(Npc::Reg) => self.lift_branch_in_dyn_slot(op, at.pc)?,
+                // Chain too deep: leave before this branch with the oracle's
+                // state; the runtime's interpreter continues (it handles
+                // `ds = 1`).
+                Some(npc) => {
+                    let e = self.special_exit(at.pc, npc, true);
+                    self.term(Terminator::Jump(e));
+                }
             }
             return Ok(false);
         }
@@ -2473,6 +2579,109 @@ impl Lifter {
         self.b.get_reg(crate::fpr(i), Ty::I32)
     }
 
+    /// `x` is ±0 (exponent field 0; denormals count as zero).
+    fn fzero(&mut self, x: Value) -> Value {
+        let m = self.k32(0x7F80_0000);
+        let e = self.b.bin(BinOp::And, x, m);
+        let z = self.k32(0);
+        self.b.cmp(Cond::Eq, e, z)
+    }
+    /// `c ? bits : 0` (i32).
+    fn bits_if(&mut self, c: Value, bits: u32) -> Value {
+        let k = self.k32(bits);
+        let z = self.k32(0);
+        self.b.select(c, k, z)
+    }
+    /// `ps2float` U/O flags (bit 0 / bit 1) → FCR31 cause | sticky bits.
+    fn ou_bits(&mut self, f: Value) -> Value {
+        let z = self.k32(0);
+        let one = self.k32(1);
+        let two = self.k32(2);
+        let u = self.b.bin(BinOp::And, f, one);
+        let u = self.b.cmp(Cond::Ne, u, z);
+        let u = self.bits_if(u, crate::FCR31_FLAG_U);
+        let o = self.b.bin(BinOp::And, f, two);
+        let o = self.b.cmp(Cond::Ne, o, z);
+        let o = self.bits_if(o, crate::FCR31_FLAG_O);
+        self.b.bin(BinOp::Or, u, o)
+    }
+    /// Division-by-zero flags of `a / b`: 0/0 → I, x/0 → D.
+    fn div0_bits(&mut self, a: Value, b: Value) -> Value {
+        let za = self.fzero(a);
+        let zb = self.fzero(b);
+        let i = self.bits_if(za, crate::FCR31_FLAG_I);
+        let d = self.k32(crate::FCR31_FLAG_D);
+        let v = self.b.select(za, i, d);
+        let z = self.k32(0);
+        self.b.select(zb, v, z)
+    }
+    /// FCR31 exception flags, exactly as `interp::fpu_flags` (D94).
+    fn fpu_flags(&mut self, op: Fpu, a: Value, b: Value, acc: Value) {
+        use pc_port_ir::FpOp;
+        let sign = |lf: &mut Lifter, x: Value| {
+            let k = lf.k32(0x8000_0000);
+            lf.b.bin(BinOp::Xor, x, k)
+        };
+        let neg = |lf: &mut Lifter, x: Value| {
+            let n = lf.is_neg(x);
+            let z = lf.fzero(x);
+            let t = lf.b.konst(Ty::I1, 1);
+            let nz = lf.b.bin(BinOp::Xor, z, t);
+            lf.b.bin(BinOp::And, n, nz)
+        };
+        let (clear, bits) = match op {
+            Fpu::Add | Fpu::Adda => {
+                let f = self.b.fp(FpOp::AddOu, a, b);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Sub | Fpu::Suba => {
+                let nb = sign(self, b);
+                let f = self.b.fp(FpOp::AddOu, a, nb);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Mul | Fpu::Mula => {
+                let f = self.b.fp(FpOp::MulBOu, a, b);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
+                let p = self.b.fp(FpOp::MulB, a, b);
+                let mf = self.b.fp(FpOp::MulBOu, a, b);
+                let p = if matches!(op, Fpu::Msub | Fpu::Msuba) {
+                    sign(self, p)
+                } else {
+                    p
+                };
+                let af = self.b.fp(FpOp::AddOu, acc, p);
+                let one = self.k32(1);
+                let two = self.k32(2);
+                let mu = self.b.bin(BinOp::And, mf, one);
+                let sum = self.b.bin(BinOp::Or, af, mu);
+                let mo = self.b.bin(BinOp::And, mf, two);
+                let z = self.k32(0);
+                let ovf = self.b.cmp(Cond::Ne, mo, z);
+                let f = self.b.select(ovf, two, sum);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Div => (crate::FCR31_CAUSE_DI, self.div0_bits(a, b)),
+            Fpu::Sqrt => {
+                let n = neg(self, b);
+                (crate::FCR31_CAUSE_DI, self.bits_if(n, crate::FCR31_FLAG_I))
+            }
+            Fpu::Rsqrt => {
+                let n = neg(self, b);
+                let i = self.k32(crate::FCR31_FLAG_I);
+                let d = self.div0_bits(a, b);
+                (crate::FCR31_CAUSE_DI, self.b.select(n, i, d))
+            }
+            _ => return,
+        };
+        let f = self.b.get_reg(crate::FCR31, Ty::I32);
+        let m = self.k32(!clear);
+        let f = self.b.bin(BinOp::And, f, m);
+        let f = self.b.bin(BinOp::Or, f, bits);
+        self.b.set_reg(crate::FCR31, f);
+    }
+
     fn fpu(&mut self, op: Fpu, fd: u8, fs: u8, ft: u8) {
         use pc_port_ir::FpOp;
         let fsv = self.fpr_v(fs);
@@ -2481,6 +2690,7 @@ impl Lifter {
         let acc = self.b.get_reg(crate::FACC, Ty::I32);
         let dst = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::fpr(fd), v);
         let to_acc = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::FACC, v);
+        self.fpu_flags(op, fsv, ftv, acc);
         match op {
             Fpu::Add => {
                 let v = self.b.fp(FpOp::Add, fsv, ftv);
@@ -2491,7 +2701,7 @@ impl Lifter {
                 dst(self, v)
             }
             Fpu::Mul => {
-                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                let v = self.b.fp(FpOp::MulB, fsv, ftv);
                 dst(self, v)
             }
             Fpu::Div => {
@@ -2526,15 +2736,15 @@ impl Lifter {
                 to_acc(self, v)
             }
             Fpu::Mula => {
-                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                let v = self.b.fp(FpOp::MulB, fsv, ftv);
                 to_acc(self, v)
             }
             Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
-                let p = self.b.fp(FpOp::Mul, fsv, ftv);
+                let p = self.b.fp(FpOp::MulB, fsv, ftv);
                 let sub = matches!(op, Fpu::Msub | Fpu::Msuba);
                 let sum = self.b.fp(if sub { FpOp::Sub } else { FpOp::Add }, acc, p);
                 // D93: an overflowing product (±max) is the result itself.
-                let ou = self.b.fp(FpOp::MulOu, fsv, ftv);
+                let ou = self.b.fp(FpOp::MulBOu, fsv, ftv);
                 let two = self.k32(2);
                 let o = self.b.bin(BinOp::And, ou, two);
                 let zero = self.k32(0);
@@ -2636,31 +2846,24 @@ impl Lifter {
     fn lift_branch(&mut self, op: &Op, pc: u32) -> Result<(), LiftError> {
         let slot = pc.wrapping_add(4);
         let after = pc.wrapping_add(8);
-        let (likely, link) = match *op {
-            Op::Br2 { op, .. } => (matches!(op, Br2::Beql | Br2::Bnel), None),
-            Op::Br1 { op, .. } => (
-                matches!(
-                    op,
-                    Br1::Blezl | Br1::Bgtzl | Br1::Bltzl | Br1::Bgezl | Br1::Bltzall | Br1::Bgezall
-                ),
-                matches!(op, Br1::Bltzal | Br1::Bgezal | Br1::Bltzall | Br1::Bgezall)
-                    .then_some(31u8),
-            ),
-            Op::Bc1 { op, .. } => (matches!(op, Bc1::Fl | Bc1::Tl), None),
-            Op::J { link, .. } => (false, link.then_some(31u8)),
-            Op::Jr { .. } => (false, None),
-            Op::Jalr { rd, .. } => (false, Some(rd)),
-            _ => unreachable!("not a branch"),
-        };
+        let (likely, link) = branch_kind(op);
 
         if self.mutation == Mutation::CondAfterSlot
             && matches!(op, Op::Br1 { .. } | Op::Br2 { .. } | Op::Bc1 { .. })
         {
             return self.lift_branch_cond_after_slot(op, pc, link);
         }
+        // BC1 quirk (D94): a non-likely BC1T/BC1F with a branch in its slot
+        // never takes its own target (condition read but irrelevant).
+        let quirk = crate::interp::bc1_slot_quirk(op) && self.branch_at.contains(&slot);
 
         // 1. Everything the branch reads, before any write.
-        let cond = self.branch_cond(op);
+        let cond = if quirk {
+            let f = self.b.konst(Ty::I1, 0);
+            Some(f)
+        } else {
+            self.branch_cond(op)
+        };
         let target = match *op {
             Op::Jr { rs } | Op::Jalr { rs, .. } => {
                 // The oracle's npc while the slot executes = the target.
@@ -2701,6 +2904,155 @@ impl Lifter {
                 if !likely {
                     self.b.switch_to(fb);
                     self.slot_then(slot, Npc::Const(slot.wrapping_add(4)), |lf| lf.goto(after))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A branch/jump at `pc` in the delay slot of a `jr`/`jalr` (the outer
+    /// target is in the `npc` register): its own slot is the instruction at
+    /// that dynamic address, run through the slot dispatch (D94).
+    fn lift_branch_in_dyn_slot(&mut self, op: &Op, pc: u32) -> Result<(), LiftError> {
+        let (likely, link) = branch_kind(op);
+        let mut cond = self.branch_cond(op);
+        let n = self.b.get_reg(NPC, Ty::I32);
+        if crate::interp::bc1_slot_quirk(op) {
+            // Quirk (D94) with a dynamic slot address: not taken when the
+            // slot is one of this function's branches. A slot outside the
+            // function is assumed not to be a branch (UNVERIFIED corner).
+            let brs: Vec<u32> = self
+                .ops
+                .iter()
+                .filter(|(_, o)| o.is_branch())
+                .map(|(&a, _)| a)
+                .collect();
+            let mut any = self.b.konst(Ty::I1, 0);
+            for a in brs {
+                let k = self.k32(a);
+                let eq = self.b.cmp(Cond::Eq, n, k);
+                any = self.b.bin(BinOp::Or, any, eq);
+            }
+            let t = self.b.konst(Ty::I1, 1);
+            let not_br = self.b.bin(BinOp::Xor, any, t);
+            let c = cond.expect("BC1 is conditional");
+            cond = Some(self.b.bin(BinOp::And, c, not_br));
+        }
+        let tgt = match *op {
+            Op::Jr { rs } | Op::Jalr { rs, .. } => self.gpr32(rs),
+            _ => {
+                let t = static_target(op, pc).expect("static branch");
+                self.k32(t)
+            }
+        };
+        if let Some(r) = link {
+            let v = self.k64(crate::interp::sx32(pc.wrapping_add(8) as u64));
+            self.set_gpr(r, v);
+        }
+        self.pending += 1;
+        // (new pc, new npc, ds) on each path: with ds = 1 the instruction at
+        // the new pc runs as a slot (slot dispatch); ds = 0 is a normal jump
+        // to the new pc (ordinary dispatch on `npc`).
+        let exit = |lf: &mut Lifter, p: Value, q: Value, ds: bool| {
+            if ds {
+                lf.b.set_reg(PC, p);
+                lf.b.set_reg(NPC, q);
+                let d = lf.slot_dispatch();
+                lf.term(Terminator::Jump(d));
+            } else {
+                lf.b.set_reg(NPC, p);
+                let d = lf.dispatch();
+                lf.term(Terminator::Jump(d));
+            }
+        };
+        match cond {
+            None => exit(self, n, tgt, true),
+            Some(cond) => {
+                let tb = self.b.new_block(Some(pc as u64));
+                let fb = self.b.new_block(Some(pc as u64));
+                // The clock is flushed once, before the split.
+                self.flush_clk();
+                self.b.terminate(Terminator::Branch {
+                    cond,
+                    then_bb: tb,
+                    else_bb: fb,
+                });
+                // IR values are block-local: re-read in each block.
+                self.b.switch_to(tb);
+                let n = self.b.get_reg(NPC, Ty::I32);
+                let t = match *op {
+                    Op::Jr { .. } | Op::Jalr { .. } => unreachable!("unconditional"),
+                    _ => self.k32(static_target(op, pc).expect("static branch")),
+                };
+                exit(self, n, t, true);
+                self.b.switch_to(fb);
+                let n = self.b.get_reg(NPC, Ty::I32);
+                let four = self.k32(4);
+                let n4 = self.b.bin(BinOp::Add, n, four);
+                if likely {
+                    let n8 = self.b.bin(BinOp::Add, n4, four);
+                    exit(self, n4, n8, false);
+                } else {
+                    exit(self, n, n4, true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lifts a branch/jump at `pc` that executes as the delay slot of an
+    /// outer branch, with the oracle's `npc = n` (D94, classic pc/npc rules):
+    /// its own "slot" is the instruction at `n`. Taken: run `n` as a slot
+    /// (`npc` = this branch's target), then go to the target. Not taken:
+    /// non-likely runs `n` as a slot and continues at `n + 4`; likely skips
+    /// `n`. Terminates the current block.
+    fn lift_branch_in_slot(&mut self, op: &Op, pc: u32, n: u32) -> Result<(), LiftError> {
+        let (likely, link) = branch_kind(op);
+        let quirk = crate::interp::bc1_slot_quirk(op) && self.branch_at.contains(&n);
+        let cond = if quirk {
+            Some(self.b.konst(Ty::I1, 0))
+        } else {
+            self.branch_cond(op)
+        };
+        let target = match *op {
+            Op::Jr { rs } | Op::Jalr { rs, .. } => {
+                let t = self.gpr32(rs);
+                self.b.set_reg(NPC, t);
+                Target::Dynamic
+            }
+            _ => Target::Static(static_target(op, pc).expect("static branch")),
+        };
+        if let Some(r) = link {
+            let v = self.k64(crate::interp::sx32(pc.wrapping_add(8) as u64));
+            self.set_gpr(r, v);
+        }
+        self.pending += 1;
+        let taken = |lf: &mut Lifter| -> Result<(), LiftError> {
+            match target {
+                Target::Static(t) => lf.slot_then(n, Npc::Const(t), |lf| lf.edge(t, pc)),
+                Target::Dynamic => lf.slot_then(n, Npc::Reg, |lf| Ok(lf.dispatch())),
+            }
+        };
+        let after = n.wrapping_add(4);
+        match cond {
+            None => taken(self)?,
+            Some(cond) => {
+                let tb = self.b.new_block(Some(n as u64));
+                let fb = if likely {
+                    self.goto(after)?
+                } else {
+                    self.b.new_block(Some(n as u64))
+                };
+                self.term(Terminator::Branch {
+                    cond,
+                    then_bb: tb,
+                    else_bb: fb,
+                });
+                self.b.switch_to(tb);
+                taken(self)?;
+                if !likely {
+                    self.b.switch_to(fb);
+                    self.slot_then(n, Npc::Const(after), |lf| lf.goto(after))?;
                 }
             }
         }
@@ -2774,6 +3126,25 @@ impl Lifter {
             else_bb: f,
         });
         Ok(())
+    }
+}
+
+/// (likely, link register) of a branch/jump.
+fn branch_kind(op: &Op) -> (bool, Option<u8>) {
+    match *op {
+        Op::Br2 { op, .. } => (matches!(op, Br2::Beql | Br2::Bnel), None),
+        Op::Br1 { op, .. } => (
+            matches!(
+                op,
+                Br1::Blezl | Br1::Bgtzl | Br1::Bltzl | Br1::Bgezl | Br1::Bltzall | Br1::Bgezall
+            ),
+            matches!(op, Br1::Bltzal | Br1::Bgezal | Br1::Bltzall | Br1::Bgezall).then_some(31u8),
+        ),
+        Op::Bc1 { op, .. } => (matches!(op, Bc1::Fl | Bc1::Tl), None),
+        Op::J { link, .. } => (false, link.then_some(31u8)),
+        Op::Jr { .. } => (false, None),
+        Op::Jalr { rd, .. } => (false, Some(rd)),
+        _ => unreachable!("not a branch"),
     }
 }
 

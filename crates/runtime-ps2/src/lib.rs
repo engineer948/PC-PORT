@@ -606,6 +606,9 @@ pub fn service_interrupts(
             let n = call_handler(image, mm, rf, st, hs, out, addr, [cause, arg, 0])?;
             hs.intc.clock += n;
             steps += n;
+            if (hs.handler_ret as i32) < 0 {
+                break; // a negative return cancels the rest of the chain
+            }
         }
     }
     Ok(steps)
@@ -634,13 +637,16 @@ pub fn dma_end_interrupts(
         let handlers: Vec<u32> = hs
             .dmac_handlers
             .iter()
-            .filter(|h| h.0 == ch && h.2)
-            .map(|h| h.1)
+            .filter(|h| h.channel == ch && h.enabled)
+            .map(|h| h.addr)
             .collect();
         for h in handlers {
             let n = call_handler(image, mm, rf, st, hs, out, h, [ch, 0, 0])?;
             hs.intc.clock += n;
             steps += n;
+            if (hs.handler_ret as i32) < 0 {
+                break; // a handler returning a negative value cancels the rest of the chain
+            }
         }
         hs.devices.ack_dma(ch);
     }
@@ -694,11 +700,14 @@ pub fn deliver_iop_packets(
         let handlers: Vec<u32> = hs
             .dmac_handlers
             .iter()
-            .filter(|h| h.0 == iop::DMAC_SIF0 && h.2)
-            .map(|h| h.1)
+            .filter(|h| h.channel == iop::DMAC_SIF0 && h.enabled)
+            .map(|h| h.addr)
             .collect();
         for h in handlers {
             steps += call_handler(image, mm, rf, st, hs, out, h, [iop::DMAC_SIF0, 0, 0])?;
+            if (hs.handler_ret as i32) < 0 {
+                break;
+            }
         }
     }
     Ok(steps)
@@ -769,6 +778,7 @@ fn call_handler(
             }
         }
     };
+    hs.handler_ret = st.reg(gpr(2)) as u32;
     if result.is_ok() {
         st.regs = saved;
     }

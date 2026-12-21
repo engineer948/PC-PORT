@@ -167,19 +167,26 @@ impl Intc {
         let bit = |c: u32| if c <= MAX_CAUSE { 1u32 << c } else { 0 };
         let v0: u64 = match num {
             // AddIntcHandler(cause, handler, next) and AddIntcHandler2(..., arg):
-            // `next` (a2) = position in the chain, ignored (appended).
+            // `next` (a2): 0 = front, -1 = back, a handler id = before it.
             SYS_ADD_INTC_HANDLER => {
                 if a0 > MAX_CAUSE || self.handlers.len() >= MAX_HANDLERS {
                     u32::MAX as i32 as i64 as u64
                 } else {
                     self.next_id += 1;
-                    self.handlers.push(Handler {
-                        id: self.next_id,
-                        cause: a0,
-                        addr: a1,
-                        arg: a3,
-                        enabled: true,
+                    let next = st.reg(gpr(6)) as u32;
+                    let at = crate::hle::insert_position(self.handlers.len(), next, |id| {
+                        self.handlers.iter().position(|h| h.id == id)
                     });
+                    self.handlers.insert(
+                        at,
+                        Handler {
+                            id: self.next_id,
+                            cause: a0,
+                            addr: a1,
+                            arg: a3,
+                            enabled: true,
+                        },
+                    );
                     self.next_id as u64
                 }
             }

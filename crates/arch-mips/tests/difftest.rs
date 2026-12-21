@@ -5,11 +5,11 @@
 
 use pc_port_arch_mips::fuzz::{self, all_kinds, image_from_ops, image_from_words, Kind};
 use pc_port_arch_mips::isa::{
-    encode, vu_op, Alu3, AluImm, Br1, Br2, Mem, Op, Shift, VuArith, VuSrc, VU_DEST_XYZ,
+    encode, vu_op, Alu3, AluImm, Bc1, Br1, Br2, Mem, Op, Shift, VuArith, VuSrc, VU_DEST_XYZ,
 };
 use pc_port_arch_mips::lift::{lift_mutated, Mutation};
 use pc_port_arch_mips::mmi::Pmmi;
-use pc_port_arch_mips::{MipsArch, DS, NPC, PC, RA, TRAP_ADEL, TRAP_OV, TRAP_UNPREDICTABLE};
+use pc_port_arch_mips::{MipsArch, DS, NPC, PC, RA, TRAP_ADEL, TRAP_OV};
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, SplitMix64, StepResult};
 use pc_port_difftest::{random_state, run, run_oracle, DiffConfig, DiffReport, FnStatus};
 use pc_port_ir::{eval_function, validate, Function, GuestState, MemModel, Outcome, RegFile};
@@ -31,6 +31,9 @@ const A2: u8 = 6;
 const A3: u8 = 7;
 const T0: u8 = 8;
 const T1: u8 = 9;
+const T9: u8 = 25;
+const ZERO: u8 = 0;
+const RA_N: u8 = 31;
 
 fn addiu(rt: u8, rs: u8, imm: i16) -> Op {
     Op::AluImm {
@@ -491,29 +494,115 @@ fn beql_nullifies_slot_when_not_taken() {
     assert_eq!((st.regs[V0 as usize], st.regs[V1 as usize]), (11, 0));
 }
 
+/// The ps2autotests pattern (`cpu/ee/branchdelay`, `cpu/ee_fpu/branchdelay`):
+/// four branches in a row, each in the previous one's delay slot, targets
+/// T1..T4 that set v0 = 1..4 and jump to the end. Returns the image; `br(k,
+/// off)` builds branch k (0..4) with offset `off`.
+fn chain_image(br: impl Fn(usize, i16) -> Op) -> CodeImage {
+    // 0..3: B1..B4 (→ 5, 8, 11, 14), 4: nop, 5/8/11/14: v0 = 1..4; then
+    // `beq zero, zero` to 17 with a nop slot; 17: v1 = v0; 18: jr t9; 19: nop.
+    let skip = |from: usize| Op::Br2 {
+        op: Br2::Beq,
+        rs: ZERO,
+        rt: ZERO,
+        off: 17 - (from as i16 + 1),
+    };
+    let mut ops = vec![NOP; 20];
+    for k in 0..4 {
+        let t = 5 + 3 * k as i16;
+        ops[k] = br(k, t - (k as i16 + 1));
+        ops[5 + 3 * k] = addiu(V0, ZERO, k as i16 + 1);
+        ops[6 + 3 * k] = skip(6 + 3 * k);
+    }
+    ops[17] = Op::Alu3 {
+        op: Alu3::Addu,
+        rd: V1,
+        rs: V0,
+        rt: ZERO,
+    };
+    ops[18] = Op::Jr { rs: T9 };
+    image_from_ops(BASE, &ops, &[])
+}
+
+/// D94: branches in delay slots follow the classic pc/npc rules (real-PS2
+/// values from ps2autotests), with the BC1 quirk; all three layers agree.
 #[test]
-fn branch_in_delay_slot_traps() {
-    // 0: beq a0, a1, +3 (→ 4)
-    // 1:   bne v0, v1, +5   (branch in the slot)
-    // 2: nop
-    // 3: nop
-    // 4: jal 0x02000000
-    // 5:   j 0x1000          (branch in the slot of a call)
+fn branch_in_delay_slot_classic_rules_all_layers() {
+    let beq = |_: usize, off: i16| Op::Br2 {
+        op: Br2::Beq,
+        rs: ZERO,
+        rt: ZERO,
+        off,
+    };
+    let bc1 = |op: Bc1| move |_: usize, off: i16| Op::Bc1 { op, off };
+    let fcr_c = pc_port_arch_mips::FCR31_C as u64;
+    let run = |img: &CodeImage, fcr: u64| {
+        let mut init = state(BASE, &[(V0, 0x77), (T9, 0x0200_0000)]);
+        init.regs[pc_port_arch_mips::FCR31.0 as usize] = fcr;
+        let (out, st) = oracle_vs_ir(img, &init);
+        assert_eq!(out, Outcome::Exit);
+        st.regs[V1 as usize]
+    };
+    // Real PS2: beq chain → target 2, bc1tl chain → 2, bc1t chain → 4.
+    let img = chain_image(beq);
+    verify(&img, 60);
+    assert_eq!(run(&img, 0), 2);
+    let img = chain_image(bc1(Bc1::Tl));
+    verify(&img, 60);
+    assert_eq!(run(&img, fcr_c), 2);
+    let img = chain_image(bc1(Bc1::T));
+    verify(&img, 60);
+    assert_eq!(run(&img, fcr_c), 4);
+    // Hand-computed (classic rules, not measured): a not-taken branch in the
+    // slot runs T1 as its slot and continues there → 1.
+    let img = chain_image(|k, off| {
+        if k == 1 {
+            Op::Br2 {
+                op: Br2::Bne,
+                rs: ZERO,
+                rt: ZERO,
+                off,
+            }
+        } else {
+            beq(k, off)
+        }
+    });
+    verify(&img, 60);
+    assert_eq!(run(&img, 0), 1);
+    // A not-taken *likely* branch in the slot skips T1 (v0 = 1) and runs on
+    // at T1 + 4 = the jump to the end → v0 keeps 0x77.
+    let img = chain_image(|k, off| {
+        if k == 1 {
+            Op::Br2 {
+                op: Br2::Bnel,
+                rs: ZERO,
+                rt: ZERO,
+                off,
+            }
+        } else {
+            beq(k, off)
+        }
+    });
+    verify(&img, 60);
+    assert_eq!(run(&img, 0), 0x77);
+    // BC1T with a beq in its slot: the bc1t is ignored, the beq chain from
+    // B2 on gives T2's slot then T3 → 3 (our generalisation of the quirk).
+    let img = chain_image(|k, off| {
+        if k == 0 {
+            bc1(Bc1::T)(k, off)
+        } else {
+            beq(k, off)
+        }
+    });
+    verify(&img, 60);
+    assert_eq!(run(&img, fcr_c), 3);
+}
+
+/// D94: a call with a jump in its slot links first, then the jump's target
+/// is the next pc after one instruction at the call target (outside here).
+#[test]
+fn jal_with_jump_in_slot_exits_with_classic_state() {
     let ops = [
-        Op::Br2 {
-            op: Br2::Beq,
-            rs: A0,
-            rt: A1,
-            off: 3,
-        },
-        Op::Br2 {
-            op: Br2::Bne,
-            rs: V0,
-            rt: V1,
-            off: 5,
-        },
-        NOP,
-        NOP,
         Op::J {
             link: true,
             index: 0x0080_0000,
@@ -523,27 +612,46 @@ fn branch_in_delay_slot_traps() {
             index: 0x400,
         },
     ];
-    let img = image_from_ops(BASE, &ops, &[BASE + 16]);
-    verify(&img, 100);
-    let slot = BASE as u64 + 4;
-    // Taken: npc = target.
-    let (out, st) = oracle_vs_ir(&img, &state(BASE, &[(A0, 3), (A1, 3)]));
-    assert_eq!(out, Outcome::Trap(TRAP_UNPREDICTABLE));
-    assert_eq!(pc_npc_ds(&st), (slot, BASE as u64 + 16, 1));
-    // Not taken: npc = slot + 4.
-    let (out, st) = oracle_vs_ir(&img, &state(BASE, &[(A0, 3), (A1, 4)]));
-    assert_eq!(out, Outcome::Trap(TRAP_UNPREDICTABLE));
-    assert_eq!(pc_npc_ds(&st), (slot, slot + 4, 1));
-    // jal with j in its slot: link already written.
-    let arch = MipsArch::new();
-    let funcs = arch.discover_functions(&img);
-    let f = funcs.iter().find(|f| f.entry == BASE as u64 + 16).unwrap();
-    let ir = arch.lift_function(&img, f).unwrap();
-    let mut st = state(BASE + 16, &[]);
-    let out = eval_function(&ir, arch.reg_file(), arch.mem_model(), &mut st, 1000);
-    assert_eq!(out, Outcome::Trap(TRAP_UNPREDICTABLE));
-    assert_eq!(st.reg(RA), BASE as u64 + 24);
-    assert_eq!(pc_npc_ds(&st), (BASE as u64 + 20, 0x0200_0000, 1));
+    let img = image_from_ops(BASE, &ops, &[]);
+    verify(&img, 50);
+    let (out, st) = oracle_vs_ir(&img, &state(BASE, &[]));
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(st.reg(RA), BASE as u64 + 8);
+    // pc = jal target (the j's slot), npc = j target, ds = 1.
+    assert_eq!(pc_npc_ds(&st), (0x0200_0000, 0x1000, 1));
+}
+
+/// D94: `jalr ra` whose target is inside the function with a `jr` in its
+/// slot (found by the fuzzer): the instruction at the jalr target runs as
+/// the jr's slot, then control goes to the jr target.
+#[test]
+fn jr_in_slot_of_jalr_into_the_function() {
+    // 0: jalr ra, t0   (t0 = BASE + 12)
+    // 1:   jr t9        (in the slot; its own slot = the instruction at 3)
+    // 2: addiu v0, zero, 5   (never runs)
+    // 3: addiu v1, zero, 9   (runs once, as jr's slot)
+    // 4: jr ra / 5: nop
+    let ops = [
+        Op::Jalr { rd: RA_N, rs: T0 },
+        Op::Jr { rs: T9 },
+        addiu(V0, ZERO, 5),
+        addiu(V1, ZERO, 9),
+        Op::Jr { rs: RA_N },
+        NOP,
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    verify(&img, 60);
+    let (out, st) = oracle_vs_ir(
+        &img,
+        &state(
+            BASE,
+            &[(T0, BASE as u64 + 12), (T9, 0x0300_0000), (V0, 1), (V1, 2)],
+        ),
+    );
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!((st.regs[V0 as usize], st.regs[V1 as usize]), (1, 9));
+    assert_eq!(st.regs[RA_N as usize], BASE as u64 + 8);
+    assert_eq!(pc_npc_ds(&st), (0x0300_0000, 0x0300_0004, 0));
 }
 
 #[test]

@@ -39,6 +39,10 @@ pub const SYS_GET_THREAD_ID: i32 = 0x2f;
 pub const SYS_I_GET_THREAD_ID: i32 = -0x2f;
 pub const SYS_REFER_THREAD_STATUS: i32 = 0x30;
 pub const SYS_I_REFER_THREAD_STATUS: i32 = -0x31;
+pub const SYS_SUSPEND_THREAD: i32 = 0x37;
+pub const SYS_I_SUSPEND_THREAD: i32 = -0x38;
+pub const SYS_RESUME_THREAD: i32 = 0x39;
+pub const SYS_I_RESUME_THREAD: i32 = -0x3a;
 pub const SYS_SLEEP_THREAD: i32 = 0x32;
 pub const SYS_WAKEUP_THREAD: i32 = 0x33;
 pub const SYS_I_WAKEUP_THREAD: i32 = -0x34;
@@ -58,6 +62,8 @@ pub const SYS_I_DELETE_SEMA: i32 = -0x49;
 pub const THS_RUN: u32 = 0x01;
 pub const THS_READY: u32 = 0x02;
 pub const THS_WAIT: u32 = 0x04;
+/// Reported with [`THS_WAIT`] (0x0C) when a waiting thread is suspended too.
+pub const THS_SUSPEND: u32 = 0x08;
 pub const THS_DORMANT: u32 = 0x10;
 /// `ee_thread_status_t.waitType`: 1 = sleeping, 2 = semaphore.
 const WAIT_SLEEP: u32 = 1;
@@ -75,7 +81,7 @@ pub const THREAD_EXIT: u32 = 0xFFFF_FFE0;
 const ERR: u32 = u32::MAX; // -1
 
 /// Every syscall number handled here (others fall through to the HLE).
-pub const THREAD_CALLS: [i32; 32] = [
+pub const THREAD_CALLS: [i32; 36] = [
     SYS_CREATE_THREAD,
     SYS_DELETE_THREAD,
     SYS_START_THREAD,
@@ -93,6 +99,10 @@ pub const THREAD_CALLS: [i32; 32] = [
     SYS_I_GET_THREAD_ID,
     SYS_REFER_THREAD_STATUS,
     SYS_I_REFER_THREAD_STATUS,
+    SYS_SUSPEND_THREAD,
+    SYS_I_SUSPEND_THREAD,
+    SYS_RESUME_THREAD,
+    SYS_I_RESUME_THREAD,
     SYS_SLEEP_THREAD,
     SYS_WAKEUP_THREAD,
     SYS_I_WAKEUP_THREAD,
@@ -130,6 +140,8 @@ struct Thread {
     option: u32,
     wait: Wait,
     wakeups: u32,
+    /// SuspendThread flag: orthogonal to run/ready/wait (reported as 0x08 or 0x0C).
+    suspended: bool,
     /// Ready-queue order: lower = earlier.
     seq: u64,
     /// Saved registers; empty while the thread's registers are live.
@@ -195,7 +207,11 @@ pub struct Deadlock;
 struct Mem<'a> {
     st: &'a mut GuestState,
     mask: u64,
+    /// Scratchpad (0x7000_0000..), kept outside guest RAM.
+    spr: &'a mut [u8],
 }
+
+const SPR_BASE: u32 = 0x7000_0000;
 
 impl Mem<'_> {
     fn r32(&self, a: u32) -> u32 {
@@ -205,13 +221,19 @@ impl Mem<'_> {
     }
     fn w32(&mut self, a: u32, v: u32) {
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {
-            self.st.mem[(a.wrapping_add(i as u32) as u64 & self.mask) as usize] = b;
+            let a = a.wrapping_add(i as u32);
+            let off = a.wrapping_sub(SPR_BASE) as usize;
+            if off < self.spr.len() {
+                self.spr[off] = b;
+            } else {
+                self.st.mem[(a as u64 & self.mask) as usize] = b;
+            }
         }
     }
 }
 
 /// Names of [`THREAD_CALLS`], same order (our own static strings).
-const NAMES: [&str; 32] = [
+const NAMES: [&str; 36] = [
     "CreateThread",
     "DeleteThread",
     "StartThread",
@@ -229,6 +251,10 @@ const NAMES: [&str; 32] = [
     "iGetThreadId",
     "ReferThreadStatus",
     "iReferThreadStatus",
+    "SuspendThread",
+    "iSuspendThread",
+    "ResumeThread",
+    "iResumeThread",
     "SleepThread",
     "WakeupThread",
     "iWakeupThread",
@@ -254,7 +280,45 @@ pub fn name(num: i32) -> Option<&'static str> {
         .map(|i| NAMES[i])
 }
 
+impl Thread {
+    /// The status the kernel reports: suspension adds 0x08 to a waiting
+    /// thread (0x0C) and replaces run/ready (0x08).
+    fn reported(&self) -> u32 {
+        match (self.suspended, self.status) {
+            (true, THS_WAIT) => THS_WAIT | THS_SUSPEND,
+            (true, THS_DORMANT) | (false, _) => self.status,
+            (true, _) => THS_SUSPEND,
+        }
+    }
+}
+
 impl Threads {
+    /// Back to dormant (exit, terminate): initial priority, no wait, no
+    /// suspension, no wakeups.
+    fn make_dormant(&mut self, tid: u32) {
+        if let Some(t) = self.get(tid) {
+            t.status = THS_DORMANT;
+            t.wait = Wait::None;
+            t.suspended = false;
+            t.wakeups = 0;
+            t.prio = t.init_prio;
+        }
+    }
+
+    /// A syscall other than a status query is starting. A thread that
+    /// suspended itself with nothing else able to run keeps running; the
+    /// suspension is only visible to the status queries right after it
+    /// (observed on hardware, ps2autotests thread/suspend) and lapses here.
+    pub fn note_syscall(&mut self, num: i32) {
+        if self.live == 0 || matches!(num.abs(), 0x2f..=0x31) {
+            return;
+        }
+        let live = self.live;
+        if let Some(t) = self.get(live) {
+            t.suspended = false;
+        }
+    }
+
     /// Every existing thread, by id (empty if the program used no threads).
     pub fn snapshot(&self) -> Vec<ThreadInfo> {
         self.threads
@@ -270,7 +334,7 @@ impl Threads {
                 };
                 Some(ThreadInfo {
                     id: id as u32,
-                    status: t.status,
+                    status: t.reported(),
                     prio: t.prio,
                     entry: t.entry,
                     wait,
@@ -326,6 +390,7 @@ impl Threads {
             option: 0,
             wait: Wait::None,
             wakeups: 0,
+            suspended: false,
             seq: 0,
             regs: Vec::new(),
         });
@@ -386,6 +451,7 @@ impl Threads {
         st: &mut GuestState,
         rf: &RegFile,
         mask: u64,
+        spr: &mut [u8],
     ) -> Option<()> {
         let arg = |st: &GuestState, n: u8| st.reg(gpr(4 + n)) as u32;
         let (a0, a1) = (arg(st, 0), arg(st, 1));
@@ -396,7 +462,7 @@ impl Threads {
         self.ensure_init();
         let me = self.live;
         let v0 = match num {
-            SYS_CREATE_THREAD => self.create_thread(&Mem { st, mask }, a0),
+            SYS_CREATE_THREAD => self.create_thread(&Mem { st, mask, spr }, a0),
             SYS_DELETE_THREAD => match self.get(a0) {
                 Some(t) if t.status == THS_DORMANT && a0 != me => {
                     self.threads[a0 as usize] = None;
@@ -406,9 +472,7 @@ impl Threads {
             },
             SYS_START_THREAD => self.start_thread(a0, a1, rf),
             SYS_EXIT_THREAD | SYS_EXIT_DELETE_THREAD => {
-                if let Some(t) = self.get(me) {
-                    t.status = THS_DORMANT;
-                }
+                self.make_dormant(me);
                 if num == SYS_EXIT_DELETE_THREAD && me != MAIN_THREAD {
                     self.threads[me as usize] = None;
                     self.live = u32::MAX; // registers belong to nobody now
@@ -416,14 +480,14 @@ impl Threads {
                 0
             }
             SYS_TERMINATE_THREAD | SYS_I_TERMINATE_THREAD => {
-                if a0 == me || self.get(a0).is_none() {
-                    ERR
-                } else {
-                    self.release(st, rf, a0, ERR);
-                    if let Some(t) = self.get(a0) {
-                        t.status = THS_DORMANT;
+                let id = self.resolve(a0);
+                match self.get(id).map(|t| t.status) {
+                    Some(s) if id != me && s != THS_DORMANT => {
+                        self.release(st, rf, id, ERR);
+                        self.make_dormant(id);
+                        id
                     }
-                    a0
+                    _ => ERR,
                 }
             }
             SYS_CHANGE_THREAD_PRIORITY | SYS_I_CHANGE_THREAD_PRIORITY => {
@@ -484,9 +548,9 @@ impl Threads {
                                 Wait::Sleep => (WAIT_SLEEP, 0),
                                 Wait::Sema(s) => (WAIT_SEMA, s),
                             };
-                            let mut m = Mem { st, mask };
+                            let mut m = Mem { st, mask, spr };
                             let f = [
-                                t.status,
+                                t.reported(),
                                 t.entry,
                                 t.stack,
                                 t.stack_size,
@@ -503,7 +567,7 @@ impl Threads {
                                 m.w32(a1.wrapping_add(4 * i as u32), v);
                             }
                         }
-                        t.status
+                        t.reported()
                     }
                     None => ERR,
                 }
@@ -518,20 +582,42 @@ impl Threads {
                 }
                 me
             }
-            SYS_WAKEUP_THREAD | SYS_I_WAKEUP_THREAD => match self.get(a0).map(|t| t.wait) {
-                Some(_) if a0 == me && num == SYS_WAKEUP_THREAD => ERR,
-                Some(Wait::Sleep) => {
-                    self.make_ready(a0);
-                    self.set_v0(st, rf, a0, a0);
-                    a0
-                }
-                Some(_) => {
-                    if let Some(t) = self.get(a0) {
-                        t.wakeups = t.wakeups.saturating_add(1);
+            SYS_WAKEUP_THREAD | SYS_I_WAKEUP_THREAD => {
+                let id = self.resolve(a0);
+                let state = self.get(id).map(|t| (t.status, t.wait));
+                match state {
+                    // Self and dormant threads cannot be woken (hardware).
+                    None | Some((THS_DORMANT, _)) => ERR,
+                    Some(_) if id == me && num == SYS_WAKEUP_THREAD => ERR,
+                    Some((_, Wait::Sleep)) => {
+                        self.make_ready(id);
+                        self.set_v0(st, rf, id, id);
+                        id
                     }
+                    Some(_) => {
+                        if let Some(t) = self.get(id) {
+                            t.wakeups = t.wakeups.saturating_add(1);
+                        }
+                        id
+                    }
+                }
+            }
+            SYS_SUSPEND_THREAD | SYS_I_SUSPEND_THREAD => {
+                let id = self.resolve(a0);
+                match self.get(id) {
+                    Some(t) if t.status != THS_DORMANT && !t.suspended => {
+                        t.suspended = true;
+                        id
+                    }
+                    _ => ERR,
+                }
+            }
+            SYS_RESUME_THREAD | SYS_I_RESUME_THREAD => match self.get(a0) {
+                Some(t) if t.suspended && t.status != THS_DORMANT => {
+                    t.suspended = false;
                     a0
                 }
-                None => ERR,
+                _ => ERR,
             },
             SYS_CANCEL_WAKEUP_THREAD | SYS_I_CANCEL_WAKEUP_THREAD => {
                 match self.get(self.resolve(a0)) {
@@ -540,7 +626,7 @@ impl Threads {
                 }
             }
             SYS_CREATE_SEMA => {
-                let m = Mem { st, mask };
+                let m = Mem { st, mask, spr };
                 let (max, init) = (m.r32(a0 + 4), m.r32(a0 + 8));
                 let (attr, option) = (m.r32(a0 + 16), m.r32(a0 + 20));
                 let sema = Sema {
@@ -618,7 +704,7 @@ impl Threads {
             },
             SYS_REFER_SEMA_STATUS | SYS_I_REFER_SEMA_STATUS => match self.sema(a0).cloned() {
                 Some(s) => {
-                    let mut m = Mem { st, mask };
+                    let mut m = Mem { st, mask, spr };
                     let f = [
                         s.count,
                         s.max,
@@ -668,6 +754,7 @@ impl Threads {
             option: m.r32(p + 0x20),
             wait: Wait::None,
             wakeups: 0,
+            suspended: false,
             seq: 0,
             regs: Vec::new(),
         };
@@ -717,9 +804,7 @@ impl Threads {
     /// `ExitThread` for a thread function that returned to [`THREAD_EXIT`].
     pub fn exit_live(&mut self) {
         let me = self.live;
-        if let Some(t) = self.get(me) {
-            t.status = THS_DORMANT;
-        }
+        self.make_dormant(me);
     }
 
     /// Runs the highest-priority runnable thread: swaps registers if it is
@@ -728,7 +813,7 @@ impl Threads {
         if self.live == 0 {
             return Ok(());
         }
-        let runnable = |t: &Thread| t.status == THS_RUN || t.status == THS_READY;
+        let runnable = |t: &Thread| (t.status == THS_RUN || t.status == THS_READY) && !t.suspended;
         let Some(best_prio) = self
             .threads
             .iter()
@@ -737,6 +822,15 @@ impl Threads {
             .map(|t| t.prio)
             .min()
         else {
+            // The running thread suspended itself and nothing else can run:
+            // it keeps the CPU (see `note_syscall`).
+            let live = self.live;
+            if self
+                .get(live)
+                .is_some_and(|t| t.suspended && t.status == THS_RUN)
+            {
+                return Ok(());
+            }
             return Err(Deadlock);
         };
         let live = self.live;
@@ -788,6 +882,7 @@ mod tests {
         st: GuestState,
         rf: RegFile,
         mask: u64,
+        spr: Vec<u8>,
     }
 
     impl T {
@@ -800,15 +895,17 @@ mod tests {
                 st,
                 rf,
                 mask: mm.mask(),
+                spr: vec![0; 0x4000],
             }
         }
         /// Calls `num(a0, a1)`, dispatches, returns the live thread's v0.
         fn call(&mut self, num: i32, a0: u32, a1: u32) -> i32 {
             self.st.set_reg(&self.rf, gpr(4), a0 as u64);
             self.st.set_reg(&self.rf, gpr(5), a1 as u64);
+            self.th.note_syscall(num);
             assert!(self
                 .th
-                .syscall(num, &mut self.st, &self.rf, self.mask)
+                .syscall(num, &mut self.st, &self.rf, self.mask, &mut self.spr)
                 .is_some());
             let v0 = self.st.reg(gpr(2)) as u32 as i32;
             self.th.dispatch(&mut self.st).expect("no deadlock");
@@ -850,7 +947,7 @@ mod tests {
         let mut t = T::new();
         t.call(SYS_CHANGE_THREAD_PRIORITY, 0, 5);
         let a = t.thread(1);
-        assert_eq!(t.call(SYS_WAKEUP_THREAD, a, 0), a as i32); // dormant: counted
+        assert_eq!(t.call(SYS_WAKEUP_THREAD, a, 0), -1); // dormant: refused
         t.call(SYS_START_THREAD, a, 0); // StartThread clears the count
         assert_eq!(t.th.live(), a, "priority 1 preempts priority 5");
         t.call(SYS_SLEEP_THREAD, 0, 0);
@@ -924,5 +1021,104 @@ mod tests {
                 waiters: vec![a],
             }]
         );
+    }
+    /// Status as ReferThreadStatus reports it (return value and struct).
+    fn status(t: &mut T, id: u32) -> u32 {
+        let r = t.call(SYS_REFER_THREAD_STATUS, id, 0x300) as u32;
+        assert_eq!(t.st.mem[0x300] as u32, r & 0xFF);
+        r
+    }
+
+    /// Suspend adds 0x08 (0x0C when waiting, 0x08 alone for ready), only
+    /// non-dormant, not-yet-suspended threads can be suspended, and only
+    /// suspended ones resumed.
+    #[test]
+    fn suspend_and_resume_rules_and_status_bits() {
+        let mut t = T::new();
+        let a = t.thread(5);
+        assert_eq!(t.call(SYS_SUSPEND_THREAD, a, 0), -1, "dormant");
+        assert_eq!(t.call(SYS_RESUME_THREAD, a, 0), -1, "not suspended");
+        t.call(SYS_START_THREAD, a, 0);
+        assert_eq!(status(&mut t, a), THS_READY);
+        assert_eq!(t.call(SYS_SUSPEND_THREAD, a, 0), a as i32);
+        assert_eq!(status(&mut t, a), THS_SUSPEND);
+        assert_eq!(t.call(SYS_I_SUSPEND_THREAD, a, 0), -1, "already suspended");
+        assert_eq!(t.call(SYS_RESUME_THREAD, a, 0), a as i32);
+        assert_eq!(status(&mut t, a), THS_READY);
+        assert_eq!(t.call(SYS_RESUME_THREAD, a, 0), -1);
+        assert_eq!(t.call(SYS_SUSPEND_THREAD, 0xFFFF_FFFF, 0), -1, "bad id");
+        // A suspended thread never runs, even when it is the best priority.
+        t.call(SYS_SUSPEND_THREAD, a, 0);
+        t.call(SYS_CHANGE_THREAD_PRIORITY, 0, 9);
+        assert_eq!(t.th.live(), MAIN_THREAD);
+        t.call(SYS_RESUME_THREAD, a, 0);
+        assert_eq!(t.th.live(), a);
+        // Waiting + suspended = 0x0C; releasing the wait leaves 0x08.
+        t.call(SYS_SLEEP_THREAD, 0, 0);
+        assert_eq!(t.th.live(), MAIN_THREAD);
+        assert_eq!(status(&mut t, a), THS_WAIT);
+        t.call(SYS_SUSPEND_THREAD, a, 0);
+        assert_eq!(status(&mut t, a), THS_WAIT | THS_SUSPEND);
+        t.call(SYS_WAKEUP_THREAD, a, 0);
+        assert_eq!(status(&mut t, a), THS_SUSPEND);
+        assert_eq!(t.st.mem[0x300 + 36], 0, "wakeup count stays 0");
+    }
+
+    /// A lone thread that suspends itself keeps running; the suspension
+    /// shows in status queries until the next other syscall.
+    #[test]
+    fn self_suspend_is_visible_until_the_next_call() {
+        let mut t = T::new();
+        assert_eq!(t.call(SYS_SUSPEND_THREAD, 0, 0), MAIN_THREAD as i32);
+        assert_eq!(status(&mut t, 0), THS_SUSPEND);
+        t.call(SYS_GET_THREAD_ID, 0, 0);
+        assert_eq!(status(&mut t, 0), THS_SUSPEND);
+        t.call(SYS_CANCEL_WAKEUP_THREAD, 0, 0);
+        assert_eq!(status(&mut t, 0), THS_RUN);
+    }
+
+    /// Terminate and exit return to the initial priority and clear wait,
+    /// suspension and wakeups; terminating self or a dormant thread fails;
+    /// waking a dormant thread fails.
+    #[test]
+    fn terminate_and_exit_reset_the_thread() {
+        let mut t = T::new();
+        let a = t.thread(5);
+        assert_eq!(t.call(SYS_TERMINATE_THREAD, a, 0), -1, "dormant");
+        assert_eq!(t.call(SYS_TERMINATE_THREAD, 0, 0), -1, "self");
+        t.call(SYS_START_THREAD, a, 0);
+        t.call(SYS_CHANGE_THREAD_PRIORITY, a, 60);
+        t.call(SYS_WAKEUP_THREAD, a, 0);
+        t.call(SYS_SUSPEND_THREAD, a, 0);
+        assert_eq!(t.call(SYS_TERMINATE_THREAD, a, 0), a as i32);
+        assert_eq!(status(&mut t, a), THS_DORMANT);
+        assert_eq!(
+            t.call(SYS_REFER_THREAD_STATUS, a, 0x300),
+            THS_DORMANT as i32
+        );
+        let word = |t: &T, i: usize| t.st.mem[0x300 + 4 * i];
+        assert_eq!((word(&t, 5), word(&t, 6)), (5, 5), "initial priority");
+        assert_eq!(word(&t, 11), 0, "wakeups cleared");
+        assert_eq!(t.call(SYS_WAKEUP_THREAD, a, 0), -1);
+        assert_eq!(t.call(SYS_RESUME_THREAD, a, 0), -1, "suspension cleared");
+        // ExitThread of a thread whose priority was changed.
+        t.call(SYS_START_THREAD, a, 0);
+        t.call(SYS_CHANGE_THREAD_PRIORITY, a, 60);
+        t.th.live = a;
+        t.th.exit_live();
+        t.th.live = MAIN_THREAD;
+        t.call(SYS_REFER_THREAD_STATUS, a, 0x300);
+        assert_eq!(word(&t, 6), 5);
+    }
+
+    /// ReferThreadStatus may write into the scratchpad and take a null
+    /// pointer.
+    #[test]
+    fn refer_status_writes_scratchpad_and_accepts_null() {
+        let mut t = T::new();
+        assert_eq!(t.call(SYS_REFER_THREAD_STATUS, 0, 0), THS_RUN as i32);
+        assert_eq!(t.call(SYS_REFER_THREAD_STATUS, 0, SPR_BASE + 0x10), 1);
+        assert_eq!(t.spr[0x10], THS_RUN as u8);
+        assert_eq!(t.st.mem[0x10], 0, "not RAM");
     }
 }

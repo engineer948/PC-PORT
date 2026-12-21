@@ -26,6 +26,12 @@ SUITES=(
   "cpu/ee_cop0|performance||"
   "vu/upper|clip|$VU|-lg"
   "vu/lower|branch efu fdivdelay integer random|$VU|-lg"
+  "kernel/ee/interrupt|dmac_order intc_order||"
+  "kernel/ee/thread|delete exit resume sleep stat suspend terminate wakeup||"
+  "memory/ee|default||-lg"
+  "dma/dmac|cpcond tagintr|../dmatags.cpp ../dmasend.cpp|-lg -ldma"
+  "dma/spr|chain interleave normal|../dmatags.cpp ../dmasend.cpp|-lg -ldma"
+  "dma/vif|basic intstall mskpath3 stcycl stmod unpack|emit_vifcode.cpp ../dmatags.cpp ../dmasend.cpp|-lg -ldma"
 )
 status=0
 for s in "${SUITES[@]}"; do

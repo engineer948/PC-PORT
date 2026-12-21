@@ -95,10 +95,14 @@ pub enum FpOp {
     AddOu,
     /// Flags of `mul` (bit 0 = underflow, bit 1 = overflow; D54).
     MulOu,
+    /// FPU multiply with the R5900 multiplier's dropped column (D94).
+    MulB,
+    /// Flags of `mulb` (bit 0 = underflow, bit 1 = overflow; D94).
+    MulBOu,
 }
 
 impl FpOp {
-    pub const ALL: [FpOp; 15] = [
+    pub const ALL: [FpOp; 17] = [
         FpOp::Add,
         FpOp::Sub,
         FpOp::Mul,
@@ -114,6 +118,8 @@ impl FpOp {
         FpOp::CLe,
         FpOp::AddOu,
         FpOp::MulOu,
+        FpOp::MulB,
+        FpOp::MulBOu,
     ];
     /// Compares produce `i1`, all other ops `i32`.
     pub fn is_compare(self) -> bool {
@@ -138,6 +144,8 @@ impl FpOp {
             FpOp::CLe => "cle",
             FpOp::AddOu => "addou",
             FpOp::MulOu => "mulou",
+            FpOp::MulB => "mulb",
+            FpOp::MulBOu => "mulbou",
         }
     }
     /// The operation on raw bit patterns (the normative definition).
@@ -159,6 +167,8 @@ impl FpOp {
             FpOp::CLe => f::c_le(a, b) as u32,
             FpOp::AddOu => f::add_flags(a, b).1,
             FpOp::MulOu => f::mul_flags(a, b).1,
+            FpOp::MulB => f::mul_booth(a, b),
+            FpOp::MulBOu => f::mul_booth_flags(a, b).1,
         }
     }
 }

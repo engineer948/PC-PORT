@@ -11,7 +11,7 @@ use crate::isa::{
 };
 use crate::{
     DS, HI, HI1, LO, LO1, NPC, PC, RA, TRAP_ADEL, TRAP_ADES, TRAP_BREAK, TRAP_FETCH, TRAP_OV,
-    TRAP_RI, TRAP_SYSCALL, TRAP_TR, TRAP_UNPREDICTABLE,
+    TRAP_RI, TRAP_SYSCALL, TRAP_TR,
 };
 use pc_port_core::{CodeImage, StepResult};
 use pc_port_ir::{GuestState, MemModel};
@@ -247,10 +247,9 @@ pub fn step_bus(
     };
     let op = isa::decode(word);
     if op.is_branch() {
-        if st.reg(DS) != 0 {
-            return StepResult::Trap(TRAP_UNPREDICTABLE);
-        }
-        return branch(st, pc, &op);
+        // A branch in a delay slot is not a trap on the R5900 (D94): the
+        // classic pc/npc rules below give the real-PS2 results.
+        return branch(image, st, pc, &op);
     }
     match exec(&mut MemBus { mm, bus }, st, &op) {
         Ok(()) => {
@@ -871,7 +870,7 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
 /// itself, the accumulator is not added (real-PS2 output, D93).
 fn madd(acc: u32, a: u32, b: u32, sub: bool) -> u32 {
     use pc_port_ir::ps2float as pf;
-    let (p, f) = pf::mul_flags(a, b);
+    let (p, f) = pf::mul_booth_flags(a, b);
     if f & pf::FLAG_O != 0 {
         if sub {
             p ^ 0x8000_0000
@@ -883,6 +882,54 @@ fn madd(acc: u32, a: u32, b: u32, sub: bool) -> u32 {
     } else {
         pf::add(acc, p)
     }
+}
+
+/// FCR31 exception flags of an FPU op (D94): `(cause bits cleared, bits
+/// set)` — `None` for ops that leave the flags alone. Real-PS2 data
+/// (ps2autotests `cpu/ee_fpu/fcr`): 0/0 and sqrt(-1) set I, 1/0 sets D, an
+/// overflowing ADD/MUL sets O; DIV never sets U. UNVERIFIED (our rules):
+/// ADD/SUB/MUL/MADD-family set U when a non-zero result flushes to zero
+/// (`ps2float` pack step); RSQRT follows DIV on its divisor and SQRT on its
+/// root; each op clears only its own cause pair, sticky bits stay.
+pub fn fpu_flags(op: Fpu, a: u32, b: u32, acc: u32) -> Option<(u32, u32)> {
+    use crate::{
+        FCR31_CAUSE_DI, FCR31_CAUSE_OU, FCR31_FLAG_D, FCR31_FLAG_I, FCR31_FLAG_O, FCR31_FLAG_U,
+    };
+    use pc_port_ir::ps2float as pf;
+    let zero = |x: u32| x & 0x7F80_0000 == 0;
+    let neg = |x: u32| x & 0x8000_0000 != 0 && !zero(x);
+    let ou = |f: u32| {
+        (if f & pf::FLAG_U != 0 { FCR31_FLAG_U } else { 0 })
+            | (if f & pf::FLAG_O != 0 { FCR31_FLAG_O } else { 0 })
+    };
+    let div0 = |a: u32, b: u32| match (zero(b), zero(a)) {
+        (true, true) => FCR31_FLAG_I,
+        (true, false) => FCR31_FLAG_D,
+        _ => 0,
+    };
+    Some(match op {
+        Fpu::Add | Fpu::Adda => (FCR31_CAUSE_OU, ou(pf::add_flags(a, b).1)),
+        Fpu::Sub | Fpu::Suba => (FCR31_CAUSE_OU, ou(pf::add_flags(a, b ^ 0x8000_0000).1)),
+        Fpu::Mul | Fpu::Mula => (FCR31_CAUSE_OU, ou(pf::mul_booth_flags(a, b).1)),
+        Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
+            let (p, mf) = pf::mul_booth_flags(a, b);
+            let f = if mf & pf::FLAG_O != 0 {
+                pf::FLAG_O
+            } else {
+                let sub = matches!(op, Fpu::Msub | Fpu::Msuba);
+                let p = if sub { p ^ 0x8000_0000 } else { p };
+                pf::add_flags(acc, p).1 | (mf & pf::FLAG_U)
+            };
+            (FCR31_CAUSE_OU, ou(f))
+        }
+        Fpu::Div => (FCR31_CAUSE_DI, div0(a, b)),
+        Fpu::Sqrt => (FCR31_CAUSE_DI, if neg(b) { FCR31_FLAG_I } else { 0 }),
+        Fpu::Rsqrt => (
+            FCR31_CAUSE_DI,
+            if neg(b) { FCR31_FLAG_I } else { div0(a, b) },
+        ),
+        _ => return None,
+    })
 }
 
 /// FPU arithmetic on bit patterns (`pc_port_ir::ps2float`).
@@ -901,10 +948,14 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
             (f | if c { crate::FCR31_C } else { 0 }) as u64,
         );
     };
+    if let Some((clear, bits)) = fpu_flags(op, a, b, acc) {
+        let f = st.reg(crate::FCR31) as u32;
+        set(st, crate::FCR31, ((f & !clear) | bits) as u64);
+    }
     match op {
         Fpu::Add => dst(st, pf::add(a, b)),
         Fpu::Sub => dst(st, pf::sub(a, b)),
-        Fpu::Mul => dst(st, pf::mul(a, b)),
+        Fpu::Mul => dst(st, pf::mul_booth(a, b)),
         Fpu::Div => dst(st, pf::div(a, b)),
         Fpu::Sqrt => dst(st, pf::sqrt(b)),
         Fpu::Abs => dst(st, a & 0x7FFF_FFFF),
@@ -913,7 +964,7 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
         Fpu::Rsqrt => dst(st, pf::rsqrt(a, b)),
         Fpu::Adda => set_acc(st, pf::add(a, b)),
         Fpu::Suba => set_acc(st, pf::sub(a, b)),
-        Fpu::Mula => set_acc(st, pf::mul(a, b)),
+        Fpu::Mula => set_acc(st, pf::mul_booth(a, b)),
         Fpu::Madd => dst(st, madd(acc, a, b, false)),
         Fpu::Msub => dst(st, madd(acc, a, b, true)),
         Fpu::Madda => set_acc(st, madd(acc, a, b, false)),
@@ -927,6 +978,27 @@ fn fpu(st: &mut GuestState, op: Fpu, fd: u8, fs: u8, ft: u8) {
         Fpu::CLt => set_c(st, pf::c_lt(a, b)),
         Fpu::CLe => set_c(st, pf::c_le(a, b)),
     }
+}
+
+/// True for the non-likely BC1T/BC1F: when such a branch is taken and its
+/// delay slot holds a branch, the R5900 ignores it (acts as not taken; D94).
+/// Real-PS2 data: `bc1t; bc1t; bc1t; bc1t; nop` (all taken) ends at the
+/// fourth target, while the same chain of `beq` or `bc1tl` ends at the second
+/// (classic pc/npc). Only BC1-in-BC1 was measured; the rule for other slot
+/// branches is our generalisation (UNVERIFIED).
+pub fn bc1_slot_quirk(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Bc1 {
+            op: Bc1::T | Bc1::F,
+            ..
+        }
+    )
+}
+
+/// The instruction at `addr` is a branch/jump (false if there is no code).
+pub fn slot_is_branch(image: &CodeImage, addr: u32) -> bool {
+    isa::fetch(image, addr as u64).is_some_and(|w| isa::decode(w).is_branch())
 }
 
 /// VU0 macro-mode upper operation (`pc_port_ir::ps2vu`, D51).
@@ -964,8 +1036,14 @@ fn vu_upper(
     }
 }
 
-/// Executes a branch/jump at `pc` (not in a delay slot).
-fn branch(st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
+/// Executes a branch/jump at `pc`, also one in a delay slot (D94: classic
+/// pc/npc rules — the slot of a branch at `pc` is the instruction at `npc`,
+/// so a taken branch in the slot of a taken branch runs one instruction at the
+/// outer target and then goes to its own target; ps2autotests
+/// `cpu/ee/branchdelay`). Quirk measured on a real PS2 (`cpu/ee_fpu/
+/// branchdelay`): a taken non-likely BC1T/BC1F whose slot holds a branch acts
+/// as not taken, see [`bc1_slot_quirk`].
+fn branch(image: &CodeImage, st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
     // Link value: pc + 8, sign-extended to 64 bits.
     let link_val = sx32(pc.wrapping_add(8) as u64);
     // (taken, target, likely, link register or None)
@@ -1025,6 +1103,7 @@ fn branch(st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
         set_gpr(st, r, link_val);
     }
     let npc = st.reg(NPC) as u32;
+    let taken = taken && !(bc1_slot_quirk(op) && slot_is_branch(image, npc));
     if taken {
         set(st, PC, npc as u64);
         set(st, NPC, target as u64);
