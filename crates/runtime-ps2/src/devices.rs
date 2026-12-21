@@ -17,6 +17,8 @@
 use pc_port_arch_mips::interp::Bus;
 use std::collections::HashMap;
 
+mod spr;
+
 pub const SCRATCHPAD: u32 = 0x7000_0000;
 pub const SCRATCHPAD_SIZE: u32 = 16 * 1024;
 const DEV_BASE: u32 = 0x1000_0000;
@@ -748,7 +750,21 @@ impl Bus for Devices {
                 self.set_reg(a, n, v);
                 self.path3_check(mem);
             }
+            spr::D_SQWC => self.set_reg(a, 4, v & 0x00FF_00FF),
             _ => {
+                if n == 4 {
+                    // Scratchpad DMA channel registers filter some bits.
+                    if let Some(ch) =
+                        (8..10).find(|&c| (DMA_CHANNELS[c]..DMA_CHANNELS[c] + 0x100).contains(&a))
+                    {
+                        let f = spr::filter_write(ch, a - DMA_CHANNELS[ch], v as u32);
+                        self.set_reg(a, 4, f as u64);
+                        if a == DMA_CHANNELS[ch] && f & CHCR_STR != 0 {
+                            self.run_spr_dma(ch, mem);
+                        }
+                        return true;
+                    }
+                }
                 self.set_reg(a, n, v);
                 if let Some(ch) = DMA_CHANNELS.iter().position(|&b| b == a) {
                     if v as u32 & CHCR_STR != 0 {
