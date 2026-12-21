@@ -2579,6 +2579,109 @@ impl Lifter {
         self.b.get_reg(crate::fpr(i), Ty::I32)
     }
 
+    /// `x` is ±0 (exponent field 0; denormals count as zero).
+    fn fzero(&mut self, x: Value) -> Value {
+        let m = self.k32(0x7F80_0000);
+        let e = self.b.bin(BinOp::And, x, m);
+        let z = self.k32(0);
+        self.b.cmp(Cond::Eq, e, z)
+    }
+    /// `c ? bits : 0` (i32).
+    fn bits_if(&mut self, c: Value, bits: u32) -> Value {
+        let k = self.k32(bits);
+        let z = self.k32(0);
+        self.b.select(c, k, z)
+    }
+    /// `ps2float` U/O flags (bit 0 / bit 1) → FCR31 cause | sticky bits.
+    fn ou_bits(&mut self, f: Value) -> Value {
+        let z = self.k32(0);
+        let one = self.k32(1);
+        let two = self.k32(2);
+        let u = self.b.bin(BinOp::And, f, one);
+        let u = self.b.cmp(Cond::Ne, u, z);
+        let u = self.bits_if(u, crate::FCR31_FLAG_U);
+        let o = self.b.bin(BinOp::And, f, two);
+        let o = self.b.cmp(Cond::Ne, o, z);
+        let o = self.bits_if(o, crate::FCR31_FLAG_O);
+        self.b.bin(BinOp::Or, u, o)
+    }
+    /// Division-by-zero flags of `a / b`: 0/0 → I, x/0 → D.
+    fn div0_bits(&mut self, a: Value, b: Value) -> Value {
+        let za = self.fzero(a);
+        let zb = self.fzero(b);
+        let i = self.bits_if(za, crate::FCR31_FLAG_I);
+        let d = self.k32(crate::FCR31_FLAG_D);
+        let v = self.b.select(za, i, d);
+        let z = self.k32(0);
+        self.b.select(zb, v, z)
+    }
+    /// FCR31 exception flags, exactly as `interp::fpu_flags` (D94).
+    fn fpu_flags(&mut self, op: Fpu, a: Value, b: Value, acc: Value) {
+        use pc_port_ir::FpOp;
+        let sign = |lf: &mut Lifter, x: Value| {
+            let k = lf.k32(0x8000_0000);
+            lf.b.bin(BinOp::Xor, x, k)
+        };
+        let neg = |lf: &mut Lifter, x: Value| {
+            let n = lf.is_neg(x);
+            let z = lf.fzero(x);
+            let t = lf.b.konst(Ty::I1, 1);
+            let nz = lf.b.bin(BinOp::Xor, z, t);
+            lf.b.bin(BinOp::And, n, nz)
+        };
+        let (clear, bits) = match op {
+            Fpu::Add | Fpu::Adda => {
+                let f = self.b.fp(FpOp::AddOu, a, b);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Sub | Fpu::Suba => {
+                let nb = sign(self, b);
+                let f = self.b.fp(FpOp::AddOu, a, nb);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Mul | Fpu::Mula => {
+                let f = self.b.fp(FpOp::MulBOu, a, b);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
+                let p = self.b.fp(FpOp::MulB, a, b);
+                let mf = self.b.fp(FpOp::MulBOu, a, b);
+                let p = if matches!(op, Fpu::Msub | Fpu::Msuba) {
+                    sign(self, p)
+                } else {
+                    p
+                };
+                let af = self.b.fp(FpOp::AddOu, acc, p);
+                let one = self.k32(1);
+                let two = self.k32(2);
+                let mu = self.b.bin(BinOp::And, mf, one);
+                let sum = self.b.bin(BinOp::Or, af, mu);
+                let mo = self.b.bin(BinOp::And, mf, two);
+                let z = self.k32(0);
+                let ovf = self.b.cmp(Cond::Ne, mo, z);
+                let f = self.b.select(ovf, two, sum);
+                (crate::FCR31_CAUSE_OU, self.ou_bits(f))
+            }
+            Fpu::Div => (crate::FCR31_CAUSE_DI, self.div0_bits(a, b)),
+            Fpu::Sqrt => {
+                let n = neg(self, b);
+                (crate::FCR31_CAUSE_DI, self.bits_if(n, crate::FCR31_FLAG_I))
+            }
+            Fpu::Rsqrt => {
+                let n = neg(self, b);
+                let i = self.k32(crate::FCR31_FLAG_I);
+                let d = self.div0_bits(a, b);
+                (crate::FCR31_CAUSE_DI, self.b.select(n, i, d))
+            }
+            _ => return,
+        };
+        let f = self.b.get_reg(crate::FCR31, Ty::I32);
+        let m = self.k32(!clear);
+        let f = self.b.bin(BinOp::And, f, m);
+        let f = self.b.bin(BinOp::Or, f, bits);
+        self.b.set_reg(crate::FCR31, f);
+    }
+
     fn fpu(&mut self, op: Fpu, fd: u8, fs: u8, ft: u8) {
         use pc_port_ir::FpOp;
         let fsv = self.fpr_v(fs);
@@ -2587,6 +2690,7 @@ impl Lifter {
         let acc = self.b.get_reg(crate::FACC, Ty::I32);
         let dst = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::fpr(fd), v);
         let to_acc = |lf: &mut Lifter, v: Value| lf.b.set_reg(crate::FACC, v);
+        self.fpu_flags(op, fsv, ftv, acc);
         match op {
             Fpu::Add => {
                 let v = self.b.fp(FpOp::Add, fsv, ftv);
@@ -2597,7 +2701,7 @@ impl Lifter {
                 dst(self, v)
             }
             Fpu::Mul => {
-                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                let v = self.b.fp(FpOp::MulB, fsv, ftv);
                 dst(self, v)
             }
             Fpu::Div => {
@@ -2632,15 +2736,15 @@ impl Lifter {
                 to_acc(self, v)
             }
             Fpu::Mula => {
-                let v = self.b.fp(FpOp::Mul, fsv, ftv);
+                let v = self.b.fp(FpOp::MulB, fsv, ftv);
                 to_acc(self, v)
             }
             Fpu::Madd | Fpu::Msub | Fpu::Madda | Fpu::Msuba => {
-                let p = self.b.fp(FpOp::Mul, fsv, ftv);
+                let p = self.b.fp(FpOp::MulB, fsv, ftv);
                 let sub = matches!(op, Fpu::Msub | Fpu::Msuba);
                 let sum = self.b.fp(if sub { FpOp::Sub } else { FpOp::Add }, acc, p);
                 // D93: an overflowing product (±max) is the result itself.
-                let ou = self.b.fp(FpOp::MulOu, fsv, ftv);
+                let ou = self.b.fp(FpOp::MulBOu, fsv, ftv);
                 let two = self.k32(2);
                 let o = self.b.bin(BinOp::And, ou, two);
                 let zero = self.k32(0);

@@ -109,6 +109,7 @@ fn inputs() -> Vec<(u32, u32)> {
 
 fn c_source() -> String {
     let mut s = String::from("#include <stdio.h>\n#include <stdlib.h>\n");
+    s.push_str(&format!("#define N_OPS {}\n", FpOp::ALL.len()));
     s.push_str(RUNTIME_H);
     s.push_str(
         "\nint main(int argc, char **argv) {\n\
@@ -117,12 +118,12 @@ fn c_source() -> String {
          FILE *fo = fopen(argv[2], \"wb\"); if (!fo) return 4;\n\
          uint32_t ab[2];\n\
          while (fread(ab, 4, 2, fi) == 2) {\n\
-         uint32_t a = ab[0], b = ab[1], r[15];\n",
+         uint32_t a = ab[0], b = ab[1], r[N_OPS];\n",
     );
     for (i, op) in FpOp::ALL.iter().enumerate() {
         s.push_str(&format!("r[{i}] = (uint32_t)pcp_f_{}(a, b);\n", op.name()));
     }
-    s.push_str("fwrite(r, 4, 15, fo);\n}\nfclose(fi); if (fclose(fo)) return 5; return 0;\n}\n");
+    s.push_str("fwrite(r, 4, N_OPS, fo);\n}\nfclose(fi); if (fclose(fo)) return 5; return 0;\n}\n");
     s
 }
 

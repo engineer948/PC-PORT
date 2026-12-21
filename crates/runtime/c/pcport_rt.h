@@ -179,6 +179,51 @@ static inline uint32_t pcp_f_mulou(uint32_t a, uint32_t b) {
     return fl;
 }
 
+/* FPU multiplier significand product (D94, ps2float::booth_product): radix-4
+ * Booth partial products of x in two's complement, columns below
+ * PCP_F_BOOTH_DROP dropped (their carries are lost). */
+#define PCP_F_BOOTH_DROP 1
+static inline uint64_t pcp_f_booth(uint64_t x, uint64_t y) {
+    uint64_t keep = ~((UINT64_C(1) << PCP_F_BOOTH_DROP) - 1), tot = 0;
+    int i;
+    for (i = 0; i < 13; i++) {
+        uint64_t b1 = (y >> (2 * i + 1)) & 1, b0 = (y >> (2 * i)) & 1;
+        uint64_t bm = i > 0 ? (y >> (2 * i - 1)) & 1 : 0;
+        uint64_t one = UINT64_C(1) << (2 * i), row, hot = 0, mag;
+        /* d = -2*b1 + b0 + bm in {-2..2}: magnitude and sign */
+        uint64_t pos = b0 + bm, neg = 2 * b1;
+        if (pos == neg) continue;
+        if (pos > neg) {
+            mag = ((pos - neg) * x) << (2 * i);
+            row = mag;
+        } else {
+            mag = ((neg - pos) * x) << (2 * i);
+            row = (UINT64_C(0) - mag) - one;
+            hot = one;
+        }
+        if ((hot & keep) == 0) hot = 0;
+        tot += (row & keep) + hot;
+    }
+    return tot;
+}
+
+static inline uint32_t pcp_f_mulbf(uint32_t a, uint32_t b, uint32_t *fl) {
+    uint32_t s = (a ^ b) & PCP_F_SIGN;
+    int ea = pcp_f_exp(a), eb = pcp_f_exp(b);
+    *fl = 0;
+    if (ea == 0 || eb == 0) return s;
+    return pcp_f_normf(s, ea + eb - 127, pcp_f_booth(pcp_f_man(a), pcp_f_man(b)), 23, fl);
+}
+static inline uint32_t pcp_f_mulb(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    return pcp_f_mulbf(a, b, &fl);
+}
+static inline uint32_t pcp_f_mulbou(uint32_t a, uint32_t b) {
+    uint32_t fl;
+    (void)pcp_f_mulbf(a, b, &fl);
+    return fl;
+}
+
 /* Like pcp_f_norm for v with more than 24 significant bits, rounded to
  * nearest, ties to even; sticky = non-zero bits below v (D93). */
 static inline uint32_t pcp_f_norm_rn(uint32_t s, int e, uint64_t v, int k, int sticky) {
