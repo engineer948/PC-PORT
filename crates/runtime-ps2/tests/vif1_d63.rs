@@ -23,6 +23,10 @@ fn code(cmd: u32, num: u32, imm: u32) -> u32 {
 fn mark(v: u32) -> u32 {
     code(0x07, 0, v)
 }
+/// NOP with the i-bit: finishes at once and stalls the VIF.
+fn nop_i() -> u32 {
+    0x8000_0000
+}
 fn mark_i(v: u32) -> u32 {
     code(0x07, 0, v) | I_BIT
 }
@@ -215,8 +219,7 @@ fn err_mii_ignores_i_bits() {
     // control: without MII the i-bit stalls after the command, raises
     // cause 5, and STC replays the held word.
     let (mut d, mut mem) = setup();
-    fifo_word(&mut d, &mut mem, mark_i(1));
-    assert_eq!(d.vif1.mark, 1, "the command itself completes");
+    fifo_word(&mut d, &mut mem, nop_i());
     assert!(d.vif1.stalled());
     assert_eq!(d.irq_causes & 1 << 5, 1 << 5);
     assert_eq!(
@@ -224,7 +227,7 @@ fn err_mii_ignores_i_bits() {
         STAT_INT | STAT_VIS
     );
     fifo_word(&mut d, &mut mem, mark(2));
-    assert_eq!(d.vif1.mark, 1, "word held during the stall");
+    assert_eq!(d.vif1.mark, 0, "word held during the stall");
     stc(&mut d, &mut mem);
     assert_eq!(d.vif1.mark, 2);
     assert!(!d.vif1.stalled());
@@ -260,7 +263,7 @@ fn chain_start(d: &mut Devices, mem: &mut [u8], at: usize, segs: &[Seg]) {
 }
 
 fn cnt_chain(ibit: bool) -> Vec<Seg> {
-    let first = if ibit { mark_i(0x11) } else { mark(0x11) };
+    let first = if ibit { nop_i() } else { mark(0x11) };
     vec![
         seg(
             1,
@@ -279,15 +282,16 @@ fn chain_stall_in_cnt_data_then_stc_equals_no_ibit() {
 
     let (mut b, mut mb) = setup();
     chain_start(&mut b, &mut mb, 0x2000, &cnt_chain(true));
-    // stalled after the MARK|i: STR still set, the rest of the qword
-    // (OFFSET, MARK 0x44) not yet consumed, the next tag not read.
-    assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0x100);
+    // Stalled after the MARK|i. The rest of the qword (OFFSET, MARK 0x44)
+    // waits in the VIF FIFO, the DMA itself ends (dma/vif/intstall on real
+    // hardware: a small transfer completes behind a stalled VIF).
+    assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0);
     assert!(b.vif1.stalled());
     assert_eq!(b.irq_causes & 1 << 5, 1 << 5);
-    assert_eq!(b.vif1.mark, 0x11);
+    assert_eq!(b.vif1.mark, 0, "MARK 0x11 replaced by the stalling NOP");
     assert_eq!(b.vif1.base, 0x20, "tag VIFcode BASE ran before the data");
     assert_eq!(b.vif1.ofst, 0, "OFFSET still held");
-    assert_eq!(b.dma_transfers[DMA_VIF1], 0);
+    assert_eq!(b.dma_transfers[DMA_VIF1], 1);
 
     stc(&mut b, &mut mb);
     assert_eq!(chcr(&mut b, &mut mb, DMA_VIF1) & 0x100, 0);
@@ -315,12 +319,14 @@ fn end_chain(end_data: Vec<u32>) -> Vec<Seg> {
 fn chain_stall_in_end_tag_does_not_read_further_tags() {
     let (mut d, mut mem) = setup();
     // two qwords of data: the stall happens in the first one
-    let data = vec![mark_i(0x33), mark(0x66), 0, 0, mark(0x77), 0, 0, 0];
+    let data = vec![nop_i(), mark(0x66), 0, 0, mark(0x77), 0, 0, 0];
     chain_start(&mut d, &mut mem, 0x2000, &end_chain(data));
-    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0x100);
-    assert_eq!(d.vif1.mark, 0x33);
+    // Both qwords fit the FIFO behind the stall: the DMA ends, the garbage
+    // tag after the end tag is never read.
+    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0);
+    assert_eq!(d.vif1.mark, 0, "stalled by the NOP before any MARK");
     assert!(d.vif1.stalled());
-    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
 
     stc(&mut d, &mut mem);
     assert_eq!(d.vif1.mark, 0x77, "held word and the 2nd qword both run");
@@ -335,14 +341,43 @@ fn chain_stall_in_last_qword_of_end_tag_ends_without_further_tags() {
     // still set during the stall is not pinned down by the spec, but after
     // STC the held word must run and the garbage tag must never be read.
     let (mut d, mut mem) = setup();
-    let data = vec![mark_i(0x33), mark(0x66), 0, 0];
+    let data = vec![nop_i(), mark(0x66), 0, 0];
     chain_start(&mut d, &mut mem, 0x2000, &end_chain(data));
-    assert_eq!(d.vif1.mark, 0x33);
+    assert_eq!(d.vif1.mark, 0, "stalled by the NOP before any MARK");
     assert!(d.vif1.stalled());
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1, "DMA ended behind the stall");
     stc(&mut d, &mut mem);
     assert_eq!(d.vif1.mark, 0x66);
     assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0);
     assert_eq!(d.dma_transfers[DMA_VIF1], 1);
+}
+
+#[test]
+fn dma_behind_a_stall_stops_when_the_16_qword_fifo_is_full() {
+    // 40 qwords: word 0 is a NOP with the i-bit. The stalled qword holds its
+    // 3 remaining words; each further qword is accepted while the held
+    // words fit 16 qwords (64 words): 3 + 4k <= 64 -> k <= 15, so 16 qwords
+    // are taken in total and the DMA stays active with 24 qwords left.
+    let (mut d, mut mem) = setup();
+    let mut w = vec![nop_i()];
+    w.extend((1..160).map(|i| mark(i as u32)));
+    put_words(&mut mem, STREAM_AT, &w);
+    let ch = DMA_CHANNELS[DMA_VIF1];
+    d.write(&mut mem, ch + 0x10, 4, STREAM_AT as u64);
+    d.write(&mut mem, ch + 0x20, 4, 40);
+    d.write(&mut mem, ch, 4, 0x101);
+    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0x100, "STR stays");
+    assert_eq!(d.read(&mut mem, ch + 0x20, 4).unwrap(), 24, "QWC left");
+    assert_eq!(
+        d.read(&mut mem, ch + 0x10, 4).unwrap(),
+        (STREAM_AT + 16 * 16) as u64,
+        "MADR after 16 qwords"
+    );
+    assert_eq!(d.vif1.mark, 0);
+    stc(&mut d, &mut mem);
+    assert_eq!(chcr(&mut d, &mut mem, DMA_VIF1) & 0x100, 0, "resumed, done");
+    assert_eq!(d.vif1.mark, 159, "the last MARK of the stream ran");
+    assert_eq!(d.read(&mut mem, ch + 0x20, 4).unwrap(), 0);
 }
 
 // ---- PATH3 masking ----------------------------------------------------

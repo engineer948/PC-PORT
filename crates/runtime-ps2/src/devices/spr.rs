@@ -23,7 +23,7 @@ pub const SADR_OFF: u32 = 0x80;
 /// D_SQWC (0x1000_E030): SQWC bits 0..=7, TQWC bits 16..=23.
 pub const D_SQWC: u32 = 0x1000_E030;
 const SADR_MASK: u32 = 0x3FF0;
-const SQWC_MASK: u32 = 0x00FF_00FF;
+pub const SQWC_MASK: u32 = 0x00FF_00FF;
 
 /// Whether `ch` is a scratchpad DMA channel.
 pub fn is_spr(ch: usize) -> bool {
@@ -61,7 +61,7 @@ impl Devices {
     pub(super) fn run_spr_dma(&mut self, ch: usize, mem: &mut [u8]) {
         let base = DMA_CHANNELS[ch];
         let to_spr = ch == DMA_TO_SPR;
-        let chcr = self.reg(base, 4) as u32;
+        let mut chcr = self.reg(base, 4) as u32;
         let mut madr = self.reg(base + 0x10, 4) as u32;
         let mut qwc = self.reg(base + 0x20, 4) as u32 & 0xFFFF;
         let mut tadr = self.reg(base + 0x30, 4) as u32;
@@ -74,6 +74,7 @@ impl Devices {
                     let t = u64::from_le_bytes(q[..8].try_into().unwrap());
                     let (n, id, irq) = ((t & 0xFFFF) as u32, (t >> 28) & 7, (t >> 31) & 1 == 1);
                     let addr = (t >> 32) as u32 & 0x7FFF_FFFF;
+                    chcr = chcr & 0xFFFF | (t as u32 & 0xFFFF_0000);
                     let after = tadr.wrapping_add(16);
                     let past = after.wrapping_add(16 * n);
                     let (data, next, end) = match id {
@@ -89,9 +90,9 @@ impl Devices {
                         }
                         6 => match asr.pop() {
                             Some(r) => (after, r, false),
-                            None => (after, past, true),
+                            None => (after, tadr, true),
                         },
-                        _ => (after, past, true),
+                        _ => (after, tadr, true),
                     };
                     self.spr_move(mem, to_spr, data, sadr, n);
                     sadr = sadr.wrapping_add(16 * n) & SADR_MASK;

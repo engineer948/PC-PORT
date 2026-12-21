@@ -41,7 +41,19 @@ pub const DMA_CHANNELS: [u32; 10] = [
     0x1000_D400, // 9 toSPR
 ];
 pub const DMA_GIF: usize = 2;
+pub const DMA_VIF0: usize = 0;
 pub const DMA_VIF1: usize = 1;
+/// VIF0 register block / FIFO window (public register map; hardware-truth
+/// tests dma/vif/*, D93).
+pub const VIF0_REGS: u32 = 0x1000_3800;
+pub const VIF0_FIFO: u32 = 0x1000_4000;
+/// GIF_STAT: bit 0 M3R (GIF_MODE mask), bit 1 M3P (MSKPATH3).
+pub const GIF_STAT: u32 = 0x1000_3020;
+/// INTC cause numbers of the VIF interrupts (VIF0 = 4, VIF1 = 5).
+const INTC_VIF: [u32; 2] = [4, 5];
+/// VIF FIFO capacity in qwords (VIF0 8, VIF1 16): a DMA keeps filling the
+/// FIFO behind a stalled VIF until it is full, so small transfers complete.
+const VIF_FIFO_QW: [usize; 2] = [8, 16];
 /// VIF1 register block (D62, UNVERIFIED).
 pub const VIF1_REGS: u32 = 0x1000_3C00;
 /// VIF1 FIFO window (D63, UNVERIFIED): stores feed words to VIF1.
@@ -102,12 +114,14 @@ pub struct Devices {
     pub vu1: pc_port_arch_vu::Vu,
     /// VIF1, fed by DMA channel 1 (D62) and the FIFO window (D63).
     pub vif1: crate::vif::Vif1,
+    /// VIF0, fed by DMA channel 0 and its FIFO window; runs VU0.
+    pub vif0: crate::vif::Vif1,
     /// INTC causes raised by devices since the run loop last looked (bit n
     /// = cause n; D63: VIF1 i-bit).
     pub irq_causes: u32,
     /// A channel-1 DMA suspended by a VIF1 stall (D63): the open tag's end
     /// flag and the call stack, resumed by FBRST.STC.
-    vif1_dma_suspended: Option<(bool, Vec<u32>)>,
+    vif_dma_suspended: [Option<(bool, Vec<u32>)>; 2],
     /// A GIF DMA (channel 2) started while PATH3 was masked (D63).
     pub path3_held: bool,
     /// EE timers T0..T3 (D64).
@@ -136,8 +150,9 @@ impl Default for Devices {
             vu0: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu0),
             vu1: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu1),
             vif1: crate::vif::Vif1::default(),
+            vif0: crate::vif::Vif1::new_vif0(),
             irq_causes: 0,
-            vif1_dma_suspended: None,
+            vif_dma_suspended: [None, None],
             path3_held: false,
             timers: crate::timers::Timers::at_boot(),
             clock: 0,
@@ -186,6 +201,7 @@ impl Devices {
     pub fn reference_paths(&mut self, on: bool) {
         self.reference = on;
         self.vif1.set_reference(on);
+        self.vif0.set_reference(on);
         self.gs.set_reference(on);
     }
 
@@ -279,16 +295,43 @@ impl Devices {
         q
     }
 
+    /// Which VIF a DMA channel feeds.
+    fn vif_of(ch: usize) -> Option<usize> {
+        match ch {
+            DMA_VIF0 => Some(0),
+            DMA_VIF1 => Some(1),
+            _ => None,
+        }
+    }
+
+    /// The VIF `n` with the vector unit it starts (VU0 / VU1).
+    fn unit(&mut self, n: usize) -> (&mut crate::vif::Vif1, &mut pc_port_arch_vu::Vu) {
+        if n == 0 {
+            (&mut self.vif0, &mut self.vu0)
+        } else {
+            (&mut self.vif1, &mut self.vu1)
+        }
+    }
+
+    fn vif_ref(&self, n: usize) -> &crate::vif::Vif1 {
+        if n == 0 {
+            &self.vif0
+        } else {
+            &self.vif1
+        }
+    }
+
     /// Transfers `qwc` qwords from `addr` to channel `ch`; returns how many
-    /// were taken (fewer only when VIF1 stalls, D63). Whole blocks: GIF data
-    /// goes to [`pc_port_gpu_ps2::Gs::gif_qwords`], VIF1 data to
-    /// [`crate::vif::Vif1::words`] in one profile section (the same state as
-    /// [`Devices::sink_reference`], qword by qword).
+    /// were taken (fewer only when a stalled VIF's FIFO is full, D63/D93).
+    /// Whole blocks: GIF data goes to [`pc_port_gpu_ps2::Gs::gif_qwords`],
+    /// VIF data to [`crate::vif::Vif1::words`] in one profile section (the
+    /// same state as [`Devices::sink_reference`], qword by qword).
     fn sink(&mut self, ch: usize, mem: &[u8], addr: u32, qwc: u32) -> u32 {
         if self.reference {
             return self.sink_reference(ch, mem, addr, qwc);
         }
-        let gif_or_vif = ch == DMA_GIF || ch == DMA_VIF1;
+        let vif = Self::vif_of(ch);
+        let gif_or_vif = ch == DMA_GIF || vif.is_some();
         if qwc == 0 || !gif_or_vif {
             self.dma_qwords[ch] += qwc as u64;
             if gif_or_vif {
@@ -306,29 +349,35 @@ impl Devices {
                 &copy[..]
             }
         };
-        let taken = if ch == DMA_GIF {
-            self.gif_many(data);
-            qwc
-        } else {
+        let taken = if let Some(n) = vif {
             let prof = self.prof_in(crate::profile::Cat::VifVu1);
             let ws = data.as_flattened().as_chunks::<4>().0;
             let mut out = Vec::new();
-            let c = self.vif1.words(ws, &mut self.vu1, &mut out);
-            let taken = if self.vif1.stalled() {
+            let (vf, vu) = self.unit(n);
+            let c = vf.words(ws, vu, &mut out);
+            let taken = if vf.stalled() {
                 // The rest of the qword with the stall is held in the VIF
-                // (D63); the DMA stops after that qword.
-                let q = c.saturating_sub(1) / 4;
-                for w in &ws[c..4 * (q + 1)] {
-                    self.vif1
-                        .word(u32::from_le_bytes(*w), &mut self.vu1, &mut out);
+                // (D63); later qwords keep filling the FIFO until it is full.
+                let mut done = if c == 0 { 0 } else { (c - 1) / 4 + 1 };
+                for w in &ws[c..4 * done] {
+                    vf.word(u32::from_le_bytes(*w), vu, &mut out);
                 }
-                q as u32 + 1
+                while done < qwc as usize && vf.held.len() + 4 <= 4 * VIF_FIFO_QW[n] {
+                    for w in &ws[4 * done..4 * done + 4] {
+                        vf.word(u32::from_le_bytes(*w), vu, &mut out);
+                    }
+                    done += 1;
+                }
+                done as u32
             } else {
                 qwc
             };
-            self.vif1_out_many(out);
+            self.vif_out_many(n, out);
             self.prof_out(prof);
             taken
+        } else {
+            self.gif_many(data);
+            qwc
         };
         self.dma_qwords[ch] += taken as u64;
         self.gs_events();
@@ -348,21 +397,21 @@ impl Devices {
         self.gif_log.extend_from_slice(&qs[..room.min(qs.len())]);
     }
 
-    /// Feeds little-endian words to VIF1 (D62): TTE tag halves and FIFO
+    /// Feeds little-endian words to VIF `n` (D62): TTE tag halves and FIFO
     /// stores. Words after an i-bit stall are held (D63).
-    fn vif1_words(&mut self, bytes: &[u8]) {
+    fn vif_words(&mut self, n: usize, bytes: &[u8]) {
         if self.reference {
-            return self.vif1_words_reference(bytes);
+            return self.vif_words_reference(n, bytes);
         }
         let prof = self.prof_in(crate::profile::Cat::VifVu1);
         let ws = bytes.as_chunks::<4>().0;
         let mut out = Vec::new();
-        let c = self.vif1.words(ws, &mut self.vu1, &mut out);
+        let (vf, vu) = self.unit(n);
+        let c = vf.words(ws, vu, &mut out);
         for w in &ws[c..] {
-            self.vif1
-                .word(u32::from_le_bytes(*w), &mut self.vu1, &mut out);
+            vf.word(u32::from_le_bytes(*w), vu, &mut out);
         }
-        self.vif1_out_many(out);
+        self.vif_out_many(n, out);
         self.prof_out(prof);
     }
 
@@ -373,42 +422,47 @@ impl Devices {
         let prof = self.prof_in(crate::profile::Cat::VifVu1);
         let mut out = Vec::new();
         self.vif1.start_vu1_direct(&mut self.vu1, pc, &mut out);
-        self.vif1_out_many(out);
+        self.vif_out_many(1, out);
         self.gs_events();
         self.prof_out(prof);
     }
 
-    /// [`Devices::vif1_out`] with the GIF qwords sent in one piece.
-    fn vif1_out_many(&mut self, out: Vec<crate::vif::VifOut>) {
+    /// [`Devices::vif_out`] with the GIF qwords sent in one piece.
+    fn vif_out_many(&mut self, n: usize, out: Vec<crate::vif::VifOut>) {
         let qs: Vec<[u8; 16]> = out
             .into_iter()
             .map(|crate::vif::VifOut::Gif(q)| q)
             .collect();
         self.gif_many(&qs);
-        if std::mem::take(&mut self.vif1.irq) {
-            self.irq_causes |= 1 << crate::intc::INTC_VIF1;
+        if std::mem::take(&mut self.unit(n).0.irq) {
+            self.irq_causes |= 1 << INTC_VIF[n];
         }
     }
 
     /// Frozen pre-speed-up [`Devices::sink`]: one qword at a time (oracle).
     fn sink_reference(&mut self, ch: usize, mem: &[u8], addr: u32, qwc: u32) -> u32 {
+        let vif = Self::vif_of(ch);
         let mut taken = qwc;
         for i in 0..qwc {
             let q = self.dma_qword(mem, addr.wrapping_add(16 * i));
+            if let Some(n) = vif {
+                let vf = self.vif_ref(n);
+                if vf.stalled() && vf.held.len() + 4 > 4 * VIF_FIFO_QW[n] {
+                    taken = i;
+                    break;
+                }
+            }
             self.dma_qwords[ch] += 1;
             match ch {
                 DMA_GIF => self.gif(q),
-                DMA_VIF1 => {
-                    self.vif1_words_reference(&q);
-                    if self.vif1.stalled() {
-                        taken = i + 1;
-                        break;
+                _ => {
+                    if let Some(n) = vif {
+                        self.vif_words_reference(n, &q);
                     }
                 }
-                _ => {}
             }
         }
-        if ch == DMA_GIF || ch == DMA_VIF1 {
+        if ch == DMA_GIF || vif.is_some() {
             self.gs_events();
         }
         taken
@@ -426,25 +480,26 @@ impl Devices {
         }
     }
 
-    /// Feeds little-endian words to VIF1 (D62); reference path.
-    fn vif1_words_reference(&mut self, bytes: &[u8]) {
+    /// Feeds little-endian words to VIF `n` (D62); reference path.
+    fn vif_words_reference(&mut self, n: usize, bytes: &[u8]) {
         let prof = self.prof_in(crate::profile::Cat::VifVu1);
         let mut out = Vec::new();
+        let (vf, vu) = self.unit(n);
         for w in bytes.as_chunks::<4>().0 {
             let w = u32::from_le_bytes(*w);
-            self.vif1.word(w, &mut self.vu1, &mut out);
+            vf.word(w, vu, &mut out);
         }
-        self.vif1_out(out);
+        self.vif_out(n, out);
         self.prof_out(prof);
     }
 
-    /// Sends VIF1 output to the GIF and its i-bit to the INTC (D63).
-    fn vif1_out(&mut self, out: Vec<crate::vif::VifOut>) {
+    /// Sends VIF output to the GIF and its i-bit to the INTC (D63).
+    fn vif_out(&mut self, n: usize, out: Vec<crate::vif::VifOut>) {
         for crate::vif::VifOut::Gif(q) in out {
             self.gif(q);
         }
-        if std::mem::take(&mut self.vif1.irq) {
-            self.irq_causes |= 1 << crate::intc::INTC_VIF1;
+        if std::mem::take(&mut self.unit(n).0.irq) {
+            self.irq_causes |= 1 << INTC_VIF[n];
         }
     }
 
@@ -461,45 +516,50 @@ impl Devices {
         }
     }
 
-    /// VIF1 register writes (D63): FBRST reset/STC, ERR, MARK; the other
+    /// VIF register writes (D63): FBRST reset/STC, ERR, MARK; the other
     /// registers are read-only.
-    fn vif1_reg_write(&mut self, mem: &[u8], off: u32, v: u32) {
+    fn vif_reg_write(&mut self, n: usize, mem: &[u8], off: u32, v: u32) {
         match off {
             0x10 => {
                 if v & crate::vif::FBRST_RST != 0 {
-                    self.vif1.reset();
-                    self.vif1_dma_suspended = None;
+                    self.unit(n).0.reset();
+                    self.vif_dma_suspended[n] = None;
                 }
                 if v & crate::vif::FBRST_STC != 0 {
                     let prof = self.prof_in(crate::profile::Cat::VifVu1);
                     let mut out = Vec::new();
-                    self.vif1.resume(&mut self.vu1, &mut out);
-                    self.vif1_out(out);
+                    let (vf, vu) = self.unit(n);
+                    vf.resume(vu, &mut out);
+                    self.vif_out(n, out);
                     self.prof_out(prof);
                     self.gs_events();
-                    if !self.vif1.stalled() && self.vif1_dma_suspended.is_some() {
-                        self.run_dma(DMA_VIF1, mem);
+                    if !self.vif_ref(n).stalled() && self.vif_dma_suspended[n].is_some() {
+                        self.run_dma(n, mem);
                     }
                 }
             }
-            0x20 => self.vif1.err = v & 7,
+            0x20 => self.unit(n).0.err = v & 7,
             0x30 => {
-                self.vif1.mark = v as u16;
-                self.vif1.mark_flag = false;
+                let vf = self.unit(n).0;
+                vf.mark = v as u16;
+                vf.mark_flag = false;
             }
             _ => {}
         }
-        self.vif1_mirror();
+        self.vif_mirror(n);
         self.path3_check(mem);
     }
 
-    /// Mirrors the VIF1 state into its EE-visible registers (D62).
-    fn vif1_mirror(&mut self) {
-        for (off, v) in self.vif1.registers() {
-            self.set_reg(VIF1_REGS + off, 4, v as u64);
+    /// Mirrors the state of VIF `n` into its EE-visible registers (D62).
+    fn vif_mirror(&mut self, n: usize) {
+        let base = [VIF0_REGS, VIF1_REGS][n];
+        for (off, v) in self.vif_ref(n).registers() {
+            self.set_reg(base + off, 4, v as u64);
         }
-        self.set_reg(VIF1_REGS + 0xD0, 4, self.vu1.itop as u64);
-        self.set_reg(VIF1_REGS + 0xE0, 4, self.vu1.top as u64);
+        let vu = if n == 0 { &self.vu0 } else { &self.vu1 };
+        let (itop, top) = (vu.itop, vu.top);
+        self.set_reg(base + 0xD0, 4, itop as u64);
+        self.set_reg(base + 0xE0, 4, top as u64);
     }
 
     /// Moves GS SIGNAL/FINISH events into CSR and the pending INTC set.
@@ -521,7 +581,7 @@ impl Devices {
 
     fn run_dma_inner(&mut self, ch: usize, mem: &[u8]) {
         let base = DMA_CHANNELS[ch];
-        let chcr = self.reg(base, 4) as u32;
+        let mut chcr = self.reg(base, 4) as u32;
         let (mut madr, mut qwc) = (
             self.reg(base + 0x10, 4) as u32,
             self.reg(base + 0x20, 4) as u32 & 0xFFFF,
@@ -532,9 +592,10 @@ impl Devices {
             return;
         }
         // A resumed VIF1 transfer (D63): the open tag's end flag + calls.
-        let (mut open_end, mut asr) = match ch {
-            DMA_VIF1 => self.vif1_dma_suspended.take().unwrap_or_default(),
-            _ => (false, Vec::new()),
+        let vif = Self::vif_of(ch);
+        let (mut open_end, mut asr) = match vif {
+            Some(n) => self.vif_dma_suspended[n].take().unwrap_or_default(),
+            None => (false, Vec::new()),
         };
         if qwc > 0 {
             let n = self.sink(ch, mem, madr, qwc);
@@ -549,9 +610,11 @@ impl Devices {
                 let t = u64::from_le_bytes(self.dma_qword(mem, tadr)[..8].try_into().unwrap());
                 let (n, id, irq) = ((t & 0xFFFF) as u32, (t >> 28) & 7, (t >> 31) & 1 == 1);
                 let addr = ((t >> 32) & 0xFFFF_FFFF) as u32;
+                // CHCR bits 16..32 mirror the last tag read (dma/dmac/tagintr).
+                chcr = chcr & 0xFFFF | (t as u32 & 0xFFFF_0000);
                 let after = tadr.wrapping_add(16);
                 let (data, next, end) = match id {
-                    0 => (addr, tadr, true),                         // refe
+                    0 => (addr, after, true),                        // refe
                     1 => (after, after.wrapping_add(16 * n), false), // cnt
                     2 => (after, addr, false),                       // next
                     3 | 4 => (addr, after, false),                   // ref, refs
@@ -566,34 +629,32 @@ impl Devices {
                         Some(r) => (after, r, false),
                         None => (after, after, true),
                     }, // ret
-                    _ => (after, after, true), // end
+                    _ => (after, tadr, true), // end: TADR stays on the tag
                 };
-                if ch == DMA_VIF1 && chcr & CHCR_TTE != 0 {
+                if let (Some(n), true) = (vif, chcr & CHCR_TTE != 0) {
                     let q = self.dma_qword(mem, tadr);
-                    self.vif1_words(&q[8..]);
+                    self.vif_words(n, &q[8..]);
                 }
                 let stop = end || (irq && chcr & CHCR_TIE != 0);
                 tadr = next;
-                let taken = if self.vif1.stalled() && ch == DMA_VIF1 {
-                    0
-                } else {
-                    self.sink(ch, mem, data, n)
-                };
+                let taken = self.sink(ch, mem, data, n);
                 madr = data.wrapping_add(16 * taken);
                 qwc = n - taken;
                 open_end = stop;
-                if stop || (ch == DMA_VIF1 && self.vif1.stalled()) {
+                if stop || taken < n {
                     break;
                 }
             }
         }
-        if ch == DMA_VIF1 && self.vif1.stalled() && (qwc > 0 || (chain && !open_end)) {
+        if let Some(n) =
+            vif.filter(|&n| self.vif_ref(n).stalled() && (qwc > 0 || (chain && !open_end)))
+        {
             // Suspended by an i-bit stall: STR stays set, no DMA end (D63).
-            self.vif1_dma_suspended = Some((open_end, asr));
+            self.vif_dma_suspended[n] = Some((open_end, asr));
             self.set_reg(base + 0x10, 4, madr as u64);
             self.set_reg(base + 0x20, 4, qwc as u64);
             self.set_reg(base + 0x30, 4, tadr as u64);
-            self.vif1_mirror();
+            self.vif_mirror(n);
             return;
         }
         self.set_reg(base + 0x10, 4, madr as u64);
@@ -604,8 +665,8 @@ impl Devices {
         self.set_reg(D_STAT, 4, (stat | 1 << ch) as u64);
         self.dma_irq |= 1 << ch;
         self.dma_transfers[ch] += 1;
-        if ch == DMA_VIF1 {
-            self.vif1_mirror();
+        if let Some(n) = vif {
+            self.vif_mirror(n);
             self.path3_check(mem);
         }
     }
@@ -679,8 +740,12 @@ impl Bus for Devices {
         if let Some(w) = vu_window(a) {
             return Some(self.vu_read(w, n));
         }
-        if (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
+        if (VIF0_FIFO..VIF0_FIFO + 16).contains(&a) || (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
             return Some(0);
+        }
+        if a & !3 == GIF_STAT {
+            let v = (self.reg(GIF_MODE, 4) as u32 & 1) | (self.vif1.mask_path3 as u32) << 1;
+            return Some((v as u64 >> (8 * (a & 3))) & (u64::MAX >> (64 - 8 * n.min(8))));
         }
         if let Some((t, r)) = crate::timers::decode(a & !3) {
             let v = self.timers.read(t, r, self.clock) as u64;
@@ -709,22 +774,26 @@ impl Bus for Devices {
             self.vu_write(w, n, v);
             return true;
         }
-        if (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
-            // An SQ arrives as two 8-byte writes, low half first (D63).
-            self.vif1_words(&v.to_le_bytes()[..n.min(8) as usize]);
-            self.gs_events();
-            self.vif1_mirror();
-            self.path3_check(mem);
-            return true;
+        for (i, fifo) in [VIF0_FIFO, VIF1_FIFO].into_iter().enumerate() {
+            if (fifo..fifo + 16).contains(&a) {
+                // An SQ arrives as two 8-byte writes, low half first (D63).
+                self.vif_words(i, &v.to_le_bytes()[..n.min(8) as usize]);
+                self.gs_events();
+                self.vif_mirror(i);
+                self.path3_check(mem);
+                return true;
+            }
         }
         if let Some((t, r)) = crate::timers::decode(a) {
             self.timers.write(t, r, v as u32, self.clock);
             self.irq_causes |= std::mem::take(&mut self.timers.irq);
             return true;
         }
-        if (VIF1_REGS..VIF1_REGS + 0x180).contains(&a) && n >= 4 {
-            self.vif1_reg_write(mem, a - VIF1_REGS, v as u32);
-            return true;
+        for (i, regs) in [VIF0_REGS, VIF1_REGS].into_iter().enumerate() {
+            if (regs..regs + 0x180).contains(&a) && n >= 4 {
+                self.vif_reg_write(i, mem, a - regs, v as u32);
+                return true;
+            }
         }
         match a {
             // Status registers: low 16 bits write-1-to-clear, high 16 toggle.
@@ -750,7 +819,7 @@ impl Bus for Devices {
                 self.set_reg(a, n, v);
                 self.path3_check(mem);
             }
-            spr::D_SQWC => self.set_reg(a, 4, v & 0x00FF_00FF),
+            spr::D_SQWC => self.set_reg(a, 4, v & spr::SQWC_MASK as u64),
             _ => {
                 if n == 4 {
                     // Scratchpad DMA channel registers filter some bits.
