@@ -97,12 +97,28 @@ fn hex_float_at(c: &[char], i: usize) -> Option<usize> {
     digits(k + 1)
 }
 
+/// Line prefixes followed by a code address of this build (`norm.py`
+/// `ADDRESS_LINES`, D94): the value depends on the code layout.
+const ADDRESS_LINES: &[&str] = &["jalr: non-ra: "];
+
+/// `<prefix><8 hex digits>` → `<prefix><code address>`.
+fn replace_address(line: String) -> String {
+    for p in ADDRESS_LINES {
+        if let Some(rest) = line.strip_prefix(p) {
+            if rest.len() == 8 && rest.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+                return format!("{p}<code address>");
+            }
+        }
+    }
+    line
+}
+
 /// Port of `scripts/ps2autotests/norm.py`.
 fn normalise(text: &str) -> String {
     let lines: Vec<String> = text
         .replace('\r', "")
         .split('\n')
-        .map(|l| replace_hex_float(&replace_nan_inf(l)))
+        .map(|l| replace_address(replace_hex_float(&replace_nan_inf(l))))
         .collect();
     let mut s = lines.join("\n");
     s.truncate(s.trim_end_matches('\n').len());
@@ -316,6 +332,22 @@ mod norm_tests {
         assert_eq!(normalise("deadbeef 12345678/x"), "deadbeef 12345678/x\n");
         assert_eq!(normalise("xdeadbeef/1.5"), "xdeadbeef/1.5\n");
         assert_eq!(normalise("deadbeef/12"), "deadbeef/12\n");
+    }
+
+    #[test]
+    fn code_address_lines() {
+        assert_eq!(
+            normalise("jalr: non-ra: 001003f8"),
+            "jalr: non-ra: <code address>\n"
+        );
+        assert_eq!(
+            normalise("jalr: non-ra: 0010037"),
+            "jalr: non-ra: 0010037\n"
+        );
+        assert_eq!(
+            normalise("jalr: ra order: 00000002"),
+            "jalr: ra order: 00000002\n"
+        );
     }
 
     #[test]
