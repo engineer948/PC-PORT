@@ -559,28 +559,34 @@ fn interrupt_bits_stall_until_stc_and_the_dma_resumes() {
     d.write(&mut mem, ch + 0x10, 4, STREAM_AT as u64);
     d.write(&mut mem, ch + 0x20, 4, (w.len() / 4) as u64);
     d.write(&mut mem, ch, 4, 0x101);
-    // Stalled after the first NOP: STR stays set, STAT.VIS + INT, cause 5.
-    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0x100);
+    // Stalled after the first NOP: STAT.VIS + INT, cause 5. The whole small
+    // transfer fits the VIF FIFO, so the DMA itself ends (hardware-truth,
+    // dma/vif/intstall) and every later word waits in the FIFO.
+    assert_eq!(d.read(&mut mem, ch, 4).unwrap() & 0x100, 0);
     assert_eq!(rd(&mut d, &mut mem, 0) & 0xC00, 0xC00);
     assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
     assert_eq!(d.vif1.base, 0, "BASE not reached yet");
-    assert_eq!(d.dma_transfers[DMA_VIF1], 0);
+    assert_eq!(d.dma_transfers[DMA_VIF1], 1);
     let mut stalls = 1;
-    while d.read(&mut mem, ch, 4).unwrap() & 0x100 != 0 {
+    while d.vif1.stalled() {
         d.write(&mut mem, REGS + 0x10, 4, 8); // FBRST.STC
         if d.vif1.stalled() {
             stalls += 1;
-            assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
+            assert_eq!(std::mem::take(&mut d.irq_causes) & 1 << 5, 1 << 5);
         }
         assert!(stalls < 20);
+        if stalls == 5 {
+            break;
+        }
     }
-    // NOP, BASE, OFFSET, MARK, STROW, MPG. MPG's stall is in the last
-    // qword: the DMA ends with MSCAL + one padding word held in the VIF.
-    assert_eq!(stalls, 6);
+    // NOP, BASE, OFFSET, STROW, MPG stall; the MARK with the i-bit raises
+    // the interrupt without stalling. MSCAL + one padding word are still
+    // held after the 5th stall.
+    assert_eq!(stalls, 5);
     assert!(d.vif1.stalled());
     assert_eq!((d.vif1.held.len(), d.vif1.vu_runs), (2, 0));
     assert_eq!(d.dma_transfers[DMA_VIF1], 1);
-    d.write(&mut mem, REGS + 0x10, 4, 8); // MSCAL runs, stalls (7th)
+    d.write(&mut mem, REGS + 0x10, 4, 8); // MSCAL runs, stalls (6th)
     assert!(d.vif1.stalled());
     assert_eq!(std::mem::take(&mut d.irq_causes), 1 << 5);
     d.write(&mut mem, REGS + 0x10, 4, 8);
