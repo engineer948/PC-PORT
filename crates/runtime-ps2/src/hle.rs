@@ -30,6 +30,8 @@ pub const SYS_END_OF_HEAP: i32 = 62;
 pub const SYS_FLUSH_CACHE: i32 = 100;
 /// `AddDmacHandler(channel, handler, next)` → handler id (> 0).
 pub const SYS_ADD_DMAC_HANDLER: i32 = 18;
+/// `RemoveDmacHandler(channel, id)` → id, or -1 if there is no such handler.
+pub const SYS_REMOVE_DMAC_HANDLER: i32 = 19;
 /// `_EnableDmac(channel)`: enables the channel's handlers and its D_STAT
 /// interrupt mask bit (D55).
 pub const SYS_ENABLE_DMAC: i32 = 22;
@@ -119,14 +121,38 @@ pub struct HleState {
     pub intc: crate::intc::Intc,
     /// Last SIF DMA transfer id handed out.
     pub dma_id: u32,
-    /// DMAC interrupt handlers: (channel, handler address, enabled).
-    pub dmac_handlers: Vec<(u32, u32, bool)>,
+    /// DMAC interrupt handlers in call order.
+    pub dmac_handlers: Vec<DmacHandler>,
+    /// Last DMAC handler id handed out.
+    pub dmac_id: u32,
+    /// `v0` of the last nested interrupt handler call (negative = cancels the chain).
+    pub handler_ret: u32,
     /// Last `SetGsCrt(interlace, mode, ffmd)` arguments.
     pub gs_crt: Option<(u32, u32, u32)>,
     /// Memory-mapped devices (D38).
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
+}
+
+/// One `AddDmacHandler` registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmacHandler {
+    pub id: u32,
+    pub channel: u32,
+    pub addr: u32,
+    pub enabled: bool,
+}
+
+/// Where `AddIntcHandler`/`AddDmacHandler` put a new handler (`next`
+/// argument, observed on hardware): 0 = front, -1 = back, a handler id =
+/// directly before that handler. An unknown id appends.
+pub fn insert_position(len: usize, next: u32, index_of: impl Fn(u32) -> Option<usize>) -> usize {
+    match next {
+        0 => 0,
+        u32::MAX => len,
+        id => index_of(id).unwrap_or(len),
+    }
 }
 
 /// Maximum DMAC handlers kept / SIF DMA transfers read per call.
@@ -236,7 +262,11 @@ fn syscall_inner(
     };
     // Threads and semaphores (D43): state changes only; the run loop
     // switches registers afterwards ([`crate::threads::Threads::dispatch`]).
-    let thread_call = hs.threads.syscall(num, st, rf, mem_mask).is_some()
+    hs.threads.note_syscall(num);
+    let thread_call = hs
+        .threads
+        .syscall(num, st, rf, mem_mask, &mut hs.devices.scratchpad)
+        .is_some()
         || hs.intc.syscall(num, st, rf).is_some(); // interrupts (D44)
     match key {
         _ if thread_call => {}
@@ -267,20 +297,42 @@ fn syscall_inner(
         SYS_END_OF_HEAP => st.set_reg(rf, gpr(V0), sx(hs.heap_end)),
         SYS_FLUSH_CACHE | SYS_SIF_SET_DCHAIN => st.set_reg(rf, gpr(V0), 0),
         SYS_ADD_DMAC_HANDLER => {
-            let (ch, handler) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
+            let (ch, handler, next) = (
+                st.reg(gpr(A0)) as u32,
+                st.reg(gpr(A1)) as u32,
+                st.reg(gpr(A2)) as u32,
+            );
             let id = if hs.dmac_handlers.len() < MAX_DMAC_HANDLERS {
-                hs.dmac_handlers.push((ch, handler, false));
-                hs.dmac_handlers.len() as u64
+                hs.dmac_id += 1;
+                let at = insert_position(hs.dmac_handlers.len(), next, |id| {
+                    hs.dmac_handlers.iter().position(|h| h.id == id)
+                });
+                let h = DmacHandler {
+                    id: hs.dmac_id,
+                    channel: ch,
+                    addr: handler,
+                    enabled: false,
+                };
+                hs.dmac_handlers.insert(at, h);
+                hs.dmac_id as u64
             } else {
-                0
+                u32::MAX as i32 as i64 as u64
             };
             st.set_reg(rf, gpr(V0), id);
+        }
+        SYS_REMOVE_DMAC_HANDLER => {
+            let (ch, id) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
+            let n = hs.dmac_handlers.len();
+            hs.dmac_handlers
+                .retain(|h| !(h.channel == ch && h.id == id));
+            let ok = hs.dmac_handlers.len() != n;
+            st.set_reg(rf, gpr(V0), if ok { id as u64 } else { sx(u32::MAX) });
         }
         SYS_ENABLE_DMAC | SYS_DISABLE_DMAC => {
             let ch = st.reg(gpr(A0)) as u32;
             let on = key == SYS_ENABLE_DMAC;
-            for h in hs.dmac_handlers.iter_mut().filter(|h| h.0 == ch) {
-                h.2 = on;
+            for h in hs.dmac_handlers.iter_mut().filter(|h| h.channel == ch) {
+                h.enabled = on;
             }
             hs.devices.set_dmac_mask(ch, on);
             st.set_reg(rf, gpr(V0), 0);
@@ -415,5 +467,21 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::insert_position;
+
+    /// `next`: 0 = front, -1 = back, an id = directly before that handler.
+    #[test]
+    fn insert_position_follows_next() {
+        let ids = [10u32, 20, 30];
+        let find = |id: u32| ids.iter().position(|&i| i == id);
+        assert_eq!(insert_position(3, 0, find), 0);
+        assert_eq!(insert_position(3, u32::MAX, find), 3);
+        assert_eq!(insert_position(3, 20, find), 1);
+        assert_eq!(insert_position(3, 99, find), 3);
     }
 }

@@ -493,4 +493,65 @@ mod interrupts {
         assert_eq!(r.outcome, Outcome::Exited(4), "{r:?}");
         assert_eq!(word(&m, DATA + 0x10C), 0);
     }
+    /// Handler printing the 2-byte string at DATA+`str_off`, signalling the
+    /// semaphore, and returning `ret`.
+    fn print_handler(str_off: u32, ret: u32) -> Asm {
+        let mut h = Asm::default();
+        h.print(str_off)
+            .mem(Mem::Lw, A0, 0x100)
+            .sys(SYS_I_SIGNAL_SEMA)
+            .li(V0, ret)
+            .0
+            .extend([Op::Jr { rs: RA }, NOP]);
+        h
+    }
+
+    /// Two VBLANK_S handlers: A (at WORKER, "M1") and B (at WORKER+0x80,
+    /// "W1"). B is added first at the back (`next` = -1), then A with
+    /// `a_next`; main waits for `signals` semaphore signals.
+    fn run_two_handlers(a_next: u32, a_ret: u32, signals: usize) -> String {
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER + 0x80)
+            .li(6, u32::MAX)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .mv(S0, V0)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, a_next)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .li(A0, INTC_VBLANK_S)
+            .sys(SYS_ENABLE_INTC);
+        for _ in 0..signals {
+            main.mem(Mem::Lw, A0, 0x100).sys(SYS_WAIT_SEMA);
+        }
+        main.li(A0, 0).sys(SYS_EXIT);
+        let mut worker = print_handler(0x200, a_ret);
+        worker.0.resize(0x80 / 4, NOP);
+        worker.0.extend(print_handler(0x204, 0).0);
+        let mut m = machine(&main, &worker, &data());
+        let r = m.run_interp(100_000);
+        assert_eq!(r.outcome, Outcome::Exited(0), "{r:?}");
+        String::from_utf8_lossy(&r.stdout).into_owned()
+    }
+
+    /// `next` = 0 puts a handler in front of the chain, -1 behind it.
+    #[test]
+    fn intc_handler_next_selects_the_chain_position() {
+        assert_eq!(run_two_handlers(0, 0, 2), "M1W1"); // A in front
+        assert_eq!(run_two_handlers(u32::MAX, 0, 2), "W1M1"); // A behind B
+    }
+
+    /// A handler returning a negative value ends the chain for that
+    /// interrupt; positive values (even with the sign bit clear, e.g.
+    /// 0x76543210) do not.
+    #[test]
+    fn negative_handler_return_cancels_the_rest_of_the_chain() {
+        assert_eq!(run_two_handlers(0, 0x7654_3210, 2), "M1W1");
+        assert_eq!(run_two_handlers(0, 0x89AB_CDEF, 2), "M1M1");
+        assert_eq!(run_two_handlers(0, u32::MAX, 2), "M1M1");
+    }
 }
