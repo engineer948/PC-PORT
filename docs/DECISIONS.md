@@ -1757,3 +1757,16 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   latency now counts stall cycles; a pending Q is written at program end/`start()`. Macro mode (arch-mips) unchanged.
 - **Result: 51/52 ps2autotests pass** (47 this morning). Open: `vu/lower/efu` (ESIN/EATAN/EATANxy/EATANxz/EEXP missing
   — the suite traps on the first EATAN, so the other EFU lines are not checked yet).
+
+## D96 — 2026-12-22 — Pad button pressures (DualShock 2 press mode): TyraCraft's "view rises by itself"
+- **Bug (owner 2026-12-18):** in the TyraCraft world the player flew up for ever. Traced in the interpreter with the
+  owner-chosen ELF (D29): the game calls "fly up" every frame because its "D-pad up held" flag is set. The game takes
+  *clicked* buttons from the button bits but *held* buttons from the 12 pressure bytes (data 8..20). Our padman HLE
+  answered "no pressure buttons" and sent 8-byte records; libpad copies only `length` bytes, so the game read
+  uninitialised bytes (0x01) of its own buffer and every button looked held.
+- **Fix (`pad.rs`, both padman protocols):** GET_BTNMASK = 0x3FFFF in the DualShock mode (libpad's
+  `padInfoPressMode` compares with exactly that; 0 in digital mode, UNVERIFIED), SET_BTNINFO accepted (0xFFF on, 0
+  off), then records have id 0x79, length 20 and pressures 0xFF/0 in `padButtonStatus` order (right, left, up, down,
+  triangle, circle, cross, square, L1, R1, L2, R2; the ELF's own handler reads the same order). Digital mode drops it.
+- Rejected: zero-filling 32 bytes with length 8 (libpad would not copy them; held buttons would still never work).
+  Analog trigger/button pressures of host gamepads are not passed on (keys are fully pressed or not).

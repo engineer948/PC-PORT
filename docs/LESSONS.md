@@ -118,7 +118,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Trace an HLE server's requests before guessing** (D67): a temporary `eprintln!` of the request words showed
   TyraCraft's exact libpad sequence (OPEN, INFO_MODE table -1/0/1, then CUREXID) in one run; remove it before commit.
 - PMFHL/PMULTH "LO.w1" means pipe-local word 1 (LO bits 63..32), not 128-bit word 1 — say so in briefs (D66). `Cpu::set_hilo` (arch-mips tests) covers HI/LO only.
-
 - **Branch chains through delay slots** (D94): the fuzzer already generates adjacent branches; once the trap was gone
   it found `bgezal` (links even when not taken) + `jalr ra` into the function + `jr` in its slot in seconds. Lifter
   `goto(n + 4)` after an outer target needs that address as a block leader ("not a block leader" lift error).
@@ -131,6 +130,10 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   condition reading memory must read in the same order in oracle and lifter (diverge compares device access order).
 - **Old semantics tests are hypotheses** (D95): two `arch-vu` micro tests encoded "Q visible on the next pair",
   contradicted by real data. `run.sh` overwrites `<dir>/results` — copy a baseline before re-running.
+- **"Moves by itself" = check the input the game believes in** (D96): trace the game's own call (fly up) and its flag
+  before suspecting FPU/physics; HLE replies that are shorter than the client's struct leave stale bytes behind.
+- **Skip long approaches** (D96): fork the paused process at a VSync and trace in the children (throw-away patch in a
+  copy): each experiment then takes seconds instead of 6+ minutes.
 - **Some `.expected` lines print code addresses** (`jalr: non-ra`): our gcc 3.2.3 build has another layout →
   `norm.py ADDRESS_LINES` (also in the cargo harness); check such a value by hand with `pc-port disasm`.
 - **PCSX2 master's FPU MUL/RSQRT are plain host float ops** (2026-12-21, `pcsx2/FPU.cpp`): no help for last-bit
@@ -202,13 +205,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   open after the run ended = good). Session tests (Sonnet): Timer1 without ZRET is periodic (16-bit wrap).
 - **Windows CI runners have a Vulkan loader but no driver**: `vkCreateInstance` → `ERROR_INCOMPATIBLE_DRIVER`, which
   must count as "no device" (skip), not a failure. Reproduce locally with `VK_ICD_FILENAMES=/nonexistent.json`.
-- **An unanswered RPC call can look like success** (D69): the EE client receives the reply into the same union it
-  sent (`arg.p.fd` / `arg.p.result`), so a missing reply leaves the fd (> 0) as the "result" → dread loops forever
-  (34931 calls). When a poll count explodes, check which reply field the client reads.
+- **An unanswered RPC call can look like success** (D69): the reply shares the request's union, so a missing reply
+  leaves the fd as the "result" (dread looped 34931 times). Check which reply field the client reads.
 - **FILEIO (old) and iomanX use different stat mode bits** (`FIO_SO_*` 0x10/0x20 vs `FIO_S_*` 0x2000/0x1000); D42
   mixed them up. Read the client's conversion code (newlib glue), not only the header with the constants.
-- **Random differential tests find reference crashes too** (D70): `i32::clamp(lo, hi)` panics when lo > hi, and
-  CLAMP fields are guest data. Never use `clamp` with guest-controlled bounds; use `max(lo).min(hi)`.
+- **Never `clamp` with guest-controlled bounds** (D70): `i32::clamp(lo, hi)` panics when lo > hi; `max(lo).min(hi)`.
 - **Compute rasterizer checks** (D70): samples are at pixel corners (16·px), so exact edge ties need integer vertex
   coordinates; changing `<` to `<=` for horizontal bottom edges in the top-left rule is an *equivalent* mutant
   (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.

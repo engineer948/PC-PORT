@@ -5,7 +5,7 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (scheduled runs; §3 subagents, §4b day-
 source), D19 (licenses), D40 (library HLE rules). Plan: `docs/ROADMAP.md`. Before every push: `cargo fmt --all` +
 `cargo +stable clippy --workspace --all-targets -- -D warnings` (CI toolchain; `rustup update stable` first).
 Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`).
-## Where we are (2026-12-22, after D95)
+## Where we are (2026-12-22, after D96)
 - **North star TyraCraft** (D28/D29): ELF sha256 f4f62a54…7b1eb + `ASSETS.7z` 2505a87b…a661 (release v0.86.140) from
   the owner per session into `.quarantine/tyracraft-assets/` (py7zr, LESSONS). D80: world drawn after Cross at VSync
   4520. Debug flags `--pc-histogram-from`, `--peek`, `--fpu-watch-from`, `--frame-at`, `--profile` (D77/D80).
@@ -48,9 +48,9 @@ Linux builds with the gamepad/audio features need `libudev-dev libasound2-dev` (
    evaluation order in Python first (LESSONS), compare with PCSX2's VU EFU code only after checking its file header
    (GPL-3.0+ needed, CREDITS with path + commit). Also P-register latency for WAITP (D95 left EFU timing out).
    (b) **PCSX2 comparison part of 21b** (FPU/VU interpreter definitions vs ours where tests are silent; licence check
-   per file). (c) more suites: iop/*, kernel/ee other dirs. Then re-check the **TyraCraft repro** (ELF + ASSETS
-   v0.86.140, empty save dir, `--pad-script "$(cat scripts/tyracraft-newworld.pad.txt)"`: world at VSync 1290, blocks
-   gone by 1320, view rises by 2000 — D93–D95 changes may change it). Then 21c, 21d, 21e, 22.
+   per file). (c) more suites: iop/*, kernel/ee other dirs. **TyraCraft "view rises" = missing pad pressures,
+   fixed in D96** (new-world script + tail: `scripts/tyracraft-newworld.pad.txt`; world after ~2750 VSyncs). Owner: check walking,
+   jumping, breaking/placing blocks and whether blocks still vanish; Steve's face and the `--native` bvh assert open. Then 21c, 21d, 21e, 22.
    UNVERIFIED models to remember: self-suspend lapses at next syscall (D94), BC1 quirk generalisation, Booth drop
    column 1, RSQRT datapath, VU lower-op VF latency 4, perf counter = instruction count (D95).
 4. Syscalls seen (unimplemented, return 0): Set/GetOsdConfigParam 74/75, GetOsdConfigParam2

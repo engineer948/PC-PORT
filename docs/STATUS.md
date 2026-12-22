@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-22 (D95 **hardware truth 3**: 51/52 ps2autotests suites match a real PS2 — BC0 on DMAC CPCOND, COP0 performance counters, FPU RSQRT last bit, VU Q/FMAC cycle timing)._
+_Last updated: 2026-12-22 (D95 **hardware truth 3**: 51/52 ps2autotests suites match a real PS2 — BC0 on DMAC CPCOND, COP0 performance counters, FPU RSQRT last bit, VU Q/FMAC cycle timing; D96 **TyraCraft no longer flies up by itself**: pad button pressures)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -144,8 +144,7 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+40. 2026-12-22 (owner request, ELF) — D96: pad pressure mode; held buttons work, the player no longer rises.
 39. 2026-12-22 (SCHEDULE 21b partial, no ELF) — D95: Opus: design, RSQRT model (Python scan); Opus agent: VU Q/FMAC
     cycle timing; Sonnet: BC0 CPCOND + COP0 perf counters (decoder/oracle/lifter/runtime). 47 → 51/52; workspace
     1088 tests green.
-38. 2026-12-21 (SCHEDULE 21b partial, no ELF) — D94: Opus: delay-slot branches (oracle/lifter/discovery), FCR31
-    flags, Booth MUL; Sonnet ×2: EE thread/INTC rules, SPR DMA + VIF0. 25 → 47/52.
