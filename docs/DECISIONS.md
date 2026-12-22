@@ -1885,3 +1885,11 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   `SYSCALL_TABLE` word (0 for built-in calls, matching what a later `SetSyscall(n, 0)` restores).
 - **Open:** Status bits other than ERL/EXL are still plain storage (no kernel/user mode, no interrupt masking by
   EIE/IE); an ERET at a lifted function's entry would loop between exit and lookup (not seen).
+
+## D103 — 2026-12-22 — Deci2Call (124) answers "no DECI2 host"
+- **Problem:** the same program then polled `Deci2Call(4, …)` while a flag stayed set (157 M calls, no frame): our
+  unimplemented answer 0 looked like a working debug channel whose send never completes.
+- **Decision:** every `Deci2Call` operation returns -1, what a retail console without a DECI2 host gives (number
+  0x7C from ps2sdk's public `syscallnr.h`). Debug text sent over DECI2 is therefore not shown.
+- **Seen next (not done):** RPC calls with no HLE answer: LOADFILE function 255, server 0x80001300, and a program's own
+  server 0x00123456 (its own IRX module; a real IOP CPU would be needed to run it — see NEXT).

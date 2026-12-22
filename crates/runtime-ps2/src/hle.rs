@@ -58,6 +58,11 @@ pub const SYS_SET_SYSCALL: i32 = 116;
 /// `GetEntryAddress(number)` (`0x5B`): the number's [`SYSCALL_TABLE`] word,
 /// 0 for the HLE's built-in calls (D100).
 pub const SYS_GET_ENTRY_ADDRESS: i32 = 91;
+/// `Deci2Call(op, param)` (`0x7C`): the DECI2 debug channel of development
+/// kits. A retail console has no DECI2 host, so every operation fails with
+/// -1 and programs skip their debug output (D103). Answering 0 made a
+/// program wait forever for a send to complete.
+pub const SYS_DECI2_CALL: i32 = 124;
 /// Kernel (kseg0) address of the HLE's syscall table: one word per number,
 /// 0 = the HLE's built-in call (D100). Handlers outside the program's code
 /// (kernel code a program copied into kernel RAM, as ps2sdk's kernel patches
@@ -436,6 +441,7 @@ fn syscall_inner(
             }
             st.set_reg(rf, gpr(V0), 0);
         }
+        SYS_DECI2_CALL => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
         SYS_GET_ENTRY_ADDRESS => {
             let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
             let v = if n < SYSCALL_TABLE_LEN {
@@ -511,6 +517,7 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
         SYS_SET_SYSCALL => Some("SetSyscall"),
         SYS_GET_ENTRY_ADDRESS => Some("GetEntryAddress"),
+        SYS_DECI2_CALL => Some("Deci2Call"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }
