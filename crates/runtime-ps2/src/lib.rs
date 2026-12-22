@@ -475,8 +475,12 @@ pub fn interp_loop(
                 return (LoopEnd::Done(Outcome::Trap { code: u32::MAX, pc }), steps);
             }
             StepResult::Trap(TRAP_SYSCALL) => {
-                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
-                    return (LoopEnd::Done(Outcome::Exited(s)), steps);
+                match syscall(image, mm, rf, st, hs, out) {
+                    Ok((hle::Action::Exit(s), _)) => {
+                        return (LoopEnd::Done(Outcome::Exited(s)), steps)
+                    }
+                    Ok((_, n)) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
                 }
                 match deliver_iop_packets(image, mm, rf, st, hs, out)
                     .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
@@ -606,7 +610,17 @@ pub fn service_interrupts(
         }
         hs.devices.raise(cause);
         for (addr, arg) in hs.intc.handlers_for(cause) {
-            let n = call_handler(image, mm, rf, st, hs, out, addr, [cause, arg, 0])?;
+            let n = call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                addr,
+                [cause, arg, 0, 0],
+                HANDLER_MAX_STEPS,
+            )?;
             hs.intc.clock += n;
             steps += n;
             if (hs.handler_ret as i32) < 0 {
@@ -644,7 +658,17 @@ pub fn dma_end_interrupts(
             .map(|h| h.addr)
             .collect();
         for h in handlers {
-            let n = call_handler(image, mm, rf, st, hs, out, h, [ch, 0, 0])?;
+            let n = call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                h,
+                [ch, 0, 0, 0],
+                HANDLER_MAX_STEPS,
+            )?;
             hs.intc.clock += n;
             steps += n;
             if (hs.handler_ret as i32) < 0 {
@@ -707,7 +731,17 @@ pub fn deliver_iop_packets(
             .map(|h| h.addr)
             .collect();
         for h in handlers {
-            steps += call_handler(image, mm, rf, st, hs, out, h, [iop::DMAC_SIF0, 0, 0])?;
+            steps += call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                h,
+                [iop::DMAC_SIF0, 0, 0, 0],
+                HANDLER_MAX_STEPS,
+            )?;
             if (hs.handler_ret as i32) < 0 {
                 break;
             }
@@ -716,8 +750,9 @@ pub fn deliver_iop_packets(
     Ok(steps)
 }
 
-/// Runs the guest function at `entry` with `a0..a2 = args` until it returns to
-/// [`HANDLER_RETURN`]; restores all registers afterwards.
+/// Runs the guest function at `entry` with `a0..a3 = args` until it returns to
+/// [`HANDLER_RETURN`] (at most `max_steps` instructions); restores all
+/// registers afterwards.
 #[allow(clippy::too_many_arguments)]
 fn call_handler(
     image: &CodeImage,
@@ -727,7 +762,8 @@ fn call_handler(
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
     entry: u32,
-    args: [u32; 3],
+    args: [u32; 4],
+    max_steps: u64,
 ) -> Result<u64, Outcome> {
     let saved = st.regs.clone();
     let sp = (st.reg(gpr(SP)) as u32).wrapping_sub(0x400) & !15;
@@ -744,7 +780,7 @@ fn call_handler(
         if st.reg(PC) as u32 == HANDLER_RETURN && st.reg(DS) == 0 {
             break Ok(steps);
         }
-        if steps >= HANDLER_MAX_STEPS {
+        if steps >= max_steps {
             break Err(Outcome::Trap {
                 code: TRAP_HANDLER_HANG,
                 pc: st.reg(PC) as u32,
@@ -755,11 +791,11 @@ fn call_handler(
         perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
-            StepResult::Trap(TRAP_SYSCALL) => {
-                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
-                    break Err(Outcome::Exited(s));
-                }
-            }
+            StepResult::Trap(TRAP_SYSCALL) => match syscall(image, mm, rf, st, hs, out) {
+                Ok((hle::Action::Exit(s), _)) => break Err(Outcome::Exited(s)),
+                Ok((_, n)) => steps += n,
+                Err(o) => break Err(o),
+            },
             StepResult::Trap(pc_port_arch_mips::TRAP_VU) => {
                 if let Err(code) = vuexec::serve(image, st, rf, &mut hs.devices) {
                     break Err(Outcome::Trap {
@@ -787,6 +823,55 @@ fn call_handler(
         st.regs = saved;
     }
     result
+}
+
+/// Step limit of a `SetSyscall` handler (D100): kernel-side helpers may
+/// search all of kernel RAM (512 KiB) word by word.
+pub const USER_SYSCALL_MAX_STEPS: u64 = 16_000_000;
+
+/// [`hle::syscall`] plus `SetSyscall` handlers (D100): when the number's
+/// [`hle::SYSCALL_TABLE`] word points into the program's code, that guest
+/// handler runs as a nested call with the syscall's `a0..a3`, its `v0`
+/// becomes the result and every other register is restored (the kernel's
+/// syscall return). Returns the action and the handler instructions executed
+/// (already added to the clock).
+pub(crate) fn syscall(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<(hle::Action, u64), Outcome> {
+    let num = (st.reg(gpr(3)) as u32 as i32).unsigned_abs();
+    if hs.user_syscalls && num < hle::SYSCALL_TABLE_LEN {
+        let at = hle::SYSCALL_TABLE + 4 * num;
+        let b = |k: u32| st.mem[(at.wrapping_add(k) as u64 & mm.mask()) as usize];
+        let entry = u32::from_le_bytes([b(0), b(1), b(2), b(3)]);
+        if entry != 0 && pc_port_arch_mips::isa::fetch(image, entry as u64).is_some() {
+            hle::resume_after_syscall(st, rf);
+            let a = |r: u8| st.reg(gpr(r)) as u32;
+            let args = [a(4), a(5), a(6), a(7)];
+            let n = call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                entry,
+                args,
+                USER_SYSCALL_MAX_STEPS,
+            )?;
+            hs.intc.clock += n;
+            st.set_reg(rf, gpr(2), hs.handler_ret as i32 as i64 as u64);
+            let a = hle::Action::Continue {
+                new_unimplemented: None,
+            };
+            return Ok((a, n));
+        }
+    }
+    Ok((hle::syscall(st, rf, mm.mask(), hs, out), 0))
 }
 
 /// Trap code: a nested handler did not return within [`HANDLER_MAX_STEPS`].

@@ -7,8 +7,8 @@ use pc_port_core::Loader;
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{
-    SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP,
-    SYS_SETUP_THREAD,
+    SYSCALL_TABLE, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_PCPORT_DEBUG_PRINT,
+    SYS_SETUP_HEAP, SYS_SETUP_THREAD, SYS_SET_SYSCALL,
 };
 use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
 
@@ -273,6 +273,84 @@ fn crt0_kernel_calls_set_up_stack_and_heap() {
     assert_eq!(reg(SP), 0x0200_0000); // top of 32 MiB RAM
     assert_eq!(reg(T0), 0x01FF_0000); // heap end = stack bottom
     assert_eq!(reg(T1), 0x01FF_0000);
+}
+
+/// `SetSyscall` (D100): the handler lands in the kernel syscall table, where
+/// the program can find it, and the number then runs the handler as a nested
+/// call: its `v0` is the result, every other register comes back unchanged.
+#[test]
+fn set_syscall_installs_a_guest_handler() {
+    const V0: u8 = 2;
+    const A2: u8 = 6;
+    const T2: u8 = 10;
+    const T3: u8 = 11;
+    const RA: u8 = 31;
+    const HANDLER: u16 = 4 * 20;
+    let mut ops = vec![
+        Op::Lui {
+            rt: A1,
+            imm: (CODE >> 16) as u16,
+        },
+        imm(AluImm::Ori, A1, A1, HANDLER as i16),
+        li(A0, 131),
+        li(V1, SYS_SET_SYSCALL as i16),
+        SYSCALL,
+        li(A0, 2),
+        li(A1, 5),
+        li(T0, 77),
+        li(RA, 99),
+        li(V1, 131),
+        SYSCALL,
+        addu(T1, V0, ZERO),
+        Op::Lui {
+            rt: T3,
+            imm: (SYSCALL_TABLE >> 16) as u16,
+        },
+        Op::Mem {
+            op: Mem::Lw,
+            rt: A2,
+            base: T3,
+            imm: (SYSCALL_TABLE as u16).wrapping_add(4 * 131) as i16,
+        },
+        addu(A0, T1, ZERO),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    ops.resize(HANDLER as usize / 4, NOP);
+    ops.extend([
+        addu(V0, A0, A1),
+        li(T0, 1),
+        li(T2, 1),
+        Op::Jr { rs: RA },
+        NOP,
+    ]);
+    let mut m = machine(&ops, &[]);
+    let r = m.run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(7));
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    let reg = |i: u8| m.state.regs[i as usize];
+    assert_eq!(reg(A2), (CODE + HANDLER as u32) as u64, "table entry");
+    assert_eq!((reg(T0), reg(T2), reg(RA)), (77, 0, 99), "restored");
+}
+
+/// A `SetSyscall` handler outside the program's code (kernel code copied into
+/// kernel RAM) cannot run: the number keeps its built-in call (D100).
+#[test]
+fn set_syscall_outside_the_code_keeps_the_builtin_call() {
+    let ops = [
+        Op::Lui {
+            rt: A1,
+            imm: 0x8007,
+        },
+        li(A0, SYS_EXIT as i16),
+        li(V1, SYS_SET_SYSCALL as i16),
+        SYSCALL,
+        li(A0, 3),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[]);
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(3));
 }
 
 /// An explicit stack and heap size are used as given.

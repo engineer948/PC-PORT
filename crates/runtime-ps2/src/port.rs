@@ -216,16 +216,18 @@ impl PortRt {
         crate::perf::count(&mut self.m.state, 1);
         self.hs.intc.clock += 1;
         self.hs.devices.clock = self.hs.intc.clock;
-        let mask = self.m.mm.mask();
-        let a = match hle::syscall(
-            &mut self.m.state,
+        let r = crate::syscall(
+            &self.m.image,
+            &self.m.mm,
             &self.m.rf,
-            mask,
+            &mut self.m.state,
             &mut self.hs,
             &mut write_stdout,
-        ) {
-            hle::Action::Exit(s) => PortAction::Exit(s),
-            hle::Action::Continue { new_unimplemented } => {
+        );
+        let a = match r {
+            Err(o) => self.map_outcome(Err(o)),
+            Ok((hle::Action::Exit(s), _)) => PortAction::Exit(s),
+            Ok((hle::Action::Continue { new_unimplemented }, _)) => {
                 if let Some(num) = new_unimplemented {
                     let pc = self.hs.unimplemented.last().map_or(0, |u| u.first_pc);
                     eprintln!("[pc-port] unimplemented syscall {num} at pc {pc:#010x}");

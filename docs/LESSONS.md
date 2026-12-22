@@ -274,8 +274,11 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   crashed the NVIDIA driver. Keep shader buffers DEVICE_LOCAL and unmapped; stage through host memory.
 - **Replaying recorded GS ops needs the VRAM from before the ops** (D82): the record-only GS already applied the
   chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
-- `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes
-  ~50 min in the container — iterate with `--bin pc-port -- settings::` / `--test <name>`.
+- `cargo test <filter>` filters per test binary; iterate with `--bin pc-port -- settings::` / `--test <name>`.
+- **Commands for the owner: run them here first.** `probe` caps `--max-steps` at 5e9 and `--max-seconds` at 600,
+  `run --frame-at` wants `vsync:path`; three wrong commands in a row cost the owner a round trip each.
+- **`SetSyscall` targets can be kernel RAM** (D100): ps2sdk points them at code it copied to 0x8007_6000; only
+  handlers inside the loaded image may run (the first version trapped TyraCraft with "fetch outside the code").
 - **Diverge (D85):** a survivor mutant (comparing `clk_limit` too) passed the fake-native tests because only a
   device write that makes an interrupt due lowers `clk_limit` (GIF DMA program in `diverge_lib.rs` caught it). A
   `jal` callee runs inside its caller's native run, so a divergence reports the *caller's* entry; handlers passed in
@@ -288,12 +291,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   sampling starts at the first chunk boundary after that VSync: a program shorter than one chunk (¼ VSync) gives no
   samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
   responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
-- **rmcp 3.12:** `#[tool_router]` and `#[prompt_router]` need separate `impl` blocks (+ a `prompt_router` field);
-  a tool can take `context: RequestContext<RoleServer>` and await `context.ct.cancelled_owned()` for client cancels.
-- **A panic unwinding out of an `extern "C"` callback aborts the process** (D85 L4): catch it in the trampoline,
-  make the C code stop (`limit = 0`), resume the panic after the C call returns. Test aborted with SIGABRT without it.
-- **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`, due clock in `next_event` → free idle
-  skip). Check packet words against the IOP handler too (cdvdstm READ count = word 1; agent tests shared the slip).
+- **rmcp 3.12:** `#[tool_router]`/`#[prompt_router]` need separate `impl` blocks; cancels: `context.ct.cancelled_owned()`.
+- **A panic out of an `extern "C"` callback aborts** (D85 L4): catch it, make C stop (`limit = 0`), resume after.
+- **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`); check packet words against the IOP handler.
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
   +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
   buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds

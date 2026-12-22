@@ -1848,3 +1848,21 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - **Open:** whether FPU ADD/DIV/SQRT and the VU upper FMAC should move to the same unit model (the EFU shows the real
   unit differs in unlike-sign adds with exponent difference 2..24 and SRT ±1-ulp cases); P latency still immediate
   (WAITP hides it, UNVERIFIED); adder underflow rule ported but not exercised by the 208 lines.
+
+## D100 — 2026-12-22 — `SetSyscall` handlers and a kernel syscall table in guest RAM
+- **Problem:** an owner-dumped commercial disc ELF hung at 0 FPS: it installs two of its own functions with
+  `SetSyscall` (116), then calls syscall 131 (its own search helper) in a loop until it finds both pointers in kernel
+  RAM 0x8000_0000–0x8008_0000 at table offsets 131·4 and 90·4 (it locates the kernel syscall table that way). We
+  ignored 116 and answered 131 with 0, so the loop never ended (210 M syscalls in 600 VSyncs, no GS prims).
+- **Decision:** `SetSyscall(n, f)` writes `f` into `hle::SYSCALL_TABLE` (kseg0 0x8000_1000, 256 words, low physical
+  RAM is kernel space on the console) and sets `HleState::user_syscalls`. From then on `crate::syscall` (every run
+  loop: interpreter, nested handlers, `--native`, native ports) checks the number's word first: non-zero and inside the
+  program's code → the guest function runs through `call_handler` (a0..a3, its v0 is the result, all other registers
+  restored = the kernel's syscall return; limit `USER_SYSCALL_MAX_STEPS` = 16 M). Otherwise the built-in HLE call runs.
+- **Why the code check:** ps2sdk programs (TyraCraft) copy kernel-side code into kernel RAM and point `SetSyscall` at
+  it (0x8007_6000); we fetch only from the loaded image, so those numbers keep the built-in call (a first version
+  without the check trapped TyraCraft at that address).
+- **Rejected:** answering 131 with a built-in "FindAddress" (the program's own helper must run, and the table must hold
+  its pointers anyway); a RAM trampoline for the return (instructions are fetched from the image only).
+- **Open:** built-in numbers read back from the table are 0, not a kernel address (a program that saves and later
+  `jalr`s the old handler would jump to 0); handlers run in the interpreter even under `--native`.

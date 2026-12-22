@@ -50,6 +50,19 @@ pub const SYS_SIF_SET_DCHAIN: i32 = 120;
 pub const SYS_SIF_SET_REG: i32 = 121;
 /// `sceSifGetReg(reg)`.
 pub const SYS_SIF_GET_REG: i32 = 122;
+/// `SetSyscall(number, handler)` (`RFU116`): installs a guest function as the
+/// kernel's handler of `number` (D100). The HLE writes it into
+/// [`SYSCALL_TABLE`]; programs that add their own kernel calls search kernel
+/// RAM for these words to find the table.
+pub const SYS_SET_SYSCALL: i32 = 116;
+/// Kernel (kseg0) address of the HLE's syscall table: one word per number,
+/// 0 = the HLE's built-in call (D100). Handlers outside the program's code
+/// (kernel code a program copied into kernel RAM, as ps2sdk's kernel patches
+/// do) cannot run, so their numbers keep the built-in call. Low physical RAM is kernel space on the
+/// real console, so no user program keeps data there.
+pub const SYSCALL_TABLE: u32 = 0x8000_1000;
+/// Syscall numbers the table covers (`0..SYSCALL_TABLE_LEN`).
+pub const SYSCALL_TABLE_LEN: u32 = 256;
 // Numbers verified 2026-12-01 against ps2sdk's public `syscallnr.h` (facts
 // only; 60/61 are listed as RFU060/RFU061 there). Argument conventions of
 // SetupThread/SetupHeap are still from memory (UNVERIFIED).
@@ -133,6 +146,9 @@ pub struct HleState {
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
+    /// `SetSyscall` was called: [`SYSCALL_TABLE`] in guest RAM is consulted
+    /// before the built-in calls (D100, `crate::syscall`).
+    pub user_syscalls: bool,
 }
 
 /// One `AddDmacHandler` registration.
@@ -405,6 +421,18 @@ fn syscall_inner(
             hs.sif_set(reg, v);
             st.set_reg(rf, gpr(V0), 0);
         }
+        SYS_SET_SYSCALL => {
+            let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
+            if n < SYSCALL_TABLE_LEN {
+                let entry = st.reg(gpr(A1)) as u32;
+                let at = SYSCALL_TABLE + 4 * n;
+                for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                    st.mem[(at.wrapping_add(k as u32) as u64 & mem_mask) as usize] = b;
+                }
+                hs.user_syscalls = true;
+            }
+            st.set_reg(rf, gpr(V0), 0);
+        }
         SYS_SIF_GET_REG => {
             let v = hs.sif_get(st.reg(gpr(A0)) as u32);
             st.set_reg(rf, gpr(V0), sx(v));
@@ -436,13 +464,17 @@ fn syscall_inner(
             st.set_reg(rf, gpr(V0), 0);
         }
     }
-    // Resume after the syscall exactly like a normal sequential step (also
-    // correct in a branch delay slot: npc already holds the branch target).
+    resume_after_syscall(st, rf);
+    Action::Continue { new_unimplemented }
+}
+
+/// Resumes after the syscall exactly like a normal sequential step (also
+/// correct in a branch delay slot: npc already holds the branch target).
+pub fn resume_after_syscall(st: &mut GuestState, rf: &RegFile) {
     let npc = st.reg(NPC) as u32;
     st.set_reg(rf, PC, npc as u64);
     st.set_reg(rf, NPC, npc.wrapping_add(4) as u64);
     st.set_reg(rf, DS, 0);
-    Action::Continue { new_unimplemented }
 }
 
 /// Human-readable name of a known syscall number (our own static strings).
@@ -465,6 +497,7 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_SET_DMA => Some("sceSifSetDma"),
         SYS_SIF_SET_REG => Some("sceSifSetReg"),
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
+        SYS_SET_SYSCALL => Some("SetSyscall"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }

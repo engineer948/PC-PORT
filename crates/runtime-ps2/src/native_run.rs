@@ -259,8 +259,12 @@ pub fn native_loop(
                 hs.devices.clock = hs.intc.clock;
                 st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
                 crate::perf::count(st, 1);
-                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
-                    return (LoopEnd::Done(Outcome::Exited(s)), steps);
+                match crate::syscall(image, mm, rf, st, hs, out) {
+                    Ok((hle::Action::Exit(s), _)) => {
+                        return (LoopEnd::Done(Outcome::Exited(s)), steps)
+                    }
+                    Ok((_, n)) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
                 }
                 match deliver_iop_packets(image, mm, rf, st, hs, out)
                     .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
