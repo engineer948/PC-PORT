@@ -138,14 +138,14 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `norm.py ADDRESS_LINES` (also in the cargo harness); check such a value by hand with `pc-port disasm`.
 - **PCSX2 master's FPU MUL/RSQRT are plain host float ops** (2026-12-21, `pcsx2/FPU.cpp`): no help for last-bit
   quirks; sparse clone `--filter=blob:none --sparse` + `sparse-checkout set --no-cone /path` fetches one file.
-- **The EE scratchpad is not guest RAM** (D94 agent): syscalls writing to a user pointer must special-case
-  0x7000_0000.. (`devices.scratchpad`) or they corrupt RAM at offset 0.
+- **The EE scratchpad is not guest RAM** (D94): syscalls writing user pointers special-case 0x7000_0000.. (`devices.scratchpad`).
+- **`scan-injection` reads UTF-16 as bytes** (2026-12-22): TyraCraft `CHANGELOG.md` (BOM FF FE) → many false `unicode.control`
+  highs; `iconv -f UTF-16 -t UTF-8` first. Podman container w/o root may lack cargo/7z (rustup; scratch `sevenz-rust`).
 
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
 - Don't let generated C rely on implementation-defined behaviour (signed right shift, signed overflow, out-of-range signed conversion).
-- Don't mark a function verified without the compiled-C layer.
-- Don't copy GPL-2.0-only code (RPCS3).
+- Don't mark a function verified without the compiled-C layer. Don't copy GPL-2.0-only code (RPCS3).
 
 ## Unverified assumptions (test before relying on them)
 - **R5900 (from the oracle subagent, 2026-12-01):** (MADD/MADDU funct 0x00/0x01 confirmed by the Ghidra EE spec, D65) SYNC.P stype 0x10;
