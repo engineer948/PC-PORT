@@ -1717,3 +1717,22 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93. 25/52 → see ST
 - **Result: 47/52 ps2autotests pass** (was 25 this morning, D93's 22/30 on the first 30). Open: `cpu/ee_fpu/sqrt`
   (RSQRT), `vu/lower/fdivdelay` (Q pipeline), `vu/lower/efu`, `cpu/ee_cop0/performance`, `dma/dmac/cpcond` (needs
   BC0F/BC0T reading DMAC CPCOND = `(~PCR.CPC | STAT.CIS) & 0x3FF == 0x3FF`, fits the 6 expected lines).
+
+## D95 — 2026-12-22 — Hardware truth 3: BC0 on DMAC CPCOND, COP0 performance counters, VU Q/FMAC timing (SCHEDULE 21b)
+Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the day 47/52.
+- **BC0F/BC0T/BC0FL/BC0TL** (COP0 `rs = 8`, `rt` 0..3 like BC1): condition = DMAC CPCOND =
+  `((~D_PCR | D_STAT) & 0x3FF) == 0x3FF` (D_PCR 0x1000_E020 bits 0..9 = CPC, D_STAT 0x1000_E010 bits 0..9 = CIS).
+  Fits all 6 `dma/dmac/cpcond` lines (initial PCR 0 → true; CPC9 set → false; CIS9 after the DMA → true; …).
+  Oracle: two 32-bit reads through the memory interface (`Mem::read`, so the device bus in runs); lifter: the same
+  two IR loads (bus mode in native code), so the difftests compare them. The D94 BC1 quirk ("taken BC1 with a branch
+  in its slot acts as not taken") is NOT extended to BC0 (no data). Rejected: a `cpcond` pseudo-register updated by
+  the runtime (two copies of DMAC state, stale between device writes).
+- **COP0 performance counters** (`cpu/ee_cop0/performance`): MFPS/MTPS (PCCR) and MFPC/MTPC (PCR0/PCR1) are MF0/MT0
+  of rd 25 with the low 11 bits = `reg << 1 | pc` (encoding confirmed on the gcc 3.2.3 build). Real: PCCR keeps only
+  bits `0x800F_FBFE` (0x7FFF_FFFF reads 0x000F_FBFE); MTPS with reg ≠ 0 is a no-op, MFPS with any reg reads PCCR;
+  MFPC/MTPC with an even reg = PCR0, odd = PCR1 (32-bit values). Three new RegIds (`pccr`, `pcr0`, `pcr1`) at the end
+  of the register file; the CPU core only moves them. **Counting belongs to the runtime** (like Count, D31): while
+  `PCCR.CTE` is set, counter n advances by the retired instructions when its EVENT field is 1 (processor cycle) and
+  the mode bit of the current mode is set (EXL bit if Status.EXL, else K/S/U by Status.KSU). Other events do not
+  count (UNVERIFIED: instruction = cycle, no overflow interrupt, no other events).
+- **VU Q/FMAC pipeline** (`vu/lower/fdivdelay`): see the arch-vu part below (filled in when it lands).
