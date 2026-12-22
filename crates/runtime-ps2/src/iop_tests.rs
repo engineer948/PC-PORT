@@ -733,3 +733,46 @@ fn reboot_drops_the_iop_cpu_but_keeps_the_report() {
     let (sd, _) = bind(&mut iop, 0x0012_3456);
     assert_eq!(sd, HLE_SERVER_BASE);
 }
+
+/// A thread looping on `WaitVblankStart` counts one per guest VSync.
+#[test]
+fn wait_vblank_start_wakes_once_per_vsync() {
+    let mut a = Asm::new(&[(b"thbase", &[4, 6]), (b"vblank", &[4])]);
+    let (thparam, counter) = (D, D + 0x40);
+    let thread = a.here();
+    a.enter();
+    let top = a.here();
+    a.call(b"vblank", 4);
+    a.la(T0, counter);
+    a.lw(T1, T0, 0);
+    a.imm(AluImm::Addiu, T1, T1, 1);
+    a.sw(T1, T0, 0);
+    let back = (top as i32 - (a.here() as i32 + 4)) / 4;
+    a.op(Op::Br2 {
+        op: Br2::Beq,
+        rs: ZERO,
+        rt: ZERO,
+        off: back as i16,
+    });
+    a.nop();
+    let start = a.here();
+    a.enter();
+    a.la(A0, thparam);
+    a.call(b"thbase", 4);
+    a.mov(A0, V0);
+    a.li(A1, 0);
+    a.call(b"thbase", 6);
+    a.leave(ZERO);
+    a.data_word(thparam, 0x0200_0000);
+    a.data_ptr(thparam + 8, thread);
+    a.data_word(thparam + 12, 0x400);
+    a.data_word(thparam + 16, 0x30);
+    let mut iop = HleIop::default();
+    load(&mut iop, &a.build(b"vbl", start));
+    let at = iop.modules.last().unwrap().base + counter;
+    for n in 1..=3 {
+        iop.iop_vsync();
+        assert_eq!(iop.with_cpu(|_, cpu| cpu.r32(at)), n);
+    }
+    assert!(iop.unimplemented_imports.is_empty());
+}

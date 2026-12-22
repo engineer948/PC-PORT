@@ -798,9 +798,12 @@ impl HleIop {
         if self
             .cpu
             .as_ref()
-            .is_some_and(|c| c.live_threads() > 0 || c.has_ready())
+            .is_some_and(|c| c.live_threads() > 0 || c.has_ready() || !c.vblank_handlers.is_empty())
         {
-            self.with_cpu(|s, cpu| s.run_threads(cpu, crate::iopcpu::IOP_VSYNC_BUDGET));
+            self.with_cpu(|s, cpu| {
+                cpu.vblank();
+                s.run_threads(cpu, crate::iopcpu::IOP_VSYNC_BUDGET)
+            });
         }
     }
 

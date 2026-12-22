@@ -29,6 +29,7 @@ const IOMAN: [u8; 8] = lib_key(b"ioman");
 const IOMANX: [u8; 8] = lib_key(b"iomanx");
 const CDVDMAN: [u8; 8] = lib_key(b"cdvdman");
 const MODLOAD: [u8; 8] = lib_key(b"modload");
+const VBLANK: [u8; 8] = lib_key(b"vblank");
 
 /// Longest formatted output / format string / C string handled.
 const MAX_FORMAT_OUT: usize = 4096;
@@ -327,6 +328,7 @@ impl HleIop {
             IOMAN | IOMANX => self.ioman(cpu, f, lib == IOMAN),
             CDVDMAN => self.cdvdman(cpu, f),
             MODLOAD => self.modload(cpu, f),
+            VBLANK => vblank(cpu, f),
             _ => None,
         };
         match r {
@@ -777,7 +779,7 @@ impl HleIop {
                     ThState::Ready => (2, 0, 0),
                     ThState::Dormant => (0x10, 0, 0),
                     ThState::Wait(w) => match w {
-                        Wait::Sleep | Wait::RpcLoop(_) => (4, 1, 0),
+                        Wait::Sleep | Wait::RpcLoop(_) | Wait::Vblank => (4, 1, 0),
                         Wait::Delay(_) => (4, 2, 0),
                         Wait::Sema(id) => (4, 3, id),
                         Wait::Event { id, .. } => (4, 4, id),
@@ -1276,6 +1278,31 @@ fn intrman(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
             v(KE_OK)
         }
         23 => v(cpu.in_isr() as i32), // QueryIntrContext
+        _ => None,
+    }
+}
+
+/// vblank: waits end at the next guest VSync ([`IopCpu::vblank`]).
+fn vblank(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
+    match f {
+        // WaitVblankStart / WaitVblankEnd / WaitVblank
+        4..=6 => Some(Ret::Block(Wait::Vblank)),
+        7 => v(KE_OK), // WaitNonVblank: never inside the blank
+        // RegisterVblankHandler(edge, priority, handler, arg)
+        8 => {
+            let (h, arg) = (cpu.arg(2), cpu.arg(3));
+            if h == 0 || cpu.vblank_handlers.len() >= 16 {
+                return v(KE_ERROR);
+            }
+            cpu.vblank_handlers.push((h, arg));
+            v(KE_OK)
+        }
+        // ReleaseVblankHandler(edge, handler)
+        9 => {
+            let h = cpu.arg(1);
+            cpu.vblank_handlers.retain(|x| x.0 != h);
+            v(KE_OK)
+        }
         _ => None,
     }
 }

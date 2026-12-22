@@ -131,6 +131,8 @@ pub enum Wait {
     /// In `sceSifRpcLoop(qd)` with no request: woken (to run the stub again)
     /// when one arrives.
     RpcLoop(u32),
+    /// `WaitVblankStart` & co.: until the next guest VSync.
+    Vblank,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +295,8 @@ pub struct IopCpu {
     pub intr_handlers: Vec<(u32, u32, u32, u32)>,
     /// `sceCdCallback` function (0 = none).
     pub cd_callback: u32,
+    /// `RegisterVblankHandler`: (handler, arg), run every VSync.
+    pub vblank_handlers: Vec<(u32, u32)>,
     /// Handlers to run in interrupt context: (entry, a0..a3).
     pub pending_isr: VecDeque<(u32, [u32; 4])>,
     isr_stack: u32,
@@ -339,6 +343,7 @@ impl Default for IopCpu {
             cmd_handlers: Vec::new(),
             intr_handlers: Vec::new(),
             cd_callback: 0,
+            vblank_handlers: Vec::new(),
             pending_isr: VecDeque::new(),
             isr_stack: 0,
             cmd_buf: 0,
@@ -891,6 +896,28 @@ impl IopCpu {
             s.current = Some(req);
         }
         sd
+    }
+
+    /// A guest VSync: VBlank waiters wake, VBlank handlers are queued
+    /// (UNVERIFIED: a handler's return value is ignored, it stays
+    /// registered until `ReleaseVblankHandler`).
+    pub fn vblank(&mut self) {
+        let waiting: Vec<usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.as_ref()
+                    .is_some_and(|t| t.state == ThState::Wait(Wait::Vblank))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for s in waiting {
+            self.finish_wait(s, 0);
+        }
+        for (h, arg) in self.vblank_handlers.clone() {
+            self.queue_isr(h, [arg, 0, 0, 0]);
+        }
     }
 
     /// Queues a handler to run in interrupt context.
