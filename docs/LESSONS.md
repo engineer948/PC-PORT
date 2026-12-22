@@ -269,17 +269,18 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   1/(1 + 4·lobe) ≈ 4× at sharpness 0 → bound per sharpness, not a flat ±2. Random 8-bit noise has neighbours with
   exactly equal luma, where EASU's direction analysis divides rounding noise: CPU and GPU may pick different
   directions (diffs up to ~50 in small clusters) — test noise by "few bytes over the bound", edges/gradients exactly.
-- **lavapipe hides memory-type mistakes** (D82): one memory type has every flag there. On discrete GPUs a
-  HOST_VISIBLE buffer is system RAM (shader atomics over PCIe, 380 ms/frame) and CPU writes into mapped BAR memory
-  crashed the NVIDIA driver. Keep shader buffers DEVICE_LOCAL and unmapped; stage through host memory.
-- **Replaying recorded GS ops needs the VRAM from before the ops** (D82): the record-only GS already applied the
-  chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
+- **lavapipe hides memory-type mistakes** (D82): keep shader buffers DEVICE_LOCAL + unmapped, stage through host
+  memory (HOST_VISIBLE atomics over PCIe = 380 ms/frame; mapped BAR writes crashed NVIDIA). GS replay needs the VRAM
+  from before the chunk's ops.
 - `cargo test <filter>` filters per test binary; iterate with `--bin pc-port -- settings::` / `--test <name>`.
 - **Commands for the owner: run them here first.** `probe` caps `--max-steps` at 5e9 and `--max-seconds` at 600,
   `run --frame-at` wants `vsync:path`; three wrong commands in a row cost the owner a round trip each.
 - **IOP RAM ownership (D104):** it lives in `HleIop.ram` except inside `with_cpu`; HLE code inside a session must
   use the CPU accessors (`self.read8` sees an empty RAM there). A library call that switches the thread out must set
   the return value before switching. IRX export tables end at a NULL pointer.
+- **Profiling here:** `perf_event_open` is blocked; A/B runs in alternation (timing drifts ±10 %) and knock-out
+  experiments beat a SIGPROF sampler. VU1 work is branch-misprediction bound. After a PC restart a resumed agent and
+  a second instance can share one worktree — resume one agent only.
 - **Worktree agents start from `main`, not from the work branch:** cherry-pick their commits (CREDITS.md conflicts are
   the usual ones); in worktrees heredocs/`$(…)` Bash commands are refused — agents use script files.
 - **`SetSyscall` targets can be kernel RAM** (D100): ps2sdk points them at code it copied to 0x8007_6000; only
@@ -293,7 +294,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
   responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
 - **A panic out of an `extern "C"` callback aborts** (D85 L4): catch it, make C stop (`limit = 0`), resume after.
-- **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`); check packet words against the IOP handler.
+- **Timed IOP answers** (D92): data + RPC_END are delayed together (`HleIop::delayed`).
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
   +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
   buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds

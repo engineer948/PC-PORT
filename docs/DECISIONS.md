@@ -1916,3 +1916,17 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - **UNVERIFIED / open:** no load-delay slots, no IOP interrupts/alarms, WEF_CLEAR clears all bits, VBlank handler
   return values ignored; libsd imports for a program's own sound module, IOP→EE `sceSifCallRpc`, ioman `AddDrv`
   routing, hardware registers read 0 (a polling driver burns its VSync budget).
+
+## D105 — 2026-12-22 — VU interpreter speed-up with identical results
+- **Decision:** each micro-memory pair is decoded once into a cached entry (`arch-vu/src/interp_fast.rs`: raw words,
+  ops, read/write footprint, one handler per half chosen for the exact form). The raw words are compared on every
+  fetch, so MPG, EE stores and DMA rewrites need no invalidation. From the footprints a pair runs lower-first or
+  upper-first (equal to the D59 "both halves see the pre-pair state, upper wins" rule), DIV next to a flag-setting
+  FMAC drops its overwritten status write, everything else keeps the old effect path. Branch-free lane loops (the
+  real microprograms were misprediction-bound), XGKICK copies whole packets, cheaper ps2float add/mul and ITOF/FTOI
+  normalisation (old formulas kept as test oracles). `interp_reference.rs` is untouched.
+- **Result:** TyraCraft `vif_vu1` 10.8 → 8.3 ms per VSync (1.3×; the VU core alone 1.6×), frame at VSync 3000 and the
+  JSON report byte-identical. Target was 3×: that needs a VU recompiler (microprogram → C/IR cached by a hash of
+  micro memory, static timing per block; est. 5–10×).
+- **Rejected:** host f64 arithmetic (D49, not faster), hot-lane stall filter and one big inlined dispatch (no gain),
+  branch-free soft float (slower: game float data predicts well).
