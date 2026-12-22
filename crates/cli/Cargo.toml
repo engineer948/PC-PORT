@@ -57,12 +57,15 @@ copyright = "PC-PORT contributors, GPL-3.0-or-later"
 license-file = ["../../LICENSE", "0"]
 extended-description = "AI-assisted static recompilation toolkit with an MCP server. Pre-alpha: built-in toy CPU and the PS2 EE integer core (native builds of simple homebrew)."
 depends = "$auto, clang"
+# The port builder window (`pc-port gui`) loads OpenGL and xkbcommon at run time.
+recommends = "libgl1, libegl1, libxkbcommon0"
 section = "devel"
 priority = "optional"
 assets = [
     ["target/release/pc-port", "usr/bin/", "755"],
     ["target/release/libpcport_rt.a", "usr/lib/pc-port/", "644"],
     ["../../README.md", "usr/share/doc/pc-port/README.md", "644"],
+    ["../../packaging/linux/io.github.engineer948.PcPort.desktop", "usr/share/applications/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -74,6 +77,7 @@ assets = [
     { source = "target/release/libpcport_rt.a", dest = "/usr/lib/pc-port/libpcport_rt.a", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/pc-port/LICENSE", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/pc-port/README.md", mode = "644", doc = true },
+    { source = "packaging/linux/io.github.engineer948.PcPort.desktop", dest = "/usr/share/applications/io.github.engineer948.PcPort.desktop", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

@@ -154,6 +154,7 @@ Build, test and install:
 cargo build --release --workspace
 cargo test --workspace
 cargo install --path crates/cli      # produces the `pc-port` binary in ~/.cargo/bin
+# Optional cargo features: gamepad, audio, gui (the port builder window)
 ```
 
 ## CLI usage
@@ -196,6 +197,21 @@ pc-port package game.elf --assets ./game-folder --out ./my-game \
 ```
 
 The output folder holds a copy of the `pc-port` executable named after the game, the game files (`game/`), the chosen defaults (`pc-port-settings.txt`, editable, also changed by the in-game F1 menu), the native library (`pcport-native/`, built with your C compiler; if that fails the package runs in the interpreter and the command says so), a save folder (`saves/`), and launcher files: a `.desktop` entry (Linux) and a minimal `.app` bundle (macOS, unsigned: right-click, Open the first time). Starting the copied executable with no arguments plays the game; saves go to `saves/` inside the folder. The output folder must be new or empty (or a previous package); `--zip` also writes `<folder>.zip`.
+
+### Port builder (GUI)
+
+The release packages include a small window that does the same as `pc-port package`, without a command line. Open it from the application menu ("PC-PORT Port builder"), by double clicking `pc-port` (when no game package sits next to it), or with:
+
+```sh
+pc-port gui
+```
+
+1. **Game file:** your own decrypted ELF, or a disc image you dumped yourself (type or paste the path, or press Browse). For an ELF you can also pick an **assets folder** with the game's other files; a disc image already holds them, so that field is greyed out.
+2. **Output folder** and **package name** (the name is checked as you type; empty means the game file name).
+3. **Defaults:** renderer, native code, scale, upscale, sharpness, aspect ratio, texture filter, frame limiter and disc timing. They are written into the package's `pc-port-settings.txt` and can be changed later in the game with F1.
+4. Press **Build**. The bar and log show the steps; the native build can take a while and cannot be cancelled. When it is done, **Open folder** shows the package and **Play** starts it.
+
+The window remembers your last folders and options (a small text file in your config folder). Building from source: `cargo build --release -p pc-port --features gui` (the release packages already have it). On Linux it needs a desktop session (X11 or Wayland) and OpenGL; no GTK. The Browse button uses the desktop's file chooser portal (xdg-desktop-portal); without one, type the path instead.
 
 ## Connect an AI (MCP)
 

@@ -19,7 +19,7 @@ if [ "$(id -u)" = 0 ]; then echo "Run this as your normal user, not root."; exit
 
 echo "== 1/5 Fedora packages (official signed Fedora repos only)"
 sudo dnf install -y rust cargo clang git systemd-devel pkgconf-pkg-config \
-  alsa-lib-devel mesa-vulkan-drivers vulkan-loader libxkbcommon-x11 p7zip p7zip-plugins curl
+  alsa-lib-devel mesa-vulkan-drivers vulkan-loader libxkbcommon-x11 mesa-libGL mesa-libEGL p7zip p7zip-plugins curl
 
 echo "== 2/5 PC-PORT source"
 mkdir -p "$BASE"
@@ -30,7 +30,7 @@ else
 fi
 
 echo "== 3/5 Build (first time: a few minutes)"
-(cd "$REPO" && cargo build --release --locked -p pc-port --features gamepad,audio)
+(cd "$REPO" && cargo build --release --locked -p pc-port --features gamepad,audio,gui)
 PCP="$REPO/target/release/pc-port"
 
 echo "== 4/5 Game files (downloaded, then checked against known SHA-256)"

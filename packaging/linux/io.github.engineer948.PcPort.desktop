@@ -1,0 +1,11 @@
+[Desktop Entry]
+# SPDX-License-Identifier: GPL-3.0-or-later
+Type=Application
+Name=PC-PORT Port builder
+GenericName=Game port builder
+Comment=Turn your own game file into a folder that starts with a double click
+Exec=pc-port gui
+Terminal=false
+Categories=Utility;Game;
+Keywords=port;recompile;ps2;game;
+StartupWMClass=pc-port

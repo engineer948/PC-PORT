@@ -74,10 +74,10 @@ jobs:
         run: vulkaninfo --summary
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
       - name: Test
-        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio
+        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
   # Fedora: build and test with the distribution's own Rust and clang
   # packages (no rustup), inside the official Fedora container image.
@@ -101,10 +101,10 @@ jobs:
           clang --version
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
       - name: Test
-        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio
+        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
   lint:
     name: lint
@@ -127,7 +127,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad,pc-port/audio -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui -- -D warnings
 
   # Hardware-truth tests (DECISIONS D93): ps2autotests built from source in Docker,
   # run in `pc-port run`, compared with output recorded on a real PS2.
