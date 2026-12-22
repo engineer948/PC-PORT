@@ -5,5 +5,4 @@
 cpu/ee_cop0/performance
 cpu/ee_fpu/sqrt
 vu/lower/efu
-vu/lower/fdivdelay
 dma/dmac/cpcond

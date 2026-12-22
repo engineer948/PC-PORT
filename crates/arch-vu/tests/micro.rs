@@ -57,10 +57,14 @@ fn up(op: VuArith, src: VuSrc, fd: u8, fs: u8, ft: u8) -> u32 {
     encode_upper(&arith(op, src, false, 15, fd, fs, ft))
 }
 
-/// Executes one lower word (with a NOP upper) as a single step at pc 0.
+/// Executes one lower word (with a NOP upper) as a single step at pc 0,
+/// then a WAITQ pair so that a DIV/SQRT/RSQRT result has reached Q (D95:
+/// Q is written 7 or 13 cycles after issue).
 fn exec(v: &mut Vu, l: u32) {
     v.put_pair(0, l, NOP_U);
+    v.put_pair(8, sp2(WAITQ, 0, 0, 0), NOP_U);
     v.start(0);
+    assert_eq!(v.step(), Ok(true));
     assert_eq!(v.step(), Ok(true));
 }
 
@@ -150,17 +154,20 @@ fn fdiv_status_flags_and_stickies() {
 }
 
 #[test]
-fn q_is_visible_to_the_next_pair_and_waitq_is_a_nop() {
+fn q_after_waitq_and_waitq_without_pending_is_a_nop() {
     let mut v = Vu::new(VuKind::Vu1);
     v.vf[1] = [f(1.0), f(2.0), f(3.0), f(4.0)];
     v.vf[2] = [f(1.0), f(4.0), f(1.0), f(1.0)];
+    v.q = f(1.0);
     run(
         &mut v,
         &[
             (sp2f(DIV, 0, 1, 2, 1), NOP_U), // Q = vf1.x / vf2.y = 1/4
-            (NOP_L, up(VuArith::Mul, VuSrc::Q, 4, 1, 0)),
+            (NOP_L, up(VuArith::Mul, VuSrc::Q, 5, 1, 0)), // old Q (D95)
+            (sp2(WAITQ, 0, 0, 0), up(VuArith::Mul, VuSrc::Q, 4, 1, 0)),
         ],
     );
+    assert_eq!(v.vf[5], v.vf[1]);
     assert_eq!(v.vf[4], [f(0.25), f(0.5), f(0.75), f(1.0)]);
 
     let mut w = Vu::new(VuKind::Vu1);
