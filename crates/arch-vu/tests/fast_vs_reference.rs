@@ -335,3 +335,141 @@ fn pipeline_timing_matches_reference_on_hazard_dense_programs() {
     assert!(stalls > 20_000, "stall cycles {stalls}");
     assert!(q_landed > 2_000, "pending Q results written {q_landed}");
 }
+
+/// Lower word for the half-interaction test: the families that read or
+/// write vf registers, flags, Q/P/R, plus loads/stores, branches and
+/// XGKICK, with every register field limited to vi0..vi3 / vf0..vf3 so the
+/// two halves of a pair constantly touch the same registers.
+fn shared_lower(r: &mut Rng) -> u32 {
+    let sp2 = |code: u32, f4: u32, t: u32, s: u32| {
+        0x8000_0000 | f4 << 21 | t << 16 | s << 11 | (code >> 2) << 6 | 0x3C | (code & 3)
+    };
+    let reg = |r: &mut Rng| r.below(4) as u32;
+    let f4 = |r: &mut Rng| r.below(16) as u32;
+    match r.below(16) {
+        // MOVE, MR32, MTIR, MFIR, MFP, WAITQ/WAITP-free vf movers.
+        0 => sp2(0x30, f4(r), reg(r), reg(r)),
+        1 => sp2(0x31, f4(r), reg(r), reg(r)),
+        2 => sp2(0x3C, f4(r) & 3, reg(r), reg(r)),
+        3 => sp2(0x3D, f4(r), reg(r), reg(r)),
+        4 => sp2(0x64, f4(r), reg(r), 0),
+        // DIV / SQRT / RSQRT.
+        5 => sp2(0x38 + r.below(3) as u32, f4(r), reg(r), reg(r)),
+        // EFU (ESADD.. ERSQRT) and R ops (RNEXT/RGET/RINIT/RXOR).
+        6 => sp2(0x70 + r.below(4) as u32, f4(r), 0, reg(r)),
+        7 => sp2(0x40 + r.below(4) as u32, f4(r), reg(r), reg(r)),
+        // Flag ops: opcode 0x10..0x1B family with small immediates/regs.
+        8 | 9 => {
+            let op = [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C,
+            ][r.below(12) as usize];
+            (op << 25) | (r.next() as u32 & 0x01E7_E7FF) & !(0x18 << 16 | 0x18 << 11)
+        }
+        // LQ / SQ / LQI / SQD at small addresses.
+        10 => (f4(r) << 21) | reg(r) << 16 | reg(r) << 11 | r.below(8) as u32,
+        11 => 0x01 << 25 | (f4(r) << 21) | reg(r) << 16 | reg(r) << 11 | r.below(8) as u32,
+        12 => sp2(0x34 + r.below(4) as u32, f4(r), reg(r), reg(r)),
+        // IADDIU and short branches on vi0..vi3.
+        13 => 0x08 << 25 | reg(r) << 16 | reg(r) << 11 | r.below(8) as u32,
+        14 => {
+            let op = 0x20 + r.below(10) as u32;
+            (op << 25) | reg(r) << 16 | reg(r) << 11 | (r.below(7) as u32).wrapping_sub(3) & 0x7FF
+        }
+        // XGKICK (VU1; VU0 stops on it).
+        _ => sp2(0x6C, 0, 0, reg(r)),
+    }
+}
+
+/// Upper word for the half-interaction test: FMAC forms (all sources, ACC
+/// and fd), MAX/MINI, CLIP, ITOF/FTOI/ABS and NOP on vf0..vf3, with random
+/// M/D/T bits (ignored by the model) and occasional E and I bits.
+fn shared_upper(r: &mut Rng, forms: &[(isa::VuArith, isa::VuSrc, bool)]) -> u32 {
+    let reg = |r: &mut Rng| r.below(4) as u8;
+    let dest = r.below(16) as u8;
+    let u = match r.below(8) {
+        0 => Upper::Nop,
+        1 => Upper::Clip {
+            fs: reg(r),
+            ft: reg(r),
+        },
+        2 => Upper::Un {
+            op: match r.below(3) {
+                0 => UnOp::Itof(r.below(4) as u8),
+                1 => UnOp::Ftoi(r.below(4) as u8),
+                _ => UnOp::Abs,
+            },
+            dest,
+            ft: reg(r),
+            fs: reg(r),
+        },
+        _ => {
+            let (op, src, acc) = forms[r.below(forms.len() as u64) as usize];
+            let dest = if op == isa::VuArith::Op {
+                isa::DEST_XYZ
+            } else {
+                dest
+            };
+            isa::arith(op, src, acc, dest, reg(r), reg(r), reg(r))
+        }
+    };
+    let mut w =
+        encode_upper(&u) | (r.below(8) as u32) << 27 & (isa::BIT_M | isa::BIT_D | isa::BIT_T);
+    if r.below(30) == 0 {
+        w |= isa::BIT_E;
+    }
+    if r.below(16) == 0 {
+        w |= isa::BIT_I;
+    }
+    w
+}
+
+/// D105: pairs whose halves read and write the same registers and flags
+/// run in every handler order (upper first, lower first, the general
+/// effect path, upper first with DIV's status write dropped); fast and
+/// reference must match after every pair and through `run`.
+#[test]
+fn half_orders_match_reference_on_shared_registers() {
+    use pc_port_arch_vu::interp::pair_order;
+    let forms = arith_forms();
+    let mut r = Rng(0xD105_0D3E_A5ED_0001);
+    let mut seen = std::collections::HashMap::<&str, u64>::new();
+    let mut steps = 0u64;
+    for case in 0..1500 {
+        let kind = if case % 4 == 0 {
+            VuKind::Vu0
+        } else {
+            VuKind::Vu1
+        };
+        let mut a = random_vu(&mut r, kind);
+        for x in a.vi.iter_mut() {
+            *x = r.below(8) as u16;
+        }
+        a.status = r.next() as u32 & 0xFFF;
+        a.mac = r.next() as u32 & 0xFFFF;
+        a.clip = r.next() as u32 & 0xFF_FFFF;
+        for p in 0..40 {
+            let (l, u) = (shared_lower(&mut r), shared_upper(&mut r, &forms));
+            *seen.entry(pair_order(kind, l, u)).or_default() += 1;
+            a.put_pair(8 * p, l, u);
+        }
+        a.start(8 * r.below(8) as u32);
+        let mut b = a.clone();
+        let mut c = a.clone();
+        for _ in 0..300 {
+            let (x, y) = (a.step(), b.step_reference());
+            assert_eq!(x, y, "case {case}");
+            assert_eq!(a, b, "case {case}");
+            steps += 1;
+            if x != Ok(true) {
+                break;
+            }
+        }
+        let mut d = c.clone();
+        assert_eq!(c.run(300), d.run_reference(300), "case {case} run");
+        assert_eq!(c, d, "case {case} run");
+    }
+    assert!(steps > 100_000, "{steps}");
+    for k in ["upper-first", "lower-first", "general", "upper-first-div"] {
+        assert!(seen.get(k).copied().unwrap_or(0) > 500, "{k}: {seen:?}");
+    }
+}
