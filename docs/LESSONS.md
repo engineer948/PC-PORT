@@ -272,7 +272,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **lavapipe hides memory-type mistakes** (D82): keep shader buffers DEVICE_LOCAL + unmapped, stage through host
   memory (HOST_VISIBLE atomics over PCIe = 380 ms/frame; mapped BAR writes crashed NVIDIA). GS replay needs the VRAM
   from before the chunk's ops.
-- `cargo test <filter>` filters per test binary; iterate with `--bin pc-port -- settings::` / `--test <name>`.
 - **Commands for the owner: run them here first.** `probe` caps `--max-steps` at 5e9 and `--max-seconds` at 600,
   `run --frame-at` wants `vsync:path`; three wrong commands in a row cost the owner a round trip each.
 - **IOP RAM ownership (D104):** it lives in `HleIop.ram` except inside `with_cpu`; HLE code inside a session must
