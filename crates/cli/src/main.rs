@@ -446,8 +446,12 @@ fn wants_gui(arg_count: usize, has_package: bool, gui_built: bool, display: bool
 }
 
 /// Whether a window can be opened: always on Windows and macOS, on other
-/// systems when `DISPLAY` or `WAYLAND_DISPLAY` is set.
+/// systems when `DISPLAY` or `WAYLAND_DISPLAY` is set. A non-empty
+/// `PCPORT_NO_GUI` says no (tests and scripts that start pc-port bare).
 fn display_available(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    if env("PCPORT_NO_GUI").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
     if cfg!(any(windows, target_os = "macos")) {
         return true;
     }
@@ -2030,6 +2034,8 @@ mod tests {
         let x11 = |k: &str| (k == "DISPLAY").then(|| std::ffi::OsString::from(":0"));
         let wl = |k: &str| (k == "WAYLAND_DISPLAY").then(|| std::ffi::OsString::from("wayland-0"));
         let empty = |_: &str| Some(std::ffi::OsString::new());
+        let no_gui = |k: &str| (k != "WAYLAND_DISPLAY").then(|| std::ffi::OsString::from("1"));
+        assert!(!display_available(&no_gui), "PCPORT_NO_GUI wins everywhere");
         if cfg!(any(windows, target_os = "macos")) {
             assert!(display_available(&none));
         } else {

@@ -967,8 +967,13 @@ pub fn build_package(
 
     // 7. Launchers.
     rep.step("Writing the launchers", 0, 0);
-    let desktop = write_desktop_file(&out, &name, &exe_name)?;
-    if desktop.is_none() {
+    // A Linux entry; Windows paths (`\\?\C:\...`) cannot be written into it.
+    let desktop = if cfg!(windows) {
+        None
+    } else {
+        write_desktop_file(&out, &name, &exe_name)?
+    };
+    if desktop.is_none() && !cfg!(windows) {
         notes.push(
             "no .desktop file: the folder path has characters that cannot be written into it"
                 .into(),
@@ -1348,7 +1353,7 @@ mod tests {
             std::fs::read(out.join("game/my game.elf")).unwrap(),
             elf_bytes()
         );
-        assert!(out.join("my game.desktop").is_file());
+        assert_eq!(out.join("my game.desktop").is_file(), !cfg!(windows));
         assert!(out.join("my game.app/Contents/Info.plist").is_file());
         let script =
             std::fs::read_to_string(out.join("my game.app/Contents/MacOS/launcher")).unwrap();

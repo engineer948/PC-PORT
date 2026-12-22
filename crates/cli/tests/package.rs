@@ -21,11 +21,27 @@ fn elf() -> Vec<u8> {
 }
 
 fn pc_port(dir: &Path, args: &[&str]) -> Output {
+    // Bare starts would open the port builder window on Windows/macOS (D98).
     Command::new(env!("CARGO_BIN_EXE_pc-port"))
         .current_dir(dir)
+        .env("PCPORT_NO_GUI", "1")
         .args(args)
         .output()
         .unwrap()
+}
+
+/// Runs a freshly copied executable. On Linux a child forked by a parallel
+/// test may still hold the copy's write descriptor ("Text file busy").
+fn output_retrying(c: &mut Command) -> Output {
+    for _ in 0..50 {
+        match c.output() {
+            Err(e) if e.raw_os_error() == Some(26) && cfg!(target_os = "linux") => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            r => return r.unwrap(),
+        }
+    }
+    c.output().unwrap()
 }
 
 fn text(b: &[u8]) -> String {
@@ -80,7 +96,7 @@ fn package_without_native_writes_the_folder() {
         "Test Game"
     };
     assert!(out.join(exe).is_file());
-    assert!(out.join("Test Game.desktop").is_file());
+    assert_eq!(out.join("Test Game.desktop").is_file(), !cfg!(windows));
     assert!(out.join("Test Game.app/Contents/Info.plist").is_file());
     let manifest = std::fs::read_to_string(out.join("pc-port-package.txt")).unwrap();
     assert!(manifest.contains("native = off") && manifest.contains("complete = yes"));
@@ -274,7 +290,7 @@ fn launcher_refuses_a_hostile_manifest() {
          saves = saves\nnative = off\nnative_dir = n\ncomplete = yes\n",
     )
     .unwrap();
-    let o = Command::new(&exe).output().unwrap();
+    let o = output_retrying(Command::new(&exe).env("PCPORT_NO_GUI", "1"));
     assert_eq!(o.status.code(), Some(2));
     let e = text(&o.stderr);
     assert!(
