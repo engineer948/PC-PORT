@@ -8,7 +8,7 @@
 // `eeSrtDigit`/`eeDivideSignificand*`/`eeDivide`/`eeSqrtSignificand`) and the
 // EFU series in `pcsx2/VUops.cpp` (`VuEfuModel`, coefficient words, term
 // order). Reimplemented in integer Rust; see CREDITS.md.
-//! The VU elementary function unit (EFU): the ops that write P (D97).
+//! The VU elementary function unit (EFU): the ops that write P (D99).
 //!
 //! The EFU is one FMAC plus the divide/square-root unit, and both are the EE
 //! FPU's own hardware, so this module models that hardware more closely than
@@ -36,7 +36,7 @@
 //! All 208 real-PS2 lines of ps2autotests `vu/lower/efu` (13 ops × 16 inputs)
 //! match bit for bit (checked in Python and in `tests/efu.rs`). The FPU and
 //! the VU FMAC still use [`pc_port_ir::ps2float`]; whether they should move to
-//! this unit model is open (D97).
+//! this unit model is open (D99).
 
 use crate::isa::Efu;
 

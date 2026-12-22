@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The EFU against real-PS2 output (D97): every line of ps2autotests
+//! The EFU against real-PS2 output (D99): every line of ps2autotests
 //! `vu/lower/efu` (`tests/vu/lower/efu.expected`, ISC licence, commit
 //! 97469ff; see CREDITS.md). The test there loads a vector into VF01, issues
 //! the op (scalar forms read lane z), WAITP, MFP.xyzw VF02 and prints VF02.x.

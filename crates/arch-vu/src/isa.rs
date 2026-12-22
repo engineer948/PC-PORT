@@ -129,15 +129,15 @@ pub enum Efu {
     Esqrt,
     /// 1 / sqrt(fs.fsf).
     Ersqrt,
-    /// sin(fs.fsf), series valid for |x| <= pi/2 (D97).
+    /// sin(fs.fsf), series valid for |x| <= pi/2 (D99).
     Esin,
-    /// atan(fs.fsf) (D97).
+    /// atan(fs.fsf) (D99).
     Eatan,
-    /// exp(-fs.fsf) (D97).
+    /// exp(-fs.fsf) (D99).
     Eexp,
-    /// atan(fs.y / fs.x) (D97).
+    /// atan(fs.y / fs.x) (D99).
     Eatanxy,
-    /// atan(fs.z / fs.x) (D97).
+    /// atan(fs.z / fs.x) (D99).
     Eatanxz,
 }
 

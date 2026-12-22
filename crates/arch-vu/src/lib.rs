@@ -17,7 +17,7 @@
 //! flag ops, XTOP/XITOP. XGKICK (D63) copies a whole GIF packet from data
 //! memory into [`Vu::gif_out`] on VU1; on VU0 it stops with
 //! [`Stop::Unimplemented`]. The EFU arithmetic, including ESIN/EATAN*/EEXP,
-//! lives in [`efu`] (D97).
+//! lives in [`efu`] (D99).
 
 pub mod disasm;
 pub mod efu;
