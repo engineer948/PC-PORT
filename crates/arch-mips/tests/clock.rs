@@ -337,3 +337,42 @@ fn loop_check_mutant_is_seen_by_the_prefix_property() {
         assert_eq!(f.contains(st.reg(PC)), inside, "{m:?}");
     }
 }
+
+/// Lifted code leaves ERET to the interpreter (D102): it exits at the ERET
+/// with the state the oracle has just before it, then the oracle's ERET
+/// jumps through ErrorEPC.
+#[test]
+fn eret_exits_lifted_code_before_the_instruction() {
+    use pc_port_arch_mips::{cop0, COP0_STATUS};
+    let ops = [
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt: 2,
+            rs: 0,
+            imm: 7,
+        },
+        Op::Eret,
+        Op::Jr { rs: 31 },
+        Op::Shift {
+            op: Shift::Sll,
+            rd: 0,
+            rt: 0,
+            sa: 0,
+        },
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    let arch = MipsArch::new();
+    let f = &arch.discover_functions(&img)[0];
+    let ir = lift_mutated(&img, f, Mutation::None).unwrap();
+    let mut st = start(BASE, &[]);
+    st.regs[cop0(COP0_STATUS).0 as usize] = 4;
+    st.regs[cop0(30).0 as usize] = 0x0040_0000;
+    st.regs[CLK_LIMIT.0 as usize] = u64::MAX;
+    let out = eval_function(&ir, arch.reg_file(), arch.mem_model(), &mut st, 1000);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(st.reg(PC), (BASE + 4) as u64, "exit at the ERET");
+    assert_eq!(st.regs[2], 7);
+    assert_eq!(st.regs[cop0(COP0_STATUS).0 as usize], 4, "ERL still set");
+    assert_eq!(arch.step(&img, &mut st), StepResult::Continue);
+    assert_eq!(st.reg(PC), 0x0040_0000);
+}

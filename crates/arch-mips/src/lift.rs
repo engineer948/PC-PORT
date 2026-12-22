@@ -913,6 +913,13 @@ impl Lifter {
                 self.trap_now(TRAP_RI, at);
                 return Ok(false);
             }
+            Op::Eret => {
+                // Left to the interpreter (D102): exit with the state just
+                // before the ERET.
+                let p = self.emit_state(at.pc, at_npc(at), at.slot.is_some());
+                self.term(Terminator::Exit { next_pc: p });
+                return Ok(false);
+            }
             Op::Br2 { .. }
             | Op::Br1 { .. }
             | Op::Bc1 { .. }

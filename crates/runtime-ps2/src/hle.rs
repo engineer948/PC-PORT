@@ -55,6 +55,9 @@ pub const SYS_SIF_GET_REG: i32 = 122;
 /// [`SYSCALL_TABLE`]; programs that add their own kernel calls search kernel
 /// RAM for these words to find the table.
 pub const SYS_SET_SYSCALL: i32 = 116;
+/// `GetEntryAddress(number)` (`0x5B`): the number's [`SYSCALL_TABLE`] word,
+/// 0 for the HLE's built-in calls (D100).
+pub const SYS_GET_ENTRY_ADDRESS: i32 = 91;
 /// Kernel (kseg0) address of the HLE's syscall table: one word per number,
 /// 0 = the HLE's built-in call (D100). Handlers outside the program's code
 /// (kernel code a program copied into kernel RAM, as ps2sdk's kernel patches
@@ -433,6 +436,15 @@ fn syscall_inner(
             }
             st.set_reg(rf, gpr(V0), 0);
         }
+        SYS_GET_ENTRY_ADDRESS => {
+            let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
+            let v = if n < SYSCALL_TABLE_LEN {
+                rd(st, SYSCALL_TABLE + 4 * n)
+            } else {
+                0
+            };
+            st.set_reg(rf, gpr(V0), sx(v));
+        }
         SYS_SIF_GET_REG => {
             let v = hs.sif_get(st.reg(gpr(A0)) as u32);
             st.set_reg(rf, gpr(V0), sx(v));
@@ -498,6 +510,7 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_SET_REG => Some("sceSifSetReg"),
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
         SYS_SET_SYSCALL => Some("SetSyscall"),
+        SYS_GET_ENTRY_ADDRESS => Some("GetEntryAddress"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }

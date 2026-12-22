@@ -7,8 +7,8 @@ use pc_port_core::Loader;
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{
-    SYSCALL_TABLE, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_PCPORT_DEBUG_PRINT,
-    SYS_SETUP_HEAP, SYS_SETUP_THREAD, SYS_SET_SYSCALL,
+    SYSCALL_TABLE, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_GET_ENTRY_ADDRESS,
+    SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP, SYS_SETUP_THREAD, SYS_SET_SYSCALL,
 };
 use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
 
@@ -284,8 +284,10 @@ fn set_syscall_installs_a_guest_handler() {
     const A2: u8 = 6;
     const T2: u8 = 10;
     const T3: u8 = 11;
+    const S0: u8 = 16;
+    const S1: u8 = 17;
     const RA: u8 = 31;
-    const HANDLER: u16 = 4 * 20;
+    const HANDLER: u16 = 4 * 30;
     let mut ops = vec![
         Op::Lui {
             rt: A1,
@@ -302,6 +304,14 @@ fn set_syscall_installs_a_guest_handler() {
         li(V1, 131),
         SYSCALL,
         addu(T1, V0, ZERO),
+        li(A0, 131),
+        li(V1, SYS_GET_ENTRY_ADDRESS as i16),
+        SYSCALL,
+        addu(S0, V0, ZERO),
+        li(A0, 5),
+        li(V1, SYS_GET_ENTRY_ADDRESS as i16),
+        SYSCALL,
+        addu(S1, V0, ZERO),
         Op::Lui {
             rt: T3,
             imm: (SYSCALL_TABLE >> 16) as u16,
@@ -330,6 +340,8 @@ fn set_syscall_installs_a_guest_handler() {
     assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
     let reg = |i: u8| m.state.regs[i as usize];
     assert_eq!(reg(A2), (CODE + HANDLER as u32) as u64, "table entry");
+    assert_eq!(reg(S0), (CODE + HANDLER as u32) as u64, "GetEntryAddress");
+    assert_eq!(reg(S1), 0, "GetEntryAddress of a built-in call");
     assert_eq!((reg(T0), reg(T2), reg(RA)), (77, 0, 99), "restored");
 }
 

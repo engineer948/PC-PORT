@@ -980,6 +980,34 @@ fn mfc0_mtc0_status_and_count() {
     assert_eq!(c.st.regs[cop0(COP0_COUNT).0 as usize], 0);
 }
 
+/// ERET (D102): with Status.ERL it jumps to ErrorEPC and clears ERL, else to
+/// EPC and clears EXL; no delay slot (npc = target + 4, ds = 0). The word
+/// decodes, encodes and disassembles.
+#[test]
+fn eret_returns_through_error_epc_or_epc() {
+    use pc_port_arch_mips::isa::{decode, disasm, encode, ERET_WORD};
+    use pc_port_arch_mips::{cop0, COP0_STATUS, DS, NPC, PC};
+    assert_eq!(decode(ERET_WORD), Op::Eret);
+    assert_eq!(encode(&Op::Eret), ERET_WORD);
+    assert_eq!(disasm(&Op::Eret, 0), "eret");
+    let st = |c: &Cpu| c.st.regs[cop0(COP0_STATUS).0 as usize];
+    for (status, want_pc, want_status) in [
+        (0x7u64, 0x0010_2000u64, 0x3u64),
+        (0x3, 0x0010_1000, 0x1),
+        (0x0, 0x0010_1000, 0x0),
+    ] {
+        let mut c = Cpu::new(&[Op::Eret]);
+        c.st.regs[cop0(COP0_STATUS).0 as usize] = status;
+        c.st.regs[cop0(14).0 as usize] = 0x0010_1000;
+        c.st.regs[cop0(30).0 as usize] = 0x0010_2000;
+        c.ok();
+        assert_eq!(c.st.reg(PC), want_pc, "status {status:#x}");
+        assert_eq!(c.st.reg(NPC), want_pc + 4);
+        assert_eq!(c.st.reg(DS), 0);
+        assert_eq!(st(&c), want_status, "status {status:#x}");
+    }
+}
+
 /// LWC1/SWC1 move raw 32-bit patterns between memory and the FPU registers
 /// (alignment-checked like LW/SW); MTC1 keeps rt's low word, MFC1 sign-extends
 /// (D34: no float semantics on moves).

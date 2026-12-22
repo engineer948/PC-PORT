@@ -246,6 +246,10 @@ pub fn step_bus(
         return StepResult::Trap(TRAP_FETCH);
     };
     let op = isa::decode(word);
+    if op == Op::Eret {
+        eret(st);
+        return StepResult::Continue;
+    }
     if op.is_branch() {
         // A branch in a delay slot is not a trap on the R5900 (D94): the
         // classic pc/npc rules below give the real-PS2 results.
@@ -258,6 +262,22 @@ pub fn step_bus(
         }
         Err(code) => StepResult::Trap(code),
     }
+}
+
+/// `ERET` (D102): no delay slot, jumps at once.
+fn eret(st: &mut GuestState) {
+    let status = crate::cop0(12);
+    let s = st.reg(status);
+    let (target, s) = if s & 4 != 0 {
+        (st.reg(crate::cop0(30)), s & !4)
+    } else {
+        (st.reg(crate::cop0(14)), s & !2)
+    };
+    let t = target as u32;
+    set(st, status, s);
+    set(st, PC, t as u64);
+    set(st, NPC, t.wrapping_add(4) as u64);
+    set(st, DS, 0);
 }
 
 /// Executes a non-branch instruction. `Err(code)` = trap, nothing written.
@@ -872,6 +892,7 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             }
         }
         Op::Reserved(_) => return Err(TRAP_RI),
+        Op::Eret => unreachable!("handled in step_bus"),
         Op::Br2 { .. }
         | Op::Br1 { .. }
         | Op::Bc1 { .. }

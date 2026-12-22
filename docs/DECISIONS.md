@@ -1874,3 +1874,14 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   package launcher: `find_launch` + `launch`). Inside a Flatpak only `/app/bin/pc-port` has its runtime, so a copied
   launcher is not needed there. An empty output folder means `~/PC-PORT Games/<name>`. Packages still contain their
   launcher copy for use outside the app.
+
+## D102 — 2026-12-22 — ERET, and GetEntryAddress (91)
+- **Problem:** after D100 the same program ran a `SetSyscall` handler that does kernel work (di, Status ERL, a store,
+  `mtc0 ErrorEPC = ra`) and returns with ERET (0x42000018), which decoded as reserved → trap 0xa. It also calls
+  syscall 91 (`GetEntryAddress`, number from ps2sdk's public `syscallnr.h`).
+- **Decision:** `Op::Eret` (no delay slot): Status.ERL set → `pc = ErrorEPC`, clear ERL; else `pc = EPC`, clear EXL.
+  Interpreter only: the lifter ends the block with an exit at the ERET (state just before it), the interpreter runs
+  it. Through `call_handler` `ra` is `HANDLER_RETURN`, so such a handler returns normally. 91 returns the
+  `SYSCALL_TABLE` word (0 for built-in calls, matching what a later `SetSyscall(n, 0)` restores).
+- **Open:** Status bits other than ERL/EXL are still plain storage (no kernel/user mode, no interrupt masking by
+  EIE/IE); an ERET at a lifted function's entry would loop between exit and lookup (not seen).
