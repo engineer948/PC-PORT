@@ -20,7 +20,10 @@
 //! registers) and `vu0st`, `vu0mac`, `vu0clip`, `vu0r` (i32: status, MAC,
 //! clip flags and R, D54), then `sa` (i32, the SA register as a byte count,
 //! D66), then `clk`, `clk_limit` (i64, D83): instructions retired and the
-//! clock at which lifted code leaves loops for the runtime (not R5900 state).
+//! clock at which lifted code leaves loops for the runtime (not R5900 state),
+//! then `vu0cmsar0`, `vu0cmsar1`, `vu0tpc` (i32, D93), then `pccr`, `pcr0`,
+//! `pcr1` (i32, the COP0 performance counters, D95; the core only moves them,
+//! the runtime counts).
 
 pub mod discover;
 pub mod fuzz;
@@ -154,6 +157,26 @@ pub const VU0_CMSAR1: RegId = RegId(228);
 /// VU0 TPC (`vi26`, 16 bits): pair index after the last VU0 microprogram's
 /// end (E-bit pair + its delay pair); written by the runtime (D93).
 pub const VU0_TPC: RegId = RegId(229);
+/// COP0 performance counter control register (D95); holds [`PCCR_MASK`] bits.
+pub const PCCR: RegId = RegId(230);
+/// COP0 performance counters 0 and 1 (D95).
+pub const PCR0: RegId = RegId(231);
+pub const PCR1: RegId = RegId(232);
+/// The counter MFPC/MTPC register number `reg` selects.
+pub const fn pcr(reg: u8) -> RegId {
+    if reg & 1 == 0 {
+        PCR0
+    } else {
+        PCR1
+    }
+}
+/// Bits PCCR keeps on a real PS2 (`cpu/ee_cop0/performance`).
+pub const PCCR_MASK: u32 = 0x800F_FBFE;
+/// DMAC registers whose low 10 bits form CPCOND, the BC0 condition (D95).
+pub const DMAC_D_STAT: u32 = 0x1000_E010;
+pub const DMAC_D_PCR: u32 = 0x1000_E020;
+/// CPCOND = `((!D_PCR | D_STAT) & CPCOND_MASK) == CPCOND_MASK`.
+pub const CPCOND_MASK: u32 = 0x3FF;
 /// CFC2 `vi19` / `vi24` read constants on a real PS2 (ps2autotests
 /// `cpu/vu0_macro/transfer`, D93); writes are ignored.
 pub const VU0_CR19_VALUE: u32 = 0x2E30;
@@ -305,7 +328,7 @@ impl MipsArch {
                 ty: Ty::I64,
             });
         }
-        for name in ["vu0cmsar0", "vu0cmsar1", "vu0tpc"] {
+        for name in ["vu0cmsar0", "vu0cmsar1", "vu0tpc", "pccr", "pcr0", "pcr1"] {
             regs.push(RegDesc {
                 name: name.into(),
                 ty: Ty::I32,
@@ -357,6 +380,19 @@ impl Arch for MipsArch {
         // Loop exits for the runtime (D83) are not oracle behaviour; their own
         // test (`tests/clock.rs`) compares them with an oracle prefix.
         state.set_reg(&self.rf, CLK_LIMIT, u64::MAX);
+        // CPCOND (D95) is rarely true with random memory: make it true in
+        // about 1 state in 4 (a deterministic function of D_STAT).
+        let word = |mem: &[u8], a: u32| {
+            let o = a as usize & (MEM_SIZE as usize - 1);
+            u32::from_le_bytes(mem[o..o + 4].try_into().expect("4 bytes"))
+        };
+        let stat = word(&state.mem, DMAC_D_STAT);
+        if (stat ^ (stat >> 13)) & 3 == 0 {
+            let pcr = word(&state.mem, DMAC_D_PCR);
+            let o = DMAC_D_STAT as usize & (MEM_SIZE as usize - 1);
+            let v = stat | (!pcr & CPCOND_MASK);
+            state.mem[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
         // Random FPU values are mostly garbage patterns, which would make
         // compares almost never true: swap about 1 in 4 for an interesting
         // float (a deterministic function of the random value).
@@ -388,6 +424,7 @@ impl Arch for MipsArch {
             (VU0_CMSAR0, 0xFFFF),
             (VU0_CMSAR1, 0xFFFF),
             (VU0_TPC, 0xFFFF),
+            (PCCR, PCCR_MASK),
             (SA, mmi2::SA_MASK),
         ] {
             let v = state.reg(r) & m as u64;

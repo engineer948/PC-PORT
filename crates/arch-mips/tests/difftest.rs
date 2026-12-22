@@ -205,7 +205,7 @@ fn fuzz_c_layer_batched() {
 #[test]
 fn every_opcode_all_layers() {
     let kinds = all_kinds();
-    assert_eq!(kinds.len(), 378);
+    assert_eq!(kinds.len(), 386);
     let mut rng = SplitMix64::new(4242);
     let arch = MipsArch::new();
     // Chunks keep the memory of the stored cases bounded (all cases of one
@@ -1269,6 +1269,80 @@ fn cfc2(rt: u8, rd: u8) -> Op {
 }
 fn ctc2(rt: u8, rd: u8) -> Op {
     Op::Ctc2 { rt, rd, il: false }
+}
+
+/// BC0 on CPCOND (D95) on all layers. D_PCR / D_STAT are written by the
+/// program (bits 8 and 9 of random registers), so the condition is often true
+/// and often false, also with the store in the delay slot and BC0 in a slot.
+/// Then the performance-counter moves.
+#[test]
+fn cpcond_and_perf_sequences_all_layers() {
+    const AT: u8 = 1;
+    let bits = |rt, rs| Op::AluImm {
+        op: AluImm::Andi,
+        rt,
+        rs,
+        imm: 0x300,
+    };
+    // 0x1001_0000 - 0x1FE0 = D_PCR, - 0x1FF0 = D_STAT.
+    let lui = Op::Lui {
+        rt: AT,
+        imm: 0x1001,
+    };
+    let sw = |rt, imm| Op::Mem {
+        op: Mem::Sw,
+        rt,
+        base: AT,
+        imm,
+    };
+    let bc = |op, off| Op::Bc0 { op, off };
+    let set = [
+        bits(A0, A0),
+        bits(A1, A1),
+        lui,
+        sw(A0, -0x1FE0),
+        sw(A1, -0x1FF0),
+    ];
+    let with = |tail: &[Op]| set.iter().chain(tail).copied().collect::<Vec<_>>();
+    let mut sequences: Vec<Vec<Op>> = [Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl]
+        .into_iter()
+        .map(|op| with(&[bc(op, 2), addiu(V0, V0, 1), addiu(V0, V0, 4)]))
+        .collect();
+    // The slot changes D_STAT after the branch read it.
+    sequences.push(with(&[bc(Bc1::T, 2), sw(A2, -0x1FF0), addiu(V0, V0, 4)]));
+    // BC0 in the delay slot of a branch, and BC1 before it (no BC1 quirk for
+    // a BC0 in turn: chains follow pc/npc).
+    sequences.push(with(&[
+        Op::Br2 {
+            op: Br2::Beq,
+            rs: 0,
+            rt: 0,
+            off: 3,
+        },
+        bc(Bc1::T, 4),
+        addiu(V0, V0, 4),
+        addiu(V0, V0, 8),
+        addiu(V0, V0, 16),
+        addiu(V0, V0, 32),
+    ]));
+    sequences.push(with(&[
+        bc(Bc1::T, 3),
+        bc(Bc1::T, 4),
+        addiu(V0, V0, 4),
+        addiu(V0, V0, 8),
+        addiu(V0, V0, 16),
+        addiu(V0, V0, 32),
+    ]));
+    sequences.push(vec![
+        Op::Mtps { rt: A0, reg: 0 },
+        Op::Mtps { rt: A1, reg: 1 },
+        Op::Mfps { rt: V0, reg: 7 },
+        Op::Mtpc { rt: A2, reg: 2 },
+        Op::Mtpc { rt: A3, reg: 3 },
+        Op::Mfpc { rt: V1, reg: 5 },
+        Op::Mfpc { rt: T0, reg: 4 },
+    ]);
+    verify_sequences(&sequences, 200, 95);
 }
 
 /// Sequences where VU0 flags are read back with CFC2 (MAC, status, clip, Q),
