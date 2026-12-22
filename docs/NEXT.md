@@ -15,9 +15,8 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
 - GUI (D101): game list + Play (`pc-port play <dir>`), empty output → `~/PC-PORT Games/<name>`. Never opened here.
 - TyraCraft: ~15 FPS even with Vulkan (owner). Software profile/VSync: GS 74 ms, VIF/VU1 14 ms, EE native 13 ms.
 ## ORDER
-1. **D104 IOP CPU is merged** (1174 tests green, carry mutation checked; TyraCraft regression on the merged branch
-   was started but cut off by a PC restart → re-run: `run --stop-at-vsync 2800` with the new-world pad script, frame
-   at 2800). **D105 VU1/VIF speed agent was interrupted**: its worktree `.claude/worktrees/agent-ad26e74e878506649`
+1. **D104 IOP CPU is merged** (1174 tests green, carry mutation checked; TyraCraft on the merged branch reaches its
+   world at VSync 2800, same frame as before; its usb/bdm modules are recorded `not_run`, the rest `hle`). **D105 VU1/VIF speed agent was interrupted**: its worktree `.claude/worktrees/agent-ad26e74e878506649`
    (based on `main`!) may hold commits — check `git -C <wt> log --oneline a853d54..`, cherry-pick what is green, or
    restart that task (bit-exact, ≥3× `vif_vu1`, frame PNG identical).
 2. Owner retests the commercial ELF: `./gow probe <elf> --stop-at-vsync 600 --pc-histogram-from 100 --profile
