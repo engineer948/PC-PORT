@@ -794,6 +794,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "known_entries": known.len(),
                     "functions": prog.functions,
                     "lift_failures": failures,
+                    "static_code_pointers": prog.static_code_pointers,
                 }))?;
             } else {
                 println!(
