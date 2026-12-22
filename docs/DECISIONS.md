@@ -1940,3 +1940,11 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - **Finding:** `diverge` on TyraCraft (5e9 steps, 9462 checked native runs) found no divergence and both runs print the
   same world seed: the remaining native/interpreter difference is interrupt timing (native code takes them at loop
   back edges and calls, D83), which shifts which game frame a VSync-timed pad input lands on.
+
+## D107 — 2026-12-22 — Packages learn while they are played (21c part 2, first step)
+- **Decision:** the package launcher (double click, GUI Play, `pc-port play`) runs with `--native-learn` when the
+  package has native code: at window close the pcs that fell back to the interpreter are written to the package's
+  native folder, and the next start compiles them (incremental build, D87). TyraCraft is already 98.7 % native
+  (D97), so this mostly helps games whose code paths D97 cannot see statically.
+- **Deferred:** a background thread that compiles while the game runs (start-up rebuild then disappears); needs a
+  hot-swap of the loaded library and its own cancellation — not worth it before a game shows many fallbacks.

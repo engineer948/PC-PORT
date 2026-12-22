@@ -421,7 +421,10 @@ fn launch_run_opts(l: &package::Launch) -> RunOpts {
         native_opts: NativeOpts {
             dir: l.manifest.native.then(|| l.native_dir.clone()),
             rebuild: false,
-            learn: false,
+            // Playing teaches the package (D107): pcs that fell back to the
+            // interpreter are saved in its native folder and compiled at the
+            // next start.
+            learn: l.manifest.native,
             cc: None,
         },
         profile: false,
@@ -2228,6 +2231,7 @@ mod tests {
         assert!(o.window && !o.json && o.trace_pc.is_none());
         assert_eq!(o.native, Some(true));
         assert_eq!(o.native_opts.dir, Some(root.join("pcport-native")));
+        assert!(o.native_opts.learn, "a native package learns while playing");
         assert_eq!(o.settings_flag, Some(root.join("pc-port-settings.txt")));
         assert!(matches!(o.save_dir, SaveDir::At(ref d) if *d == root.join("saves")));
         assert!(o.renderer.is_none() && o.cd_timing.is_none()); // the settings file decides
