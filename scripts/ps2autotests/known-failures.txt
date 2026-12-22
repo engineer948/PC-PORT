@@ -3,7 +3,6 @@
 # crates/cli/tests/ps2autotests.rs: a listed test may fail; an unlisted test must pass;
 # a listed test that passes fails the harness ("remove <name> from known-failures.txt").
 cpu/ee_cop0/performance
-cpu/ee_fpu/sqrt
 vu/lower/efu
 vu/lower/fdivdelay
 dma/dmac/cpcond

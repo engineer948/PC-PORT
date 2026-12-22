@@ -283,7 +283,12 @@ static inline uint32_t pcp_f_sqrt(uint32_t a, uint32_t b_unused) {
     }
 }
 
-static inline uint32_t pcp_f_rsqrt(uint32_t a, uint32_t b) { return pcp_f_div(a, pcp_f_sqrt(b, b)); }
+/* RSQRT = a * RN(1 / RN(sqrt(b))), product truncated; zero root -> DIV rule (D95, ps2float::rsqrt). */
+static inline uint32_t pcp_f_rsqrt(uint32_t a, uint32_t b) {
+    uint32_t r = pcp_f_sqrt(b, b);
+    if (r == 0) return pcp_f_div(a, r);
+    return pcp_f_mul(a, pcp_f_div(0x3F800000u, r));
+}
 
 static inline uint32_t pcp_f_cvtsw(uint32_t a, uint32_t b_unused) {
     uint32_t s = a & PCP_F_SIGN;
