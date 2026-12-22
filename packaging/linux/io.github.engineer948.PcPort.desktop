@@ -5,6 +5,7 @@ Name=PC-PORT Port builder
 GenericName=Game port builder
 Comment=Turn your own game file into a folder that starts with a double click
 Exec=pc-port gui
+Icon=io.github.engineer948.PcPort
 Terminal=false
 Categories=Utility;Game;
 Keywords=port;recompile;ps2;game;

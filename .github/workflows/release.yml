@@ -62,7 +62,7 @@ jobs:
           V=${{ steps.v.outputs.version }}
           mkdir -p dist stage/pc-port-$V
           # The runtime library sits next to the binary (found there by `pc-port build`).
-          cp target/release/pc-port target/release/libpcport_rt.a README.md LICENSE packaging/linux/io.github.engineer948.PcPort.desktop stage/pc-port-$V/
+          cp target/release/pc-port target/release/libpcport_rt.a README.md LICENSE packaging/linux/io.github.engineer948.PcPort.desktop packaging/linux/io.github.engineer948.PcPort.svg stage/pc-port-$V/
           tar -C stage -czf dist/pc-port-$V-x86_64-linux.tar.gz pc-port-$V
           cargo deb -p pc-port --no-build -o dist/
           cargo generate-rpm -p crates/cli -o dist/

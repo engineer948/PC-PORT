@@ -66,6 +66,7 @@ assets = [
     ["target/release/libpcport_rt.a", "usr/lib/pc-port/", "644"],
     ["../../README.md", "usr/share/doc/pc-port/README.md", "644"],
     ["../../packaging/linux/io.github.engineer948.PcPort.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/io.github.engineer948.PcPort.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -78,6 +79,7 @@ assets = [
     { source = "LICENSE", dest = "/usr/share/licenses/pc-port/LICENSE", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/pc-port/README.md", mode = "644", doc = true },
     { source = "packaging/linux/io.github.engineer948.PcPort.desktop", dest = "/usr/share/applications/io.github.engineer948.PcPort.desktop", mode = "644" },
+    { source = "packaging/linux/io.github.engineer948.PcPort.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.engineer948.PcPort.svg", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]
