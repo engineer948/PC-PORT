@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tests of the IOP CPU (D104): IRX modules hand-assembled from encoded
+//! MIPS ops, loaded through the HLE LOADFILE server and run.
+
+use std::collections::HashMap;
+
+use pc_port_arch_mips::isa::{encode, Alu3, AluImm, Br2, Mem, Op};
+use pc_port_platform_ps2::testutil::{build_irx, irx_export_table, irx_import_table, IrxSpec};
+
+use crate::iop::*;
+use crate::iopcpu::*;
+use crate::irx::{lib_key, R_MIPS_26, R_MIPS_32, R_MIPS_HI16, R_MIPS_LO16};
+
+const ZERO: u8 = 0;
+const V0: u8 = 2;
+const A0: u8 = 4;
+const A1: u8 = 5;
+const A2: u8 = 6;
+const A3: u8 = 7;
+const T0: u8 = 8;
+const T1: u8 = 9;
+const S0: u8 = 16;
+const SP: u8 = 29;
+const RA: u8 = 31;
+/// Module data starts here (the text is padded up to it).
+const D: u32 = 0x800;
+
+/// A tiny assembler for test modules: import tables first, then code;
+/// module-relative addresses get relocations.
+struct Asm {
+    w: Vec<u32>,
+    relocs: Vec<(u32, u8)>,
+    stubs: HashMap<(&'static [u8], u16), u32>,
+    data: Vec<u8>,
+}
+
+impl Asm {
+    fn new(imports: &[(&'static [u8], &[u16])]) -> Self {
+        let mut a = Asm {
+            w: Vec::new(),
+            relocs: Vec::new(),
+            stubs: HashMap::new(),
+            data: vec![0; 0x400],
+        };
+        for &(lib, fnos) in imports {
+            let base = a.here();
+            for (i, &f) in fnos.iter().enumerate() {
+                a.stubs.insert((lib, f), base + 20 + 8 * i as u32);
+            }
+            a.w.extend(irx_import_table(lib, fnos));
+        }
+        a
+    }
+    fn here(&self) -> u32 {
+        4 * self.w.len() as u32
+    }
+    fn op(&mut self, o: Op) {
+        self.w.push(encode(&o));
+    }
+    fn nop(&mut self) {
+        self.w.push(0);
+    }
+    fn imm(&mut self, op: AluImm, rt: u8, rs: u8, imm: u16) {
+        self.op(Op::AluImm { op, rt, rs, imm });
+    }
+    fn li(&mut self, r: u8, v: u32) {
+        self.op(Op::Lui {
+            rt: r,
+            imm: (v >> 16) as u16,
+        });
+        self.imm(AluImm::Ori, r, r, v as u16);
+    }
+    fn mov(&mut self, rd: u8, rs: u8) {
+        self.op(Op::Alu3 {
+            op: Alu3::Addu,
+            rd,
+            rs,
+            rt: ZERO,
+        });
+    }
+    fn addu(&mut self, rd: u8, rs: u8, rt: u8) {
+        self.op(Op::Alu3 {
+            op: Alu3::Addu,
+            rd,
+            rs,
+            rt,
+        });
+    }
+    /// `r` = module address `off` (HI16/LO16 relocations).
+    fn la(&mut self, r: u8, off: u32) {
+        let lo = off as u16;
+        let hi = (off.wrapping_add(0x8000) >> 16) as u16;
+        self.relocs.push((self.here(), R_MIPS_HI16));
+        self.op(Op::Lui { rt: r, imm: hi });
+        self.relocs.push((self.here(), R_MIPS_LO16));
+        self.imm(AluImm::Addiu, r, r, lo);
+    }
+    fn lw(&mut self, rt: u8, base: u8, imm: i16) {
+        self.op(Op::Mem {
+            op: Mem::Lw,
+            rt,
+            base,
+            imm,
+        });
+    }
+    fn sw(&mut self, rt: u8, base: u8, imm: i16) {
+        self.op(Op::Mem {
+            op: Mem::Sw,
+            rt,
+            base,
+            imm,
+        });
+    }
+    fn jal(&mut self, off: u32) {
+        self.relocs.push((self.here(), R_MIPS_26));
+        self.op(Op::J {
+            link: true,
+            index: off >> 2,
+        });
+        self.nop();
+    }
+    fn call(&mut self, lib: &'static [u8], fno: u16) {
+        let s = self.stubs[&(lib, fno)];
+        self.jal(s);
+    }
+    fn enter(&mut self) {
+        self.imm(AluImm::Addiu, SP, SP, (-32i16) as u16);
+        self.sw(RA, SP, 28);
+    }
+    /// `v0 = reg`, then return from an `enter` frame.
+    fn leave(&mut self, reg: u8) {
+        self.mov(V0, reg);
+        self.lw(RA, SP, 28);
+        self.imm(AluImm::Addiu, SP, SP, 32);
+        self.op(Op::Jr { rs: RA });
+        self.nop();
+    }
+    /// Branch to itself (a thread that must never get here).
+    fn hang(&mut self) {
+        self.op(Op::Br2 {
+            op: Br2::Beq,
+            rs: ZERO,
+            rt: ZERO,
+            off: -1,
+        });
+        self.nop();
+    }
+    fn data_word(&mut self, off: u32, v: u32) {
+        let o = (off - D) as usize;
+        self.data[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    /// A data word holding module address `target` (R_MIPS_32).
+    fn data_ptr(&mut self, off: u32, target: u32) {
+        self.data_word(off, target);
+        self.relocs.push((off, R_MIPS_32));
+    }
+    fn build(mut self, name: &[u8], entry: u32) -> Vec<u8> {
+        assert!(self.here() <= D, "code overflows into data");
+        self.w.resize((D / 4) as usize, 0);
+        build_irx(&IrxSpec {
+            name: name.to_vec(),
+            version: 0x0101,
+            text: self.w,
+            data: self.data,
+            bss: 0x100,
+            entry,
+            gp: D,
+            relocs: self.relocs,
+        })
+    }
+}
+
+fn word(p: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap())
+}
+
+fn words(p: &[u8]) -> Vec<u32> {
+    (0..p.len() / 4).map(|i| word(p, i)).collect()
+}
+
+fn bind(iop: &mut HleIop, sid: u32) -> (u32, u32) {
+    iop.command(&packet(SIF_CMD_RPC_BIND, &[0, 0, 0, 0, sid]));
+    let end = words(&iop.pending.pop_back().unwrap());
+    (end[9], end[10])
+}
+
+/// RPC call with `args` already DMA'd to `buf`; returns the EE writes.
+fn call(
+    iop: &mut HleIop,
+    sd: u32,
+    buf: u32,
+    func: u32,
+    args: &[u32],
+    rsize: u32,
+) -> Vec<(u32, Vec<u8>)> {
+    let a: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+    iop.dma_to_iop(buf, &a);
+    iop.command(&packet(
+        SIF_CMD_RPC_CALL,
+        &[0, 0, 0, 0, func, a.len() as u32, 0x3000, rsize, 1, sd],
+    ));
+    std::mem::take(&mut iop.ee_writes)
+}
+
+/// `SifExecModuleBuffer`: heap alloc, DMA the IRX, LOADFILE function 6.
+fn load(iop: &mut HleIop, irx: &[u8]) -> Vec<u32> {
+    let (heap, hbuf) = bind(iop, SID_IOPHEAP);
+    let w = call(iop, heap, hbuf, IH_ALLOC, &[irx.len() as u32], 4);
+    let at = word(&w[0].1, 0);
+    iop.dma_to_iop(at, irx);
+    let (lf, lbuf) = bind(iop, SID_LOADFILE);
+    let w = call(iop, lf, lbuf, LF_F_MOD_BUF_LOAD, &[at, 0], 8);
+    words(&w.last().unwrap().1)
+}
+
+fn tty(iop: &mut HleIop) -> Vec<u8> {
+    std::mem::take(&mut iop.tty)
+        .into_iter()
+        .flat_map(|t| t.0)
+        .collect()
+}
+
+/// The module's `start` prints with printf and returns NO_RESIDENT_END:
+/// it ran, its output reached the tty, and its memory was freed.
+#[test]
+fn module_start_runs_prints_and_unloads() {
+    let mut a = Asm::new(&[(b"stdio", &[4])]);
+    let start = a.here();
+    a.enter();
+    a.la(A0, D);
+    a.li(A1, 7);
+    a.call(b"stdio", 4);
+    a.li(S0, NO_RESIDENT_END);
+    a.leave(S0);
+    let fmt = b"hi %d from %s\n\0";
+    a.data[..fmt.len()].copy_from_slice(fmt);
+    let irx = a.build(b"hello", start);
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &irx);
+    assert_eq!(r, [1, NO_RESIDENT_END]);
+    let m = iop.modules.last().unwrap().clone();
+    assert_eq!(
+        (m.run, m.started, m.resident),
+        (ModuleRun::Iop, true, false)
+    );
+    assert_eq!(m.name, b"hello");
+    assert_eq!(m.version, 0x0101);
+    assert!(m.base >= IOP_HEAP_BASE);
+    // "%s" of a NULL pointer (a2 was 0).
+    assert_eq!(tty(&mut iop), b"hi 7 from (null)\n");
+    let cpu = iop.cpu.as_ref().unwrap();
+    assert!(cpu.image.segments.is_empty(), "the module was unloaded");
+    assert!(
+        !iop.heap.iter().any(|b| b.0 == m.base),
+        "its memory was freed"
+    );
+    assert!(iop.unimplemented_imports.is_empty());
+    assert!(iop.iop_steps > 0);
+}
+
+/// Builds the RPC server module: `start` creates and starts a thread that
+/// registers server `sid` on its queue and calls `sceSifRpcLoop`; the
+/// server function returns a pointer to `{buf[0] + fno, size}`.
+fn rpc_module(sid: u32) -> Vec<u8> {
+    let mut a = Asm::new(&[(b"thbase", &[4, 6, 20]), (b"sifcmd", &[14, 17, 19, 22])]);
+    let (thparam, qd, sd, buf, reply) = (D, D + 0x20, D + 0x40, D + 0x100, D + 0x180);
+    let func = a.here();
+    a.lw(T0, A1, 0);
+    a.addu(T0, T0, A0);
+    a.la(V0, reply);
+    a.sw(T0, V0, 0);
+    a.sw(A2, V0, 4);
+    a.op(Op::Jr { rs: RA });
+    a.nop();
+    let thread = a.here();
+    a.enter();
+    a.li(A0, 0);
+    a.call(b"sifcmd", 14);
+    a.call(b"thbase", 20);
+    a.la(A0, qd);
+    a.mov(A1, V0);
+    a.call(b"sifcmd", 19);
+    a.la(A0, sd);
+    a.li(A1, sid);
+    a.la(A2, func);
+    a.la(A3, buf);
+    a.sw(ZERO, SP, 16);
+    a.sw(ZERO, SP, 20);
+    a.la(T0, qd);
+    a.sw(T0, SP, 24);
+    a.call(b"sifcmd", 17);
+    a.la(A0, qd);
+    a.call(b"sifcmd", 22);
+    a.hang();
+    let start = a.here();
+    a.enter();
+    a.la(A0, thparam);
+    a.call(b"thbase", 4);
+    a.mov(A0, V0);
+    a.li(A1, 0);
+    a.call(b"thbase", 6);
+    a.leave(ZERO);
+    // iop_thread_t: attr, option, entry, stacksize, priority.
+    a.data_word(thparam, 0x0200_0000);
+    a.data_ptr(thparam + 8, thread);
+    a.data_word(thparam + 12, 0x800);
+    a.data_word(thparam + 16, 0x20);
+    a.build(b"rpcsrv", start)
+}
+
+/// End to end on the IOP side: the module's own RPC server answers a bind
+/// with its real server data and buffer, and calls with its reply bytes;
+/// the server thread loops for the next request.
+#[test]
+fn module_rpc_server_answers_bind_and_calls() {
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &rpc_module(0x0012_3456));
+    assert_eq!(r[1], RESIDENT_END);
+    let m = iop.modules.last().unwrap().clone();
+    assert!(m.resident && m.started);
+    let (sd, buf) = bind(&mut iop, 0x0012_3456);
+    assert_eq!((sd, buf), (m.base + D + 0x40, m.base + D + 0x100));
+    for (fno, x) in [(5, 100), (1, 41)] {
+        iop.pending.clear();
+        let w = call(&mut iop, sd, buf, fno, &[x, 0], 8);
+        assert_eq!(
+            w,
+            [(
+                0x3000,
+                [x + fno, 8]
+                    .iter()
+                    .flat_map(|v: &u32| v.to_le_bytes())
+                    .collect()
+            )]
+        );
+        let end = words(&iop.pending.pop_front().expect("RPC_END"));
+        assert_eq!(
+            (end[2], end[8], end[9]),
+            (SIF_CMD_RPC_END, SIF_CMD_RPC_CALL, sd)
+        );
+    }
+    // recv_size 0: no data, still an RPC_END.
+    iop.pending.clear();
+    assert!(call(&mut iop, sd, buf, 2, &[1], 0).is_empty());
+    assert_eq!(iop.pending.len(), 1);
+    // Other servers stay HLE (placeholder handles), and calls to unknown
+    // HLE functions are still counted as before.
+    let (fio, _) = bind(&mut iop, 0x8000_0001);
+    assert_eq!(fio & 0xFFFF_0000, HLE_SERVER_BASE & 0xFFFF_0000);
+    assert!(iop.rpc_calls.is_empty());
+    assert!(
+        iop.unimplemented_imports.is_empty(),
+        "{:?}",
+        iop.unimplemented_imports
+    );
+    // The server thread waits in its loop.
+    let cpu = iop.cpu.as_ref().unwrap();
+    let waiting = cpu
+        .threads
+        .iter()
+        .flatten()
+        .filter(|t| matches!(t.state, ThState::Wait(Wait::RpcLoop(_))))
+        .count();
+    assert_eq!(waiting, 1);
+}
+
+/// Module A registers library "mylib" (function 4 = add one); module B
+/// imports it and returns its result shifted left by 4.
+#[test]
+fn exported_library_is_used_by_a_second_module() {
+    let mut a = Asm::new(&[(b"loadcore", &[6])]);
+    let add_one = a.here();
+    a.imm(AluImm::Addiu, V0, A0, 1);
+    a.op(Op::Jr { rs: RA });
+    a.nop();
+    let table = a.here();
+    // Entries 0..3 (start, reinit, deinit, reserved) are never NULL in a
+    // real table: a NULL pointer ends it (loadcore counts exports so).
+    a.w.extend(irx_export_table(b"mylib", 0x0101, &[add_one; 5]));
+    for i in 0..5 {
+        a.relocs.push((table + 20 + 4 * i, R_MIPS_32));
+    }
+    let start = a.here();
+    a.enter();
+    a.la(A0, table);
+    a.call(b"loadcore", 6);
+    a.mov(S0, V0); // KE_OK
+    a.leave(S0);
+    let mod_a = a.build(b"liba", start);
+
+    let mut b = Asm::new(&[(b"mylib", &[4])]);
+    let start = b.here();
+    b.enter();
+    b.li(A0, 41);
+    b.call(b"mylib", 4);
+    b.op(Op::Shift {
+        op: pc_port_arch_mips::isa::Shift::Sll,
+        rd: S0,
+        rt: V0,
+        sa: 4,
+    });
+    b.leave(S0);
+    let mod_b = b.build(b"usesa", start);
+
+    let mut iop = HleIop::default();
+    assert_eq!(load(&mut iop, &mod_a)[1], 0);
+    assert_eq!(load(&mut iop, &mod_b)[1], 42 << 4);
+    assert!(iop.unimplemented_imports.is_empty());
+    // A second registration of the same name is refused.
+    let cpu = iop.cpu.as_mut().unwrap();
+    let t = cpu.libs[0].table;
+    iop.with_cpu(|_, cpu| assert_eq!(cpu.register_library(t), KE_LIBRARY_FOUND));
+}
+
+/// Imports nobody implements return 0 and are counted per (library,
+/// function) with the first caller's pc.
+#[test]
+fn unknown_imports_are_counted() {
+    let mut a = Asm::new(&[(b"foolib", &[9]), (b"sysclib", &[99])]);
+    let stub = a.stubs[&(&b"foolib"[..], 9)];
+    let start = a.here();
+    a.enter();
+    a.call(b"foolib", 9);
+    a.call(b"foolib", 9);
+    a.call(b"sysclib", 99);
+    a.li(S0, 1);
+    a.leave(S0);
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &a.build(b"unknown", start));
+    assert_eq!(r[1], 1);
+    let u = &iop.unimplemented_imports;
+    assert_eq!(u.len(), 2);
+    assert_eq!((u[0].lib, u[0].fno, u[0].count), (lib_key(b"foolib"), 9, 2));
+    let base = iop.modules.last().unwrap().base;
+    assert_eq!(u[0].first_pc, base + stub);
+    assert_eq!(
+        (u[1].lib, u[1].fno, u[1].count),
+        (lib_key(b"sysclib"), 99, 1)
+    );
+}
+
+/// A thread that waits on a semaphore is woken by `SignalSema` and,
+/// having the higher priority, runs at once: `start` sees the marker
+/// before (0) and after (1) the signal.
+#[test]
+fn semaphore_wait_blocks_and_signal_wakes_the_higher_priority_thread() {
+    let mut a = Asm::new(&[(b"thbase", &[4, 6]), (b"thsemap", &[4, 6, 8])]);
+    let (thparam, semparam, semid, marker) = (D, D + 0x20, D + 0x40, D + 0x44);
+    let thread = a.here();
+    a.enter();
+    a.la(T0, semid);
+    a.lw(A0, T0, 0);
+    a.call(b"thsemap", 8); // WaitSema
+    a.la(T0, marker);
+    a.li(T1, 1);
+    a.sw(T1, T0, 0);
+    a.leave(ZERO); // returns → ExitThread
+    let start = a.here();
+    a.enter();
+    a.la(A0, semparam);
+    a.call(b"thsemap", 4); // CreateSema(init 0, max 1)
+    a.la(T0, semid);
+    a.sw(V0, T0, 0);
+    a.la(A0, thparam);
+    a.call(b"thbase", 4);
+    a.mov(A0, V0);
+    a.li(A1, 0);
+    a.call(b"thbase", 6); // StartThread: runs until WaitSema blocks
+    a.la(T0, marker);
+    a.lw(S0, T0, 0); // before
+    a.la(T0, semid);
+    a.lw(A0, T0, 0);
+    a.call(b"thsemap", 6); // SignalSema: the waiter preempts us
+    a.la(T0, marker);
+    a.lw(T1, T0, 0); // after
+    a.op(Op::Shift {
+        op: pc_port_arch_mips::isa::Shift::Sll,
+        rd: S0,
+        rt: S0,
+        sa: 8,
+    });
+    a.op(Op::Shift {
+        op: pc_port_arch_mips::isa::Shift::Sll,
+        rd: T1,
+        rt: T1,
+        sa: 4,
+    });
+    a.addu(S0, S0, T1);
+    a.leave(S0);
+    a.data_word(thparam, 0x0200_0000);
+    a.data_ptr(thparam + 8, thread);
+    a.data_word(thparam + 12, 0x400);
+    a.data_word(thparam + 16, 0x10);
+    a.data_word(semparam + 8, 0);
+    a.data_word(semparam + 12, 1);
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &a.build(b"semtest", start));
+    assert_eq!(r[1], 0x010, "before = 0, after = 1");
+    // The thread exited (dormant) and the semaphore count is back to 0.
+    let cpu = iop.cpu.as_ref().unwrap();
+    let t = cpu.threads.iter().flatten().next().unwrap();
+    assert_eq!(t.state, ThState::Dormant);
+    assert_eq!(cpu.semas[0].as_ref().unwrap().count, 0);
+}
+
+/// Calls one library function directly on a fresh CPU with one running
+/// thread; returns v0.
+fn direct(iop: &mut HleIop, lib: &[u8], fno: u16, args: &[u32]) -> u32 {
+    iop.with_cpu(|s, cpu| {
+        if cpu.cur.is_none() {
+            let stack = s.heap_alloc(0x1000);
+            let id = cpu
+                .create_thread(0x1000, 50, stack, 0x1000, 0, ThKind::Normal)
+                .unwrap_or(1);
+            let slot = cpu.slot_of(id).unwrap();
+            cpu.start_thread(slot, 0, 0, THREAD_EXIT);
+            cpu.switch_to(Some(slot));
+        }
+        for (i, &a) in args.iter().enumerate().take(4) {
+            cpu.set(A0 + i as u8, a);
+        }
+        let sp = cpu.reg(SP);
+        for (i, &a) in args.iter().enumerate().skip(4) {
+            cpu.w32(sp + 4 * i as u32, a);
+        }
+        cpu.set(RA, 0x1234);
+        s.import(cpu, lib_key(lib), fno, 0x1000);
+        let v0 = cpu.reg(V0);
+        if cpu.cur.is_some() {
+            assert_eq!(
+                cpu.st.reg(pc_port_arch_mips::PC) as u32,
+                0x1234,
+                "returned to ra"
+            );
+        }
+        v0
+    })
+}
+
+#[test]
+fn sysclib_string_and_memory_functions() {
+    let mut iop = HleIop::default();
+    iop.dma_to_iop(0x5000, b"hello, world\0");
+    iop.dma_to_iop(0x5100, b"hello\0");
+    assert_eq!(direct(&mut iop, b"sysclib", 27, &[0x5000]), 12); // strlen
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 21, &[0x5000, b'o' as u32]),
+        0x5004
+    ); // strchr
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 32, &[0x5000, b'o' as u32]),
+        0x5008
+    ); // strrchr
+    assert_eq!(direct(&mut iop, b"sysclib", 21, &[0x5000, b'z' as u32]), 0); // not found
+    assert_eq!(direct(&mut iop, b"sysclib", 29, &[0x5000, 0x5100, 5]), 0); // strncmp
+    assert!((direct(&mut iop, b"sysclib", 22, &[0x5000, 0x5100]) as i32) > 0); // strcmp
+    assert_eq!(direct(&mut iop, b"sysclib", 34, &[0x5000, 0x5100]), 0x5000); // strstr
+    assert_eq!(direct(&mut iop, b"sysclib", 23, &[0x6000, 0x5000]), 0x6000); // strcpy
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 12, &[0x6100, 0x5000, 5]),
+        0x6100
+    ); // memcpy
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 14, &[0x6105, b'!' as u32, 2]),
+        0x6105
+    ); // memset
+    assert_eq!(direct(&mut iop, b"sysclib", 11, &[0x6000, 0x5000, 12]), 0); // memcmp
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 30, &[0x6200, 0x5100, 8]),
+        0x6200
+    ); // strncpy pads
+    iop.dma_to_iop(0x5200, b"n=%d %s|%04x\0");
+    iop.dma_to_iop(0x5300, b"-12 rest\0");
+    let n = direct(
+        &mut iop,
+        b"sysclib",
+        19,
+        &[0x6300, 0x5200, (-5i32) as u32, 0x5100, 0xAB],
+    );
+    assert_eq!(n, 15); // sprintf with a fifth argument on the stack
+    let end_ptr = 0x6400;
+    assert_eq!(
+        direct(&mut iop, b"sysclib", 36, &[0x5300, end_ptr, 10]),
+        (-12i32) as u32
+    ); // strtol
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.cstr(0x6000, 64), b"hello, world");
+        assert_eq!(cpu.read_bytes(0x6100, 8), b"hello!!\0");
+        assert_eq!(cpu.read_bytes(0x6200, 8), b"hello\0\0\0");
+        assert_eq!(cpu.cstr(0x6300, 64), b"n=-5 hello|00ab");
+        assert_eq!(cpu.r32(end_ptr), 0x5303);
+    });
+}
+
+#[test]
+fn semaphore_and_event_flag_calls() {
+    let mut iop = HleIop::default();
+    iop.dma_to_iop(0x5000, &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]); // init 2, max 3
+    let s = direct(&mut iop, b"thsemap", 4, &[0x5000]);
+    assert_eq!(s, 1);
+    assert_eq!(direct(&mut iop, b"thsemap", 9, &[s]), 0); // poll: 2 → 1
+    assert_eq!(direct(&mut iop, b"thsemap", 9, &[s]), 0); // 1 → 0
+    assert_eq!(direct(&mut iop, b"thsemap", 9, &[s]) as i32, KE_SEMA_ZERO);
+    for _ in 0..3 {
+        assert_eq!(direct(&mut iop, b"thsemap", 6, &[s]), 0);
+    }
+    assert_eq!(direct(&mut iop, b"thsemap", 6, &[s]) as i32, KE_SEMA_OVF);
+    assert_eq!(direct(&mut iop, b"thsemap", 11, &[s, 0x5100]), 0);
+    iop.with_cpu(|_, cpu| assert_eq!(cpu.r32(0x5100 + 16), 3)); // current
+    assert_eq!(direct(&mut iop, b"thsemap", 5, &[s]), 0);
+    assert_eq!(
+        direct(&mut iop, b"thsemap", 9, &[s]) as i32,
+        KE_UNKNOWN_SEMID
+    );
+    // Event flag: bits 0b0101.
+    iop.dma_to_iop(0x5200, &[0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0]);
+    let e = direct(&mut iop, b"thevent", 4, &[0x5200]);
+    assert_eq!(
+        direct(&mut iop, b"thevent", 11, &[e, 0b0011, 0, 0x5300]) as i32,
+        KE_EVF_COND
+    ); // AND
+    assert_eq!(direct(&mut iop, b"thevent", 11, &[e, 0b0011, 1, 0x5300]), 0); // OR
+    assert_eq!(
+        direct(&mut iop, b"thevent", 11, &[e, 0, 1, 0]) as i32,
+        KE_EVF_ILPAT
+    );
+    assert_eq!(direct(&mut iop, b"thevent", 6, &[e, 0b0010]), 0); // set
+    assert_eq!(
+        direct(&mut iop, b"thevent", 11, &[e, 0b0011, 0x10, 0x5300]),
+        0
+    ); // AND + clear
+    iop.with_cpu(|_, cpu| assert_eq!(cpu.r32(0x5300), 0b0111));
+    assert_eq!(
+        direct(&mut iop, b"thevent", 11, &[e, 0b0001, 1, 0]) as i32,
+        KE_EVF_COND
+    );
+}
+
+/// A thread sleeping in DelayThread wakes when IOP time (EE clock / 8)
+/// has passed; GetSystemTime reads that clock.
+#[test]
+fn delay_thread_wakes_with_the_vsync_clock() {
+    let mut a = Asm::new(&[(b"thbase", &[4, 6, 33])]);
+    let (thparam, marker) = (D, D + 0x40);
+    let thread = a.here();
+    a.enter();
+    a.li(A0, 1000); // 1 ms
+    a.call(b"thbase", 33);
+    a.la(T0, marker);
+    a.li(T1, 7);
+    a.sw(T1, T0, 0);
+    a.leave(ZERO);
+    let start = a.here();
+    a.enter();
+    a.la(A0, thparam);
+    a.call(b"thbase", 4);
+    a.mov(A0, V0);
+    a.li(A1, 0);
+    a.call(b"thbase", 6);
+    a.leave(ZERO);
+    a.data_word(thparam, 0x0200_0000);
+    a.data_ptr(thparam + 8, thread);
+    a.data_word(thparam + 12, 0x400);
+    a.data_word(thparam + 16, 0x30);
+    let mut iop = HleIop::default();
+    load(&mut iop, &a.build(b"delay", start));
+    let m = iop.modules.last().unwrap().base + D + 0x40;
+    let marker_of = |iop: &mut HleIop| iop.with_cpu(|_, cpu| cpu.r32(m));
+    assert_eq!(marker_of(&mut iop), 0);
+    iop.iop_vsync(); // no time has passed (EE clock 0)
+    assert_eq!(marker_of(&mut iop), 0);
+    iop.clock = 8 * 40_000; // 40 000 IOP clocks > 36 864 (1 ms)
+    iop.iop_vsync();
+    assert_eq!(marker_of(&mut iop), 7);
+}
+
+/// HLE-emulated modules stay HLE (no CPU is created), hardware drivers
+/// are recorded but not run, LOADFILE function 255 answers the version.
+#[test]
+fn hle_modules_stay_hle_and_loadfile_version_answers() {
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &crate::iop::tests::fake_irx(b"sio2man"));
+    assert_eq!(r, [1, 0]);
+    load(&mut iop, &crate::iop::tests::fake_irx(b"usbd"));
+    load(&mut iop, &crate::iop::tests::fake_irx(b"IOX/File_Manager"));
+    let runs: Vec<ModuleRun> = iop.modules.iter().map(|m| m.run).collect();
+    assert_eq!(runs, [ModuleRun::Hle, ModuleRun::NotRun, ModuleRun::Hle]);
+    assert!(iop.cpu.is_none(), "no IOP CPU for HLE modules");
+    let (lf, buf) = bind(&mut iop, SID_LOADFILE);
+    let w = call(&mut iop, lf, buf, LF_F_GET_VERSION, &[], 4);
+    assert_eq!(w, [(0x3000, LOADFILE_VERSION.to_le_bytes().to_vec())]);
+    assert!(iop.rpc_calls.is_empty());
+}
+
+/// A module with a broken relocation is refused (error reply, "failed"),
+/// a module whose `start` traps is reported, the IOP goes on.
+#[test]
+fn bad_modules_fail_cleanly() {
+    let mut a = Asm::new(&[]);
+    let start = a.here();
+    a.nop();
+    a.relocs.push((0, 3)); // R_MIPS_REL32: unsupported
+    let mut iop = HleIop::default();
+    let r = load(&mut iop, &a.build(b"broken", start));
+    assert_eq!(r, [KE_ILLEGAL_OBJECT as u32, 0]);
+    assert_eq!(iop.modules.last().unwrap().run, ModuleRun::Failed);
+
+    let mut a = Asm::new(&[]);
+    let start = a.here();
+    a.op(Op::Break { code: 0 });
+    let r = load(&mut iop, &a.build(b"trapper", start));
+    assert_eq!(r[1], 0, "start never returned");
+    let m = iop.modules.last().unwrap();
+    assert!(!m.started);
+    assert_eq!(iop.iop_faults.len(), 1);
+    assert_eq!(iop.iop_faults[0].pc, m.base + start);
+    assert_eq!(iop.iop_faults[0].code, pc_port_arch_mips::TRAP_BREAK);
+    // The loader thread is gone; nothing is left ready.
+    assert!(!iop.cpu.as_ref().unwrap().has_ready());
+}
+
+/// An IOP reboot drops the CPU and its modules but keeps the report.
+#[test]
+fn reboot_drops_the_iop_cpu_but_keeps_the_report() {
+    let mut iop = HleIop::default();
+    load(&mut iop, &rpc_module(0x0012_3456));
+    let steps = iop.iop_steps;
+    iop.finish_reboot();
+    assert!(iop.cpu.is_none());
+    assert_eq!(iop.iop_steps, steps);
+    assert_eq!(iop.modules.last().unwrap().run, ModuleRun::Iop);
+    // The server is gone: the sid gets an HLE placeholder again.
+    let (sd, _) = bind(&mut iop, 0x0012_3456);
+    assert_eq!(sd, HLE_SERVER_BASE);
+}

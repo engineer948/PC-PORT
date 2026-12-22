@@ -381,37 +381,7 @@ fn syscall_inner(
                         .collect();
                     hs.iop.clock = hs.intc.clock;
                     hs.iop.command(&p);
-                    // FILEIO tty writes: the guest's printf output, shown like
-                    // the debug print (same cap).
-                    for (head, ee, len) in std::mem::take(&mut hs.iop.tty) {
-                        let room = MAX_STDOUT.saturating_sub(hs.stdout_total);
-                        let mut bytes = head;
-                        bytes.extend(
-                            (0..len.min(MAX_PRINT_LEN as u32))
-                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
-                        );
-                        bytes.truncate(room);
-                        hs.stdout_total += bytes.len();
-                        if !bytes.is_empty() {
-                            out(&bytes);
-                        }
-                    }
-                    // FILEIO writes to host files (D69): the reply already
-                    // promised the full size; a failing host write is lost.
-                    for (fd, (mut bytes, ee, len)) in std::mem::take(&mut hs.iop.file_writes) {
-                        bytes.extend(
-                            (0..len.min(crate::fileio::MAX_SAVE_FILE as u32))
-                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
-                        );
-                        let _ = hs.iop.files.write_data(fd, &bytes);
-                    }
-                    // RPC return data / RPC_RDATA: instant IOP → EE DMA.
-                    for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
-                        for (k, b) in data.iter().enumerate() {
-                            let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
-                            st.mem[a as usize] = *b;
-                        }
-                    }
+                    drain_iop_output(st, mem_mask, hs, out);
                 } else {
                     // Send data (RPC arguments, IRX images) into IOP RAM.
                     let len = (size as usize).min(crate::iop::IOP_RAM_SIZE) as u32;
@@ -493,6 +463,50 @@ pub fn resume_after_syscall(st: &mut GuestState, rf: &RegFile) {
     st.set_reg(rf, PC, npc as u64);
     st.set_reg(rf, NPC, npc.wrapping_add(4) as u64);
     st.set_reg(rf, DS, 0);
+}
+
+/// Applies what the IOP produced for the EE: tty text (FILEIO writes to
+/// fd 1/2, IOP `printf`) to `out` under the debug-print cap, host-file
+/// writes, then IOP → EE memory writes (RPC reply data, RPC_RDATA, IOP
+/// `sceSifSetDma`), which must land before the pending packets are
+/// delivered. Used by the SIF DMA syscall and the VSync IOP work (D104).
+pub fn drain_iop_output(
+    st: &mut GuestState,
+    mem_mask: u64,
+    hs: &mut HleState,
+    out: &mut dyn FnMut(&[u8]),
+) {
+    // FILEIO tty writes: the guest's printf output, shown like the debug
+    // print (same cap).
+    for (head, ee, len) in std::mem::take(&mut hs.iop.tty) {
+        let room = MAX_STDOUT.saturating_sub(hs.stdout_total);
+        let mut bytes = head;
+        bytes.extend(
+            (0..len.min(MAX_PRINT_LEN as u32))
+                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+        );
+        bytes.truncate(room);
+        hs.stdout_total += bytes.len();
+        if !bytes.is_empty() {
+            out(&bytes);
+        }
+    }
+    // FILEIO writes to host files (D69): the reply already promised the
+    // full size; a failing host write is lost.
+    for (fd, (mut bytes, ee, len)) in std::mem::take(&mut hs.iop.file_writes) {
+        bytes.extend(
+            (0..len.min(crate::fileio::MAX_SAVE_FILE as u32))
+                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+        );
+        let _ = hs.iop.files.write_data(fd, &bytes);
+    }
+    // RPC return data / RPC_RDATA: instant IOP -> EE DMA.
+    for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
+        for (k, b) in data.iter().enumerate() {
+            let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
+            st.mem[a as usize] = *b;
+        }
+    }
 }
 
 /// Human-readable name of a known syscall number (our own static strings).

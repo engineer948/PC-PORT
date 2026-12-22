@@ -28,6 +28,10 @@ pub mod fileio;
 pub mod hle;
 pub mod intc;
 pub mod iop;
+#[cfg(test)]
+mod iop_tests;
+pub mod iopcpu;
+pub mod ioplibs;
 pub mod irx;
 pub mod iso9660;
 pub mod libhle;
@@ -92,8 +96,14 @@ pub struct RunReport {
     pub unimplemented: Vec<UnimplementedSyscall>,
     /// IOP RPC calls without an HLE server (input for the next task).
     pub rpc_calls: Vec<iop::RpcCall>,
-    /// IOP modules loaded through the HLE LOADFILE server (D41).
+    /// IOP modules loaded through the HLE LOADFILE server (D41) or by IOP
+    /// code; how each was handled (D104).
     pub iop_modules: Vec<iop::LoadedModule>,
+    /// IOP library functions called by module code that no HLE implements.
+    pub unimplemented_iop_imports: Vec<iop::UnimplementedImport>,
+    /// IOP CPU instructions executed and traps in IOP code (D104).
+    pub iop_steps: u64,
+    pub iop_faults: Vec<iopcpu::IopFault>,
     /// EE thread register swaps (D43; 0 = the program used no threads).
     pub thread_switches: u64,
     /// EE threads and semaphores at the end of the run (stall diagnosis).
@@ -401,6 +411,9 @@ pub(crate) fn make_report(
         unimplemented: hs.unimplemented.clone(),
         rpc_calls: hs.iop.rpc_calls.clone(),
         iop_modules: hs.iop.modules.clone(),
+        unimplemented_iop_imports: hs.iop.unimplemented_imports.clone(),
+        iop_steps: hs.iop.iop_steps,
+        iop_faults: hs.iop.iop_faults.clone(),
         file_opens: hs.iop.files.opens.clone(),
         thread_switches: hs.threads.switches,
         threads: hs.threads.snapshot(),
@@ -600,6 +613,11 @@ pub fn service_interrupts(
             let prof = hs.devices.prof_in(profile::Cat::IopVsync);
             hs.devices.vsync();
             hs.iop.audsrv_vsync();
+            // IOP CPU threads (D104): a VSync's worth of IOP time; their
+            // EE writes land now, their packets are delivered below.
+            hs.iop.clock = hs.intc.clock;
+            hs.iop.iop_vsync();
+            hle::drain_iop_output(st, mm.mask(), hs, out);
             // The pad driver's per-frame DMA into the game's pad areas (D67).
             let mask = mm.mask();
             for (addr, data) in hs.iop.pads.vsync() {
@@ -608,6 +626,9 @@ pub fn service_interrupts(
                 }
             }
             hs.devices.prof_out(prof);
+            if hs.iop.cpu.is_some() && !hs.iop.pending.is_empty() {
+                steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+            }
         }
         hs.devices.raise(cause);
         for (addr, arg) in hs.intc.handlers_for(cause) {

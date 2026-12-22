@@ -1027,6 +1027,30 @@ pub struct RpcOut {
     pub count: u64,
 }
 
+/// An IOP module the program loaded (D104).
+#[derive(Debug, Serialize)]
+pub struct IopModuleOut {
+    pub id: u32,
+    /// IRX module name or path (binary-derived: untrusted).
+    pub name: UntrustedText,
+    /// "hle", "not_run", "iop" (run on the IOP CPU) or "failed".
+    pub run: &'static str,
+    pub version: String,
+    pub load_address: String,
+    pub started: bool,
+    pub resident: bool,
+}
+
+/// An IOP library function module code called that no HLE implements.
+#[derive(Debug, Serialize)]
+pub struct IopImportOut {
+    /// Library name from the module's import table (untrusted).
+    pub library: UntrustedText,
+    pub function: u16,
+    pub count: u64,
+    pub first_pc: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FileOpenOut {
     /// Guest path (untrusted).
@@ -1056,6 +1080,8 @@ pub struct ProbeOut {
     pub threads: Vec<ThreadOut>,
     pub unimplemented_syscalls: Vec<SyscallOut>,
     pub unimplemented_rpc_calls: Vec<RpcOut>,
+    pub iop_modules: Vec<IopModuleOut>,
+    pub unimplemented_iop_imports: Vec<IopImportOut>,
     pub file_opens: Vec<FileOpenOut>,
     pub gs_prims_drawn: u64,
     /// Last bytes of the guest's debug output (guest-derived: untrusted).
@@ -1376,6 +1402,34 @@ pub fn run_probe(
                     server: format!("{:#010x}", c.sid),
                     function: c.func,
                     count: c.count,
+                })
+                .collect(),
+            iop_modules: r
+                .iop_modules
+                .iter()
+                .take(PROBE_LIST)
+                .map(|m| IopModuleOut {
+                    id: m.id,
+                    name: UntrustedText::with_limit(&String::from_utf8_lossy(&m.name), 64),
+                    run: m.run.name(),
+                    version: format!("{:#06x}", m.version),
+                    load_address: hex(m.base.into()),
+                    started: m.started,
+                    resident: m.resident,
+                })
+                .collect(),
+            unimplemented_iop_imports: r
+                .unimplemented_iop_imports
+                .iter()
+                .take(PROBE_LIST)
+                .map(|u| IopImportOut {
+                    library: UntrustedText::with_limit(
+                        &pc_port_runtime_ps2::irx::lib_name(&u.lib),
+                        16,
+                    ),
+                    function: u.fno,
+                    count: u.count,
+                    first_pc: hex(u.first_pc.into()),
                 })
                 .collect(),
             file_opens: r

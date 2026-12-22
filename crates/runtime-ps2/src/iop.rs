@@ -55,6 +55,13 @@ pub const SID_LOADFILE: u32 = 0x8000_0006;
 pub const SID_IOPHEAP: u32 = 0x8000_0003;
 pub const LF_F_MOD_LOAD: u32 = 0;
 pub const LF_F_MOD_BUF_LOAD: u32 = 6;
+/// `LF_F_GET_VERSION` and its answer (ps2sdk `loadfile.c`, facts only).
+pub const LF_F_GET_VERSION: u32 = 0xFF;
+pub const LOADFILE_VERSION: u32 = 0x3030_3133;
+/// Path / argument area size of LOADFILE requests (`LF_PATH_MAX`).
+const LF_PATH_MAX: usize = 252;
+/// Largest module file read for loading.
+const MAX_MODULE_FILE: usize = 2 << 20;
 pub const IH_ALLOC: u32 = 1;
 pub const IH_FREE: u32 = 2;
 /// Program header type of an IRX's `.iopmod` segment; the module name
@@ -86,8 +93,32 @@ pub struct RpcCall {
     pub count: u64,
 }
 
-/// An IOP module the EE asked LOADFILE to load (D41). Nothing runs: the
-/// HLE only records it and reports success.
+/// What happened to a loaded module (D104).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleRun {
+    /// Emulated by the HLE servers (or a `rom0:` module): only recorded.
+    Hle,
+    /// A hardware driver we do not emulate (USB, network, HDD, ...):
+    /// recorded, not run.
+    NotRun,
+    /// Loaded and started on the IOP CPU.
+    Iop,
+    /// Should run on the IOP CPU but could not be loaded.
+    Failed,
+}
+
+impl ModuleRun {
+    pub fn name(self) -> &'static str {
+        match self {
+            ModuleRun::Hle => "hle",
+            ModuleRun::NotRun => "not_run",
+            ModuleRun::Iop => "iop",
+            ModuleRun::Failed => "failed",
+        }
+    }
+}
+
+/// An IOP module the EE (or IOP code) asked to load (D41, D104).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedModule {
     pub id: u32,
@@ -95,12 +126,129 @@ pub struct LoadedModule {
     /// path (file loads). **Untrusted binary-derived bytes**: escape before
     /// showing them.
     pub name: Vec<u8>,
-    /// LOADFILE function used ([`LF_F_MOD_LOAD`] or [`LF_F_MOD_BUF_LOAD`]).
+    /// LOADFILE function used ([`LF_F_MOD_LOAD`] or [`LF_F_MOD_BUF_LOAD`];
+    /// `u32::MAX` = loaded by IOP code through modload).
     pub func: u32,
+    pub run: ModuleRun,
+    /// From the IRX header (modules run on the IOP CPU).
+    pub version: u16,
+    /// IOP load address (0 unless run on the IOP CPU).
+    pub base: u32,
+    /// `start` returned.
+    pub started: bool,
+    /// `start` returned RESIDENT_END / REMOVABLE_RESIDENT_END.
+    pub resident: bool,
+    pub start_result: Option<i32>,
+}
+
+/// Calls of one IOP library function no HLE implements (D104).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnimplementedImport {
+    /// Library name, NUL padded. **Untrusted binary-derived bytes.**
+    pub lib: [u8; 8],
+    pub fno: u16,
+    pub count: u64,
+    pub first_pc: u32,
+}
+
+/// Distinct unimplemented imports kept.
+pub const MAX_UNIMPLEMENTED_IMPORTS: usize = 256;
+
+/// IRX module names (lower case) the HLE servers already emulate: such
+/// modules are recorded, never run (D41/D104).
+const HLE_MODULES: &[&str] = &[
+    "sio2man",
+    "padman",
+    "xpadman",
+    "freepad",
+    "mtapman",
+    "xmtapman",
+    "mcman",
+    "mcserv",
+    "xmcman",
+    "xmcserv",
+    "libsd",
+    "freesd",
+    "sound_device_library",
+    "audsrv",
+    "cdvdman",
+    "cdvdfsv",
+    "cdvdstm",
+    "iox/file_manager",
+    "iox/file_manager_rpc",
+    "iomanx",
+    "filexio",
+    "fileio",
+    "ioman",
+    "sifcmd",
+    "sifman",
+    "loadfile",
+    "modload",
+    "sysclib",
+    "stdio",
+    "threadman",
+    "intrman",
+    "sysmem",
+    "loadcore",
+    "timrman",
+    "secrman",
+];
+
+/// Hardware drivers (lower case names) recorded but not run: their real
+/// code would poke devices the runtime does not emulate (USB, network,
+/// HDD, memory-card adapters), D104.
+const NOT_RUN_MODULES: &[&str] = &[
+    "usbd",
+    "usb_driver",
+    "bdm",
+    "bdmff",
+    "bdmfs_fatfs",
+    "bdmfs_vfat",
+    "usbmass_bd",
+    "usbhdfsd",
+    "usb_mass",
+    "ps2dev9",
+    "dev9",
+    "dev9_driver",
+    "netman",
+    "smap",
+    "ps2ip",
+    "ps2ips",
+    "ps2http",
+    "poweroff",
+    "atad",
+    "ps2atad",
+    "ps2hdd",
+    "ps2fs",
+    "hdd",
+    "pfs",
+    "mx4sio_bd",
+    "mmceman",
+    "ds34usb",
+    "ds34bt",
+    "ps2kbd",
+    "ps2mouse",
+    "ps2cam",
+    "usbkbd",
+    "usbmouse",
+    "ilinkman",
+];
+
+/// How a module with this IRX name is handled (D104). An empty name (no
+/// IRX header) is only recorded.
+pub fn module_policy(name: &[u8]) -> ModuleRun {
+    let lower: String = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if name.is_empty() || HLE_MODULES.contains(&lower.as_str()) {
+        ModuleRun::Hle
+    } else if NOT_RUN_MODULES.contains(&lower.as_str()) {
+        ModuleRun::NotRun
+    } else {
+        ModuleRun::Iop
+    }
 }
 
 /// Pending tty writes kept between two SIF DMA syscalls.
-const MAX_TTY_WRITES: usize = 64;
+pub(crate) const MAX_TTY_WRITES: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HleIop {
@@ -119,11 +267,20 @@ pub struct HleIop {
     pub rebooting: bool,
     /// Completed IOP reboots.
     pub reboots: u32,
-    /// IOP RAM, allocated on first use ([`IOP_RAM_SIZE`] bytes).
-    ram: Vec<u8>,
+    /// IOP RAM, allocated on first use ([`IOP_RAM_SIZE`] bytes). Moved
+    /// into the IOP CPU's state during a session (D104).
+    pub(crate) ram: Vec<u8>,
     /// Allocated heap blocks (address, size), sorted by address.
-    heap: Vec<(u32, u32)>,
+    pub(crate) heap: Vec<(u32, u32)>,
     pub modules: Vec<LoadedModule>,
+    /// The IOP CPU running loaded modules (D104); created on first use.
+    pub cpu: Option<Box<crate::iopcpu::IopCpu>>,
+    /// IOP instructions executed (report; survives reboots).
+    pub iop_steps: u64,
+    /// Traps in IOP code (report; survives reboots).
+    pub iop_faults: Vec<crate::iopcpu::IopFault>,
+    /// IOP library functions called but not implemented (report).
+    pub unimplemented_imports: Vec<UnimplementedImport>,
     /// IOP → EE memory writes (RPC return data, RPC_RDATA) that must land in
     /// EE RAM before the next pending packet is delivered. The SIF DMA
     /// syscall applies them right after [`HleIop::command`].
@@ -173,7 +330,7 @@ fn word(p: &[u8], i: usize) -> u32 {
 
 /// SIF_CMD_RPC_END answering request `req`: rec_id, pkt_addr, rpc_id and
 /// cd are echoed, then the request's cid, the server and buffer.
-fn rpc_end_packet(req: &[u8], cid: u32, sd: u32, buf: u32) -> Vec<u8> {
+pub(crate) fn rpc_end_packet(req: &[u8], cid: u32, sd: u32, buf: u32) -> Vec<u8> {
     let (rec, pkt, rpc, cd) = (word(req, 4), word(req, 5), word(req, 6), word(req, 7));
     packet(SIF_CMD_RPC_END, &[rec, pkt, rpc, cd, cid, sd, buf, 0])
 }
@@ -209,6 +366,14 @@ impl HleIop {
             // program goes on and its calls show up in the report.
             SIF_CMD_RPC_BIND => {
                 let sid = word(p, 8);
+                // A server registered by a module on the IOP CPU (D104):
+                // its real server data and receive buffer.
+                self.run_ready_iop();
+                if let Some(s) = self.cpu.as_ref().and_then(|c| c.server_by_sid(sid)) {
+                    let (sd, buf) = (s.sd, s.buf);
+                    self.rpc_end(p, SIF_CMD_RPC_BIND, sd, buf);
+                    return;
+                }
                 let slot = match self.servers.iter().position(|&s| s == sid) {
                     Some(i) => i,
                     None if self.servers.len() < MAX_SERVERS => {
@@ -225,6 +390,10 @@ impl HleIop {
             // sits in the server's buffer (DMA'd before the packet).
             SIF_CMD_RPC_CALL => {
                 let sd = word(p, 13);
+                if self.cpu.as_ref().is_some_and(|c| c.server_at(sd).is_some()) {
+                    self.module_call(p, sd);
+                    return;
+                }
                 let slot = sd.wrapping_sub(HLE_SERVER_BASE) / HLE_SERVER_STRIDE;
                 let sid = self.servers.get(slot as usize).copied().unwrap_or(0);
                 let (func, recvbuf, recv_size) = (word(p, 8), word(p, 10), word(p, 11));
@@ -274,6 +443,14 @@ impl HleIop {
                     self.send(p);
                 }
             }
+            // A command a module registered a handler for (D104).
+            _ if self
+                .cpu
+                .as_ref()
+                .is_some_and(|c| c.cmd_handlers.iter().any(|h| h.0 == cid)) =>
+            {
+                self.module_command(p, cid);
+            }
             _ => {
                 if let Some(u) = self.unknown.iter_mut().find(|u| u.cid == cid) {
                     u.count += 1;
@@ -282,6 +459,45 @@ impl HleIop {
                 }
             }
         }
+    }
+
+    /// An RPC call to a module server: queued on its queue, the IOP runs
+    /// until the server answered (or the budget ends: the answer then comes
+    /// with a later IOP session).
+    fn module_call(&mut self, p: &[u8], sd: u32) {
+        let req = crate::iopcpu::Request {
+            sd,
+            fno: word(p, 8),
+            size: word(p, 9),
+            recvbuf: word(p, 10),
+            rsize: word(p, 11),
+            packet: p.to_vec(),
+        };
+        self.with_cpu(|s, cpu| {
+            if cpu.queue_request(req) {
+                s.run_threads(cpu, crate::iopcpu::IOP_CALL_BUDGET);
+            } else {
+                // Queue full: answered without data rather than lost.
+                s.send(rpc_end_packet(p, SIF_CMD_RPC_CALL, sd, 0));
+            }
+        });
+    }
+
+    /// A SIF command with a module handler: the packet is copied into IOP
+    /// RAM and `handler(packet, harg)` runs in interrupt context.
+    fn module_command(&mut self, p: &[u8], cid: u32) {
+        self.with_cpu(|s, cpu| {
+            let Some(&(_, h, harg)) = cpu.cmd_handlers.iter().find(|h| h.0 == cid) else {
+                return;
+            };
+            let buf = s.command_buffer(cpu);
+            if buf == 0 {
+                return;
+            }
+            cpu.write_bytes(buf, p);
+            cpu.queue_isr(h, [buf, harg, 0, 0]);
+            s.run_threads(cpu, crate::iopcpu::IOP_CALL_BUDGET);
+        });
     }
 
     fn count_unimplemented(&mut self, sid: u32, func: u32) {
@@ -306,16 +522,43 @@ impl HleIop {
         match (sid, func) {
             // _lf_module_buffer_load_arg: p.ptr = IRX image in IOP RAM.
             // Reply: p.result = module id, q.modres = 0 (start ok).
+            // Modules the HLE emulates are only recorded; others run on the
+            // IOP CPU (D104). Arguments: arg_len at +4, args at +260.
             (SID_LOADFILE, LF_F_MOD_BUF_LOAD) => {
                 let ptr = self.read32(args);
                 let name = self.irx_name(ptr).unwrap_or_default();
-                Some(vec![self.add_module(name, func), 0])
+                let how = module_policy(&name);
+                if how != ModuleRun::Iop {
+                    return Some(vec![self.add_module(name, func, how), 0]);
+                }
+                let off = (ptr as usize) & (IOP_RAM_SIZE - 1);
+                let bytes = self.ram.get(off..).unwrap_or_default().to_vec();
+                let argv = self.lf_args(args, 4);
+                Some(self.loadfile_run(&bytes, name, func, b"LBbyEE", &argv))
             }
-            // _lf_module_load_arg: path at offset 8 (a ROM/host module).
+            // _lf_module_load_arg: arg_len, modres, path[252], args[252].
+            // `rom0:` and unreadable paths are HLE modules (recorded).
             (SID_LOADFILE, LF_F_MOD_LOAD) => {
-                let name = self.cstr(args + 8, MAX_MODULE_NAME);
-                Some(vec![self.add_module(name, func), 0])
+                let path = self.cstr(args + 8, LF_PATH_MAX);
+                let file = self.read_module_file(&path);
+                let name = file
+                    .as_deref()
+                    .and_then(|b| crate::irx::parse(b).ok())
+                    .map(|x| x.name);
+                match (file, name) {
+                    (Some(bytes), Some(name)) if module_policy(&name) == ModuleRun::Iop => {
+                        let argv = self.lf_args(args, 0);
+                        Some(self.loadfile_run(&bytes, name, func, &path, &argv))
+                    }
+                    (_, Some(name)) => {
+                        let how = module_policy(&name);
+                        Some(vec![self.add_module(name, func, how), 0])
+                    }
+                    _ => Some(vec![self.add_module(path, func, ModuleRun::Hle), 0]),
+                }
             }
+            // LF_F_GET_VERSION: ps2sdk's LOADFILE answers 0x30303133 ("3100").
+            (SID_LOADFILE, LF_F_GET_VERSION) => Some(vec![LOADFILE_VERSION]),
             (SID_IOPHEAP, IH_ALLOC) => Some(vec![self.heap_alloc(self.read32(args))]),
             (SID_IOPHEAP, IH_FREE) => {
                 let addr = self.read32(args);
@@ -469,17 +712,108 @@ impl HleIop {
         }
     }
 
-    fn add_module(&mut self, mut name: Vec<u8>, func: u32) -> u32 {
+    pub(crate) fn add_module(&mut self, mut name: Vec<u8>, func: u32, run: ModuleRun) -> u32 {
         name.truncate(MAX_MODULE_NAME);
         let id = self.modules.len() as u32 + 1;
         if self.modules.len() < MAX_MODULES {
-            self.modules.push(LoadedModule { id, name, func });
+            self.modules.push(LoadedModule {
+                id,
+                name,
+                func,
+                run,
+                version: 0,
+                base: 0,
+                started: false,
+                resident: false,
+                start_result: None,
+            });
         }
         id
     }
 
+    /// Marks module `id` as not loadable (bad IRX); stderr note.
+    pub(crate) fn module_failed(&mut self, id: u32, e: crate::irx::IrxError) {
+        eprintln!("[pc-port] IOP module {id} not loaded: {e}");
+        if let Some(m) = self.modules.get_mut((id as usize).wrapping_sub(1)) {
+            m.run = ModuleRun::Failed;
+        }
+    }
+
+    /// LOADFILE argument bytes: `arg_len` at `args + len_at`, the bytes at
+    /// `args + 260` (both argument layouts put them there).
+    fn lf_args(&self, args: u32, len_at: u32) -> Vec<u8> {
+        let n = self.read32(args + len_at).min(LF_PATH_MAX as u32);
+        (0..n).map(|i| self.read8(args + 260 + i)).collect()
+    }
+
+    /// Reads a module file through the disc / host file layers (`rom0:` is
+    /// never a file). `None` if it cannot be read.
+    pub(crate) fn read_module_file(&mut self, path: &[u8]) -> Option<Vec<u8>> {
+        if path.to_ascii_lowercase().starts_with(b"rom") {
+            return None;
+        }
+        let fd = self.files.open(path, 1);
+        if fd < 0 {
+            return None;
+        }
+        let r = self.files.read(fd, MAX_MODULE_FILE as i32);
+        self.files.close(fd);
+        r.ok().filter(|b| !b.is_empty())
+    }
+
+    /// Loads an IRX on the IOP CPU and runs its `start` (D104). Reply
+    /// words: module id and `start`'s result, or an error code.
+    fn loadfile_run(
+        &mut self,
+        bytes: &[u8],
+        name: Vec<u8>,
+        func: u32,
+        argv0: &[u8],
+        args: &[u8],
+    ) -> Vec<u32> {
+        let id = self.add_module(name, func, ModuleRun::Iop);
+        self.with_cpu(|s, cpu| match s.load_irx(cpu, bytes, id) {
+            Ok(m) => {
+                if !s.spawn_loader(cpu, m, argv0, args) {
+                    return vec![crate::iopcpu::KE_NO_MEMORY as u32, 0];
+                }
+                s.run_threads(cpu, crate::iopcpu::IOP_CALL_BUDGET);
+                let res = s
+                    .modules
+                    .get(id as usize - 1)
+                    .and_then(|m| m.start_result)
+                    .unwrap_or(0);
+                vec![id, res as u32]
+            }
+            Err(e) => {
+                s.module_failed(id, e);
+                vec![crate::iopcpu::KE_ILLEGAL_OBJECT as u32, 0]
+            }
+        })
+    }
+
+    /// One guest VSync of the IOP CPU: its threads run for a VSync's worth
+    /// of instructions (D104).
+    pub fn iop_vsync(&mut self) {
+        if self
+            .cpu
+            .as_ref()
+            .is_some_and(|c| c.live_threads() > 0 || c.has_ready())
+        {
+            self.with_cpu(|s, cpu| s.run_threads(cpu, crate::iopcpu::IOP_VSYNC_BUDGET));
+        }
+    }
+
+    /// Runs ready IOP threads first (so module servers are registered
+    /// before a bind is answered).
+    fn run_ready_iop(&mut self) {
+        if self.cpu.as_ref().is_some_and(|c| c.has_ready()) {
+            self.with_cpu(|s, cpu| s.run_threads(cpu, crate::iopcpu::IOP_CALL_BUDGET));
+        }
+    }
+
     /// First-fit allocation, 16-byte aligned; 0 when the heap is full.
-    fn heap_alloc(&mut self, size: u32) -> u32 {
+    pub(crate) fn heap_alloc(&mut self, size: u32) -> u32 {
         let size = (size.max(1) as u64).next_multiple_of(16);
         if self.heap.len() >= MAX_HEAP_BLOCKS {
             return 0;
@@ -498,6 +832,61 @@ impl HleIop {
         }
         self.heap.insert(index, (at as u32, size as u32));
         at as u32
+    }
+
+    /// Highest-address fit (`AllocSysMemory` mode 1); 0 when full.
+    pub(crate) fn heap_alloc_high(&mut self, size: u32) -> u32 {
+        let size = (size.max(1) as u64).next_multiple_of(16);
+        if self.heap.len() >= MAX_HEAP_BLOCKS {
+            return 0;
+        }
+        // Gaps from the top: between block i-1 and block i (or the ends).
+        for i in (0..=self.heap.len()).rev() {
+            let start = match i {
+                0 => IOP_HEAP_BASE as u64,
+                _ => self.heap[i - 1].0 as u64 + self.heap[i - 1].1 as u64,
+            };
+            let end = self.heap.get(i).map_or(IOP_HEAP_END as u64, |b| b.0 as u64);
+            if end >= start + size {
+                let at = end - size;
+                self.heap.insert(i, (at as u32, size as u32));
+                return at as u32;
+            }
+        }
+        0
+    }
+
+    /// Allocation at a fixed address (`AllocSysMemory` mode 2); 0 if taken.
+    pub(crate) fn heap_alloc_at(&mut self, addr: u32, size: u32) -> u32 {
+        let size = (size.max(1) as u64).next_multiple_of(16);
+        let (a, e) = (addr as u64, addr as u64 + size);
+        if !addr.is_multiple_of(16)
+            || a < IOP_HEAP_BASE as u64
+            || e > IOP_HEAP_END as u64
+            || self.heap.len() >= MAX_HEAP_BLOCKS
+            || self
+                .heap
+                .iter()
+                .any(|&(b, s)| a < b as u64 + s as u64 && (b as u64) < e)
+        {
+            return 0;
+        }
+        let at = self.heap.partition_point(|b| b.0 < addr);
+        self.heap.insert(at, (addr, size as u32));
+        addr
+    }
+
+    /// (largest free block, total free bytes) of the heap.
+    pub(crate) fn heap_free_space(&self) -> (u32, u32) {
+        let mut at = IOP_HEAP_BASE;
+        let (mut max, mut total) = (0, 0);
+        for &(a, s) in self.heap.iter().chain([(IOP_HEAP_END, 0)].iter()) {
+            let gap = a.saturating_sub(at);
+            max = max.max(gap);
+            total += gap;
+            at = at.max(a + s);
+        }
+        (max, total)
     }
 
     /// Name in the `.iopmod` segment of the IRX image at `ptr` (ELF32 LE).
@@ -576,6 +965,11 @@ impl HleIop {
             unknown: std::mem::take(&mut self.unknown),
             rpc_calls: std::mem::take(&mut self.rpc_calls),
             modules: std::mem::take(&mut self.modules),
+            // The IOP CPU and its modules die with the reboot; the report
+            // counters stay (D104).
+            iop_steps: self.iop_steps,
+            iop_faults: std::mem::take(&mut self.iop_faults),
+            unimplemented_imports: std::mem::take(&mut self.unimplemented_imports),
             files: {
                 let mut f = std::mem::take(&mut self.files);
                 f.reset();
@@ -624,7 +1018,7 @@ impl HleIop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fileio::CD_SCMD_READCLOCK;
 
