@@ -376,3 +376,41 @@ fn eret_exits_lifted_code_before_the_instruction() {
     assert_eq!(arch.step(&img, &mut st), StepResult::Continue);
     assert_eq!(st.reg(PC), 0x0040_0000);
 }
+
+/// MFC0 Count reads `clk + 1` in the middle of a block, in the oracle and in
+/// lifted code alike (D106): three ALU steps, then two reads.
+#[test]
+fn count_reads_the_exact_clock_inside_a_block() {
+    let addiu = |rt: u8, imm: u16| Op::AluImm {
+        op: AluImm::Addiu,
+        rt,
+        rs: 0,
+        imm,
+    };
+    let ops = [
+        addiu(8, 1),
+        addiu(9, 2),
+        addiu(10, 3),
+        Op::Mfc0 { rt: 2, rd: 9 },
+        Op::Mfc0 { rt: 3, rd: 9 },
+        Op::Jr { rs: 31 },
+        Op::Shift {
+            op: Shift::Sll,
+            rd: 0,
+            rt: 0,
+            sa: 0,
+        },
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    let f = &MipsArch::new().discover_functions(&img)[0];
+    let mut init = start(BASE, &[(31, 0x4000)]);
+    init.regs[CLK.0 as usize] = 0xFFFF_FFF0; // low word wraps past 2^32 - 1 → negative
+    let (out, exp, act) = both(&img, f, &init, Mutation::None);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(act, exp);
+    assert_eq!(
+        exp.regs[2], 0xFFFF_FFFF_FFFF_FFF4,
+        "clk + 3 done + 1, sign-extended"
+    );
+    assert_eq!(exp.regs[3], 0xFFFF_FFFF_FFFF_FFF5);
+}

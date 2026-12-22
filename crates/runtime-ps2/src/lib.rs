@@ -477,8 +477,11 @@ pub fn interp_loop(
         steps += 1;
         hs.intc.clock += 1;
         hs.devices.clock = hs.intc.clock;
-        // COP0 Count follows the instruction clock (D31: time belongs to the runtime).
+        // COP0 Count follows the instruction clock (D31: time belongs to the
+        // runtime): MFC0 Count reads `clk + 1` (D106), so `clk` is the clock
+        // before this step.
         st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
+        st.regs[pc_port_arch_mips::CLK.0 as usize] = hs.intc.clock - 1;
         // Performance counters see the instruction about to run (D95).
         perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {

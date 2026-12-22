@@ -644,7 +644,12 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             st.regs[crate::fpr(fs).0 as usize] = v;
         }
         Op::Mfc0 { rt, rd } => {
-            let v = st.reg(crate::cop0(rd));
+            // Count is the instruction clock including this step (D106).
+            let v = if rd == crate::COP0_COUNT {
+                st.reg(crate::CLK).wrapping_add(1)
+            } else {
+                st.reg(crate::cop0(rd))
+            };
             set_gpr(st, rt, sx32(v));
         }
         Op::Mtc0 { rt, rd } => {

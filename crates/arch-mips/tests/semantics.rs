@@ -940,7 +940,8 @@ fn lq_sq_128_bit() {
 }
 
 /// MTC0 stores the low 32 bits of rt; MFC0 sign-extends the 32-bit COP0
-/// register into rt (D31). Count (9) is plain storage: it does not advance.
+/// register into rt (D31). Count (9) reads the instruction clock including
+/// the MFC0 itself, `clk + 1` (D106); MTC0 Count only writes the storage.
 #[test]
 fn mfc0_mtc0_status_and_count() {
     use pc_port_arch_mips::{cop0, COP0_COUNT, COP0_STATUS};
@@ -967,13 +968,14 @@ fn mfc0_mtc0_status_and_count() {
         },
     ]);
     c.set(A0, 0x1234_5678_8000_0401); // only the low word reaches Status
-    c.st.regs[cop0(COP0_COUNT).0 as usize] = 0x7FFF_FFFF;
+    c.st.regs[cop0(COP0_COUNT).0 as usize] = 5; // ignored by MFC0
     c.ok();
     assert_eq!(c.st.regs[cop0(COP0_STATUS).0 as usize], 0x8000_0401);
     c.ok();
     assert_eq!(c.r(V0), 0xFFFF_FFFF_8000_0401); // sign-extended
+    c.st.regs[pc_port_arch_mips::CLK.0 as usize] = 0x1_7FFF_FFFE;
     c.ok();
-    assert_eq!(c.r(T0), 0x7FFF_FFFF); // positive: zero upper half, unchanged
+    assert_eq!(c.r(T0), 0x7FFF_FFFF); // low word of clk + 1, positive
     c.ok();
     assert_eq!(c.r(ZERO), 0);
     c.ok();

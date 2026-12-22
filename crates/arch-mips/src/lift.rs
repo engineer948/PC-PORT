@@ -704,6 +704,16 @@ impl Lifter {
                 }
             }
             Op::Fpu { op, fd, fs, ft } => self.fpu(op, fd, fs, ft),
+            Op::Mfc0 { rt, rd } if rd == crate::COP0_COUNT => {
+                // `clk + 1`, exact inside a native run (D106).
+                self.flush_clk();
+                let c = self.b.get_reg(CLK, Ty::I64);
+                let one = self.k64(1);
+                let c = self.b.bin(BinOp::Add, c, one);
+                let v = self.lo32(c);
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
             Op::Mfc0 { rt, rd } => {
                 let v = self.b.get_reg(crate::cop0(rd), Ty::I32);
                 let v = self.sx64(v);

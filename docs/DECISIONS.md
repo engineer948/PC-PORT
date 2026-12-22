@@ -1930,3 +1930,13 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   micro memory, static timing per block; est. 5–10×).
 - **Rejected:** host f64 arithmetic (D49, not faster), hot-lane stall filter and one big inlined dispatch (no gain),
   branch-free soft float (slower: game float data predicts well).
+
+## D106 — 2026-12-22 — MFC0 Count = instruction clock + 1 in the oracle and in lifted code
+- **Problem:** the runtime wrote Count before every interpreted step, but native code only got it at chunk start,
+  so a Count read inside a native run returned a stale value (TyraCraft reads Count in 26 places).
+- **Decision:** `MFC0 rt, $9` reads `low32(clk + 1)` (the clock including the MFC0) in `interp.rs` and the lifter
+  (flushes the pending clock first); the interpreter loop sets `clk` to the runtime clock before each step, so
+  interpreted values are unchanged. MTC0 Count still only writes the storage (the runtime always owned Count, D31).
+- **Finding:** `diverge` on TyraCraft (5e9 steps, 9462 checked native runs) found no divergence and both runs print the
+  same world seed: the remaining native/interpreter difference is interrupt timing (native code takes them at loop
+  back edges and calls, D83), which shifts which game frame a VSync-timed pad input lands on.
