@@ -41,6 +41,8 @@ raw-window-handle = "=0.6.2"
 gilrs = "=0.11.2"
 # Host audio output (D75), only with the pc-port "audio" feature (default cpal features: no asio, no jack)
 cpal = "=0.18.2"
+# Port builder (D98): optional .zip of a package; deflate through flate2 + zlib-rs (pure Rust), no other codecs
+zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 [profile.dev.package."*"]

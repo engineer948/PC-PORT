@@ -184,6 +184,19 @@ pc-port scan-injection <file>... [--json]
 pc-port mcp [--workspace <dir>]
 ```
 
+### Package a game
+
+`pc-port package` turns a game you legally own and dumped yourself (a decrypted ELF, or your own disc image) into a folder that starts the game with a double click. PC-PORT ships no game data; the package contains only your own files, for your personal use.
+
+```sh
+pc-port package game.elf --assets ./game-folder --out ./my-game \
+    [--name "My Game"] [--renderer software|vulkan] [--scale 1|2|4] \
+    [--upscale nearest|linear|fsr] [--cd-timing real|instant] \
+    [--no-native] [--cc clang] [--zip] [--json]
+```
+
+The output folder holds a copy of the `pc-port` executable named after the game, the game files (`game/`), the chosen defaults (`pc-port-settings.txt`, editable, also changed by the in-game F1 menu), the native library (`pcport-native/`, built with your C compiler; if that fails the package runs in the interpreter and the command says so), a save folder (`saves/`), and launcher files: a `.desktop` entry (Linux) and a minimal `.app` bundle (macOS, unsigned: right-click, Open the first time). Starting the copied executable with no arguments plays the game; saves go to `saves/` inside the folder. The output folder must be new or empty (or a previous package); `--zip` also writes `<folder>.zip`.
+
 ## Connect an AI (MCP)
 
 PC-PORT's MCP server speaks **stdio**. The server command is:

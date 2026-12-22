@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 pc-port-arch-mips = { path = "../arch-mips" }
 pc-port-gpu-ps2 = { path = "../gpu-ps2" }
 pc-port-gpu-vk = { path = "../gpu-vk" }

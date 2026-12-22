@@ -17,7 +17,7 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_LINES: usize = 1000;
 
 /// Upscaling filter of the presented frame (D81).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Upscale {
     #[default]
     Nearest,

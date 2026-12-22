@@ -606,10 +606,7 @@ mod tests {
                 renderer: Renderer::Vulkan,
                 ..d
             },
-            Settings {
-                native: true,
-                ..d
-            },
+            Settings { native: true, ..d },
             Settings {
                 cd_timing: CdTiming::Instant,
                 ..d
@@ -660,7 +657,9 @@ mod tests {
             select(&mut o, row);
             assert_eq!(o.restart_note().is_some(), restart, "row {row}");
             assert_eq!(
-                o.footer().iter().any(|l| l.contains("Applies at next start")),
+                o.footer()
+                    .iter()
+                    .any(|l| l.contains("Applies at next start")),
                 restart,
                 "row {row}"
             );
@@ -672,7 +671,10 @@ mod tests {
         // A restart row still reports Applied (saved by the window on close).
         select(&mut o, 7);
         assert!(matches!(o.key(OverlayKey::Right), Action::Applied(s) if s.native));
-        assert_eq!(o.item_line(7), ("Native code: ".to_string(), "On".to_string()));
+        assert_eq!(
+            o.item_line(7),
+            ("Native code: ".to_string(), "On".to_string())
+        );
         select(&mut o, 8);
         assert_eq!(o.item_line(8).1, "Real");
         assert!(matches!(
