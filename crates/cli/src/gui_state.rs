@@ -426,12 +426,116 @@ pub fn open_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Starts the package's executable with no arguments, inside its folder.
-pub fn play(exe: &Path, dir: &Path) -> std::io::Result<()> {
+/// How the window starts a package: this executable with `play <dir>`, so
+/// no copied launcher has to run (inside a Flatpak only the app's own
+/// binary has its runtime).
+pub fn play_command(exe: &Path, dir: &Path) -> (PathBuf, Vec<OsString>) {
+    (
+        exe.to_path_buf(),
+        vec!["play".into(), dir.as_os_str().to_os_string()],
+    )
+}
+
+/// Starts the package in `dir` as its own process.
+pub fn play_package(dir: &Path) -> std::io::Result<()> {
+    let (exe, args) = play_command(&std::env::current_exe()?, dir);
     std::process::Command::new(exe)
+        .args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// Game library: the packages built in this window, played from it
+// ---------------------------------------------------------------------------
+
+/// The library file, next to the remembered options.
+pub const LIBRARY_FILE: &str = "library.txt";
+/// Most library entries kept (newest first).
+pub const MAX_LIBRARY: usize = 200;
+
+pub fn library_path(config: &Path) -> PathBuf {
+    config.with_file_name(LIBRARY_FILE)
+}
+
+/// One absolute package folder per line; anything else is skipped.
+pub fn parse_library(text: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for line in text.lines().take(MAX_LIBRARY * 2) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || !ok_path_text(line) {
+            continue;
+        }
+        let p = PathBuf::from(line);
+        if p.is_absolute() && !v.contains(&p) && v.len() < MAX_LIBRARY {
+            v.push(p);
+        }
+    }
+    v
+}
+
+pub fn library_text(lib: &[PathBuf]) -> String {
+    let mut t = String::from("# PC-PORT: games built in the port builder. Safe to delete.\n");
+    for p in lib {
+        if let Some(s) = p.to_str().filter(|s| ok_path_text(s)) {
+            t.push_str(s);
+            t.push('\n');
+        }
+    }
+    t
+}
+
+pub fn load_library(path: &Path) -> Vec<PathBuf> {
+    let text = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= (MAX_LIBRARY * (MAX_CONFIG_PATH + 1)) as u64)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    parse_library(&text)
+}
+
+pub fn save_library(path: &Path, lib: &[PathBuf]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, library_text(lib))
+}
+
+/// Puts `dir` first (moved there when already listed).
+pub fn library_add(lib: &mut Vec<PathBuf>, dir: PathBuf) {
+    lib.retain(|p| *p != dir);
+    lib.insert(0, dir);
+    lib.truncate(MAX_LIBRARY);
+}
+
+/// Folder for new packages when the output folder is left empty:
+/// `PC-PORT Games` in the home folder.
+pub fn games_dir(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let key = if os == HostOs::Windows {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    };
+    env(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.as_os_str().len() > 1)
+        .map(|h| h.join("PC-PORT Games"))
+}
+
+impl Form {
+    /// The form to build: an empty output folder becomes
+    /// `<games_dir>/<package name>`.
+    pub fn with_default_out(&self, games_dir: Option<&Path>) -> Form {
+        let mut f = self.clone();
+        if f.out.trim().is_empty() && !f.game.trim().is_empty() {
+            if let Some(g) = games_dir {
+                f.out = g.join(f.effective_name()).display().to_string();
+            }
+        }
+        f
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,8 +588,8 @@ pub const HELP_GAME: &str =
     "Your own game: a decrypted ELF file, or a disc image you dumped yourself.";
 pub const HELP_ASSETS: &str = "Folder with the game's other files, copied next to the ELF.";
 pub const HELP_ASSETS_DISC: &str = "Not used: a disc image already holds the game's files.";
-pub const HELP_OUT: &str =
-    "The package is created in this folder (new, empty, or an earlier package).";
+pub const HELP_OUT: &str = "The package is created in this folder (new, empty, or an earlier \
+     package). Empty = \"PC-PORT Games\" in your home folder.";
 pub const HELP_NAME: &str =
     "Name of the program file inside the package. Empty = the game file name.";
 pub const HELP_RENDERER: &str =
@@ -509,6 +613,62 @@ pub const LEGAL_LINE: &str = "The package contains your own game for your person
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn library_round_trip_dedupes_and_skips_junk() {
+        let a = PathBuf::from(if cfg!(windows) { "C:\\g\\a" } else { "/g/a" });
+        let b = PathBuf::from(if cfg!(windows) { "C:\\g\\b" } else { "/g/b" });
+        let mut lib = vec![a.clone()];
+        library_add(&mut lib, b.clone());
+        library_add(&mut lib, a.clone());
+        assert_eq!(lib, vec![a.clone(), b.clone()]);
+        let text = library_text(&lib) + "relative/x\n# c\n\n" + &library_text(&lib);
+        assert_eq!(parse_library(&text), vec![a, b]);
+        let d = tempfile::tempdir().unwrap();
+        let path = library_path(&d.path().join("sub").join(CONFIG_FILE));
+        save_library(&path, &lib).unwrap();
+        assert_eq!(load_library(&path), lib);
+        assert!(load_library(&d.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn library_is_capped() {
+        let mut lib = Vec::new();
+        for i in 0..MAX_LIBRARY + 5 {
+            library_add(&mut lib, PathBuf::from(format!("/g/{i}")));
+        }
+        assert_eq!(lib.len(), MAX_LIBRARY);
+        assert_eq!(lib[0], PathBuf::from(format!("/g/{}", MAX_LIBRARY + 4)));
+    }
+
+    #[test]
+    fn empty_output_folder_defaults_to_the_games_folder() {
+        let home = std::env::temp_dir();
+        let env =
+            |k: &str| (k == "HOME" || k == "USERPROFILE").then(|| home.clone().into_os_string());
+        let g = games_dir(HostOs::current(), &env).unwrap();
+        assert_eq!(g, home.join("PC-PORT Games"));
+        assert_eq!(games_dir(HostOs::Other, &|_| Some("rel".into())), None);
+        let f = Form {
+            game: "/x/My Game.elf".into(),
+            ..Form::default()
+        };
+        let built = f.with_default_out(Some(&g));
+        assert_eq!(PathBuf::from(&built.out), g.join(f.effective_name()));
+        let typed = Form {
+            out: "/o".into(),
+            ..f.clone()
+        };
+        assert_eq!(typed.with_default_out(Some(&g)).out, "/o");
+        assert_eq!(Form::default().with_default_out(Some(&g)).out, "");
+    }
+
+    #[test]
+    fn play_runs_this_executable_with_the_folder() {
+        let (exe, args) = play_command(Path::new("/app/bin/pc-port"), Path::new("/g/a b"));
+        assert_eq!(exe, PathBuf::from("/app/bin/pc-port"));
+        assert_eq!(args, vec![OsString::from("play"), OsString::from("/g/a b")]);
+    }
+
     use super::*;
 
     fn tmp() -> tempfile::TempDir {

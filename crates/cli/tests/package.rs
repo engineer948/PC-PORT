@@ -329,3 +329,45 @@ fn launcher_starts_the_packaged_game() {
     assert!(e.contains("--window"), "{e}");
     assert!(out.join("saves").is_dir());
 }
+
+/// `pc-port play <dir>` (the port builder's Play button) refuses a folder
+/// without a package and starts a package like its launcher does.
+#[test]
+fn play_starts_a_package_folder() {
+    let (dir, game) = setup();
+    let o = pc_port(dir.path(), &["play", dir.path().to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        text(&o.stderr).contains("not a PC-PORT game folder"),
+        "{}",
+        text(&o.stderr)
+    );
+    let out = dir.path().join("pkg");
+    let o = pc_port(
+        dir.path(),
+        &[
+            "package",
+            game.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-native",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    if !cfg!(target_os = "linux") {
+        return; // elsewhere a window could open
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_pc-port"))
+        .args(["play", out.to_str().unwrap()])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .output()
+        .unwrap();
+    let e = text(&o.stderr);
+    assert!(
+        e.contains("pc-port-settings.txt") && e.contains("--window"),
+        "{e}"
+    );
+    assert!(out.join("saves").is_dir());
+}

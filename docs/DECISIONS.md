@@ -1866,3 +1866,11 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   its pointers anyway); a RAM trampoline for the return (instructions are fetched from the image only).
 - **Open:** built-in numbers read back from the table are 0, not a kernel address (a program that saves and later
   `jalr`s the old handler would jump to 0); handlers run in the interpreter even under `--native`.
+
+## D101 — 2026-12-22 — Port builder plays games itself (game list, `pc-port play <dir>`)
+- **Owner request:** convert and play from inside the Flatpak app, without starting a per-game executable.
+- **Decision:** the window keeps a game list (`library.txt` next to `gui.txt`, absolute package folders, newest first,
+  ≤ 200) with Play / Open folder / Remove; Play runs the app's own binary as `pc-port play <dir>` (same as the
+  package launcher: `find_launch` + `launch`). Inside a Flatpak only `/app/bin/pc-port` has its runtime, so a copied
+  launcher is not needed there. An empty output folder means `~/PC-PORT Games/<name>`. Packages still contain their
+  launcher copy for use outside the app.

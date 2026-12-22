@@ -4,7 +4,7 @@
 //! Every MCP tool is also a subcommand; `--json` prints exactly what the MCP
 //! tool would return.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pc_port_mcp::tools::{self, TestOptions, Workspace};
 use serde::Serialize;
@@ -305,6 +305,12 @@ enum Cmd {
     /// Open the port builder window (D98): pick a game, choose defaults,
     /// press Build. Needs a build with the `gui` cargo feature.
     Gui,
+    /// Play a game folder made by `package` or the port builder (D98), the
+    /// same as starting the executable inside it.
+    Play {
+        /// The package folder (it holds `pc-port-package.txt`).
+        dir: PathBuf,
+    },
     /// Build a self-contained game folder (D98): the game file, its assets,
     /// chosen defaults, the native library and a copy of this executable.
     /// Starting that executable without arguments plays the game.
@@ -834,6 +840,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return run_ps2(&ws, &file, opts);
         }
         Cmd::Gui => return Ok(run_gui()),
+        Cmd::Play { dir } => {
+            let dir = std::fs::canonicalize(&dir)
+                .with_context(|| format!("opening the folder {}", dir.display()))?;
+            let Some(l) = package::find_launch(&dir)? else {
+                bail!(
+                    "{} is not a PC-PORT game folder (no {})",
+                    dir.display(),
+                    package::MANIFEST_FILE
+                );
+            };
+            return launch(&l);
+        }
         Cmd::Package {
             game,
             assets,

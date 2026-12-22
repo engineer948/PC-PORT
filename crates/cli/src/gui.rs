@@ -45,13 +45,25 @@ struct App {
     dialog: Option<(Pick, Receiver<Option<PathBuf>>)>,
     /// Last problem when opening the folder or starting the game.
     note: Option<String>,
+    /// Packages built here, newest first, with their names (`None` = the
+    /// folder is no longer a playable package).
+    library: Vec<(PathBuf, Option<String>)>,
+    library_file: Option<PathBuf>,
+    /// Where packages go when the output folder is left empty.
+    games_dir: Option<PathBuf>,
 }
 
 impl App {
     fn new() -> App {
         let config = st::default_config_path();
         let form = config.as_deref().map(st::load_config).unwrap_or_default();
-        App {
+        let library_file = config.as_deref().map(st::library_path);
+        let library = library_file
+            .as_deref()
+            .map(st::load_library)
+            .unwrap_or_default();
+        let games_dir = st::games_dir(st::HostOs::current(), &|k| std::env::var_os(k));
+        let mut app = App {
             form,
             config,
             log: Log::default(),
@@ -60,11 +72,104 @@ impl App {
             error: None,
             dialog: None,
             note: None,
+            library: Vec::new(),
+            library_file,
+            games_dir,
+        };
+        app.set_library(library);
+        app
+    }
+
+    /// Replaces the library (names read from each folder's manifest).
+    fn set_library(&mut self, dirs: Vec<PathBuf>) {
+        self.library = dirs
+            .into_iter()
+            .map(|d| {
+                let name = package::find_launch(&d)
+                    .ok()
+                    .flatten()
+                    .map(|l| l.manifest.name);
+                (d, name)
+            })
+            .collect();
+    }
+
+    fn save_library(&mut self, dirs: Vec<PathBuf>) {
+        if let Some(path) = &self.library_file {
+            if let Err(e) = st::save_library(path, &dirs) {
+                self.log
+                    .push(format!("(could not save the game list: {e})"));
+            }
         }
+        self.set_library(dirs);
+    }
+
+    fn library_dirs(&self) -> Vec<PathBuf> {
+        self.library.iter().map(|(d, _)| d.clone()).collect()
+    }
+
+    /// The form with the default output folder filled in.
+    fn build_form(&self) -> Form {
+        self.form.with_default_out(self.games_dir.as_deref())
+    }
+
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
+        if self.library.is_empty() {
+            return;
+        }
+        ui.heading("Your games");
+        let mut remove = None;
+        egui::Grid::new("library")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for (i, (dir, name)) in self.library.iter().enumerate() {
+                    match name {
+                        Some(n) => ui.label(egui::RichText::new(n).strong()),
+                        None => ui.label(format!("(missing) {}", dir.display())),
+                    }
+                    .on_hover_text(dir.display().to_string());
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(name.is_some(), egui::Button::new("Play"))
+                            .clicked()
+                        {
+                            if let Err(e) = st::play_package(dir) {
+                                self.note = Some(format!("Could not start the game: {e}"));
+                            }
+                        }
+                        if name.is_some() && ui.button("Open folder").clicked() {
+                            if let Err(e) = st::open_folder(dir) {
+                                self.note = Some(format!("Could not open the folder: {e}"));
+                            }
+                        }
+                        if ui
+                            .button("Remove")
+                            .on_hover_text("Removes it from this list; the folder stays.")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        if let Some(i) = remove {
+            let mut dirs = self.library_dirs();
+            dirs.remove(i);
+            self.save_library(dirs);
+        }
+        if self.result.is_none() {
+            if let Some(n) = &self.note {
+                ui.colored_label(ui.visuals().error_fg_color, n);
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
     }
 
     fn start_build(&mut self, ctx: &egui::Context) {
-        let opts = match self.form.to_options() {
+        let opts = match self.build_form().to_options() {
             Ok(o) => o,
             Err(p) => {
                 self.error = Some(p.join(" "));
@@ -121,6 +226,9 @@ impl App {
                     match r {
                         Ok(rep) => {
                             self.log.push(format!("Done: {}", rep.out_dir));
+                            let mut dirs = self.library_dirs();
+                            st::library_add(&mut dirs, PathBuf::from(&rep.out_dir));
+                            self.save_library(dirs);
                             self.result = Some(rep);
                         }
                         Err(e) => {
@@ -417,9 +525,10 @@ impl App {
 
     fn build_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let busy = self.running.is_some();
-        let problems = self.form.problems();
+        let form = self.build_form();
+        let problems = form.problems();
         ui.horizontal(|ui| {
-            let go = ui.add_enabled(!busy && self.form.can_build(), egui::Button::new("Build"));
+            let go = ui.add_enabled(!busy && form.can_build(), egui::Button::new("Build"));
             if go.clicked() {
                 self.start_build(ctx);
             }
@@ -493,10 +602,7 @@ impl App {
                 }
             }
             if ui.button("Play").clicked() {
-                if let Err(e) = st::play(
-                    std::path::Path::new(&r.executable),
-                    std::path::Path::new(&r.out_dir),
-                ) {
+                if let Err(e) = st::play_package(std::path::Path::new(&r.out_dir)) {
                     self.note = Some(format!("Could not start the game: {e}"));
                 }
             }
@@ -522,6 +628,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let busy = self.running.is_some();
+                self.library_ui(ui);
                 ui.add_enabled_ui(!busy, |ui| self.form_ui(ui, ctx));
                 ui.add_space(6.0);
                 ui.heading("3. Build");
