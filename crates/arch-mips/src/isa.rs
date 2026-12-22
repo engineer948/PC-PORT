@@ -683,6 +683,15 @@ pub fn fpu_name(op: Fpu) -> &'static str {
     }
 }
 
+pub fn bc0_name(op: Bc1) -> &'static str {
+    match op {
+        Bc1::F => "bc0f",
+        Bc1::T => "bc0t",
+        Bc1::Fl => "bc0fl",
+        Bc1::Tl => "bc0tl",
+    }
+}
+
 pub fn bc1_name(op: Bc1) -> &'static str {
     match op {
         Bc1::F => "bc1f",
@@ -806,6 +815,32 @@ pub enum Op {
     Bc1 {
         op: Bc1,
         off: i16,
+    },
+    /// `BC0F/T/FL/TL off` (D95): the condition is the DMAC CPCOND signal; the
+    /// four variants are those of [`Bc1`].
+    Bc0 {
+        op: Bc1,
+        off: i16,
+    },
+    /// `MFPS rt, reg`: PCCR (D95; `reg` is ignored by the hardware).
+    Mfps {
+        rt: u8,
+        reg: u8,
+    },
+    /// `MTPS rt, reg`: PCCR if `reg == 0`, else no effect.
+    Mtps {
+        rt: u8,
+        reg: u8,
+    },
+    /// `MFPC rt, reg`: PCR0 (even `reg`) or PCR1 (odd).
+    Mfpc {
+        rt: u8,
+        reg: u8,
+    },
+    /// `MTPC rt, reg`.
+    Mtpc {
+        rt: u8,
+        reg: u8,
     },
     /// `J` (`link = false`) / `JAL` (`link = true`); `index` is 26 bits.
     J {
@@ -1092,6 +1127,7 @@ impl Op {
             Op::Br2 { .. }
                 | Op::Br1 { .. }
                 | Op::Bc1 { .. }
+                | Op::Bc0 { .. }
                 | Op::J { .. }
                 | Op::Jr { .. }
                 | Op::Jalr { .. }
@@ -1555,8 +1591,24 @@ pub fn decode(w: u32) -> Op {
             base: rs,
             imm: w as u16 as i16,
         },
-        // MF0/MT0 with a zero low field only: R5900 uses the low bits of
-        // rd 24/25 for debug/performance-counter variants (not implemented).
+        OP_COP0 if rs == 8 && rt < 4 => Op::Bc0 {
+            op: [Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl][rt as usize],
+            off: simm,
+        },
+        // Performance counters (D95): rd 25, low 11 bits = `reg << 1 | pc`
+        // (`pc` = 1 selects a counter, 0 the event register). Checked before
+        // MF0/MT0: `mfc0 rt, $25` is the same word as `mfps rt, 0`.
+        OP_COP0 if (rs == 0 || rs == 4) && rd == 25 && w & 0x7C0 == 0 => {
+            let reg = ((w >> 1) & 31) as u8;
+            match (rs, w & 1) {
+                (0, 0) => Op::Mfps { rt, reg },
+                (0, _) => Op::Mfpc { rt, reg },
+                (_, 0) => Op::Mtps { rt, reg },
+                (_, _) => Op::Mtpc { rt, reg },
+            }
+        }
+        // Other MF0/MT0: a zero low field only (R5900 uses the low bits of
+        // rd 24 for debug-register variants, not implemented).
         OP_COP0 if rs == 0 && w & 0x7FF == 0 => Op::Mfc0 { rt, rd },
         OP_COP0 if rs == 4 && w & 0x7FF == 0 => Op::Mtc0 { rt, rd },
         0x10 if w == EI_WORD => Op::Ei,
@@ -1576,6 +1628,11 @@ fn r_type(opc: u32, rs: u8, rt: u8, rd: u8, sa: u32, funct: u32) -> u32 {
 
 fn i_type(opc: u32, rs: u8, rt: u32, imm: u16) -> u32 {
     (opc << 26) | ((rs as u32 & 31) << 21) | ((rt & 31) << 16) | imm as u32
+}
+
+/// MFPS/MTPS/MFPC/MTPC word: MF0/MT0 (`rs`) of rd 25, low bits `reg << 1 | pc`.
+fn perf_word(rs: u8, rt: u8, reg: u8, pc: u32) -> u32 {
+    r_type(OP_COP0, rs, rt, 25, 0, 0) | (reg as u32 & 31) << 1 | pc
 }
 
 /// Canonical encoding of `op` (unused fields zero). `Reserved(w)` encodes as `w`.
@@ -1727,6 +1784,19 @@ pub fn encode(op: &Op) -> u32 {
             };
             i_type(OP_COP1, 8, c, off as u16)
         }
+        Op::Bc0 { op, off } => {
+            let c = match op {
+                Bc1::F => 0,
+                Bc1::T => 1,
+                Bc1::Fl => 2,
+                Bc1::Tl => 3,
+            };
+            i_type(OP_COP0, 8, c, off as u16)
+        }
+        Op::Mfps { rt, reg } => perf_word(0, rt, reg, 0),
+        Op::Mfpc { rt, reg } => perf_word(0, rt, reg, 1),
+        Op::Mtps { rt, reg } => perf_word(4, rt, reg, 0),
+        Op::Mtpc { rt, reg } => perf_word(4, rt, reg, 1),
         Op::Vu {
             op,
             src,
@@ -2200,6 +2270,11 @@ pub fn disasm(op: &Op, pc: u64) -> String {
         Op::Cfc1 { rt, fs } => format!("cfc1 {}, ${fs}", rn(rt)),
         Op::Ctc1 { rt, fs } => format!("ctc1 {}, ${fs}", rn(rt)),
         Op::Bc1 { op, off } => format!("{} {:#x}", bc1_name(op), branch_target(pc32, off)),
+        Op::Bc0 { op, off } => format!("{} {:#x}", bc0_name(op), branch_target(pc32, off)),
+        Op::Mfps { rt, reg } => format!("mfps {}, {reg}", rn(rt)),
+        Op::Mtps { rt, reg } => format!("mtps {}, {reg}", rn(rt)),
+        Op::Mfpc { rt, reg } => format!("mfpc {}, {reg}", rn(rt)),
+        Op::Mtpc { rt, reg } => format!("mtpc {}, {reg}", rn(rt)),
         Op::Vu {
             op,
             src,
@@ -2330,8 +2405,9 @@ mod tests {
         assert_eq!(disasm(&decode(0x7000_1030), 0), "pmfhl.lw v0");
         assert_eq!(disasm(&decode(0x7000_10B0), 0), "pmfhl.slw v0");
         assert_eq!(decode(0x7000_1170), Op::Reserved(0x7000_1170)); // pmfhl fmt 5
-                                                                    // MFPS-style variants (low bits set) stay reserved.
-        assert_eq!(decode(0x4002_C801), Op::Reserved(0x4002_C801));
+                                                                    // MF0/MT0 variants of rd 24 stay reserved.
+        assert_eq!(decode(0x4002_C001), Op::Reserved(0x4002_C001));
+        assert_eq!(disasm(&decode(0x4002_C801), 0), "mfpc v0, 0");
     }
 
     #[test]

@@ -771,7 +771,7 @@ fn reserved_traps_ri() {
     for w in [
         0x0000_0005u32,
         0x4800_0000, // COP2 (VU0 macro, not yet implemented)
-        0x4002_C801, // COP0 MFC0-form with low bits (perf counters, not implemented)
+        0x4002_C001, // COP0 MFC0-form with low bits (debug registers, not implemented)
         0x4600_0008, // COP1 fmt S funct 0x08
         0x4620_0000, // COP1 fmt D
         0x7000_0005,

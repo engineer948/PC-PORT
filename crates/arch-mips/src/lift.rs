@@ -146,7 +146,7 @@ pub fn lift_mutated(
 /// Static target of a branch/jump (`None` for `jr`/`jalr`).
 fn static_target(op: &Op, pc: u32) -> Option<u32> {
     match *op {
-        Op::Br2 { off, .. } | Op::Br1 { off, .. } | Op::Bc1 { off, .. } => {
+        Op::Br2 { off, .. } | Op::Br1 { off, .. } | Op::Bc1 { off, .. } | Op::Bc0 { off, .. } => {
             Some(isa::branch_target(pc, off))
         }
         Op::J { index, .. } => Some(isa::jump_target(pc, index)),
@@ -713,6 +713,28 @@ impl Lifter {
                 let v = self.gpr32(rt);
                 self.b.set_reg(crate::cop0(rd), v);
             }
+            Op::Mfps { rt, .. } => {
+                let v = self.b.get_reg(crate::PCCR, Ty::I32);
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Mtps { rt, reg } => {
+                if reg == 0 {
+                    let v = self.gpr32(rt);
+                    let m = self.k32(crate::PCCR_MASK);
+                    let v = self.b.bin(BinOp::And, v, m);
+                    self.b.set_reg(crate::PCCR, v);
+                }
+            }
+            Op::Mfpc { rt, reg } => {
+                let v = self.b.get_reg(crate::pcr(reg), Ty::I32);
+                let v = self.sx64(v);
+                self.set_gpr(rt, v);
+            }
+            Op::Mtpc { rt, reg } => {
+                let v = self.gpr32(rt);
+                self.b.set_reg(crate::pcr(reg), v);
+            }
             Op::Mfhi { rd } => {
                 let v = self.b.get_reg(HI, Ty::I64);
                 self.set_gpr(rd, v);
@@ -894,6 +916,7 @@ impl Lifter {
             Op::Br2 { .. }
             | Op::Br1 { .. }
             | Op::Bc1 { .. }
+            | Op::Bc0 { .. }
             | Op::J { .. }
             | Op::Jr { .. }
             | Op::Jalr { .. } => {
@@ -2837,6 +2860,23 @@ impl Lifter {
                 };
                 Some(self.b.cmp(c, m, zero))
             }
+            Op::Bc0 { op, .. } => {
+                // CPCOND (D95): the same two reads as the oracle, PCR first.
+                let a = self.k32(crate::DMAC_D_PCR);
+                let pcr = self.load(Ty::I32, a);
+                let a = self.k32(crate::DMAC_D_STAT);
+                let stat = self.load(Ty::I32, a);
+                let ones = self.k32(u32::MAX);
+                let n = self.b.bin(BinOp::Xor, pcr, ones);
+                let x = self.b.bin(BinOp::Or, n, stat);
+                let m = self.k32(crate::CPCOND_MASK);
+                let x = self.b.bin(BinOp::And, x, m);
+                let c = match op {
+                    Bc1::T | Bc1::Tl => Cond::Eq,
+                    Bc1::F | Bc1::Fl => Cond::Ne,
+                };
+                Some(self.b.cmp(c, x, m))
+            }
             _ => None,
         }
     }
@@ -2849,7 +2889,10 @@ impl Lifter {
         let (likely, link) = branch_kind(op);
 
         if self.mutation == Mutation::CondAfterSlot
-            && matches!(op, Op::Br1 { .. } | Op::Br2 { .. } | Op::Bc1 { .. })
+            && matches!(
+                op,
+                Op::Br1 { .. } | Op::Br2 { .. } | Op::Bc1 { .. } | Op::Bc0 { .. }
+            )
         {
             return self.lift_branch_cond_after_slot(op, pc, link);
         }
@@ -3140,7 +3183,7 @@ fn branch_kind(op: &Op) -> (bool, Option<u8>) {
             ),
             matches!(op, Br1::Bltzal | Br1::Bgezal | Br1::Bltzall | Br1::Bgezall).then_some(31u8),
         ),
-        Op::Bc1 { op, .. } => (matches!(op, Bc1::Fl | Bc1::Tl), None),
+        Op::Bc1 { op, .. } | Op::Bc0 { op, .. } => (matches!(op, Bc1::Fl | Bc1::Tl), None),
         Op::J { link, .. } => (false, link.then_some(31u8)),
         Op::Jr { .. } => (false, None),
         Op::Jalr { rd, .. } => (false, Some(rd)),

@@ -637,3 +637,42 @@ fn panic_in_bus_callback_unwinds_after_the_c_call() {
         lib.run(&mut m.state.regs, &mut m.state.mem, &mut quiet)
     }));
 }
+
+/// COP0 performance counters (D95) count retired instructions, the same in
+/// the interpreter and with a lifted callee (counted per native chunk).
+#[test]
+fn performance_counters_count_native_chunks() {
+    if !have_cc() {
+        return;
+    }
+    let func = CODE + 4 * 32;
+    // CTE, counter 0 = cycles in all modes; counter 1 off.
+    let mut ops = vec![
+        Op::Lui {
+            rt: T0,
+            imm: 0x8000,
+        },
+        imm(AluImm::Ori, T0, T0, 0x1E | 1 << 5),
+        Op::Mtps { rt: T0, reg: 0 },
+    ];
+    ops.push(Op::J {
+        link: true,
+        index: func >> 2,
+    });
+    ops.push(NOP);
+    ops.push(Op::Mtps { rt: ZERO, reg: 0 });
+    ops.push(Op::Mfpc { rt: S0, reg: 0 });
+    ops.extend(exit_with(S0));
+    ops.resize(32, NOP);
+    // func: 1000 x (addiu, bne, nop), then jr ra; nop.
+    ops.push(li(T1, 1000));
+    let top = ops.len();
+    ops.push(imm(AluImm::Addiu, T1, T1, -1));
+    ops.push(br(Br2::Bne, T1, ZERO, ops.len(), top));
+    ops.push(NOP);
+    ops.push(Op::Jr { rs: RA });
+    ops.push(NOP);
+    let r = assert_same_report(&ops, &[0u8; 16]);
+    // jal + slot, li, 3000 loop, jr + slot, and the disabling mtps.
+    assert_eq!(r.outcome, Outcome::Exited(3006));
+}

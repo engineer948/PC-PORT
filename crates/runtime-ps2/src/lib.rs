@@ -34,6 +34,7 @@ pub mod native;
 pub mod native_run;
 pub mod nativelib;
 pub mod pad;
+pub mod perf;
 pub mod port;
 pub mod probe;
 pub mod profile;
@@ -464,6 +465,8 @@ pub fn interp_loop(
         hs.devices.clock = hs.intc.clock;
         // COP0 Count follows the instruction clock (D31: time belongs to the runtime).
         st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
+        // Performance counters see the instruction about to run (D95).
+        perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Halt => {
@@ -749,6 +752,7 @@ fn call_handler(
         }
         steps += 1;
         hs.devices.clock = hs.intc.clock + steps;
+        perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
             StepResult::Trap(TRAP_SYSCALL) => {

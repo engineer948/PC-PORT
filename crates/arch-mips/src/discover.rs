@@ -46,7 +46,7 @@ pub fn successors(op: &Op, pc: u32) -> (bool, Vec<u64>) {
                 _ => (true, vec![after_slot, t]),
             }
         }
-        Op::Bc1 { off, .. } => {
+        Op::Bc1 { off, .. } | Op::Bc0 { off, .. } => {
             let t = isa::branch_target(pc, off) as u64;
             (true, vec![after_slot, t])
         }
