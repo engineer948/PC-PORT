@@ -28,6 +28,7 @@ pub mod fileio;
 pub mod hle;
 pub mod intc;
 pub mod iop;
+pub mod irx;
 pub mod iso9660;
 pub mod libhle;
 pub mod native;
