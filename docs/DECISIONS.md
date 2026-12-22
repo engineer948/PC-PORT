@@ -1770,3 +1770,27 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   triangle, circle, cross, square, L1, R1, L2, R2; the ELF's own handler reads the same order). Digital mode drops it.
 - Rejected: zero-filling 32 bytes with length 8 (libpad would not copy them; held buttons would still never work).
   Analog trigger/button pressures of host gamepads are not passed on (keys are fully pressed or not).
+
+## D97 — 2026-12-22 — One-click native part 1: static computed-jump targets (SCHEDULE 21c)
+- **Problem (D86):** on TyraCraft 58 % of instructions ran in the interpreter because `jalr`/`jr` targets (C++
+  vtables, function pointers, `switch` jump tables) are never found by recursive descent; `--native-learn` needs
+  several play rounds. Owner (2026-12-18): the first `--native` build should already cover almost everything.
+- **Decision (part 1, static):** `discover_native` adds a third entry source next to symbols/`jal` targets and
+  resume points: **code pointers found in the loaded image's data**. Every 4-aligned word in every loaded segment
+  (data and code — MIPS jump tables usually sit in `.rodata`, vtables in `.data`/`.rodata`) is a candidate if its
+  value is a 4-aligned address inside an executable segment that decodes to a non-reserved instruction and is **not
+  a delay slot** (the word before it is not a branch/jump). Two acceptance rules, both cheap and linear:
+  (a) **vtable/function pointer:** the target looks like a function start: the instructions before it end a
+  function (`jr ra` + its delay slot, or alignment `nop`s after that), or the target is already an entry;
+  (b) **jump table:** a run of ≥ 3 consecutive candidate words whose targets all lie inside one already discovered
+  function's address range. Both are iterated with the resume-point fixpoint (new entries can reveal new functions).
+- **Soundness:** an extra entry only splits a function (paths already stop at other entries and leave through the
+  normal exit to the dispatcher, as resume points do), so a false positive costs lifting time and a few exits,
+  never wrong results; `diverge` (D85) and `native_reports` still check the lifted code. Caps: at most
+  `max(4096, code words / 4)` data-derived entries (largest-evidence first is not needed: the cap is a DoS guard on
+  untrusted ELFs, not a heuristic), logged in the native JSON (`static_code_pointers`).
+- **Measure** on TyraCraft (owner-chosen ELF, D29): interpreted-instruction share and fallback count with
+  `run --native --profile` before/after, same pad script and VSync; result goes into STATUS.
+- **Rejected:** constant propagation of `lui`/`addiu`/`lw` before each `jr` (more exact for jump tables, misses
+  vtables, much more code); lifting jump tables into an IR `Switch` (IR has no indirect-jump terminator yet; later).
+- **Part 2 (open):** background learner thread during `--window` play (21c second half), after part 1 is measured.
