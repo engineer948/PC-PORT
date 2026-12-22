@@ -70,6 +70,21 @@ const MODE_TABLE: u32 = 4;
 /// (type 7, buttons + 2 sticks = 3 halfwords).
 pub const ID_DIGITAL: u8 = 0x41;
 pub const ID_DUALSHOCK: u8 = 0x73;
+/// DualShock 2 with button pressures switched on (type 7, 9 halfwords; D96).
+pub const ID_DUALSHOCK2: u8 = 0x79;
+
+/// `padGetButtonMask` answer of a pad with pressure-sensitive buttons (12
+/// pressures + 6 button/stick bytes); libpad's `padInfoPressMode` tests for
+/// exactly this value (D96).
+pub const PRESSURE_MASK: u32 = 0x3FFFF;
+/// `padSetButtonInfo` argument of `padEnterPressMode` (`padExitPressMode`: 0).
+const PRESS_ON: u32 = 0xFFF;
+/// Button bit of each pressure byte, in `padButtonStatus` order (data bytes
+/// 8..20): right, left, up, down, triangle, circle, cross, square, L1, R1,
+/// L2, R2.
+const PRESSURE_ORDER: [u16; 12] = [
+    0x0020, 0x0080, 0x0010, 0x0040, 0x1000, 0x2000, 0x4000, 0x8000, 0x0400, 0x0800, 0x0100, 0x0200,
+];
 
 /// Size of one DMA record (old padman) and of the reply buffer.
 pub const RECORD_SIZE: u32 = 64;
@@ -99,6 +114,24 @@ pub struct OpenPad {
     pub proto: Protocol,
     /// `padSetMainMode` lock argument (new records carry it).
     pub lock: u8,
+    /// Button pressures requested (`padEnterPressMode`, D96).
+    pub pressure: bool,
+}
+
+impl OpenPad {
+    /// Pressures are only sent in the DualShock main mode.
+    fn sends_pressure(&self) -> bool {
+        self.pressure && self.id == ID_DUALSHOCK
+    }
+
+    /// Controller id and data length of the records sent now.
+    fn wire_id_len(&self) -> (u8, u32) {
+        match self.id {
+            ID_DUALSHOCK if self.pressure => (ID_DUALSHOCK2, 20),
+            ID_DUALSHOCK => (ID_DUALSHOCK, 8),
+            id => (id, 4),
+        }
+    }
 }
 
 /// Button state fed to the game (active-low bit mask as the pad sends it;
@@ -345,9 +378,9 @@ impl Pads {
             }
             CMD_GET_PORTMAX => r[3] = 2,
             CMD_GET_SLOTMAX => r[3] = 1,
-            CMD_GET_BTNMASK => r[3] = 0,
-            // padSetButtonInfoResult: word 4; 0 = no pressure mode.
-            CMD_SET_BTNINFO => r[4] = 0,
+            CMD_GET_BTNMASK => r[3] = self.button_mask(port, slot),
+            // padSetButtonInfoResult: word 4; 1 = accepted.
+            CMD_SET_BTNINFO => r[4] = self.set_button_info(port, slot, w(3)),
             // padModeResult (word 5) for the mode/actuator queries.
             CMD_INFO_MODE => {
                 let id = self.find(port, slot).map_or(ID_DIGITAL, |p| p.id);
@@ -426,8 +459,8 @@ impl Pads {
             }
             NCMD_GET_PORTMAX => r[3] = 2,
             NCMD_GET_SLOTMAX => r[3] = 1,
-            NCMD_GET_BTNMASK => r[3] = 0,
-            NCMD_SET_BTNINFO => r[4] = 0,
+            NCMD_GET_BTNMASK => r[3] = self.button_mask(port, slot),
+            NCMD_SET_BTNINFO => r[4] = self.set_button_info(port, slot, w(3)),
             NCMD_SET_MMODE => r[5] = self.set_main_mode(port, slot, w(3), w(4)),
             NCMD_SET_ACTDIR | NCMD_SET_ACTALIGN | NCMD_SET_VREF => r[5] = 1,
             _ => r[3] = 0,
@@ -445,6 +478,7 @@ impl Pads {
             id: ID_DIGITAL,
             proto,
             lock: 0,
+            pressure: false,
         });
         let i = self.open.len() - 1;
         self.next_record(i)
@@ -461,6 +495,31 @@ impl Pads {
             Some(p) => {
                 p.id = if mode == 1 { ID_DUALSHOCK } else { ID_DIGITAL };
                 p.lock = lock as u8;
+                p.pressure &= p.id == ID_DUALSHOCK;
+                1
+            }
+            None => 0,
+        }
+    }
+
+    /// `padGetButtonMask`: a DualShock 2 in its DualShock mode has pressure
+    /// buttons; 0 in digital mode (UNVERIFIED) or for a pad not open (D96).
+    fn button_mask(&self, port: u32, slot: u32) -> u32 {
+        match self.find(port, slot) {
+            Some(p) if p.id == ID_DUALSHOCK => PRESSURE_MASK,
+            _ => 0,
+        }
+    }
+
+    /// `padSetButtonInfo`: switches the pressure bytes on or off (D96).
+    fn set_button_info(&mut self, port: u32, slot: u32, info: u32) -> u32 {
+        match self
+            .open
+            .iter_mut()
+            .find(|p| (p.port, p.slot) == (port, slot) && p.id == ID_DUALSHOCK)
+        {
+            Some(p) => {
+                p.pressure = info & PRESS_ON == PRESS_ON;
                 1
             }
             None => 0,
@@ -510,10 +569,16 @@ impl Pads {
         p.frame = p.frame.wrapping_add(1);
         let mut data = [0xFFu8; 32];
         data[0] = 0; // transfer ok
-        data[1] = p.id;
+        let (id, len) = p.wire_id_len();
+        data[1] = id;
         data[2..4].copy_from_slice(&input.buttons.to_le_bytes());
         data[4..8].copy_from_slice(&input.sticks);
-        let len: u32 = if p.id == ID_DUALSHOCK { 8 } else { 4 };
+        // A key is fully pressed or not at all.
+        if p.sends_pressure() {
+            for (b, bit) in data[8..20].iter_mut().zip(PRESSURE_ORDER) {
+                *b = if input.buttons & bit == 0 { 0xFF } else { 0 };
+            }
+        }
         if p.proto == Protocol::New {
             return (
                 p.area.wrapping_add(NEW_RECORD_SIZE * (p.frame & 1)),
@@ -548,7 +613,7 @@ fn new_record(p: &OpenPad, data: &[u8; 32], len: u32) -> Vec<u8> {
     // findPadRetries @92 = 0.
     rec[96..100].copy_from_slice(&len.to_le_bytes());
     rec[100] = 2; // modeConfig
-    rec[101] = p.id; // modeCurId
+    rec[101] = data[1]; // modeCurId
     rec[102] = 3; // model: DualShock 2
     rec[103] = 1; // buttonDataReady
     rec[104] = 2; // nrOfModes
@@ -570,6 +635,66 @@ mod tests {
         let mut v = words.to_vec();
         v.resize(32, 0);
         v
+    }
+
+    /// D96: TyraCraft reads "held" buttons from the pressure bytes. Without
+    /// them libpad leaves stale bytes in the game's buffer, so every button
+    /// looked held for ever (the player flew up by itself).
+    #[test]
+    fn pressure_mode_reports_held_buttons_and_their_release() {
+        for new in [false, true] {
+            let (open, mode, mask, info) = if new {
+                (
+                    NCMD_OPEN,
+                    NCMD_SET_MMODE,
+                    NCMD_GET_BTNMASK,
+                    NCMD_SET_BTNINFO,
+                )
+            } else {
+                (CMD_OPEN, CMD_SET_MMODE, CMD_GET_BTNMASK, CMD_SET_BTNINFO)
+            };
+            let mut p = Pads::default();
+            let call = |p: &mut Pads, w: &[u32]| {
+                if new {
+                    p.call_new(&req(w)).0
+                } else {
+                    p.call(&req(w)).0
+                }
+            };
+            let (off, len_at) = if new { (0, 96) } else { (8, 40) };
+            call(&mut p, &[open, 0, 0, 0, 0x1000]);
+            // Digital mode: no pressures.
+            assert_eq!(call(&mut p, &[mask, 0, 0])[3], 0);
+            assert_eq!(call(&mut p, &[info, 0, 0, 0xFFF])[4], 0);
+            call(&mut p, &[mode, 0, 0, 1, 3]);
+            assert_eq!(call(&mut p, &[mask, 0, 0])[3], 0x3FFFF);
+            assert_eq!(call(&mut p, &[mask, 1, 0])[3], 0); // not open
+            let rec = p.vsync()[0].1.clone();
+            assert_eq!((rec[off + 1], rec[len_at]), (0x73, 8));
+            assert_eq!(call(&mut p, &[info, 0, 0, 0xFFF])[4], 1);
+            // One button at a time: exactly its pressure byte is 0xFF.
+            for (i, name) in [
+                "right", "left", "up", "down", "triangle", "circle", "cross", "square", "l1", "r1",
+                "l2", "r2",
+            ]
+            .iter()
+            .enumerate()
+            {
+                p.input = PadInput::pressed(parse_buttons(name).unwrap());
+                let rec = p.vsync()[0].1.clone();
+                assert_eq!((rec[off + 1], rec[len_at]), (0x79, 20), "{name}");
+                let want: Vec<u8> = (0..12).map(|k| if k == i { 0xFF } else { 0 }).collect();
+                assert_eq!(rec[off + 8..off + 20], want[..], "{name}");
+            }
+            p.input = PadInput::default();
+            assert_eq!(p.vsync()[0].1[off + 8..off + 20], [0; 12]);
+            // Exit press mode; digital mode also drops the pressures.
+            assert_eq!(call(&mut p, &[info, 0, 0, 0])[4], 1);
+            assert_eq!(p.vsync()[0].1[len_at], 8);
+            call(&mut p, &[info, 0, 0, 0xFFF]);
+            call(&mut p, &[mode, 0, 0, 0, 3]);
+            assert_eq!(p.vsync()[0].1[len_at], 4);
+        }
     }
 
     #[test]
