@@ -1100,6 +1100,12 @@ mod tests {
     fn pointer_at_delay_slot_rejected() {
         let img = image(&two_functions(), &[(BASE + 8) as u32]);
         assert!(scan(&img, 100).is_empty());
+        // A delay slot breaks a jump-table run (it would lie inside the function).
+        let code = [
+            ADDIU_V0_1, ADDIU_V0_2, ADDIU_V0_3, ADDIU_V0_1, ADDIU_V0_2, JR_RA, 0,
+        ];
+        let t = |i: u64| (BASE + 4 * i) as u32;
+        assert!(scan(&image(&code, &[t(3), t(4), t(6)]), 100).is_empty());
     }
 
     #[test]
