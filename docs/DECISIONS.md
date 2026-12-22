@@ -1794,3 +1794,32 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - **Rejected:** constant propagation of `lui`/`addiu`/`lw` before each `jr` (more exact for jump tables, misses
   vtables, much more code); lifting jump tables into an IR `Switch` (IR has no indirect-jump terminator yet; later).
 - **Part 2 (open):** background learner thread during `--window` play (21c second half), after part 1 is measured.
+
+## D98 — 2026-12-22 — Port builder: `pc-port package` + `pc-port gui` (SCHEDULE 21d)
+- **Goal (owner 2026-12-18/22):** pick a game (ELF or own disc image + assets folder), choose defaults, press
+  Build → a folder that starts the game with a double click, native code included. CLI first, GUI on top of it,
+  same code path (every MCP/GUI action also exists in the CLI).
+- **`pc-port package <elf|iso> [--assets DIR] --out DIR [--name N] [--renderer software|vulkan] [--native|--no-native]
+  [--scale 1|2|4] [--upscale ..] [--cd-timing ..] [--zip]`** in `crates/cli/src/package.rs`, API
+  `build_package(&PackageOptions, &mut dyn FnMut(Progress)) -> Result<PackageReport>` (Progress = step name +
+  done/total, used by the GUI progress bar). Steps: validate input (same loaders as `run`), copy the game files
+  (ELF/ISO + assets tree, no symlinks followed, size-capped), write `pc-port-settings.txt` with the chosen defaults,
+  build the native library into `<out>/pcport-native/` (D84 cache layout, D97 static entries, so the package starts
+  native at once; failure → package still works with the interpreter, reported), copy the running `pc-port`
+  executable (`current_exe`) as `<name>[.exe]`, write `pc-port-package.txt` (format version, game file, relative
+  paths only). Optional `--zip` (crate `zip`, MIT, pinned, deflate only).
+- **Launcher mode:** `pc-port` started with **no arguments** and a valid `pc-port-package.txt` next to its own
+  executable runs `run <game> --window` with that package's settings, save dir `<out>/saves`. Double click works
+  on Windows (exe), Linux (plus a generated `<name>.desktop`) and macOS (a minimal `<name>.app` bundle wrapping the
+  folder; unsigned, README says how to open it). No AppImage/Flatpak per game yet (later, packaging/).
+- **Settings file grows:** `renderer = software|vulkan`, `native = on|off`, `cd_timing = ..` (defaults = today's
+  behaviour); `run` uses them when the flag is absent (flags still win). **F1 overlay** shows and changes them;
+  renderer/native changes say "applies at next start" (no live switch in this step).
+- **GUI `pc-port gui`:** `eframe`/`egui` (MIT/Apache-2.0), pinned exact versions compatible with our winit 0.30,
+  `glow` backend only (no wgpu), behind cargo feature `gui` (on in release packages). One window: game file + assets
+  pickers (text field + `rfd` file dialog only if it adds no non-Rust system dependency beyond what winit needs;
+  otherwise text fields), options = the settings above, output folder, Build button → `build_package` on a worker
+  thread with a progress bar and a log, then "Open folder"/"Play". Shows the legal line: the package contains the
+  user's own game, for personal use; PC-PORT ships no game data.
+- **Rejected:** a separate launcher binary (two executables to keep in sync), Tauri/web UI (Node toolchain), our own
+  Vulkan-drawn UI (too much work for a form).
