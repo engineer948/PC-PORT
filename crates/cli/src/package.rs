@@ -265,7 +265,7 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// A valid default name made from a file stem.
-fn default_name(stem: &str) -> String {
+pub fn default_name(stem: &str) -> String {
     let s: String = stem
         .chars()
         .map(|c| {

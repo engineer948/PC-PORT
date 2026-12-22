@@ -16,6 +16,10 @@ mod capture;
 mod disc;
 mod fps;
 mod gamepad;
+#[cfg(feature = "gui")]
+mod gui;
+#[cfg(feature = "gui")]
+mod gui_state;
 mod host_audio;
 mod keys;
 mod overlay;
@@ -298,6 +302,9 @@ enum Cmd {
         #[arg(long, conflicts_with = "no_native")]
         cc: Option<String>,
     },
+    /// Open the port builder window (D98): pick a game, choose defaults,
+    /// press Build. Needs a build with the `gui` cargo feature.
+    Gui,
     /// Build a self-contained game folder (D98): the game file, its assets,
     /// chosen defaults, the native library and a copy of this executable.
     /// Starting that executable without arguments plays the game.
@@ -431,6 +438,43 @@ fn launch(l: &package::Launch) -> Result<ExitCode> {
     run_ps2(&Workspace::unconfined(), &game, launch_run_opts(l))
 }
 
+/// Whether starting without a package should open the port builder:
+/// no arguments, no package manifest next to the executable (launcher mode
+/// has priority), a build with the `gui` feature, and a display.
+fn wants_gui(arg_count: usize, has_package: bool, gui_built: bool, display: bool) -> bool {
+    arg_count == 1 && !has_package && gui_built && display
+}
+
+/// Whether a window can be opened: always on Windows and macOS, on other
+/// systems when `DISPLAY` or `WAYLAND_DISPLAY` is set.
+fn display_available(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        return true;
+    }
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|k| env(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// `pc-port gui`.
+#[cfg(feature = "gui")]
+fn run_gui() -> ExitCode {
+    match gui::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `pc-port gui` in a build without the `gui` feature.
+#[cfg(not(feature = "gui"))]
+fn run_gui() -> ExitCode {
+    eprintln!("this build has no GUI (cargo feature `gui`)");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     // Started without arguments next to a package manifest: play the game
     // (double click). Otherwise the normal command line.
@@ -445,7 +489,18 @@ fn main() -> ExitCode {
                     }
                 };
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // No package next to us: a double click on a GUI build
+                // opens the port builder instead of printing usage.
+                if wants_gui(
+                    1,
+                    false,
+                    cfg!(feature = "gui"),
+                    display_available(&|k| std::env::var_os(k)),
+                ) {
+                    return run_gui();
+                }
+            }
             Err(e) => {
                 eprintln!("error: {e:#}");
                 return ExitCode::from(2);
@@ -774,6 +829,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             return run_ps2(&ws, &file, opts);
         }
+        Cmd::Gui => return Ok(run_gui()),
         Cmd::Package {
             game,
             assets,
@@ -1955,6 +2011,34 @@ fn read_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_opens_only_without_arguments_package_and_with_display() {
+        assert!(wants_gui(1, false, true, true));
+        assert!(!wants_gui(2, false, true, true), "arguments given");
+        assert!(
+            !wants_gui(1, true, true, true),
+            "launcher mode has priority"
+        );
+        assert!(!wants_gui(1, false, false, true), "no gui feature");
+        assert!(!wants_gui(1, false, true, false), "no display");
+    }
+
+    #[test]
+    fn display_detection_reads_the_environment() {
+        let none = |_: &str| None;
+        let x11 = |k: &str| (k == "DISPLAY").then(|| std::ffi::OsString::from(":0"));
+        let wl = |k: &str| (k == "WAYLAND_DISPLAY").then(|| std::ffi::OsString::from("wayland-0"));
+        let empty = |_: &str| Some(std::ffi::OsString::new());
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(display_available(&none));
+        } else {
+            assert!(!display_available(&none));
+            assert!(!display_available(&empty));
+            assert!(display_available(&x11));
+            assert!(display_available(&wl));
+        }
+    }
 
     #[test]
     fn unthrottled_requires_window() {

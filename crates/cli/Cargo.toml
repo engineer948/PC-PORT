@@ -33,12 +33,18 @@ winit.workspace = true
 raw-window-handle.workspace = true
 gilrs = { workspace = true, optional = true }
 cpal = { workspace = true, optional = true }
+eframe = { version = "=0.33.3", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"], optional = true }
+egui = { version = "=0.33.3", default-features = false, optional = true }
+rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal", "tokio"], optional = true }
 
 [features]
 # Host gamepad input (D73); needs libudev headers on Linux.
 gamepad = ["dep:gilrs"]
 # Host audio output (D75); needs ALSA headers (libasound2-dev / alsa-lib-devel) on Linux.
 audio = ["dep:cpal"]
+# Port builder window (D98): egui on the glow (OpenGL) backend, sharing the workspace winit 0.30;
+# native file dialogs via rfd (xdg-desktop-portal on Linux, no GTK).
+gui = ["dep:eframe", "dep:egui", "dep:rfd"]
 
 [dev-dependencies]
 pc-port-platform-ps2 = { path = "../platform-ps2", features = ["testutil"] }
