@@ -194,3 +194,144 @@ fn rewritten_micro_memory_is_decoded_again() {
         }
     }
 }
+
+/// Lower word biased towards the D95 pipeline: FDIV ops, WAITQ, vf loads,
+/// moves and stores on a handful of registers, so FDIV-busy stalls, WAITQ
+/// stalls and vf read-after-write stalls happen constantly.
+fn pipeline_lower(r: &mut Rng) -> u32 {
+    let reg = |r: &mut Rng| r.below(5) as u32;
+    let sp2 = |code: u32, f4: u32, t: u32, s: u32| {
+        0x8000_0000 | f4 << 21 | t << 16 | s << 11 | (code >> 2) << 6 | 0x3C | (code & 3)
+    };
+    match r.below(10) {
+        0 | 1 => sp2(0x38 + r.below(3) as u32, r.below(16) as u32, reg(r), reg(r)),
+        2 => sp2(0x3B, 0, 0, 0),                            // WAITQ
+        3 => sp2(0x30, r.below(16) as u32, reg(r), reg(r)), // MOVE
+        4 => sp2(0x31, r.below(16) as u32, reg(r), reg(r)), // MR32
+        // LQ / SQ ft|fs, 0(vi0..vi3) + small imm
+        5 => {
+            (r.below(16) as u32) << 21
+                | reg(r) << 16
+                | (r.below(4) as u32) << 11
+                | r.below(8) as u32
+        }
+        6 => {
+            0x01 << 25
+                | (r.below(16) as u32) << 21
+                | (r.below(4) as u32) << 16
+                | reg(r) << 11
+                | r.below(8) as u32
+        }
+        7 => sp2(0x3C, r.below(4) as u32, r.below(4) as u32, reg(r)), // MTIR
+        _ => isa::LOWER_NOP,
+    }
+}
+
+/// Upper word biased towards Q readers and FMAC writers of few registers.
+fn pipeline_upper(r: &mut Rng) -> u32 {
+    let reg = |r: &mut Rng| r.below(5) as u8;
+    let dest = r.below(16) as u8;
+    let u = match r.below(8) {
+        0 | 1 => isa::arith(
+            isa::VuArith::Mul,
+            isa::VuSrc::Q,
+            false,
+            dest,
+            reg(r),
+            reg(r),
+            0,
+        ),
+        2 => isa::arith(
+            isa::VuArith::Madd,
+            isa::VuSrc::Vec,
+            false,
+            dest,
+            reg(r),
+            reg(r),
+            reg(r),
+        ),
+        3 => isa::arith(
+            isa::VuArith::Add,
+            isa::VuSrc::Bc(r.below(4) as u8),
+            false,
+            dest,
+            reg(r),
+            reg(r),
+            reg(r),
+        ),
+        4 => isa::arith(
+            isa::VuArith::Op,
+            isa::VuSrc::Vec,
+            r.below(2) == 0,
+            isa::DEST_XYZ,
+            reg(r),
+            reg(r),
+            reg(r),
+        ),
+        5 => Upper::Clip {
+            fs: reg(r),
+            ft: reg(r),
+        },
+        6 => Upper::Un {
+            op: UnOp::Abs,
+            dest,
+            ft: reg(r),
+            fs: reg(r),
+        },
+        _ => Upper::Nop,
+    };
+    let mut w = encode_upper(&u);
+    if r.below(60) == 0 {
+        w |= isa::BIT_E;
+    }
+    w
+}
+
+/// D95 timing: random hazard-dense programs, fast vs reference after every
+/// pair (the state includes the cycle clock, the pending Q and the per-lane
+/// vf ready cycles), and through `run` with a budget that ends mid-program.
+#[test]
+fn pipeline_timing_matches_reference_on_hazard_dense_programs() {
+    let mut r = Rng(0xD95_D95_D95);
+    let (mut stalls, mut q_landed) = (0u64, 0u64);
+    for case in 0..800 {
+        let kind = if case % 3 == 0 {
+            VuKind::Vu0
+        } else {
+            VuKind::Vu1
+        };
+        let mut a = random_vu(&mut r, kind);
+        for p in 0..48 {
+            let (l, u) = (pipeline_lower(&mut r), pipeline_upper(&mut r));
+            a.put_pair(8 * p, l, u);
+        }
+        a.start(8 * r.below(8) as u32);
+        let mut b = a.clone();
+        for _ in 0..200 {
+            let (c0, q0) = (a.cycles(), a.q_in_flight());
+            let (x, y) = (a.step(), b.step_reference());
+            assert_eq!(x, y, "case {case}");
+            assert_eq!(a, b, "case {case}");
+            stalls += a.cycles() - c0 - 1;
+            if q0.is_some() && a.q_in_flight().is_none() {
+                q_landed += 1;
+            }
+            if x != Ok(true) {
+                break;
+            }
+        }
+        // Resume through `run` in small budgets (state carried across calls).
+        let mut c = a.clone();
+        let mut d = a.clone();
+        if c.running {
+            for _ in 0..4 {
+                let (x, y) = (c.run(7), d.run_reference(7));
+                assert_eq!(x, y, "case {case} run");
+                assert_eq!(c, d, "case {case} run");
+            }
+        }
+    }
+    // The generator must really exercise the timing paths.
+    assert!(stalls > 20_000, "stall cycles {stalls}");
+    assert!(q_landed > 2_000, "pending Q results written {q_landed}");
+}

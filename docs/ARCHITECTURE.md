@@ -32,8 +32,9 @@ crates/
   arch-toy/    Phase-0 toy CPU: isa, interp (oracle), discover, lift, format (.toy), asm, fuzz
   arch-mips/   R5900 integer core: isa, interp (oracle), discover, lift, fuzz; mmi (MMI lane ops oracle, D65), mmi2 (MMI part 2 oracle: permutes, shifts, HI/LO ops, SA, D66)
   arch-vu/     VU micro mode (VU0/VU1, D59–D61): isa (pair decoder), interp (oracle `Vu`, pc/npc delay slots,
-               Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
+               Q/P/R/flags, `top`/`itop` for VIF1, XGKICK → `gif_out`), disasm; D95 cycle clock: Q latency 7/13, FDIV-busy/WAITQ/FMAC (4) stalls, per-lane `vf_ready`, written twice (fast + interp_reference); upper ops + FDIV via ir::ps2vu, EFU via ir::ps2float
   runtime-ps2/ PS2 hybrid runtime: Machine (32 MiB RAM, interpreter run loop), hle (EE syscall hook),
+               perf (COP0 performance counters PCR0/PCR1 advanced by retired instructions under PCCR CTE/event/mode bits; interp_loop per step, native per chunk, D95),
                fileio (FILEIO server: asset root read-only + writable save overlay, dirs, D42/D69; `cdrom0:` reads the disc image when one is given, D91),
                iso9660 (user-supplied disc image: own ECMA-119 reader, cooked 2048 / raw 2352 sectors, opened per access; `build` = test-image writer, D91),
                cdvd (cdvdfsv RPC HLE on the image: init, disk ready, search file incl. layer 1, sector reads 2048/2328/2340, GETTOC, S-commands; served from iop, D91/D92; D92 timing: `Served::due` → `HleIop::delayed` → released by `service_interrupts`, `next_event` includes the first due clock),

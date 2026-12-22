@@ -19,8 +19,9 @@
 //! - overflow saturates to ±max (`sign | 0x7FFF_FFFF`), underflow gives ±0;
 //! - an exact zero sum is +0 unless both operands are -0;
 //! - x / 0 gives ±max with the sign of `sign(x) ^ sign(0)` (also for 0 / 0);
-//! - sqrt uses |x|; rsqrt(a, b) = a / sqrt(b), both steps rounded to
-//!   nearest (hardware differs in some last-bit cases, D93);
+//! - sqrt uses |x|; rsqrt(a, b) = a × (1 / sqrt(b)): sqrt and the
+//!   reciprocal rounded to nearest, the product truncated (D95, fits all
+//!   real-PS2 RSQRT lines; a zero root keeps the DIV rule);
 //! - MAX/MIN compare the bit patterns as sign-magnitude integers (-0 < +0,
 //!   denormals by value; D93).
 //!
@@ -270,9 +271,23 @@ pub fn sqrt(a: u32) -> u32 {
     norm_rn(0, ue / 2 + 127, r, 8, r * r != v)
 }
 
+/// RSQRT (D95): `a × RN(1 / RN(sqrt(b)))` with a truncating product. A Python
+/// scan over the 20 finite real-PS2 lines (ps2autotests `cpu/ee_fpu/sqrt`)
+/// rejected `a / sqrt(b)` in every rounding combination and every single
+/// rounding of the exact value; this one fits all of them (3/√3 = 0x3FDDB3D7,
+/// MAX/√MAX = 0x5FB504F2, 1/√25 = 0x3E4CCCCD, 1/√0x7F800001 = 0x1F800000).
+/// The hardware's real datapath is unknown (UNVERIFIED model). A zero root
+/// keeps the DIV rule (`sign(a) | max`).
 pub fn rsqrt(a: u32, b: u32) -> u32 {
-    div(a, sqrt(b))
+    let r = sqrt(b);
+    if r == 0 {
+        return div(a, r);
+    }
+    mul(a, div(ONE_F, r))
 }
+
+/// 1.0f.
+const ONE_F: u32 = 0x3F80_0000;
 
 /// CVT.S.W: signed 32-bit integer → float, truncated.
 pub fn cvt_s_w(a: u32) -> u32 {
@@ -532,6 +547,20 @@ mod tests {
         assert_eq!(sqrt(MAX), 0x5FB5_04F3);
         assert_eq!(sqrt(0xDEAD_BEEF), 0x4F15_2108);
         assert_eq!(rsqrt(ONE, f(25.0)), 0x3E4C_CCCD);
+        // RSQRT last bits from real-PS2 output (D95).
+        assert_eq!(rsqrt(f(3.0), f(3.0)), 0x3FDD_B3D7);
+        assert_eq!(rsqrt(f(2.0), f(2.0)), 0x3FB5_04F3);
+        assert_eq!(rsqrt(MAX, MAX), 0x5FB5_04F2);
+        assert_eq!(rsqrt(0xFFFF_FFFF, MAX), 0xDFB5_04F2);
+        assert_eq!(rsqrt(ONE, 0x3FFF_FFFF), 0x3F35_04F3);
+        assert_eq!(rsqrt(ONE, MAX), 0x1F35_04F3);
+        assert_eq!(rsqrt(ONE, 0x7F80_0001), 0x1F80_0000);
+        assert_eq!(rsqrt(f(5.0), f(25.0)), ONE);
+        assert_eq!(rsqrt(0x3FFF_FFFF, ONE), 0x3FFF_FFFF);
+        assert_eq!(rsqrt(0x7F80_0001, ONE), 0x7F80_0001);
+        assert_eq!(rsqrt(0, 0), MAX);
+        assert_eq!(rsqrt(SIGN, 0), 0xFFFF_FFFF);
+        assert_eq!(rsqrt(0, ONE), 0);
         // MAX/MIN on signed zeros.
         assert_eq!(max(SIGN, 0), 0);
         assert_eq!(min(0, SIGN), SIGN);

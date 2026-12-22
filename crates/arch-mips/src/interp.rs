@@ -249,7 +249,7 @@ pub fn step_bus(
     if op.is_branch() {
         // A branch in a delay slot is not a trap on the R5900 (D94): the
         // classic pc/npc rules below give the real-PS2 results.
-        return branch(image, st, pc, &op);
+        return branch(image, &mut MemBus { mm, bus }, st, pc, &op);
     }
     match exec(&mut MemBus { mm, bus }, st, &op) {
         Ok(()) => {
@@ -631,6 +631,24 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
             let v = gpr(st, rt) as u32 as u64;
             st.regs[crate::cop0(rd).0 as usize] = v;
         }
+        Op::Mfps { rt, .. } => {
+            let v = st.reg(crate::PCCR);
+            set_gpr(st, rt, sx32(v));
+        }
+        Op::Mtps { rt, reg } => {
+            if reg == 0 {
+                let v = gpr(st, rt) as u32 & crate::PCCR_MASK;
+                st.regs[crate::PCCR.0 as usize] = v as u64;
+            }
+        }
+        Op::Mfpc { rt, reg } => {
+            let v = st.reg(crate::pcr(reg));
+            set_gpr(st, rt, sx32(v));
+        }
+        Op::Mtpc { rt, reg } => {
+            let v = gpr(st, rt) as u32 as u64;
+            st.regs[crate::pcr(reg).0 as usize] = v;
+        }
         Op::Mfhi { rd } => {
             let v = st.reg(HI);
             set_gpr(st, rd, v);
@@ -857,6 +875,7 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         Op::Br2 { .. }
         | Op::Br1 { .. }
         | Op::Bc1 { .. }
+        | Op::Bc0 { .. }
         | Op::J { .. }
         | Op::Jr { .. }
         | Op::Jalr { .. } => {
@@ -1043,7 +1062,7 @@ fn vu_upper(
 /// `cpu/ee/branchdelay`). Quirk measured on a real PS2 (`cpu/ee_fpu/
 /// branchdelay`): a taken non-likely BC1T/BC1F whose slot holds a branch acts
 /// as not taken, see [`bc1_slot_quirk`].
-fn branch(image: &CodeImage, st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
+fn branch(image: &CodeImage, m: &mut MemBus, st: &mut GuestState, pc: u32, op: &Op) -> StepResult {
     // Link value: pc + 8, sign-extended to 64 bits.
     let link_val = sx32(pc.wrapping_add(8) as u64);
     // (taken, target, likely, link register or None)
@@ -1080,6 +1099,19 @@ fn branch(image: &CodeImage, st: &mut GuestState, pc: u32, op: &Op) -> StepResul
         }
         Op::Bc1 { op, off } => {
             let c = st.reg(crate::FCR31) as u32 & crate::FCR31_C != 0;
+            let (cond, likely) = match op {
+                Bc1::F => (!c, false),
+                Bc1::T => (c, false),
+                Bc1::Fl => (!c, true),
+                Bc1::Tl => (c, true),
+            };
+            (cond, isa::branch_target(pc, off), likely, None)
+        }
+        Op::Bc0 { op, off } => {
+            // CPCOND, read from the DMAC registers (D95): PCR first.
+            let pcr = m.read(st, crate::DMAC_D_PCR as u64, 4) as u32;
+            let stat = m.read(st, crate::DMAC_D_STAT as u64, 4) as u32;
+            let c = (!pcr | stat) & crate::CPCOND_MASK == crate::CPCOND_MASK;
             let (cond, likely) = match op {
                 Bc1::F => (!c, false),
                 Bc1::T => (c, false),

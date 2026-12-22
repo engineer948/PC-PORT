@@ -23,7 +23,7 @@ use pc_port_arch_mips::isa::{self, Br1, Op};
 use pc_port_arch_mips::{discover, lift, MipsArch, TRAP_SYSCALL};
 use pc_port_codegen_c::{emit_module_with, fn_symbol, EmitOptions};
 use pc_port_core::{Arch, CodeImage, FunctionInfo};
-use pc_port_ir::{Endian, Function, MemModel};
+use pc_port_ir::{Endian, Function, Inst, MemModel};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -87,7 +87,10 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
             // Loop back edges: after the loop's exit (`clk >= clk_limit`) the
             // dispatcher resumes natively at the loop header (D83).
             match isa::decode(w) {
-                Op::Br1 { off, .. } | Op::Br2 { off, .. } | Op::Bc1 { off, .. }
+                Op::Br1 { off, .. }
+                | Op::Br2 { off, .. }
+                | Op::Bc1 { off, .. }
+                | Op::Bc0 { off, .. }
                     if isa::branch_target(pc, off) <= pc =>
                 {
                     out.insert(isa::branch_target(pc, off) as u64);
@@ -104,7 +107,10 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
                 .is_some_and(|sw| matches!(isa::decode(sw), Op::Syscall { .. }));
             if slot_is_syscall {
                 match op {
-                    Op::Br1 { off, .. } | Op::Br2 { off, .. } | Op::Bc1 { off, .. } => {
+                    Op::Br1 { off, .. }
+                    | Op::Br2 { off, .. }
+                    | Op::Bc1 { off, .. }
+                    | Op::Bc0 { off, .. } => {
                         out.insert(isa::branch_target(pc, off) as u64);
                     }
                     Op::J { index, .. } => {
@@ -134,6 +140,18 @@ pub fn discover_native(image: &CodeImage, known: &BTreeSet<u64>) -> Vec<Function
     funcs
 }
 
+/// True if the lifted code writes PCCR or reads or writes PCR0/PCR1 (MTPS,
+/// MFPC, MTPC). The runtime counts once per native chunk (D95), which is only
+/// exact while a chunk neither changes PCCR nor looks at the counters.
+fn changes_counters(f: &Function) -> bool {
+    use pc_port_arch_mips::{PCCR, PCR0, PCR1};
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| match *i {
+        Inst::GetReg { reg, .. } => reg == PCR0 || reg == PCR1,
+        Inst::SetReg { reg, .. } => [PCCR, PCR0, PCR1].contains(&reg),
+        _ => false,
+    })
+}
+
 type Lifted = (Vec<Function>, Vec<u64>, pc_port_ir::RegFile, MemModel);
 
 /// Discovers and lifts every function (sorted by entry); the second value
@@ -148,6 +166,8 @@ fn lift_all(image: &CodeImage, known: &BTreeSet<u64>) -> Result<Lifted, BuildErr
     let mut lift_failures = Vec::new();
     for f in discover_native(image, known) {
         match lift::lift(image, &f) {
+            // Left to the interpreter: see `changes_counters`.
+            Ok(func) if changes_counters(&func) => {}
             Ok(func) => lifted.push(func),
             Err(_) => lift_failures.push(f.entry),
         }

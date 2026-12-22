@@ -1717,3 +1717,43 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93. 25/52 → see ST
 - **Result: 47/52 ps2autotests pass** (was 25 this morning, D93's 22/30 on the first 30). Open: `cpu/ee_fpu/sqrt`
   (RSQRT), `vu/lower/fdivdelay` (Q pipeline), `vu/lower/efu`, `cpu/ee_cop0/performance`, `dma/dmac/cpcond` (needs
   BC0F/BC0T reading DMAC CPCOND = `(~PCR.CPC | STAT.CIS) & 0x3FF == 0x3FF`, fits the 6 expected lines).
+
+## D95 — 2026-12-22 — Hardware truth 3: BC0 on DMAC CPCOND, COP0 performance counters, VU Q/FMAC timing (SCHEDULE 21b)
+Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the day 47/52.
+- **BC0F/BC0T/BC0FL/BC0TL** (COP0 `rs = 8`, `rt` 0..3 like BC1): condition = DMAC CPCOND =
+  `((~D_PCR | D_STAT) & 0x3FF) == 0x3FF` (D_PCR 0x1000_E020 bits 0..9 = CPC, D_STAT 0x1000_E010 bits 0..9 = CIS).
+  Fits all 6 `dma/dmac/cpcond` lines (initial PCR 0 → true; CPC9 set → false; CIS9 after the DMA → true; …).
+  Oracle: two 32-bit reads through the memory interface (`Mem::read`, so the device bus in runs); lifter: the same
+  two IR loads (bus mode in native code), so the difftests compare them. The D94 BC1 quirk ("taken BC1 with a branch
+  in its slot acts as not taken") is NOT extended to BC0 (no data). Rejected: a `cpcond` pseudo-register updated by
+  the runtime (two copies of DMAC state, stale between device writes).
+- **COP0 performance counters** (`cpu/ee_cop0/performance`): MFPS/MTPS (PCCR) and MFPC/MTPC (PCR0/PCR1) are MF0/MT0
+  of rd 25 with the low 11 bits = `reg << 1 | pc` (encoding confirmed on the gcc 3.2.3 build). Real: PCCR keeps only
+  bits `0x800F_FBFE` (0x7FFF_FFFF reads 0x000F_FBFE); MTPS with reg ≠ 0 is a no-op, MFPS with any reg reads PCCR;
+  MFPC/MTPC with an even reg = PCR0, odd = PCR1 (32-bit values). Three new RegIds (`pccr`, `pcr0`, `pcr1`) at the end
+  of the register file; the CPU core only moves them. **Counting belongs to the runtime** (like Count, D31): while
+  `PCCR.CTE` is set, counter n advances by the retired instructions when its EVENT field is 1 (processor cycle) and
+  the mode bit of the current mode is set (EXL bit if Status.EXL, else K/S/U by Status.KSU). Other events do not
+  count (UNVERIFIED: instruction = cycle, no overflow interrupt, no other events).
+- **Counting details (Sonnet):** functions containing MTPS/MFPC/MTPC stay interpreted (`native.rs changes_counters`),
+  because native chunks are counted once per chunk (`runtime-ps2/src/perf.rs`); standalone ports count the `clk`
+  delta in `PortRt::set_regs`. `mfc0 rt, $25` is the same word as `mfps rt, 0` and now decodes as MFPS. New RegIds
+  `pccr` 230, `pcr0` 231, `pcr1` 232. The enabling MTPS is not counted, the disabling one is (UNVERIFIED); ERL ignored.
+- **FPU RSQRT = `a × RN(1 / RN(sqrt b))`, product truncated** (`ps2float::rsqrt`, `pcp_f_rsqrt`; zero root keeps the
+  DIV rule). A Python scan (sqrt/reciprocal/product roundings × 24..31 bits) over the 20 finite real-PS2 lines: this
+  and a few near variants fit all; `a / sqrt(b)` in any rounding combination and any single rounding of the exact
+  value do not (3/√3 = 0x3FDDB3D7 needs ≈ RZ, 1/√25 = 0x3E4CCCCD needs RN, 1/√0x7F800001 = 0x1F800000 needs the
+  rounded root). Shared with the VU (all VU suites unchanged). The real datapath is unknown (UNVERIFIED).
+- **VU Q/FMAC pipeline** (`vu/lower/fdivdelay`, Opus agent; `arch-vu` both interpreters): time = a per-VU **cycle
+  clock** (one pair per cycle plus stall cycles); register values are still written at once, only the clock waits —
+  enough because only Q and the clip flag can see timing. DIV/SQRT write Q 7 cycles after issue, RSQRT 13 (single
+  delayed: first new value at the 7th/13th following pair); a second DIV/SQRT/RSQRT stalls until the pending result
+  lands; WAITQ stalls its whole pair (its upper op sees the new Q, an upper op paired with DIV sees the old one); a
+  pair reading a VF lane written by an FMAC op stalls until write + 4 cycles, and stall cycles count toward Q
+  latency ("stalled (n)": only FMAC latency 4 fits together with DIV 7). Per-lane `vf_ready`, per-pair read/write
+  footprints cached at decode. The constants and footprints are written twice (fast + reference) on purpose so
+  `fast_vs_reference` catches a single-side change. UNVERIFIED: lower ops writing VF (LQ*, MOVE, MR32, MFIR, MFP,
+  RGET/RNEXT) also use latency 4; ACC/integer hazards, P/EFU timing not modelled; status D/I set at issue; clip
+  latency now counts stall cycles; a pending Q is written at program end/`start()`. Macro mode (arch-mips) unchanged.
+- **Result: 51/52 ps2autotests pass** (47 this morning). Open: `vu/lower/efu` (ESIN/EATAN/EATANxy/EATANxz/EEXP missing
+  — the suite traps on the first EATAN, so the other EFU lines are not checked yet).

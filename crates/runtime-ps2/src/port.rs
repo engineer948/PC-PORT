@@ -85,6 +85,8 @@ impl PortRt {
     /// Copies registers in register-file order (values are masked to their
     /// type) and takes over the native code's instruction clock (D83).
     pub fn set_regs(&mut self, regs: &[u64]) {
+        // `state` still holds the clock the C side last got back.
+        let before = self.m.state.reg(pc_port_arch_mips::CLK);
         for (i, &v) in regs.iter().enumerate().take(self.m.rf.len()) {
             self.m
                 .state
@@ -92,6 +94,8 @@ impl PortRt {
         }
         let clk = self.m.state.reg(pc_port_arch_mips::CLK);
         self.hs.intc.clock = self.hs.intc.clock.max(clk);
+        // Instructions native code retired since then (D95).
+        crate::perf::count(&mut self.m.state, clk.saturating_sub(before));
     }
 
     /// Instruction count at which native code must call the runtime again:
@@ -209,6 +213,7 @@ impl PortRt {
     /// Handles a `SYSCALL` trap returned by lifted code.
     pub fn syscall(&mut self) -> PortAction {
         // Lifted code does not count the trapping SYSCALL; interp_loop does.
+        crate::perf::count(&mut self.m.state, 1);
         self.hs.intc.clock += 1;
         self.hs.devices.clock = self.hs.intc.clock;
         let mask = self.m.mm.mask();
@@ -301,5 +306,27 @@ impl PortRt {
     /// Flushes guest output (call before the port exits).
     pub fn flush() {
         let _ = std::io::stdout().lock().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pc_port_arch_mips::{CLK, PCCR, PCR0};
+
+    /// A port's native code only advances `clk`; the performance counters
+    /// (D95) get the difference when the registers come back.
+    #[test]
+    fn set_regs_counts_native_instructions() {
+        let mut rt = PortRt::new(Vec::new(), 0x10_0000);
+        let mut regs = rt.regs().to_vec();
+        regs[PCCR.0 as usize] = 0x8000_0000 | 0x1E | 1 << 5;
+        regs[CLK.0 as usize] = 100;
+        rt.set_regs(&regs);
+        let before = rt.state().reg(PCR0);
+        let mut regs = rt.regs().to_vec();
+        regs[CLK.0 as usize] = 107;
+        rt.set_regs(&regs);
+        assert_eq!(rt.state().reg(PCR0) - before, 7);
     }
 }

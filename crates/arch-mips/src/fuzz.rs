@@ -60,6 +60,13 @@ pub enum Kind {
     Cfc2,
     Ctc2,
     Bc1(Bc1),
+    /// DMAC CPCOND branches (D95).
+    Bc0(Bc1),
+    /// COP0 performance counters (D95).
+    Mfps,
+    Mtps,
+    Mfpc,
+    Mtpc,
     Qmfc2,
     Qmtc2,
     Mfhi1,
@@ -240,6 +247,8 @@ pub fn all_kinds() -> Vec<Kind> {
     v.extend([VuIalu::Add, VuIalu::Sub, VuIalu::And, VuIalu::Or].map(K::VuIalu));
     v.extend([K::VuIaddi, K::VuCallms, K::VuCallmsr, K::Cfc2, K::Ctc2]);
     v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc1));
+    v.extend([Bc1::F, Bc1::T, Bc1::Fl, Bc1::Tl].map(K::Bc0));
+    v.extend([K::Mfps, K::Mtps, K::Mfpc, K::Mtpc]);
     v.extend(
         [
             Mem::Lb,
@@ -382,6 +391,11 @@ impl Kind {
             Kind::Cfc2 => "cfc2",
             Kind::Ctc2 => "ctc2",
             Kind::Bc1(o) => isa::bc1_name(o),
+            Kind::Bc0(o) => isa::bc0_name(o),
+            Kind::Mfps => "mfps",
+            Kind::Mtps => "mtps",
+            Kind::Mfpc => "mfpc",
+            Kind::Mtpc => "mtpc",
             Kind::Qmfc2 => "qmfc2",
             Kind::Qmtc2 => "qmtc2",
             Kind::Mfhi1 => "mfhi1",
@@ -431,6 +445,7 @@ impl Kind {
             Kind::Br2(_)
                 | Kind::Br1(_)
                 | Kind::Bc1(_)
+                | Kind::Bc0(_)
                 | Kind::J
                 | Kind::Jal
                 | Kind::Jr
@@ -467,8 +482,13 @@ impl Kind {
             Kind::Mflo => Op::Mflo { rd },
             Kind::Mthi => Op::Mthi { rs },
             Kind::Mtlo => Op::Mtlo { rs },
-            Kind::Mfc0 => Op::Mfc0 { rt, rd },
-            Kind::Mtc0 => Op::Mtc0 { rt, rd },
+            // rd 25 is the performance counters' encoding (D95).
+            Kind::Mfc0 => Op::Mfc0 { rt, rd: not25(rd) },
+            Kind::Mtc0 => Op::Mtc0 { rt, rd: not25(rd) },
+            Kind::Mfps => Op::Mfps { rt, reg: preg(rng) },
+            Kind::Mtps => Op::Mtps { rt, reg: preg(rng) },
+            Kind::Mfpc => Op::Mfpc { rt, reg: preg(rng) },
+            Kind::Mtpc => Op::Mtpc { rt, reg: preg(rng) },
             Kind::Mfc1 => Op::Mfc1 { rt, fs: rd },
             Kind::Mtc1 => Op::Mtc1 { rt, fs: rd },
             // FPU register fields: mostly a small set (data dependencies and
@@ -560,6 +580,7 @@ impl Kind {
                 il: rng.below(2) == 1,
             },
             Kind::Bc1(op) => Op::Bc1 { op, off },
+            Kind::Bc0(op) => Op::Bc0 { op, off },
             Kind::Mfhi1 => Op::Mfhi1 { rd },
             Kind::Mflo1 => Op::Mflo1 { rd },
             Kind::Mthi1 => Op::Mthi1 { rs },
@@ -658,6 +679,23 @@ fn reg(r: &mut SplitMix64) -> u8 {
     }
 }
 
+fn not25(rd: u8) -> u8 {
+    if rd == 25 {
+        24
+    } else {
+        rd
+    }
+}
+
+/// A performance register number: mostly 0 (MTPS ignores the others), 1, any.
+fn preg(r: &mut SplitMix64) -> u8 {
+    match r.below(4) {
+        0 | 1 => 0,
+        2 => 1,
+        _ => r.below(32) as u8,
+    }
+}
+
 /// A vector register: vf0 about one time in eight, else mostly a few low
 /// registers so operands collide often.
 fn vfreg(r: &mut SplitMix64) -> u8 {
@@ -740,6 +778,10 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
                     | Kind::Mtlo
                     | Kind::Mfc0
                     | Kind::Mtc0
+                    | Kind::Mfps
+                    | Kind::Mtps
+                    | Kind::Mfpc
+                    | Kind::Mtpc
                     | Kind::Mfc1
                     | Kind::Mtc1
                     | Kind::Cfc1
@@ -765,7 +807,7 @@ fn pick_kind(rng: &mut SplitMix64, kinds: &[Kind]) -> Kind {
             )
         }),
         66..=83 => in_cat(rng, &|k| {
-            matches!(k, Kind::Br1(_) | Kind::Br2(_) | Kind::Bc1(_))
+            matches!(k, Kind::Br1(_) | Kind::Br2(_) | Kind::Bc1(_) | Kind::Bc0(_))
         }),
         84..=88 => in_cat(rng, &|k| {
             matches!(k, Kind::J | Kind::Jal | Kind::Jr | Kind::Jalr)
@@ -928,11 +970,11 @@ mod tests {
     #[test]
     fn kinds_are_complete_and_distinct() {
         let k = all_kinds();
-        assert_eq!(k.len(), 378);
+        assert_eq!(k.len(), 386);
         let mut names: Vec<String> = k.iter().map(|k| k.mnemonic()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 378);
+        assert_eq!(names.len(), 386);
         // Built instructions decode back to the same kind's mnemonic.
         let mut rng = SplitMix64::new(5);
         for kind in k {
@@ -948,10 +990,11 @@ mod tests {
         let kinds = all_kinds();
         let mut seen = vec![false; kinds.len()];
         let mut rng = SplitMix64::new(9);
-        for _ in 0..20_000 {
+        for _ in 0..40_000 {
             let k = pick_kind(&mut rng, &kinds);
             seen[kinds.iter().position(|x| *x == k).unwrap()] = true;
         }
-        assert!(seen.iter().all(|&s| s));
+        let missed: Vec<_> = kinds.iter().zip(&seen).filter(|(_, &s)| !s).collect();
+        assert!(missed.is_empty(), "{missed:?}");
     }
 }

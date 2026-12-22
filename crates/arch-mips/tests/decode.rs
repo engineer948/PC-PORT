@@ -84,6 +84,14 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
         0x4501_0000,               // bc1t
         0x4502_0000,               // bc1fl
         0x4503_0000,               // bc1tl
+        0x4100_0000,               // bc0f
+        0x4101_0000,               // bc0t
+        0x4102_0000,               // bc0fl
+        0x4103_0000,               // bc0tl
+        0x4002_C800,               // mfps
+        0x4002_C801,               // mfpc
+        0x4082_C800,               // mtps
+        0x4082_C801,               // mtpc
         0x4623_1000 | 0x0000_0040, // add.s $f1, $f2, $f3
         0x4620_1000 | 0x0000_0044, // sqrt.s $f1, $f0 (ft field = 0)
         0x4680_1060,               // cvt.s.w $f1, $f2
@@ -298,7 +306,8 @@ fn roundtrip_all_opcode_slots_and_instruction_count() {
     // D66: + mult1/multu1/madd1/maddu1/div1/divu1 + pmfhl.slw/sh + 28 perm
     // + 6 immediate shifts + 17 hi/lo + qfsrv + mfsa/mtsa/mtsab/mtsah = 368.
     // D93: + vilwr/viswr/vlqi/vsqi/vlqd/vsqd + vrnext/vrget/vrinit/vrxor = 378.
-    assert_eq!(names.len(), 378, "{names:?}");
+    // D95: + bc0f/t/fl/tl + mfps/mtps/mfpc/mtpc = 386.
+    assert_eq!(names.len(), 386, "{names:?}");
 }
 
 #[test]
@@ -435,7 +444,7 @@ fn reserved_words() {
         0x7000_0049,    // MMI2 sub-op 0x01
         0x7000_0069,    // MMI3 sub-op 0x01
         0x7000_0035,    // MMI funct 0x35 (between PSLLH and PSRLH)
-        0x4002_C801,    // COP0 MFC0-form with low bits set (MFPS/MFPC family)
+        0x4002_C001,    // COP0 MFC0-form with low bits set (debug registers)
         0x4600_0008,    // COP1 fmt S funct 0x08 (ROUND.L.S, not on the R5900)
         0x4600_003F,    // COP1 fmt S funct 0x3F (C.NGT.S, not on the R5900)
         0x4620_0000,    // COP1 fmt D (no double precision on the R5900)

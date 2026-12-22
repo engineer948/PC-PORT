@@ -229,6 +229,9 @@ pub fn native_loop(
         };
         hs.devices.prof_out(prof);
         let clk = st.reg(CLK);
+        // Lifted code never changes PCCR or touches the counters (such
+        // functions are not lifted, D95), so one add per chunk is exact.
+        crate::perf::count(st, clk.saturating_sub(start));
         if let Some(p) = hs.devices.profile.as_mut() {
             let ns = &mut p.native_stats;
             ns.runs += 1;
@@ -255,6 +258,7 @@ pub fn native_loop(
                 hs.intc.clock += 1;
                 hs.devices.clock = hs.intc.clock;
                 st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
+                crate::perf::count(st, 1);
                 if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
                     return (LoopEnd::Done(Outcome::Exited(s)), steps);
                 }
