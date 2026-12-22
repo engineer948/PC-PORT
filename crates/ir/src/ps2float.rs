@@ -85,67 +85,85 @@ fn norm_f(s: u32, e: i32, v: u64, k: i32) -> (u32, u32) {
     pack_f(s, e + (p - 23 - k), m)
 }
 
+#[inline]
 pub fn add(a: u32, b: u32) -> u32 {
     add_flags(a, b).0
 }
 
 /// [`add`] and its flags: [`FLAG_U`] / [`FLAG_O`] of the final pack step
 /// (0 when an operand is zero or the exact sum is 0; D54, VU MAC flags).
+///
+/// Same results as the straightforward formulation kept in the tests
+/// (`add_flags_generic`): an operand at most 24 binades below the other is
+/// aligned without losing a bit, so the sum is exact before the final
+/// truncation (D105 speed-up).
+#[inline]
 pub fn add_flags(a: u32, b: u32) -> (u32, u32) {
-    let (sa, ea, ma) = parts(a);
-    let (sb, eb, mb) = parts(b);
-    let (ma, mb) = match (ma, mb) {
-        (None, None) => return (sa & sb, 0),
-        (None, Some(_)) => return (b, 0),
-        (Some(_), None) => return (a, 0),
-        (Some(x), Some(y)) => (x, y),
-    };
-    // Larger magnitude first.
-    let ((s1, e1, m1), (s2, e2, m2)) = if (ea, ma) >= (eb, mb) {
-        ((sa, ea, ma), (sb, eb, mb))
+    let ea = (a >> 23) & 0xFF;
+    let eb = (b >> 23) & 0xFF;
+    if ea == 0 || eb == 0 {
+        return match (ea, eb) {
+            (0, 0) => (a & b & SIGN, 0),
+            (0, _) => (b, 0),
+            _ => (a, 0),
+        };
+    }
+    // Larger magnitude first: for non-zero values the magnitude order is
+    // the order of the low 31 bits.
+    let (x, y) = if a & 0x7FFF_FFFF >= b & 0x7FFF_FFFF {
+        (a, b)
     } else {
-        ((sb, eb, mb), (sa, ea, ma))
+        (b, a)
     };
-    // 32 extra low bits; bits shifted out of the smaller operand are jammed
-    // into bit 0 (sticky), which keeps truncation exact.
-    let d = (e1 - e2) as u32;
+    let (ex, ey) = ((x >> 23) & 0xFF, (y >> 23) & 0xFF);
+    let d = ex - ey;
     // D93 (real-PS2 output): a far smaller operand is dropped entirely —
     // no sticky bit, so `max - 1` stays `max`.
     if d >= 25 {
-        return (s1 | (e1 as u32) << 23 | (m1 as u32 & 0x7F_FFFF), 0);
+        return (x, 0);
     }
-    let big = m1 << 32;
-    let wide = m2 << 32;
-    let small = if d >= 64 {
-        1
+    let mx = ((x & 0x7F_FFFF) | 0x80_0000) as u64;
+    let my = ((y & 0x7F_FFFF) | 0x80_0000) as u64;
+    // 24 extra low bits: the smaller operand loses nothing (d <= 24).
+    let big = mx << 24;
+    let small = my << (24 - d);
+    let v = if (x ^ y) & SIGN == 0 {
+        big + small
     } else {
-        let v = wide >> d;
-        v | u64::from(v << d != wide)
+        big - small
     };
-    let v = if s1 == s2 { big + small } else { big - small };
     if v == 0 {
         return (0, 0);
     }
-    norm_f(s1, e1, v, 32)
+    norm_f(x & SIGN, ex as i32, v, 24)
 }
 
 pub fn sub(a: u32, b: u32) -> u32 {
     add(a, b ^ SIGN)
 }
 
+#[inline]
 pub fn mul(a: u32, b: u32) -> u32 {
     mul_flags(a, b).0
 }
 
 /// [`mul`] and its flags ([`FLAG_U`] / [`FLAG_O`]; 0 for a zero operand).
+///
+/// The product of two 24-bit significands lies in [2^46, 2^48): its
+/// leading bit is bit 46 or 47, so normalising is one compare (D105; same
+/// results as `mul_flags_generic` in the tests).
+#[inline]
 pub fn mul_flags(a: u32, b: u32) -> (u32, u32) {
-    let (sa, ea, ma) = parts(a);
-    let (sb, eb, mb) = parts(b);
-    let s = sa ^ sb;
-    match (ma, mb) {
-        (Some(x), Some(y)) => norm_f(s, ea + eb - 127, x * y, 23),
-        _ => (s, 0),
+    let s = (a ^ b) & SIGN;
+    let ea = ((a >> 23) & 0xFF) as i32;
+    let eb = ((b >> 23) & 0xFF) as i32;
+    if ea == 0 || eb == 0 {
+        return (s, 0);
     }
+    let p = ((a & 0x7F_FFFF) | 0x80_0000) as u64 * ((b & 0x7F_FFFF) | 0x80_0000) as u64;
+    let hi = (p >> 47) as i32;
+    let m = p >> (23 + hi);
+    pack_f(s, ea + eb - 127 + hi, m)
 }
 
 /// Columns of each partial product below this one are not computed by the
@@ -361,6 +379,120 @@ pub fn min(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The add formulation before D105 (operands via `parts`, 32 extra
+    /// bits with a sticky bit): the oracle of [`add_flags`].
+    fn add_flags_generic(a: u32, b: u32) -> (u32, u32) {
+        let (sa, ea, ma) = parts(a);
+        let (sb, eb, mb) = parts(b);
+        let (ma, mb) = match (ma, mb) {
+            (None, None) => return (sa & sb, 0),
+            (None, Some(_)) => return (b, 0),
+            (Some(_), None) => return (a, 0),
+            (Some(x), Some(y)) => (x, y),
+        };
+        let ((s1, e1, m1), (s2, e2, m2)) = if (ea, ma) >= (eb, mb) {
+            ((sa, ea, ma), (sb, eb, mb))
+        } else {
+            ((sb, eb, mb), (sa, ea, ma))
+        };
+        let d = (e1 - e2) as u32;
+        if d >= 25 {
+            return (s1 | (e1 as u32) << 23 | (m1 as u32 & 0x7F_FFFF), 0);
+        }
+        let big = m1 << 32;
+        let wide = m2 << 32;
+        let small = if d >= 64 {
+            1
+        } else {
+            let v = wide >> d;
+            v | u64::from(v << d != wide)
+        };
+        let v = if s1 == s2 { big + small } else { big - small };
+        if v == 0 {
+            return (0, 0);
+        }
+        norm_f(s1, e1, v, 32)
+    }
+
+    /// The mul formulation before D105 (generic normalisation).
+    fn mul_flags_generic(a: u32, b: u32) -> (u32, u32) {
+        let (sa, ea, ma) = parts(a);
+        let (sb, eb, mb) = parts(b);
+        let s = sa ^ sb;
+        match (ma, mb) {
+            (Some(x), Some(y)) => norm_f(s, ea + eb - 127, x * y, 23),
+            _ => (s, 0),
+        }
+    }
+
+    /// A float pattern biased towards edge cases: zeros, denormals, ±max,
+    /// huge and tiny exponents, near-equal magnitudes for cancellation.
+    fn edge_float(x: &mut u64, prev: u32) -> u32 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        let r = *x;
+        match (r >> 59) & 15 {
+            0 => 0,
+            1 => SIGN,
+            2 => 0x7FFF_FFFF | (r as u32 & SIGN),
+            3 => r as u32 & 0x807F_FFFF,
+            4 => r as u32 | 0x7F00_0000,
+            5 => r as u32 & 0x80FF_FFFF,
+            6 => r as u32,
+            // Cancellation: the previous value with a few low bits changed
+            // and possibly the sign flipped.
+            7 => prev ^ (r as u32 & 0x8000_000F),
+            // Exponent distance around the 24/25 drop limit.
+            8 => {
+                let e = ((prev >> 23) & 0xFF).wrapping_sub(22 + (r >> 40) as u32 % 6) & 0xFF;
+                (prev & SIGN) ^ (r as u32 & SIGN) | e << 23 | (r as u32 & 0x7F_FFFF)
+            }
+            _ => ((((r >> 40) % 60) as u32 + 97) << 23) | (r as u32 & 0x807F_FFFF),
+        }
+    }
+
+    /// D105: the fast add/mul equal the generic formulations bit for bit
+    /// (values and flags) on random and edge-case operands.
+    #[test]
+    fn fast_add_mul_equal_generic() {
+        let mut x: u64 = 0xD105_D105_0123_4567;
+        let mut prev = 0x3F80_0000;
+        for _ in 0..3_000_000 {
+            let a = edge_float(&mut x, prev);
+            let b = edge_float(&mut x, a);
+            prev = b;
+            assert_eq!(
+                add_flags(a, b),
+                add_flags_generic(a, b),
+                "add {a:#x} {b:#x}"
+            );
+            assert_eq!(
+                add_flags(b, a),
+                add_flags_generic(b, a),
+                "add {b:#x} {a:#x}"
+            );
+            assert_eq!(
+                mul_flags(a, b),
+                mul_flags_generic(a, b),
+                "mul {a:#x} {b:#x}"
+            );
+        }
+        // Every exponent pair with fixed significands (all distances).
+        for ea in 0..256u32 {
+            for eb in 0..256u32 {
+                for (ma, mb) in [(0, 0), (0x7F_FFFF, 1), (0x40_0000, 0x7F_FFFF), (1, 1)] {
+                    for sg in [0, SIGN] {
+                        let a = ea << 23 | ma;
+                        let b = sg | eb << 23 | mb;
+                        assert_eq!(add_flags(a, b), add_flags_generic(a, b), "{a:#x} {b:#x}");
+                        assert_eq!(mul_flags(a, b), mul_flags_generic(a, b), "{a:#x} {b:#x}");
+                    }
+                }
+            }
+        }
+    }
 
     /// D94: real-PS2 FPU MUL values (ps2autotests `cpu/ee_fpu/muldiv`).
     #[test]
