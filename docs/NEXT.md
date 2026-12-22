@@ -25,7 +25,8 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
    Give the owner short one-line commands (long lines get split when pasted).
 3. Vulkan path speed: ask the owner for the `renderer vulkan: … replay N ms` line on TyraCraft; GS replay was
    ~35 ms/VSync on an RTX 5060 (submissions/waits per chunk?).
-4. Native vs interpreter timing divergence (TyraCraft other world/hotbar slot 2 under `--native`): `diverge`.
+4. ~~Native vs interpreter divergence~~ (D106): `diverge` finds none in 9462 checked runs, same seed; native frame at
+   VSync 2800 is byte-identical to the interpreter's, at 3000 the same scene (clouds differ by a few pixels).
 5. 21c part 2 background learner; 21d leftovers (`.desktop` Icon, Windows console window); 21e release notes;
    Windows CI test failure (needs the log; owner pastes it).
 ## Smaller open items
