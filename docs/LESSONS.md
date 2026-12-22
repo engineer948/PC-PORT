@@ -277,21 +277,21 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - `cargo test <filter>` filters per test binary; iterate with `--bin pc-port -- settings::` / `--test <name>`.
 - **Commands for the owner: run them here first.** `probe` caps `--max-steps` at 5e9 and `--max-seconds` at 600,
   `run --frame-at` wants `vsync:path`; three wrong commands in a row cost the owner a round trip each.
+- **IOP RAM ownership (D104):** it lives in `HleIop.ram` except inside `with_cpu`; HLE code inside a session must
+  use the CPU accessors (`self.read8` sees an empty RAM there). A library call that switches the thread out must set
+  the return value before switching. IRX export tables end at a NULL pointer.
+- **Worktree agents start from `main`, not from the work branch:** cherry-pick their commits (CREDITS.md conflicts are
+  the usual ones); in worktrees heredocs/`$(…)` Bash commands are refused — agents use script files.
 - **`SetSyscall` targets can be kernel RAM** (D100): ps2sdk points them at code it copied to 0x8007_6000; only
   handlers inside the loaded image may run (the first version trapped TyraCraft with "fetch outside the code").
-- **Diverge (D85):** a survivor mutant (comparing `clk_limit` too) passed the fake-native tests because only a
-  device write that makes an interrupt due lowers `clk_limit` (GIF DMA program in `diverge_lib.rs` caught it). A
-  `jal` callee runs inside its caller's native run, so a divergence reports the *caller's* entry; handlers passed in
-  registers are not lifted (`known = {}`) and run interpreted. A new MCP tool must also be added to the tool list in
-  `crates/cli/tests/mcp_stdio.rs`. Corrupted-C tests match printed constants (`UINT64_C(0x7)`): codegen changes break them loudly.
-- **`dlopen` of the same path returns the same mapping** (D85 review): C globals in a loaded library (the native
-  host pointer) are shared by every `NativeLib` of that file, even after the file was replaced. Serialize native
-  runs or keep per-run state out of C globals. A 4-thread test aborted 3/3 without the lock.
+- **Diverge (D85):** only a device write that makes an interrupt due lowers `clk_limit`; a `jal` callee runs inside its
+  caller's native run (divergence reports the caller's entry). New MCP tools must be listed in `tests/mcp_stdio.rs`.
+- **`dlopen` of the same path returns the same mapping** (D85): C globals of a loaded library are shared by every
+  `NativeLib` of that file — serialize native runs or keep per-run state out of C globals.
 - **Probe/debug tools (D90):** `pc_histogram_from`/`fpu_watch_from`/`frame_at` are guest **VSync** numbers, and pc
   sampling starts at the first chunk boundary after that VSync: a program shorter than one chunk (¼ VSync) gives no
   samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
   responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
-- **rmcp 3.12:** `#[tool_router]`/`#[prompt_router]` need separate `impl` blocks; cancels: `context.ct.cancelled_owned()`.
 - **A panic out of an `extern "C"` callback aborts** (D85 L4): catch it, make C stop (`limit = 0`), resume after.
 - **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`); check packet words against the IOP handler.
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at

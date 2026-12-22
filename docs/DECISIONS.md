@@ -1893,3 +1893,26 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   0x7C from ps2sdk's public `syscallnr.h`). Debug text sent over DECI2 is therefore not shown.
 - **Seen next (not done):** RPC calls with no HLE answer: LOADFILE function 255, server 0x80001300, and a program's own
   server 0x00123456 (its own IRX module; a real IOP CPU would be needed to run it — see NEXT).
+
+## D104 — 2026-12-22 — IOP CPU: the program's own IRX modules run on the MIPS interpreter
+- **Problem:** commercial programs load their own IRX modules and bind their RPC servers (the D103 program binds
+  0x00123456); the pure HLE IOP (D41) only recorded module names, so those binds never reached a real server.
+- **Decision:** IRX modules the HLE does not emulate run on an IOP CPU: the R5900 interpreter (MIPS I superset) with
+  its own registers, the 2 MiB IOP RAM, one CodeImage segment per module text, a stub hardware bus. `irx.rs` parses
+  and relocates (ELF 0xFF80/0xFF81, iopmod info, REL 32/26/HI16+LO16/GPREL16; hostile input → error). Import stubs go
+  to another module's exports (RegisterLibraryEntries) or to Rust HLE libraries (`ioplibs.rs`: loadcore, sysmem,
+  intrman, thbase, thsemap, thevent, sifman, sifcmd, stdio, sysclib, ioman/iomanX, cdvdman, modload, vblank; numbers
+  from ps2sdk headers, facts only); unknown imports are counted (`unimplemented_iop_imports`) and return 0.
+- Threads: priority scheduling, switches at library calls and blocking (no time slicing); IOP time = instructions,
+  pulled up to EE clock / 8. IOP code runs on module load (`start` on a priority-88 loader thread), on RPC calls to
+  module servers, before a bind is answered, and each VSync (614 400 instructions).
+- RPC: `sceSifRegisterRpc` servers answer binds with their real sd/buf; `sceSifRpcLoop` runs `func` as a frame on the
+  server thread (it may block); reply bytes only for a non-NULL return, then RPC_END. Rust HLE servers unchanged.
+- HLE-emulated module names stay HLE; USB/network/HDD drivers are recorded, not run (`iop.rs` list). LOADFILE 0xFF =
+  GET_VERSION → 0x30303133. Report: `iop_modules` (hle/not_run/iop/failed, version, address, start result),
+  `unimplemented_iop_imports`, `iop_steps`, `iop_faults` (a trap stops only that IOP thread).
+- **Rejected:** nested calls instead of server threads (a server function could not block); IOP RAM owned by the CPU
+  at all times (every HLE server would change) — it moves into the CPU only inside `with_cpu`.
+- **UNVERIFIED / open:** no load-delay slots, no IOP interrupts/alarms, WEF_CLEAR clears all bits, VBlank handler
+  return values ignored; libsd imports for a program's own sound module, IOP→EE `sceSifCallRpc`, ioman `AddDrv`
+  routing, hardware registers read 0 (a polling driver burns its VSync budget).
