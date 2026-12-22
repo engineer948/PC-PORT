@@ -883,3 +883,32 @@ fn cd_read_completes_later_and_wakes_a_sleeping_thread() {
         }
     }
 }
+
+#[path = "common/iop_program.rs"]
+mod iop_program;
+
+/// D104 end to end: the program loads its own IOP module from a buffer
+/// through LOADFILE; the module runs on the IOP CPU (prints, starts its
+/// server thread), the program binds the module's server id, calls
+/// function 3 with `20` and exits with the module's reply `23`.
+#[test]
+fn ee_program_loads_and_calls_its_own_iop_module() {
+    use pc_port_runtime_ps2::iop::ModuleRun;
+    let (ops, data) = iop_program::ee_program();
+    let mut m = machine(&ops, &data);
+    let r = m.run_interp(1_000_000);
+    assert_eq!(r.outcome, Outcome::Exited(23), "{r:?}");
+    assert_eq!(r.stdout, iop_program::MODULE_BANNER);
+    assert_eq!(r.iop_modules.len(), 1);
+    let md = &r.iop_modules[0];
+    assert_eq!(md.name, b"rpctest");
+    assert_eq!(
+        (md.run, md.started, md.resident),
+        (ModuleRun::Iop, true, true)
+    );
+    assert_eq!(md.version, 0x0102);
+    assert!(r.rpc_calls.is_empty(), "{:?}", r.rpc_calls);
+    assert!(r.unimplemented_iop_imports.is_empty());
+    assert!(r.iop_faults.is_empty());
+    assert!(r.iop_steps > 0);
+}

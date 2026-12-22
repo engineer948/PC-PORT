@@ -676,3 +676,19 @@ fn performance_counters_count_native_chunks() {
     // jal + slot, li, 3000 loop, jr + slot, and the disabling mtps.
     assert_eq!(r.outcome, Outcome::Exited(3006));
 }
+
+#[path = "common/iop_program.rs"]
+mod iop_program;
+
+/// D104: the program that loads and calls its own IOP module gives the
+/// same report natively (the IOP work runs in the shared service paths).
+#[test]
+fn iop_module_rpc_native_matches_interpreter() {
+    if !have_cc() {
+        return;
+    }
+    let (ops, data) = iop_program::ee_program();
+    let r = assert_same_report(&ops, &data);
+    assert_eq!(r.outcome, Outcome::Exited(23));
+    assert_eq!(r.stdout, iop_program::MODULE_BANNER);
+}
