@@ -124,6 +124,13 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `goto(n + 4)` after an outer target needs that address as a block leader ("not a block leader" lift error).
 - **Python first for hardware-data hypotheses** (D94): a 40-line script scanning all `.expected` lines of an op
   (Booth drop column 0..24, RSQRT rounding combos) settles in a minute what Rust round trips take an hour for.
+- **Split a hardware op into separately rounded steps** (D95): RSQRT fit no `a / sqrt(b)` rounding pair nor any single
+  rounding, but `a × RN(1/RN(√b))` truncated fits all — scan step decompositions, not just rounding modes.
+- **Per-chunk runtime counting vs lifted code** (D95 agent): a counter the runtime advances once per native chunk
+  reads 0 if enable/loop/disable sit in one chunk — keep the control/read instructions out of lifted code. A branch
+  condition reading memory must read in the same order in oracle and lifter (diverge compares device access order).
+- **Old semantics tests are hypotheses** (D95): two `arch-vu` micro tests encoded "Q visible on the next pair",
+  contradicted by real data. `run.sh` overwrites `<dir>/results` — copy a baseline before re-running.
 - **Some `.expected` lines print code addresses** (`jalr: non-ra`): our gcc 3.2.3 build has another layout →
   `norm.py ADDRESS_LINES` (also in the cargo harness); check such a value by hand with `pc-port disasm`.
 - **PCSX2 master's FPU MUL/RSQRT are plain host float ops** (2026-12-21, `pcsx2/FPU.cpp`): no help for last-bit
@@ -157,22 +164,17 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **GS filtering + events (D48):** bilinear texel-centre offset and 1/16 weights, LOD from q for FST = 1 (q = 1),
   GS IMR SIGMSK/FINISHMSK bit numbers, raw copies between formats of different size — from memory, verify with a
   hardware capture.
-- **Hand-computed test expectations are the weakest link:** in one session 4 failing tests (bilinear rows, three
-  float-truncation cases: "0.75 ulp" was really 1.5 ulp, etc.) were all wrong expectations, not code bugs, while real
-  bugs (wrong exponent offset in DIV/CVT) were caught by a property test (result ≤ exact and > exact − 1 ulp vs f64).
-  Prefer property tests against an independent computation; when a literal expectation fails, redo the arithmetic
-  before touching the code.
+- **Hand-computed test expectations are the weakest link:** 4 "failing" tests in one session were wrong expectations
+  ("0.75 ulp" was 1.5 ulp) while a property test vs f64 caught the real bugs. Prefer property tests against an
+  independent computation; redo the arithmetic before touching code.
 - **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
   initialized". Read it first when a run stops — it says what the game was doing.
-- **Chain the gates with `&&` before `git push`** (2026-12-08): a `clippy; commit; push` line pushed a commit that
-  failed `chunks_exact_to_as_chunks` — `;` does not stop on failure. Write `fmt && clippy && test && commit && push`.
+- **Chain the gates with `&&` before `git push`** (`;` pushed a commit that failed clippy, 2026-12-08).
 - **Branch/delay-slot mutants are caught only by programs that branch over code with side effects**: both "no delay
   slot" and "link = pc + 8" were caught by `arch-vu/tests/branch.rs`, but only because each skipped pair increments a
   distinct vi. Keep one "never runs" pair with a side effect after every branch in such tests.
-- VU special2 lower words pack `fsf` (bits 22..21) and `ftf` (24..23) into the dest field; build DIV words with
-  `dest = fsf | ftf << 2`, R/EFU words with `dest = fsf` (Sonnet report, 2026-12-08).
-- A decoder table mutation (FSAND ↔ FSOR) was caught only by raw-word decode tests, not by semantics tests that
-  built words with helpers — confirms the 2026-12-08 lesson on raw words; keep both kinds for every new op group.
+- VU special2 lower words: DIV words `dest = fsf | ftf << 2`, R/EFU words `dest = fsf`; a decoder-table mutation was
+  caught only by raw-word decode tests, not helper-built semantics tests — keep both kinds for every new op group.
 - VIF1 TOP is set only through OFFSET (TOPS = BASE) and MSCAL; a packet with BASE but no OFFSET gives TOP = 0 on the
   first MSCAL (D62 model; Sonnet report). A 1M-pair VU1 budget takes ~4 s in debug: tests set `Vif1::vu_budget`.
 - **New hardware behaviour breaks old fixtures silently-on-purpose** (D63): three VIF1 tests encoded "i-bit ignored"
@@ -210,12 +212,9 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Compute rasterizer checks** (D70): samples are at pixel corners (16·px), so exact edge ties need integer vertex
   coordinates; changing `<` to `<=` for horizontal bottom edges in the top-left rule is an *equivalent* mutant
   (the bounding box already excludes that row). Mutate the edge direction instead (`>`), or bilinear weights.
-- **Agent worktrees live in `.claude/worktrees/` inside the repo** (gitignored): cherry-pick the agent's commit by
-  sha; the agent's own fmt/clippy may report errors from the shared base commit.
-- **Hashing a checked-out text file breaks on Windows** (D70 CI): autocrlf turns LF into CRLF. `.gitattributes`
-  pins shader sources to LF and `.spv` to binary; the hash test also drops `\r`.
-- **Windows cannot create `*`, `?`, tab in file names** (D69 CI): fixtures for "odd names are skipped" are
-  `cfg!(unix)` only. A failing test binary stops `cargo test`, so later crates' Windows failures stay hidden.
+- **Agent worktrees live in `.claude/worktrees/` (gitignored):** merge/cherry-pick the agent's commit by sha.
+- **Windows CI:** autocrlf breaks hashes of text files (`.gitattributes` pins shaders LF, `.spv` binary); `*`, `?`,
+  tab are invalid in file names (such fixtures `cfg!(unix)`); a failing test binary hides later crates' failures.
 - **Check unit arithmetic in subagent briefs** (D71): the brief's "n · 1_001_000_000 / 60_000 ns" was 1000× off
   (1001/60 ms = 1_001_000_000 / 60 ns); the agent caught it only because the brief also asked for hand-checked
   values. Always give one worked known value next to a formula.

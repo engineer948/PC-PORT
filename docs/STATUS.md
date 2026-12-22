@@ -1,5 +1,5 @@
 # STATUS
-_Last updated: 2026-12-21 (D94 **hardware truth 2**: 47/52 ps2autotests suites match a real PS2 — delay-slot branches, FCR31 flags, FPU Booth MUL, EE thread rules, SPR DMA, VIF0)._
+_Last updated: 2026-12-22 (D95 **hardware truth 3**: 51/52 ps2autotests suites match a real PS2 — BC0 on DMAC CPCOND, COP0 performance counters, FPU RSQRT last bit, VU Q/FMAC cycle timing)._
 
 ## Phase
 **Phase 1 (PS2) IN PROGRESS — R5900 integer core DONE; HLE IOP, devices, GS software renderer started:** ELF32 loader (`platform-ps2`, 14 tests); decoder + oracle + lifter (`arch-mips`, 368 instructions: **MMI complete** — part 1 = 32 lane ops + PLZCW (D65), part 2 = 28 permutes/abs/variable shifts, 6 immediate shifts, 17 HI/LO lane multiply/divide/moves, PMFHL.SLW/SH, MULT1/DIV1/MADD1 family, SA register + MFSA/MTSA/MTSAB/MTSAH/QFSRV (D66), 129 integer/move ops, FPU arithmetic D49, VU0 macro mode D51 + D54 (upper ops, MAX/MINI, flags, DIV/SQRT/Q, ITOF/FTOI, moves, CLIP, vi ALU, CFC2/CTC2) incl. unaligned LWL/LWR/SWL/SWR + LDL/LDR/SDL/SDR, PREF/CACHE/EI/DI, LQ/SQ with 128-bit GPRs (D30), MFC0/MTC0 (D31), FPU moves LWC1/SWC1/MFC1/MTC1 (D34), VU0 moves LQC2/SQC2/QMFC2/QMTC2 (D35), HI1/LO1 + PMFHL/PMTHL (D36), 170 tests incl. MMI ×15 + MMI2 ×28): 618 random functions (IR layer) + 160+ functions × 40 states (C layer) + every opcode × 200 states all verified; mutation tests catch delay-slot bugs. ELF/MIPS works end to end in MCP/CLI (`analyze`, `show-function`, `test`, `progress`).
@@ -74,14 +74,15 @@ by the `Session` (`native_run.rs`) with window, pads, audio, Vulkan, `--frame-at
 H1 + M1 fixed, M2/L1/L2 open. **Not run on TyraCraft yet.**
 **Hybrid runtime DONE (D26):** `pc-port run` (interpreter + syscall HLE); `pc-port build <elf>` → C + dispatcher
 `main` linked with the Rust `pcport_rt` staticlib (unknown pc → interpreter fallback, logged, lifted next build).
-**Hardware-truth tests (D93/D94, SCHEDULE 21b partial):** ps2autotests (ISC) built from source with gcc 3.2.3
+**Hardware-truth tests (D93–D95, SCHEDULE 21b partial):** ps2autotests (ISC) built from source with gcc 3.2.3
 (`ps2dev/ps2dev:v1.1` in Docker, `scripts/ps2autotests/`), stdout compared with the real-PS2 `.expected` (libc printing
-and build-dependent code addresses normalised): **47/52 pass** — all of `cpu/ee` (incl. branch in a delay slot),
-`cpu/ee_simd`, `ee_fpu` but sqrt (RSQRT last bit), `vu0_macro`, `vu/upper`, `vu/lower` but efu/fdivdelay, `kernel/ee/
-thread` + `interrupt` (D94 Sonnet), `memory/ee`, `dma/spr`, `dma/vif` (VIF0 added), `dma/dmac/tagintr`. D94 semantics:
-classic pc/npc branch chains + BC1 quirk (oracle, lifter with slot dispatch, discovery), FCR31 cause/sticky flags,
-FPU MUL with a Booth dropped column (`fp.mulb`; drop column 1 chosen, 1..22 fit). Open: RSQRT, VU Q/FMAC timing, EFU,
-COP0 perf counters, BC0F/BC0T. `cargo test -p pc-port --test ps2autotests` (env `PCPORT_PS2AUTOTESTS`), CI job `hardware-truth`.
+and build-dependent code addresses normalised): **51/52 pass** — all of `cpu/ee`, `cpu/ee_simd`, `cpu/ee_fpu`,
+`cpu/ee_cop0`, `vu0_macro`, `vu/upper`, `vu/lower` but efu, `kernel/ee/thread` + `interrupt`, `memory/ee`, `dma/*`.
+D94: classic pc/npc branch chains + BC1 quirk, FCR31 flags, FPU Booth MUL. D95: BC0F/BC0T(L) on DMAC CPCOND (oracle
++ lifter read D_PCR/D_STAT through the bus), MFPS/MTPS/MFPC/MTPC + runtime counting (`runtime-ps2/src/perf.rs`),
+RSQRT = a × RN(1/RN(√b)) truncated, VU cycle clock with Q latency 7/13, FDIV-busy and WAITQ stalls, FMAC
+read-after-write stalls (latency 4). Open: EFU (ESIN/EATAN*/EEXP). `cargo test -p pc-port --test ps2autotests`
+(env `PCPORT_PS2AUTOTESTS`), CI job `hardware-truth`.
 **Phase 0 — core: complete.** CI green on 4 OSes + lint. v0.1.0 pre-release (2026-12-01).
 
 ## North star: TyraCraft (owner's prebuilt ELF, D28/D29) — each stop became the next task
@@ -137,13 +138,14 @@ Debug: `scripts/northstar.sh <elf> 3000000000`, `disasm`, `run --trace-pc|--fram
 | scan | 48 (+2 ignored: perf, long fuzz) |
 | arch-toy | 11 (6 unit + 5 difftest) |
 | mcp | 9 (6 injection suite + 3 resource limits) + D90: probe ×12 (untrusted stdout/symbols, caps, confinement, deadline, cancel flag, frames/images, real server: tools/errors/prompt, concurrent calls, client cancel) + injection ×1 + unit ×4 (base64 RFC vectors, downscale, caps, f32 text) + diverge ×3 (caps/confinement, clean + untrusted stdout + nothing written, concurrent calls) |
-| arch-vu | 82 (XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
+| arch-vu | 89 (D95: pipeline known values ×6, hazard-dense fast vs reference ×1; XGKICK 11, core 7, decode cross-check 7, semantics/differential vs EE 14, lower ops 8, branches 5, D61 decode 10, micro-mode 17, disasm 4) |
 | gpu-vk | 49 + D81: fsr ×9, target_rect ×1, present ×5 on lavapipe (FSR GPU vs CPU, linear blit, aspect, default = old) (hwpack ×10, hwraster ×17 incl. D72 known values (blend shift, CT16 dest alpha, ZTST, Z clamp, ZMSK, AFAIL, T4 + CLUT by hand, CLUT snapshot, upload between draws), random differential ×7 (flat/Gouraud, FST, STQ tolerance, blend+tests, indexed, transfers between draws, every frame format), lines ×2; offscreen/fit_rect/format ×13) |
 | runtime-ps2 | 257 + D90 probe ×5 (every watch ≡ one run, stop/cancel/deadline/sampling known values, FPU div-by-zero event, sink errors) + L4 callback panic + read cap (diverge D85 ×8 fake-native bugs + ×9 real libraries incl. 3 corrupted-C bugs; SPU2 D76 ×32: decode known values, encoder round trips exact, voices/pitch/loops/ENDX, audsrv ADPCM RPC path end to end ×4, mixing + clamp; audsrv D75 ×8: PCM 48k/44.1k/8-bit/mono, volume, silence timeline + cap, callback bind/retry/call, reboot, IOP packet flow; new padman ×5 + clock ×2 + thread snapshot (D73/D74); audsrv ×16 incl. RPC path, pad script/buttons ×5 (D71); FILEIO D69 ×18: save overlay, copy on write, dirs, limits, symlinks, RPC; Session chunks ≡ one run ×4, timers ×41 (known values, per-tick reference property tests, MMIO, guest end-to-end), UNPACK ×25, VIF1 D63 ×11 (FIFO, FBRST/ERR/MARK, chain stall/resume, PATH3 mask), VU1 triangle ×2, i-bit stall, INTC device causes, VIF1 ×13: DMA normal/chain + TTE, split packets, MPG wrap/256, DIRECT/HL vs GIF DMA, double buffering, stops; VU memory windows ×5, LQ/SQ through VU1 data, DMA-end handler ×2, GS FINISH interrupt, GS events + SIGLBLID, INTC GS IMR, threads ×6, INTC/VSync ×4, FILEIO ×5, IOP RPC servers ×5, interpreter, crt0, SIF, HLE IOP + DMAC handler, IOP reboot, devices: GIF DMA → GS frame, scratchpad, libhle ×2) · gpu-ps2 | 53 (upscale D79 ×6: scale N ≡ coordinates ×N for flat/Gouraud/Z, real GS unchanged, mid-strip switch, uploads; xfer ×14: op recording/merging, CLD, cap, replay property, copy DIR, CLUT layouts; filtering ×4, local copies ×3, layouts ×6, CLUT/16-bit ×5, depth ×2, alpha test, textures ×3, alpha, sprite, PACKED, fill rule ×2, IMAGE + snapshot, REGLIST, PNG) · port-rt | 13 (native vs interpreter: loop/print, calls/returns, delay-slot syscall, 2× fallback, trap; D83: scratchpad/GS bus, timer polling, WaitSema VSync, long-loop VSync, GIF DMA, polled VSync handler, CSR polling — reports equal) · arch-mips clock ×6 (D83) |
 | ir | 17 (incl. ps2vu ×7) · core | 3 · codegen-c | 3 · difftest | 1 (codegen fuzz) · cli | 56 (host_audio ×11: queue cap/underrun, resampler known values, channel maps (D75); WAV ×2 + `--audio-out` end to end ×2 + flag check; keys/bindings ×17 incl. taps + sticks, gamepad ×7 (D73); stdio MCP, `run`, `build`, `disasm` + stop pc, `--window` clean errors ×2, `--pad-script` headless; keys ×3, pacing ×5, flag checks ×2, …) |
 
 ## Last sessions
+39. 2026-12-22 (SCHEDULE 21b partial, no ELF) — D95: Opus: design, RSQRT model (Python scan); Opus agent: VU Q/FMAC
+    cycle timing; Sonnet: BC0 CPCOND + COP0 perf counters (decoder/oracle/lifter/runtime). 47 → 51/52; workspace
+    1088 tests green.
 38. 2026-12-21 (SCHEDULE 21b partial, no ELF) — D94: Opus: delay-slot branches (oracle/lifter/discovery), FCR31
     flags, Booth MUL; Sonnet ×2: EE thread/INTC rules, SPR DMA + VIF0. 25 → 47/52.
-37. 2026-12-20 (SCHEDULE 21b partial, no ELF) — D93: Opus: toolchain/harness scripts, FPU semantics from real-PS2
-    data, clip latency; Sonnet ×3: cargo harness + CI job, VU0 microprograms/CMSAR1, VILWR family + R ops. 22/30.
