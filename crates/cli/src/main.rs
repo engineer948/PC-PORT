@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use pc_port_mcp::tools::{self, TestOptions, Workspace};
 use serde::Serialize;
+use settings::Renderer;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -244,8 +245,9 @@ enum Cmd {
         cd: Option<PathBuf>,
         /// When disc commands complete (D92): `real` = modelled seek +
         /// transfer time in guest time (default), `instant` = at once.
-        #[arg(long, value_name = "real|instant", default_value = "real", value_parser = parse_cd_timing)]
-        cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
+        /// Default: the settings file's `cd_timing` (D98), else `real`.
+        #[arg(long, value_name = "real|instant", value_parser = parse_cd_timing)]
+        cd_timing: Option<pc_port_runtime_ps2::cdvd::CdTiming>,
         /// With `--window`: key bindings file (D73). Default:
         /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
         #[arg(long, requires = "window")]
@@ -266,14 +268,18 @@ enum Cmd {
         /// GS renderer: `software` (default) or `vulkan` (D82: draws on the
         /// GPU, falls back to software when Vulkan is unavailable; no
         /// `--scale` > 1 or forced texture filtering yet). Not with
-        /// `--trace-pc`.
-        #[arg(long, value_enum, default_value_t = Renderer::Software)]
-        renderer: Renderer,
+        /// `--trace-pc`. Default: the settings file's `renderer` (D98).
+        #[arg(long, value_enum)]
+        renderer: Option<Renderer>,
         /// Run the program's lifted code from a shared library built from
         /// the ELF (D84); falls back to the interpreter when the build
-        /// fails. Not with `--trace-pc`.
+        /// fails. Not with `--trace-pc`. Default: the settings file's
+        /// `native` (D98).
         #[arg(long)]
         native: bool,
+        /// Interpreter only, even if the settings file says `native = on`.
+        #[arg(long, conflicts_with = "native")]
+        no_native: bool,
         /// With `--native`: folder for the built library (default:
         /// `pcport-native/` next to the ELF).
         #[arg(long, requires = "native")]
@@ -554,6 +560,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             scale,
             renderer,
             native,
+            no_native,
             native_dir,
             native_rebuild,
             native_learn,
@@ -567,9 +574,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 !(profile && trace_pc.is_some()),
                 "--profile cannot be combined with --trace-pc"
             );
-            let vulkan = renderer == Renderer::Vulkan;
             anyhow::ensure!(
-                !(vulkan && trace_pc.is_some()),
+                !(renderer == Some(Renderer::Vulkan) && trace_pc.is_some()),
                 "--renderer vulkan cannot be combined with --trace-pc"
             );
             check_run_flags(
@@ -634,19 +640,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .transpose()?
                     .unwrap_or_default(),
                 json: cli.json,
-                native: native.then_some(NativeOpts {
+                native: if native {
+                    Some(true)
+                } else {
+                    no_native.then_some(false)
+                },
+                native_opts: NativeOpts {
                     dir: native_dir,
                     rebuild: native_rebuild,
                     learn: native_learn,
                     cc,
-                }),
+                },
                 profile,
                 cd,
                 cd_timing,
                 keys,
                 settings_flag: settings,
                 scale,
-                vulkan,
+                renderer,
                 save_dir: if no_saves {
                     SaveDir::None
                 } else {
@@ -890,19 +901,21 @@ struct RunOpts {
     peek: Vec<u32>,
     fpu_watch_from: Option<u64>,
     json: bool,
-    /// `--native` and its sub-options (D84); `None` = interpreter.
-    native: Option<NativeOpts>,
+    /// `--native` / `--no-native`; `None` = the settings file decides (D98).
+    native: Option<bool>,
+    /// The `--native-*` sub-options (D84); used when native code is on.
+    native_opts: NativeOpts,
     profile: bool,
     keys: Option<PathBuf>,
     settings_flag: Option<PathBuf>,
     scale: Option<u32>,
-    /// `--renderer vulkan` (D82).
-    vulkan: bool,
+    /// `--renderer` (D82); `None` = the settings file decides (D98).
+    renderer: Option<Renderer>,
     save_dir: SaveDir,
     /// `--cd` disc image (D91).
     cd: Option<PathBuf>,
-    /// `--cd-timing` (D92).
-    cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
+    /// `--cd-timing` (D92); `None` = the settings file decides (D98).
+    cd_timing: Option<pc_port_runtime_ps2::cdvd::CdTiming>,
 }
 
 fn parse_cd_timing(s: &str) -> Result<pc_port_runtime_ps2::cdvd::CdTiming, String> {
@@ -1140,13 +1153,6 @@ fn learn_native_entries(
     }
 }
 
-/// `run --renderer` (D82).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Renderer {
-    Software,
-    Vulkan,
-}
-
 /// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a
 /// message) when Vulkan is unavailable, then the software renderer stays.
 fn vulkan_renderer(
@@ -1298,12 +1304,13 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         peek,
         fpu_watch_from,
         json,
-        native,
+        native: native_flag,
+        native_opts,
         profile,
         keys,
         settings_flag,
         scale,
-        vulkan,
+        renderer,
         save_dir,
         cd,
         cd_timing,
@@ -1320,7 +1327,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "{file} is a disc image already; --cd is for running an ELF with a disc"
         );
         anyhow::ensure!(
-            native.is_none(),
+            native_flag != Some(true),
             "--native does not support disc images yet; run the ELF with `--cd`"
         );
         let bytes = disc::boot_elf(&image)?;
@@ -1336,10 +1343,29 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .transpose()?;
         (ws.read(file)?, image, ws.resolve_file(file).ok())
     };
+    let from_disc = cd_image.is_some() && cd.is_none();
+    // Port settings (D79): read for every run; flags win over the file
+    // (`--scale` for this run only, the file is not changed).
+    let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
+    let mut settings = match &settings_path {
+        Some(p) => settings::load(p)?,
+        None => settings::Settings::default(),
+    };
+    if let Some(p) = settings_path.as_deref().filter(|p| p.is_file()) {
+        eprintln!("settings: {}", p.display());
+    }
+    let vulkan = renderer.unwrap_or(settings.renderer) == Renderer::Vulkan && trace_pc.is_none();
+    let mut native_wanted = native_flag.unwrap_or(settings.native) && trace_pc.is_none();
+    if native_wanted && from_disc {
+        // Only reachable through the settings file (the flag is rejected above).
+        eprintln!("native: off (disc images are not supported yet); using the interpreter");
+        native_wanted = false;
+    }
+    let native = native_wanted.then_some(native_opts);
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
     m.cd_image = cd_image;
-    m.cd_timing = cd_timing;
+    m.cd_timing = cd_timing.unwrap_or(settings.cd_timing);
     // HLE FILEIO reads files next to the ELF, read-only (D42).
     m.host_root = elf
         .as_ref()
@@ -1350,15 +1376,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         SaveDir::Default => m.host_root.as_ref().map(|r| r.join("pcport-saves")),
         SaveDir::At(d) => Some(d),
     };
-    // Port settings (D79): read for every run; `--scale` wins for this run.
-    let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
-    let mut settings = match &settings_path {
-        Some(p) => settings::load(p)?,
-        None => settings::Settings::default(),
-    };
-    if let Some(p) = settings_path.as_deref().filter(|p| p.is_file()) {
-        eprintln!("settings: {}", p.display());
-    }
     if let Some(n) = scale {
         settings.scale = n;
     }

@@ -111,7 +111,8 @@ impl App<'_> {
             Action::None => return was_open,
             Action::Opened => self.held.clear(),
             Action::Applied(s) => {
-                let msg = self.apply(s).err();
+                // Start-only rows (D98) are saved on close; say so.
+                let msg = self.apply(s).err().or_else(|| self.overlay.restart_note());
                 self.overlay.set_message(msg);
                 self.grab_frame();
             }

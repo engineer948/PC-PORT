@@ -2,7 +2,10 @@
 //! F1 settings overlay of `run --window` (D79): menu state machine and
 //! software drawing onto the RGBA frame (own 5×7 bitmap font).
 
-use crate::settings::{Aspect, Settings, Sharpness, TextureFilter, Upscale, SHARPNESS};
+use crate::settings::{
+    cd_timing_str, Aspect, Renderer, Settings, Sharpness, TextureFilter, Upscale, CD_TIMINGS,
+    SHARPNESS,
+};
 use pc_port_gpu_ps2::SCALES;
 
 /// Keys the overlay understands (decoupled from winit).
@@ -54,6 +57,8 @@ struct Item {
     get: fn(&Settings) -> usize,
     set: fn(&mut Settings, usize),
     text: fn(usize) -> String,
+    /// Read at start only (D98): a change is saved but applies at the next start.
+    restart: bool,
 }
 
 const ITEMS: &[Item] = &[
@@ -67,6 +72,7 @@ const ITEMS: &[Item] = &[
             Some(n) => format!("{n}x"),
             None => "?".to_string(),
         },
+        restart: false,
     },
     Item {
         label: "Upscaling",
@@ -82,6 +88,7 @@ const ITEMS: &[Item] = &[
             }
             .to_string()
         },
+        restart: false,
     },
     Item {
         label: "FSR sharpness",
@@ -93,6 +100,7 @@ const ITEMS: &[Item] = &[
             Some(v) => v.as_str().to_string(),
             None => "?".to_string(),
         },
+        restart: false,
     },
     Item {
         label: "Aspect ratio",
@@ -109,6 +117,7 @@ const ITEMS: &[Item] = &[
             }
             .to_string()
         },
+        restart: false,
     },
     Item {
         label: "Texture filtering",
@@ -123,6 +132,7 @@ const ITEMS: &[Item] = &[
             }
             .to_string()
         },
+        restart: false,
     },
     Item {
         label: "Frame limiter",
@@ -130,12 +140,50 @@ const ITEMS: &[Item] = &[
         get: |s| usize::from(!s.frame_limiter),
         set: |s, i| s.frame_limiter = i == 0,
         text: |i| if i == 0 { "On" } else { "Off" }.to_string(),
+        restart: false,
+    },
+    Item {
+        label: "Renderer",
+        count: || Renderer::ALL.len(),
+        get: |s| index_of(&Renderer::ALL, s.renderer),
+        set: |s, i| s.renderer = Renderer::ALL[i.min(Renderer::ALL.len() - 1)],
+        text: |i| {
+            match Renderer::ALL.get(i) {
+                Some(Renderer::Software) => "Software",
+                Some(Renderer::Vulkan) => "Vulkan",
+                None => "?",
+            }
+            .to_string()
+        },
+        restart: true,
+    },
+    Item {
+        label: "Native code",
+        count: || 2,
+        get: |s| usize::from(s.native),
+        set: |s, i| s.native = i == 1,
+        text: |i| if i == 0 { "Off" } else { "On" }.to_string(),
+        restart: true,
+    },
+    Item {
+        label: "CD timing",
+        count: || CD_TIMINGS.len(),
+        get: |s| index_of(&CD_TIMINGS, s.cd_timing),
+        set: |s, i| s.cd_timing = CD_TIMINGS[i.min(CD_TIMINGS.len() - 1)],
+        text: |i| match CD_TIMINGS.get(i) {
+            Some(t) if cd_timing_str(*t) == "real" => "Real".to_string(),
+            Some(_) => "Instant".to_string(),
+            None => "?".to_string(),
+        },
+        restart: true,
     },
 ];
 
 fn index_of<T: PartialEq + Copy>(all: &[T], v: T) -> usize {
     all.iter().position(|&x| x == v).unwrap_or(0)
 }
+
+const RESTART_NOTE: &str = "Applies at next start";
 
 const INFO_LINE: &str = "F1/Esc: close  Up/Down: select  Left/Right: change";
 
@@ -167,6 +215,13 @@ impl Overlay {
     #[cfg_attr(not(test), allow(dead_code))] // item 17 reads it
     pub fn settings(&self) -> Settings {
         self.settings
+    }
+
+    /// "Applies at next start" while the selected row is read at start only.
+    pub fn restart_note(&self) -> Option<String> {
+        ITEMS[self.selected]
+            .restart
+            .then(|| RESTART_NOTE.to_string())
     }
 
     /// Shows a line under the info lines (e.g. "saved to ..." or an error).
@@ -225,6 +280,9 @@ impl Overlay {
     /// Text lines under the items: (text). Message is capped to `cap` chars.
     fn footer(&self) -> Vec<String> {
         let mut v = vec![String::new(), INFO_LINE.to_string()];
+        if ITEMS[self.selected].restart {
+            v.push(RESTART_NOTE.to_string());
+        }
         if self.settings.scale > 1 {
             let n = self.settings.scale;
             v.push(format!("Scale > 1 costs {n}*{n} times the GS drawing time"));
@@ -437,6 +495,7 @@ const FONT: &[(char, [u8; 7])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pc_port_runtime_ps2::cdvd::CdTiming;
 
     fn ov() -> Overlay {
         Overlay::new(Settings::default())
@@ -521,7 +580,7 @@ mod tests {
     #[test]
     fn each_row_changes_only_its_field() {
         let d = Settings::default();
-        let expect: [Settings; 6] = [
+        let expect: [Settings; 9] = [
             sc(2),
             Settings {
                 upscale: Upscale::Linear,
@@ -541,6 +600,18 @@ mod tests {
             },
             Settings {
                 frame_limiter: false,
+                ..d
+            },
+            Settings {
+                renderer: Renderer::Vulkan,
+                ..d
+            },
+            Settings {
+                native: true,
+                ..d
+            },
+            Settings {
+                cd_timing: CdTiming::Instant,
                 ..d
             },
         ];
@@ -576,6 +647,40 @@ mod tests {
             assert_eq!((item.get)(&o.settings()), start, "row {row}");
             assert_eq!(o.settings(), Settings::default(), "row {row}");
         }
+    }
+
+    #[test]
+    fn restart_rows_say_so() {
+        let mut o = opened();
+        // Live rows: no note.
+        assert_eq!(o.restart_note(), None);
+        assert!(!o.footer().iter().any(|l| l.contains("next start")));
+        for (row, restart) in ITEMS.iter().map(|i| i.restart).enumerate() {
+            let mut o = opened();
+            select(&mut o, row);
+            assert_eq!(o.restart_note().is_some(), restart, "row {row}");
+            assert_eq!(
+                o.footer().iter().any(|l| l.contains("Applies at next start")),
+                restart,
+                "row {row}"
+            );
+        }
+        // Exactly the three start-only rows, last in the menu.
+        let flags: Vec<bool> = ITEMS.iter().map(|i| i.restart).collect();
+        assert_eq!(flags[..6], [false; 6]);
+        assert_eq!(flags[6..], [true; 3]);
+        // A restart row still reports Applied (saved by the window on close).
+        select(&mut o, 7);
+        assert!(matches!(o.key(OverlayKey::Right), Action::Applied(s) if s.native));
+        assert_eq!(o.item_line(7), ("Native code: ".to_string(), "On".to_string()));
+        select(&mut o, 8);
+        assert_eq!(o.item_line(8).1, "Real");
+        assert!(matches!(
+            o.key(OverlayKey::Right),
+            Action::Applied(s) if s.cd_timing == CdTiming::Instant
+        ));
+        assert_eq!(o.item_line(8).1, "Instant");
+        assert_eq!(o.item_line(6).1, "Software");
     }
 
     #[test]
