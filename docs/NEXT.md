@@ -15,20 +15,17 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
 - GUI (D101): game list + Play (`pc-port play <dir>`), empty output → `~/PC-PORT Games/<name>`. Never opened here.
 - TyraCraft: ~15 FPS even with Vulkan (owner). Software profile/VSync: GS 74 ms, VIF/VU1 14 ms, EE native 13 ms.
 ## ORDER
-1. **D104 IOP CPU is merged** (1174 tests green, carry mutation checked; TyraCraft on the merged branch reaches its
-   world at VSync 2800, same frame as before; its usb/bdm modules are recorded `not_run`, the rest `hle`). **D105 VU1/VIF speed agent was interrupted**: its worktree `.claude/worktrees/agent-ad26e74e878506649`
-   (based on `main`!) may hold commits — check `git -C <wt> log --oneline a853d54..`, cherry-pick what is green, or
-   restart that task (bit-exact, ≥3× `vif_vu1`, frame PNG identical).
-2. Owner retests the commercial ELF: `./gow probe <elf> --stop-at-vsync 600 --pc-histogram-from 100 --profile
-   --no-images --max-seconds 600 --max-steps 5000000000` (limits: steps ≤ 5e9, seconds ≤ 600) + `disasm` of the hot
-   loop + `--json run … | python3 -c` for `unimplemented_syscalls`/`unimplemented_rpc_calls`/`iop_modules`.
-   Give the owner short one-line commands (long lines get split when pasted).
-3. Vulkan path speed: ask the owner for the `renderer vulkan: … replay N ms` line on TyraCraft; GS replay was
-   ~35 ms/VSync on an RTX 5060 (submissions/waits per chunk?).
-4. ~~Native vs interpreter divergence~~ (D106): `diverge` finds none in 9462 checked runs, same seed; native frame at
-   VSync 2800 is byte-identical to the interpreter's, at 3000 the same scene (clouds differ by a few pixels).
-5. 21c part 2 background learner; 21d leftovers (`.desktop` Icon, Windows console window); 21e release notes;
-   Windows CI test failure (needs the log; owner pastes it).
+1. **Owner retests the commercial ELF** with the IOP CPU (D104): `./gow probe <elf> --stop-at-vsync 600
+   --pc-histogram-from 100 --profile --no-images --max-seconds 600 --max-steps 5000000000` (limits: steps ≤ 5e9,
+   seconds ≤ 600) + `disasm` of the hot loop + `--json run … | python3 -c` printing `unimplemented_syscalls`,
+   `unimplemented_rpc_calls`, `iop_modules`, `unimplemented_iop_imports`, `iop_faults`. Give one-line commands
+   (long pasted lines get split). Expect next: libsd imports, IOP→EE RPC, alarms (D104 open list).
+2. **Release 1.0 (21e):** version is 1.0.0, notes in `docs/RELEASE_NOTES.md`; merge the PR after CI, then the owner
+   publishes a release with tag v1.0.0 (session cannot tag; AUTOMATION §5). Windows CI test is still red (main is
+   green → caused on this branch; needs the job log from the owner).
+3. **Speed:** Vulkan path — ask the owner for the `renderer vulkan: … replay N ms` line on TyraCraft (GS replay was
+   ~35 ms/VSync on an RTX 5060). VU recompiler idea (D105: est. 5–10× on VU1). GS on its own thread.
+4. Background compile while playing (D107 deferred part); SCHEDULE 22 memory card onward.
 ## Smaller open items
 - Unimplemented syscalls seen: 74/75, 111, 90, 91, 107, 116. Leftovers: VIF0, VU pipeline timing, native traps on
   VCALLMS/CTC2 CMSAR1 (D93), timers (D64), GS (mipmaps, CSM2, DATE, fog). SPU2 (D76) ADSR/reverb/interp.
