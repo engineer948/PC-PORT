@@ -9,10 +9,119 @@
 use super::{rnext, Effect, Stop, Vu, VuKind, ONE};
 use crate::isa::{
     self, arith, arith_code, arith_forms, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuArith,
-    DEST_XYZ,
+    VuDiv, VuSrc, DEST_XYZ,
 };
 use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4};
+
+/// Reference copy of the D95 pipeline timing (kept separate from the fast
+/// interpreter's constants on purpose: the differential test compares the
+/// two). Cycles until Q holds a DIV/SQRT/RSQRT result, and until a vf
+/// written by an FMAC or lower float op can be read without a stall.
+const REF_DIV_CYCLES: u64 = 7;
+const REF_SQRT_CYCLES: u64 = 7;
+const REF_RSQRT_CYCLES: u64 = 13;
+const REF_VF_WRITE_CYCLES: u64 = 4;
+
+/// The vf (register, lane) pairs a pair reads (vf0 included; it never
+/// stalls because nothing records a write to it).
+fn vf_reads_ref(u: &Upper, l: Option<&Lower>) -> Vec<(u8, usize)> {
+    let mut out = Vec::new();
+    let lanes = |m: u8| (0..4).filter(move |&k| m & vu::lane_bit(k) != 0);
+    match *u {
+        Upper::Arith {
+            op,
+            src,
+            dest,
+            fs,
+            ft,
+            ..
+        } => {
+            for k in lanes(dest) {
+                if op == VuArith::Op {
+                    out.push((fs, vu::OUTER_FS[k]));
+                    out.push((ft, vu::OUTER_FT[k]));
+                } else {
+                    out.push((fs, k));
+                    match src {
+                        VuSrc::Vec => out.push((ft, k)),
+                        VuSrc::Bc(b) => out.push((ft, b as usize & 3)),
+                        VuSrc::I | VuSrc::Q => {}
+                    }
+                }
+            }
+        }
+        Upper::Un { dest, fs, .. } => out.extend(lanes(dest).map(|k| (fs, k))),
+        Upper::Clip { fs, ft } => {
+            out.extend([(fs, 0), (fs, 1), (fs, 2), (ft, 3)]);
+        }
+        Upper::Nop | Upper::Reserved(_) => {}
+    }
+    match l {
+        Some(&Lower::Move { dest, fs, .. })
+        | Some(&Lower::Sq { dest, fs, .. })
+        | Some(&Lower::Sqx { dest, fs, .. }) => out.extend(lanes(dest).map(|k| (fs, k))),
+        Some(&Lower::Mr32 { dest, fs, .. }) => out.extend(lanes(dest).map(|k| (fs, (k + 1) % 4))),
+        Some(&Lower::Mtir { fs, fsf, .. }) => out.push((fs, fsf as usize & 3)),
+        Some(&Lower::Div {
+            op,
+            fs,
+            fsf,
+            ft,
+            ftf,
+        }) => {
+            if op != VuDiv::Sqrt {
+                out.push((fs, fsf as usize & 3));
+            }
+            out.push((ft, ftf as usize & 3));
+        }
+        Some(&Lower::Efu { op, fs, fsf }) => match op {
+            Efu::Esum => out.extend((0..4).map(|k| (fs, k))),
+            Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt => out.push((fs, fsf as usize & 3)),
+            _ => out.extend((0..3).map(|k| (fs, k))),
+        },
+        Some(&Lower::R {
+            op: Rop::Rinit | Rop::Rxor,
+            fs,
+            fsf,
+            ..
+        }) => out.push((fs, fsf as usize & 3)),
+        _ => {}
+    }
+    out
+}
+
+/// The vf (register, lane) pairs a pair writes.
+fn vf_writes_ref(u: &Upper, l: Option<&Lower>) -> Vec<(u8, usize)> {
+    let mut out = Vec::new();
+    let lanes = |m: u8| (0..4).filter(move |&k| m & vu::lane_bit(k) != 0);
+    match *u {
+        Upper::Arith {
+            acc: false,
+            dest,
+            fd,
+            ..
+        } => out.extend(lanes(dest).map(|k| (fd, k))),
+        Upper::Un { dest, ft, .. } => out.extend(lanes(dest).map(|k| (ft, k))),
+        _ => {}
+    }
+    match l {
+        Some(&Lower::Move { dest, ft, .. })
+        | Some(&Lower::Mr32 { dest, ft, .. })
+        | Some(&Lower::Mfir { dest, ft, .. })
+        | Some(&Lower::Lq { dest, ft, .. })
+        | Some(&Lower::Lqx { dest, ft, .. })
+        | Some(&Lower::Mfp { dest, ft })
+        | Some(&Lower::R {
+            op: Rop::Rget | Rop::Rnext,
+            dest,
+            ft,
+            ..
+        }) => out.extend(lanes(dest).map(|k| (ft, k))),
+        _ => {}
+    }
+    out
+}
 
 /// The pre-speed-up upper decoder (linear search over every form).
 pub fn decode_upper_ref(w: u32) -> Upper {
@@ -94,6 +203,25 @@ impl Vu {
                 l => Some(l),
             }
         };
+        // D95 stalls: wait for every vf lane read; WAITQ and a new FDIV op
+        // wait for the pending Q result.
+        let mut issue = self.cycle;
+        for (r, k) in vf_reads_ref(&upper, lower.as_ref()) {
+            if r != 0 {
+                issue = issue.max(self.vf_ready[r as usize][k]);
+            }
+        }
+        let fdiv_wait = matches!(lower, Some(Lower::WaitQ | Lower::Div { .. }));
+        if let (true, Some((ready, _))) = (fdiv_wait, self.q_pending) {
+            issue = issue.max(ready);
+        }
+        self.cycle = issue;
+        if let Some((ready, v)) = self.q_pending {
+            if ready <= self.cycle {
+                self.q = v;
+                self.q_pending = None;
+            }
+        }
         self.clip_tick();
         let effect = self.upper_ref(upper);
         // The lower op runs before `effect` is applied, so it sees the
@@ -103,7 +231,12 @@ impl Vu {
             None => None,
         };
         self.apply_ref(effect);
-        self.pairs += 1;
+        for (r, k) in vf_writes_ref(&upper, lower.as_ref()) {
+            if r != 0 {
+                self.vf_ready[r as usize][k] = self.cycle + REF_VF_WRITE_CYCLES;
+            }
+        }
+        self.cycle += 1;
         if uw & isa::BIT_I != 0 {
             self.i = lw;
         }
@@ -114,6 +247,9 @@ impl Vu {
         if self.end_pending {
             self.end_pending = false;
             self.running = false;
+            if let Some((_, v)) = self.q_pending.take() {
+                self.q = v;
+            }
             return Ok(false);
         }
         if uw & isa::BIT_E != 0 {
@@ -326,7 +462,12 @@ impl Vu {
                 let s = self.vf(fs)[fsf as usize & 3];
                 let t = self.vf(ft)[ftf as usize & 3];
                 let (q, invalid, div0) = vu::div_unit(op, s, t);
-                self.q = q;
+                let lat = match op {
+                    VuDiv::Div => REF_DIV_CYCLES,
+                    VuDiv::Sqrt => REF_SQRT_CYCLES,
+                    VuDiv::Rsqrt => REF_RSQRT_CYCLES,
+                };
+                self.q_pending = Some((self.cycle + lat, q));
                 self.status = vu::status_div(self.status, invalid, div0);
             }
             Lower::WaitQ | Lower::WaitP => {}

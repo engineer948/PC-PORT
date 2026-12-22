@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VU state and reference interpreter (oracle), D59.
 
-use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper};
+use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuDiv, VuSrc};
 use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4, VuArith};
 
@@ -12,6 +12,31 @@ mod reference;
 const ONE: u32 = 0x3F80_0000;
 /// vf0 = (0, 0, 0, 1.0); reads always give this, writes are dropped.
 pub const VF0: Vec4 = [0, 0, 0, ONE];
+
+// Pipeline timing (D95), in VU cycles. One pair issues per cycle unless it
+// stalls; every latency below counts cycles, stall cycles included.
+//
+// Real-PS2 `vu/lower/fdivdelay`: a MULq issued 7 cycles after DIV/SQRT sees
+// the new Q (6 cycles after still the old one), after RSQRT 13 cycles.
+/// Cycles from DIV issue until Q holds the result.
+pub const DIV_LATENCY: u64 = 7;
+/// Cycles from SQRT issue until Q holds the result.
+pub const SQRT_LATENCY: u64 = 7;
+/// Cycles from RSQRT issue until Q holds the result.
+pub const RSQRT_LATENCY: u64 = 13;
+/// Cycles from an FMAC (upper) vf write until a reader issues without a
+/// stall (`fdivdelay` "stalled (n)": MADD vf30 then CLIP vf30 issues 4
+/// cycles after the MADD). Lower ops that write vf (LQ, MOVE, MFIR, MFP,
+/// RGET, ...) use the same latency: VU manual tables, UNVERIFIED by data.
+pub const FMAC_LATENCY: u64 = 4;
+/// Latency of the FDIV unit operation `op`.
+pub(crate) fn fdiv_latency(op: VuDiv) -> u64 {
+    match op {
+        VuDiv::Div => DIV_LATENCY,
+        VuDiv::Sqrt => SQRT_LATENCY,
+        VuDiv::Rsqrt => RSQRT_LATENCY,
+    }
+}
 
 /// Which unit: sets the memory sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,12 +94,25 @@ pub struct Vu {
     pub clip: u32,
     /// Clip-flag pipeline (D93, real-PS2 `vu/upper/clip`): a CLIP result is
     /// chained into the next CLIP at once (`clip`), but FCGET/FCAND/FCEQ/FCOR
-    /// see it only 4 pairs later. Entries = (pair index it becomes visible,
-    /// value); `clip_vis` = the visible value while entries are pending.
+    /// see it only 4 cycles later (D95: stall cycles count like for Q;
+    /// UNVERIFIED for the clip flag, `vu/upper/clip` has no stalled case).
+    /// Entries = (cycle it becomes visible, value); `clip_vis` = the
+    /// visible value while entries are pending.
     pub(crate) clip_q: std::collections::VecDeque<(u64, u32)>,
     pub(crate) clip_vis: u32,
-    /// Pairs executed (pipeline clock for `clip_q`).
-    pub(crate) pairs: u64,
+    /// Pipeline clock (D95): the cycle the next pair issues at, at the
+    /// earliest. Reset by [`Vu::start`].
+    pub(crate) cycle: u64,
+    /// Result of the FDIV unit still in flight (DIV/SQRT/RSQRT, D95):
+    /// (cycle it is written to `q`, value). While it is pending `q` reads
+    /// the old value, WAITQ and a further DIV/SQRT/RSQRT stall until it is
+    /// written.
+    pub(crate) q_pending: Option<(u64, u32)>,
+    /// Per vf register and lane (x = 0): the first cycle a pair reading it
+    /// can issue (D95 FMAC read-after-write stall). Register values are
+    /// written at once; only the clock waits, which is all Q and the clip
+    /// flag can observe.
+    pub(crate) vf_ready: [[u64; 4]; 32],
     /// Byte address of the next pair in micro memory (multiple of 8).
     pub pc: u32,
     /// Byte address of the pair after `pc` (a branch delay slot sets it to
@@ -101,12 +139,138 @@ pub struct Vu {
 /// What [`Vu::step`] needs from a decoded pair.
 #[derive(Clone, Copy, Debug)]
 enum Pre {
-    /// Executable: the upper op and the lower op (`None` = NOP or I bit).
-    Run(Upper, Option<Lower>),
+    /// Executable: the upper op, the lower op (`None` = NOP or I bit) and
+    /// the pair's pipeline footprint.
+    Run(Upper, Option<Lower>, Timing),
     /// Reserved upper word: stop.
     Reserved,
     /// Unimplemented lower word (this value): stop.
     Unimplemented(u32),
+}
+
+/// Pipeline footprint of a pair (D95), precomputed at decode.
+#[derive(Clone, Copy, Debug, Default)]
+struct Timing {
+    /// vf lanes read: (register, dest-style lane mask x = 8). vf0 and unused
+    /// entries are (0, 0).
+    reads: [(u8, u8); 4],
+    /// vf lanes written (upper, lower), same encoding.
+    writes: [(u8, u8); 2],
+    /// WAITQ or DIV/SQRT/RSQRT: waits for a pending FDIV result.
+    waits_q: bool,
+}
+
+impl Timing {
+    fn of(u: &Upper, l: Option<&Lower>) -> Timing {
+        let mut t = Timing::default();
+        let mut n = 0;
+        let mut read = |r: u8, m: u8| {
+            if r & 31 != 0 && m != 0 {
+                t.reads[n] = (r & 31, m);
+                n += 1;
+            }
+        };
+        let fld = |f: u8| vu::lane_bit(f as usize & 3);
+        // Lanes `dest` maps to through a lane permutation.
+        let perm = |dest: u8, p: [usize; 4]| {
+            (0..4)
+                .filter(|&k| dest & vu::lane_bit(k) != 0)
+                .fold(0, |m, k| m | vu::lane_bit(p[k]))
+        };
+        let mut w_up = (0, 0);
+        match *u {
+            Upper::Arith {
+                op,
+                src,
+                acc,
+                dest,
+                fd,
+                fs,
+                ft,
+            } => {
+                if op == isa::VuArith::Op {
+                    read(fs, perm(dest, vu::OUTER_FS));
+                    read(ft, perm(dest, vu::OUTER_FT));
+                } else {
+                    read(fs, dest);
+                    match src {
+                        VuSrc::Vec => read(ft, dest),
+                        VuSrc::Bc(b) if dest != 0 => read(ft, fld(b)),
+                        _ => {}
+                    }
+                }
+                if !acc {
+                    w_up = (fd, dest);
+                }
+            }
+            Upper::Un { dest, ft, fs, .. } => {
+                read(fs, dest);
+                w_up = (ft, dest);
+            }
+            Upper::Clip { fs, ft } => {
+                read(fs, isa::DEST_XYZ);
+                read(ft, 1);
+            }
+            Upper::Nop | Upper::Reserved(_) => {}
+        }
+        let mut w_lo = (0, 0);
+        let mut waits_q = false;
+        if let Some(l) = l {
+            match *l {
+                Lower::Move { dest, ft, fs } => {
+                    read(fs, dest);
+                    w_lo = (ft, dest);
+                }
+                Lower::Mr32 { dest, ft, fs } => {
+                    read(fs, perm(dest, [1, 2, 3, 0]));
+                    w_lo = (ft, dest);
+                }
+                Lower::Mtir { fs, fsf, .. } => read(fs, fld(fsf)),
+                Lower::Sq { dest, fs, .. } | Lower::Sqx { dest, fs, .. } => read(fs, dest),
+                Lower::Div {
+                    op,
+                    fs,
+                    fsf,
+                    ft,
+                    ftf,
+                } => {
+                    if op != VuDiv::Sqrt {
+                        read(fs, fld(fsf));
+                    }
+                    read(ft, fld(ftf));
+                    waits_q = true;
+                }
+                Lower::WaitQ => waits_q = true,
+                Lower::Efu { op, fs, fsf } => read(
+                    fs,
+                    match op {
+                        Efu::Esadd | Efu::Ersadd | Efu::Eleng | Efu::Erleng => isa::DEST_XYZ,
+                        Efu::Esum => 15,
+                        Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt => fld(fsf),
+                    },
+                ),
+                Lower::R {
+                    op,
+                    dest,
+                    ft,
+                    fs,
+                    fsf,
+                } => match op {
+                    Rop::Rinit | Rop::Rxor => read(fs, fld(fsf)),
+                    Rop::Rget | Rop::Rnext => w_lo = (ft, dest),
+                },
+                Lower::Mfir { dest, ft, .. }
+                | Lower::Lq { dest, ft, .. }
+                | Lower::Lqx { dest, ft, .. }
+                | Lower::Mfp { dest, ft } => w_lo = (ft, dest),
+                _ => {}
+            }
+        }
+        let w = |(r, m): (u8, u8)| if r & 31 == 0 { (0, 0) } else { (r & 31, m) };
+        t.writes = [w(w_up), w(w_lo)];
+        t.waits_q = waits_q;
+        t
+    }
 }
 
 /// One cache slot: the raw pair it was decoded from.
@@ -150,7 +314,9 @@ impl Vu {
             clip: 0,
             clip_q: std::collections::VecDeque::new(),
             clip_vis: 0,
-            pairs: 0,
+            cycle: 0,
+            q_pending: None,
+            vf_ready: [[0; 4]; 32],
             pc: 0,
             npc: 8,
             top: 0,
@@ -219,6 +385,31 @@ impl Vu {
         self.running = true;
         self.end_pending = false;
         self.clip_q.clear();
+        // A new start comes long after anything of an earlier run finished
+        // (UNVERIFIED for a restart of a unit that never ended).
+        self.drain_pipeline();
+        self.cycle = 0;
+        self.vf_ready = [[0; 4]; 32];
+    }
+
+    /// Completes the FDIV operation in flight (end of a microprogram: the
+    /// EE reads Q only afterwards, by then the result is written).
+    pub(crate) fn drain_pipeline(&mut self) {
+        if let Some((_, v)) = self.q_pending.take() {
+            self.q = v;
+        }
+    }
+
+    /// Q as the program sees it right now (the pending FDIV result if any).
+    /// Host-side helper for tests and debuggers; `q` is the architectural
+    /// value.
+    pub fn q_in_flight(&self) -> Option<u32> {
+        self.q_pending.map(|(_, v)| v)
+    }
+
+    /// The pipeline clock (cycles since [`Vu::start`]).
+    pub fn cycles(&self) -> u64 {
+        self.cycle
     }
 
     /// The pair address after `pc` (wraps in micro memory).
@@ -226,7 +417,7 @@ impl Vu {
         pc.wrapping_add(8) & (self.micro.len() as u32 - 1)
     }
 
-    /// Clip flag as the flag-test lower ops see it (4-pair latency, D93).
+    /// Clip flag as the flag-test lower ops see it (4-cycle latency, D93/D95).
     pub(crate) fn clip_visible(&self) -> u32 {
         if self.clip_q.is_empty() {
             self.clip
@@ -239,7 +430,7 @@ impl Vu {
     /// become visible.
     pub(crate) fn clip_tick(&mut self) {
         while let Some(&(at, v)) = self.clip_q.front() {
-            if at > self.pairs {
+            if at > self.cycle {
                 break;
             }
             self.clip_vis = v;
@@ -252,7 +443,7 @@ impl Vu {
         if self.clip_q.is_empty() {
             self.clip_vis = self.clip;
         }
-        self.clip_q.push_back((self.pairs + 4, c));
+        self.clip_q.push_back((self.cycle + 4, c));
         self.clip = c;
     }
 
@@ -286,12 +477,12 @@ impl Vu {
     pub fn step(&mut self) -> Result<bool, Stop> {
         let pc = self.pc;
         let (lw, uw) = self.fetch(pc);
-        let (upper, lower) = match self.predecode(pc, lw, uw) {
-            Pre::Run(u, l) => (u, l),
+        let (upper, lower, t) = match self.predecode(pc, lw, uw) {
+            Pre::Run(u, l, t) => (u, l, t),
             Pre::Reserved => return Err(Stop::Reserved { pc, upper: uw }),
             Pre::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
         };
-        self.clip_tick();
+        self.issue(&t);
         let effect = self.upper(upper);
         // The lower op runs before `effect` is applied, so it sees the
         // pre-pair registers and the upper result wins on the same vf.
@@ -300,7 +491,17 @@ impl Vu {
             None => None,
         };
         self.apply(effect);
-        self.pairs += 1;
+        // Writes of this pair: readers wait FMAC_LATENCY cycles.
+        let ready = self.cycle + FMAC_LATENCY;
+        for &(r, m) in &t.writes {
+            let lanes = &mut self.vf_ready[r as usize];
+            for (l, x) in lanes.iter_mut().enumerate() {
+                if m & vu::lane_bit(l) != 0 {
+                    *x = ready;
+                }
+            }
+        }
+        self.cycle += 1;
         if uw & isa::BIT_I != 0 {
             self.i = lw;
         }
@@ -311,12 +512,40 @@ impl Vu {
         if self.end_pending {
             self.end_pending = false;
             self.running = false;
+            self.drain_pipeline();
             return Ok(false);
         }
         if uw & isa::BIT_E != 0 {
             self.end_pending = true;
         }
         Ok(true)
+    }
+
+    /// Stalls of the pair about to issue (D95): it waits for the vf lanes it
+    /// reads, WAITQ and DIV/SQRT/RSQRT wait for a pending FDIV result. Then
+    /// the results due by the issue cycle land (Q, clip flag).
+    #[inline]
+    fn issue(&mut self, t: &Timing) {
+        let mut at = self.cycle;
+        for &(r, m) in &t.reads {
+            let lanes = &self.vf_ready[r as usize];
+            for (l, &x) in lanes.iter().enumerate() {
+                if m & vu::lane_bit(l) != 0 {
+                    at = at.max(x);
+                }
+            }
+        }
+        if let Some((ready, v)) = self.q_pending {
+            if t.waits_q {
+                at = at.max(ready);
+            }
+            if ready <= at {
+                self.q = v;
+                self.q_pending = None;
+            }
+        }
+        self.cycle = at;
+        self.clip_tick();
     }
 
     /// The decoded pair (`lw`, `uw`) at `pc`, from the cache when the raw
@@ -329,7 +558,7 @@ impl Vu {
                 return s.pre;
             }
         }
-        let pre = self.decode_pair(lw, uw);
+        let pre = Self::decode_pair(self.kind, lw, uw);
         if self.decoded.0.len() != self.micro.len() / 8 {
             self.decoded.0 = vec![None; self.micro.len() / 8];
         }
@@ -338,7 +567,7 @@ impl Vu {
     }
 
     /// Decodes a pair exactly as the reference `step` does.
-    fn decode_pair(&self, lw: u32, uw: u32) -> Pre {
+    fn decode_pair(kind: VuKind, lw: u32, uw: u32) -> Pre {
         let upper = isa::decode_upper(uw);
         if let Upper::Reserved(_) = upper {
             return Pre::Reserved;
@@ -349,11 +578,11 @@ impl Vu {
             match isa::decode_lower(lw) {
                 Lower::Nop => None,
                 Lower::Unimplemented(w) => return Pre::Unimplemented(w),
-                Lower::Xgkick { .. } if self.kind != VuKind::Vu1 => return Pre::Unimplemented(lw),
+                Lower::Xgkick { .. } if kind != VuKind::Vu1 => return Pre::Unimplemented(lw),
                 l => Some(l),
             }
         };
-        Pre::Run(upper, lower)
+        Pre::Run(upper, lower, Timing::of(&upper, lower.as_ref()))
     }
 
     /// Computes an upper operation from the current state without writing.
@@ -572,7 +801,10 @@ impl Vu {
                 let s = self.vf(fs)[fsf as usize & 3];
                 let t = self.vf(ft)[ftf as usize & 3];
                 let (q, invalid, div0) = vu::div_unit(op, s, t);
-                self.q = q;
+                // Q is written `fdiv_latency` cycles later (D95); the issue
+                // stall guarantees nothing else is in flight. The status
+                // D/I flags are set at issue (UNVERIFIED).
+                self.q_pending = Some((self.cycle + fdiv_latency(op), q));
                 self.status = vu::status_div(self.status, invalid, div0);
             }
             Lower::WaitQ | Lower::WaitP => {}
