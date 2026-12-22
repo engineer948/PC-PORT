@@ -129,12 +129,25 @@ pub enum Efu {
     Esqrt,
     /// 1 / sqrt(fs.fsf).
     Ersqrt,
+    /// sin(fs.fsf), series valid for |x| <= pi/2 (D97).
+    Esin,
+    /// atan(fs.fsf) (D97).
+    Eatan,
+    /// exp(-fs.fsf) (D97).
+    Eexp,
+    /// atan(fs.y / fs.x) (D97).
+    Eatanxy,
+    /// atan(fs.z / fs.x) (D97).
+    Eatanxz,
 }
 
 impl Efu {
     /// Whether the op reads one lane (`fsf`) instead of the vector.
     pub fn scalar(self) -> bool {
-        matches!(self, Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt)
+        matches!(
+            self,
+            Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt | Efu::Esin | Efu::Eatan | Efu::Eexp
+        )
     }
 }
 
@@ -183,8 +196,7 @@ pub enum FlagOp {
 
 /// A decoded lower instruction (D60, D61). Field names follow the hardware
 /// fields: `ft` bits 20..16, `fs` 15..11, `it` 20..16, `is` 15..11, `id`
-/// 10..6. ESIN/EATAN*/EEXP are not implemented yet and decode as
-/// `Unimplemented`.
+/// 10..6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lower {
     /// The canonical NOP word (`MOVE.0 vf0, vf0`).
@@ -585,16 +597,21 @@ pub fn decode_lower(w: u32) -> Lower {
                         itop: c == 0x69,
                     },
                     0x6C => Lower::Xgkick { is: s },
-                    c @ (0x70..=0x73 | 0x76 | 0x78..=0x7A) => {
+                    c @ (0x70..=0x76 | 0x78..=0x7A | 0x7C..=0x7E) => {
                         let op = match c {
                             0x70 => Efu::Esadd,
                             0x71 => Efu::Ersadd,
                             0x72 => Efu::Eleng,
                             0x73 => Efu::Erleng,
+                            0x74 => Efu::Eatanxy,
+                            0x75 => Efu::Eatanxz,
                             0x76 => Efu::Esum,
                             0x78 => Efu::Esqrt,
                             0x79 => Efu::Ersqrt,
-                            _ => Efu::Ercpr,
+                            0x7A => Efu::Ercpr,
+                            0x7C => Efu::Esin,
+                            0x7D => Efu::Eatan,
+                            _ => Efu::Eexp,
                         };
                         Lower::Efu {
                             op,

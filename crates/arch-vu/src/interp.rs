@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VU state and reference interpreter (oracle), D59.
 
+use crate::efu;
 use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuDiv, VuSrc};
 use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4, VuArith};
@@ -246,7 +247,9 @@ impl Timing {
                     match op {
                         Efu::Esadd | Efu::Ersadd | Efu::Eleng | Efu::Erleng => isa::DEST_XYZ,
                         Efu::Esum => 15,
-                        Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt => fld(fsf),
+                        Efu::Eatanxy => 0b1100,
+                        Efu::Eatanxz => 0b1010,
+                        _ => fld(fsf),
                     },
                 ),
                 Lower::R {
@@ -808,22 +811,9 @@ impl Vu {
                 self.status = vu::status_div(self.status, invalid, div0);
             }
             Lower::WaitQ | Lower::WaitP => {}
-            Lower::Efu { op, fs, fsf } => {
-                let v = self.vf(fs);
-                let sq = |x: u32| pf::mul(x, x);
-                let len2 = || pf::add(pf::add(sq(v[0]), sq(v[1])), sq(v[2]));
-                let x = v[fsf as usize & 3];
-                self.p = match op {
-                    Efu::Esadd => len2(),
-                    Efu::Ersadd => pf::div(ONE, len2()),
-                    Efu::Eleng => pf::sqrt(len2()),
-                    Efu::Erleng => pf::rsqrt(ONE, len2()),
-                    Efu::Esum => pf::add(pf::add(pf::add(v[0], v[1]), v[2]), v[3]),
-                    Efu::Ercpr => pf::div(ONE, x),
-                    Efu::Esqrt => pf::sqrt(x),
-                    Efu::Ersqrt => pf::rsqrt(ONE, x),
-                };
-            }
+            // P is written at issue (immediate model, latency UNVERIFIED:
+            // the real-PS2 `vu/lower/efu` waits with WAITP).
+            Lower::Efu { op, fs, fsf } => self.p = efu::eval(op, self.vf(fs), fsf),
             Lower::Mfp { dest, ft } => {
                 let r = vu::merge(self.vf(ft), [self.p; 4], dest);
                 self.set_vf(ft, r);

@@ -149,6 +149,13 @@ fn efu_words() {
     assert_eq!(decode_lower(0x8040_1FBE), efu(Efu::Ercpr, 3, 2));
     assert_eq!(decode_lower(0x8020_37BC), efu(Efu::Esqrt, 6, 1));
     assert_eq!(decode_lower(0x8060_3FBD), efu(Efu::Ersqrt, 7, 3));
+    // ESIN/EATAN/EEXP (0x7C..0x7E, ps2autotests' encoder: 0x7FC/0x7FD/0x7FE)
+    // are scalar; EATANxy/EATANxz (0x74/0x75: 0x77C/0x77D) are vector forms.
+    assert_eq!(decode_lower(0x8040_0FFC), efu(Efu::Esin, 1, 2));
+    assert_eq!(decode_lower(0x8020_17FD), efu(Efu::Eatan, 2, 1));
+    assert_eq!(decode_lower(0x8060_1FFE), efu(Efu::Eexp, 3, 3));
+    assert_eq!(decode_lower(0x8180_0F7C), efu(Efu::Eatanxy, 1, 0));
+    assert_eq!(decode_lower(0x8140_0F7D), efu(Efu::Eatanxz, 1, 0));
     assert_eq!(decode_lower(0x8000_07BF), Lower::WaitP);
     // MFP (0x64 -> 0x67C): dest 14, ft 4.
     assert_eq!(decode_lower(0x81C4_067C), Lower::Mfp { dest: 14, ft: 4 });
@@ -222,11 +229,8 @@ fn flag_words() {
 #[test]
 fn unimplemented_words_stay_unimplemented() {
     for w in [
-        0x8000_0FFC, // ESIN 0x7C
-        0x8000_0FFD, // EATAN 0x7D
-        0x8000_0F7C, // EATANxy 0x74
-        0x8000_0F7D, // EATANxz 0x75
-        0x8000_0FFE, // EEXP 0x7E
+        0x8000_0FFF, // special2 0x7F (unused)
+        0x8000_0F7F, // special2 0x77 (unused)
         0x3200_0000, // opcode 0x19 (gap between FMEQ.. and FMAND)
     ] {
         assert_eq!(decode_lower(w), Lower::Unimplemented(w), "{w:#010x}");
@@ -301,7 +305,9 @@ fn disasm_strings() {
     assert_eq!(t(0x3003_2000), "fmeq vi3, vi4");
     assert_eq!(t(0x8003_06BD), "xitop vi3");
     assert_eq!(t(0x8000_0EFC), "xgkick vi1");
-    assert_eq!(t(0x8000_0FFC), "lower? 0x80000ffc");
+    assert_eq!(t(0x8000_0FFC), "esin p, vf1x");
+    assert_eq!(t(0x8000_0F7D), "eatanxz p, vf1");
+    assert_eq!(t(0x8000_0FFF), "lower? 0x80000fff");
     // A full pair (upper = canonical NOP, E bit set).
     assert_eq!(
         pair(0x5001_17FD, 0x4000_02FF),

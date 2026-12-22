@@ -189,6 +189,11 @@ pub fn lower_text(l: &Lower) -> String {
                 Efu::Ercpr => "ercpr",
                 Efu::Esqrt => "esqrt",
                 Efu::Ersqrt => "ersqrt",
+                Efu::Esin => "esin",
+                Efu::Eatan => "eatan",
+                Efu::Eexp => "eexp",
+                Efu::Eatanxy => "eatanxy",
+                Efu::Eatanxz => "eatanxz",
             };
             if op.scalar() {
                 format!("{m} p, vf{fs}{}", LANES[fsf as usize & 3])
@@ -382,6 +387,11 @@ mod tests {
         assert_eq!(ef(Efu::Esum, 3, 0), "esum p, vf3");
         assert_eq!(ef(Efu::Ercpr, 3, 2), "ercpr p, vf3z");
         assert_eq!(ef(Efu::Ersqrt, 3, 2), "ersqrt p, vf3z");
+        assert_eq!(ef(Efu::Esin, 1, 2), "esin p, vf1z");
+        assert_eq!(ef(Efu::Eatan, 1, 0), "eatan p, vf1x");
+        assert_eq!(ef(Efu::Eexp, 4, 3), "eexp p, vf4w");
+        assert_eq!(ef(Efu::Eatanxy, 5, 0), "eatanxy p, vf5");
+        assert_eq!(ef(Efu::Eatanxz, 5, 0), "eatanxz p, vf5");
         assert_eq!(t(Lower::Mfp { dest: 14, ft: 4 }), "mfp.xyz vf4, p");
         assert_eq!(t(Lower::WaitP), "waitp");
         let r = |op, dest, ft, fs, fsf| {

@@ -16,11 +16,11 @@
 //! MIPS-style delay slots (`pc`/`npc`), the divide unit (Q), EFU (P), R and
 //! flag ops, XTOP/XITOP. XGKICK (D63) copies a whole GIF packet from data
 //! memory into [`Vu::gif_out`] on VU1; on VU0 it stops with
-//! [`Stop::Unimplemented`]. The transcendental EFU ops (ESIN/EATAN*/EEXP)
-//! still decode as [`isa::Lower::Unimplemented`]; executing one stops the
-//! unit with [`Stop::Unimplemented`].
+//! [`Stop::Unimplemented`]. The EFU arithmetic, including ESIN/EATAN*/EEXP,
+//! lives in [`efu`] (D97).
 
 pub mod disasm;
+pub mod efu;
 pub mod interp;
 pub mod isa;
 
