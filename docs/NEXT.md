@@ -5,35 +5,28 @@ Read `CLAUDE.md`, `docs/AUTOMATION.md` (§2 branch/PR, §3 subagents, §4b day-b
 D40 (library HLE). Before every push: `cargo fmt --all` + `cargo +stable clippy --workspace --all-targets
 --features pc-port/gamepad,pc-port/audio,pc-port/gui -- -D warnings`. Linux gamepad/audio builds need `libudev-dev
 libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fetch → `.quarantine/web/` + scan-injection.**
-## Where we are (2026-12-22 evening, owner goal: 1.0 by 2026-12-25)
-- Branch `ccr-53e56fba-4px09l` is pushed with D97–D99 + GUI; **no PR yet** (this Podman session had no `gh`/token;
-  the owner opens it: github.com/engineer948/PC-PORT/compare/main...ccr-53e56fba-4px09l). Then: CI result
-  (`scripts/ci-wait.sh <sha>`), merge per AUTOMATION §2; the release workflow builds the **Flatpak** artifact on that
-  PR (packaging files changed) — the owner wants the Flatpak most; fix its job first if it fails.
-- **D96 verified:** TyraCraft no longer rises by itself (interpreter, before/after frames at VSync 2700–3400).
-- **D97 (21c part 1):** data code pointers → 3 400 extra entries on TyraCraft (42 961 functions); `run --native`
-  to VSync 3000: **98.7 % of instructions native** (D86 had 42 %), gcc build 436 MB C / 187 parts ≈ 6 min here.
-- **D98 (21d):** `pc-port package` (folder + launcher mode + zip), settings keys renderer/native/cd_timing + F1 rows,
-  `pc-port gui` (eframe 0.33.3/glow, rfd xdg-portal). **The window was never opened** (no display here).
-- **D99 (21b):** EFU unit model (`arch-vu/src/efu.rs`, from ARMSX2 GPL-3.0+): 208/208 real-PS2 lines in unit tests.
+## Where we are (2026-12-22 night, owner goal: 1.0 by 2026-12-25; owner: "after the IOP, do the rest without asking")
+- Branch `ccr-53e56fba-4px09l` pushed (D97–D103 + GUI game list). Owner opened the PR; CI: Linux/Fedora/lint/
+  hardware-truth (52/52 incl. efu)/Flatpak green, **Windows test red (owner: fix last, Linux first)**, macOS runner
+  not acquired (GitHub capacity).
+- Owner's own commercial disc ELF (never name it in the repo): D100 SetSyscall table, D102 ERET + GetEntryAddress,
+  D103 Deci2Call = -1 got it past three EE-kernel hangs; now it waits on **its own IRX module** (RPC server
+  0x00123456 func 0, LOADFILE func 255, server 0x80001300 unanswered, `iop_modules` empty) → needs an IOP CPU.
+- GUI (D101): game list + Play (`pc-port play <dir>`), empty output → `~/PC-PORT Games/<name>`. Never opened here.
+- TyraCraft: ~15 FPS even with Vulkan (owner). Software profile/VSync: GS 74 ms, VIF/VU1 14 ms, EE native 13 ms.
 ## ORDER
-1. **PR + CI + Flatpak** (above). Remove `vu/lower/efu` from `scripts/ps2autotests/known-failures.txt` only when
-   the CI ps2autotests job (built from source) passes it.
-2. **Owner checks on Fedora** (ask for screenshots/terminal output): `pc-port gui` look and Build → Play with
-   TyraCraft (native on); Flatpak install + GUI; walking/jumping/blocks in the world; `run --window --renderer vulkan
-   --native` FPS line.
-3. **Native timing differs from the interpreter:** with the same pad script the native run (VSync 3000) shows another
-   world and hotbar slot 2 (interpreter: slot 1). Run `diverge tyracraft.elf --pad-script "$(cat
-   scripts/tyracraft-newworld.pad.txt)"` (D85) and find the first difference (clock per chunk? Count/T3? D83 open
-   items: COP0 Count only updates when the runtime runs, `clk + 1` bus clock untested at VSync boundaries).
-   Top interpreted pcs left: 0x256e28, 0x22b750, 0x1148e4 (check why they are not entries).
-4. **21c part 2:** background learner thread during `--window` play (D97 last bullet); DECISIONS first.
-5. **21d leftovers (decide, small):** Windows console window on double click (`windows_subsystem` only for
-   launcher/GUI starts?), Flatpak `xdg-open` for "Open folder", `.desktop` Icon, macOS `.app` unsigned.
-6. **21e release** (SCHEDULE): version bump, honest release notes, assets; the session cannot tag → "Publish
-   release" link for the owner (AUTOMATION §5).
-7. 21b (b): should FPU ADD/DIV/SQRT and VU FMAC move to the D99 unit model? (all 51 suites + `pcport_rt.h` mirror).
-   Then SCHEDULE 22 (memory card) onward.
+1. **Agents running (worktrees), merge + re-test them:** (a) D104 IOP CPU: R3000 on the MIPS interpreter, IRX
+   loader/relocation, import stubs → HLE libraries, cooperative IOP threads, module RPC servers, LOADFILE 255;
+   (b) D105 VU1/VIF speed (bit-exact, ≥3× `vif_vu1`). Re-run full tests, mutation-check, TyraCraft frame at 2800.
+2. Owner retests the commercial ELF: `./gow probe <elf> --stop-at-vsync 600 --pc-histogram-from 100 --profile
+   --no-images --max-seconds 600 --max-steps 5000000000` (limits: steps ≤ 5e9, seconds ≤ 600) + `disasm` of the hot
+   loop + `--json run … | python3 -c` for `unimplemented_syscalls`/`unimplemented_rpc_calls`/`iop_modules`.
+   Give the owner short one-line commands (long lines get split when pasted).
+3. Vulkan path speed: ask the owner for the `renderer vulkan: … replay N ms` line on TyraCraft; GS replay was
+   ~35 ms/VSync on an RTX 5060 (submissions/waits per chunk?).
+4. Native vs interpreter timing divergence (TyraCraft other world/hotbar slot 2 under `--native`): `diverge`.
+5. 21c part 2 background learner; 21d leftovers (`.desktop` Icon, Windows console window); 21e release notes;
+   Windows CI test failure (needs the log; owner pastes it).
 ## Smaller open items
 - Unimplemented syscalls seen: 74/75, 111, 90, 91, 107, 116. Leftovers: VIF0, VU pipeline timing, native traps on
   VCALLMS/CTC2 CMSAR1 (D93), timers (D64), GS (mipmaps, CSM2, DATE, fog). SPU2 (D76) ADSR/reverb/interp.
