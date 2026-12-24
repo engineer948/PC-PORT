@@ -1219,6 +1219,13 @@ pub fn run_probe(
             pc_port_runtime_ps2::iso9660::CdImage::open(p)
                 .map_err(|e| terr(format!("cd {}: {e}", p.display())))?,
         );
+        // Like a disc boot: the program gets its BOOT2 path as argv[0] (D108).
+        m.boot_argv = m
+            .cd_image
+            .as_ref()
+            .and_then(|c| c.boot_argv0())
+            .into_iter()
+            .collect();
     }
     let mut session = Session::new(&m);
     if let Some(p) = pads {
