@@ -569,6 +569,12 @@ typedef struct pcp_host {
                           uint64_t *limit);
 } pcp_host;
 extern const pcp_host *pcp_g_host;
+/* Direct exits between lifted functions (D121): an exit to a lifted entry
+ * calls it when the dispatcher would (clock below the limit; `ds` = 0 is
+ * checked at code generation), at most PCP_CHAIN_MAX times per dispatch. */
+#define PCP_CHAIN_MAX 64u
+#define PCP_CHAIN_OK(ctx) \
+    ((ctx)->r_clk < (ctx)->r_clk_limit && (ctx)->chain != 0u && ((ctx)->chain--, 1))
 "#;
 
 /// Library variant of the bus helpers: the host callbacks decide.
@@ -641,6 +647,7 @@ PCP_EXPORT uint32_t pcp_native_run(const pcp_host *h, uint8_t *mem, uint64_t mem
             pcp_save(&ctx, regs);
             return 2u;
         }
+        ctx.chain = PCP_CHAIN_MAX;
         st = fn(&ctx);
         if (st == PCP_STATUS_EXIT) {
             if (ctx.r_clk < ctx.r_clk_limit) continue;
@@ -685,6 +692,11 @@ pub const MAX_FUNCS_PER_PART: usize = 400;
 /// see [`crate::nativelib::BIG_PART_BYTES`]) gets a part of its own instead
 /// of taking a whole window of ordinary functions down to `-O0` with it.
 pub const MAX_PART_FUNC_BYTES: usize = 4 << 20;
+
+/// Functions with more C than this never chain (D121): they may compile at
+/// `-O0` (see [`MAX_PART_FUNC_BYTES`]) with a big stack frame, which would
+/// stay alive under the chained calls when the call is not turned into a jump.
+pub const MAX_CHAIN_FUNC_BYTES: usize = 1 << 20;
 
 /// One compilation unit of the library: the prelude plus the functions of
 /// one guest address window (chunk). Text depends only on those functions,
@@ -790,9 +802,25 @@ pub fn emit_native_library_parts(
     header.push_str(&emit_module_with(&[], &rf, &mm, &EmitOptions { bus: true }).map_err(cg)?);
     header.push_str(LIB_HELPERS_C);
     let opts = EmitOptions { bus: true };
+    let symbols: std::collections::BTreeMap<u64, String> = lifted
+        .iter()
+        .map(|f| Ok((f.entry_addr, fn_symbol(f)?)))
+        .collect::<Result<_, pc_port_codegen_c::CodegenError>>()
+        .map_err(cg)?;
+    let target = |pc: u64| symbols.get(&pc).cloned();
+    let chain = pc_port_codegen_c::Chain {
+        target: &target,
+        zero_reg: pc_port_arch_mips::DS,
+    };
     let mut funcs = Vec::new();
     for f in &lifted {
-        let text = pc_port_codegen_c::emit_function_with(f, &rf, &mm, &opts).map_err(cg)?;
+        let mut text = pc_port_codegen_c::emit_function_chained(f, &rf, &mm, &opts, Some(&chain))
+            .map_err(cg)?;
+        if text.len() > MAX_CHAIN_FUNC_BYTES {
+            // Huge functions may compile at -O0 with a big stack frame: no
+            // nested calls out of them (D121).
+            text = pc_port_codegen_c::emit_function_with(f, &rf, &mm, &opts).map_err(cg)?;
+        }
         funcs.push((fn_symbol(f).map_err(cg)?, text));
     }
     let mut tail = String::from(
