@@ -284,8 +284,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   a second instance can share one worktree — resume one agent only.
 - **Worktree agents start from `main`, not from the work branch:** cherry-pick their commits (CREDITS.md conflicts are
   the usual ones); in worktrees heredocs/`$(…)` Bash commands are refused — agents use script files.
-- **`SetSyscall` targets can be kernel RAM** (D100): ps2sdk points them at code it copied to 0x8007_6000; only
-  handlers inside the loaded image may run (the first version trapped TyraCraft with "fetch outside the code").
+- **`SetSyscall` targets can be kernel RAM** (D100): only handlers inside the loaded image may run.
 - **Diverge (D85):** only a device write that makes an interrupt due lowers `clk_limit`; a `jal` callee runs inside its
   caller's native run (divergence reports the caller's entry). New MCP tools must be listed in `tests/mcp_stdio.rs`.
 - **`dlopen` of the same path returns the same mapping** (D85): C globals of a loaded library are shared by every
