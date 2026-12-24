@@ -807,7 +807,8 @@ pub fn build_package(
             opts.assets.is_none(),
             "--assets is for ELF games; a disc image already holds its files"
         );
-        (GameKind::Disc, false)
+        // Native code is built from the boot ELF (D116).
+        (GameKind::Disc, true)
     } else {
         let bytes = tools::Workspace::unconfined().read(&game_src.to_string_lossy())?;
         let (_, img) = tools::load(&bytes)?;
@@ -834,11 +835,6 @@ pub fn build_package(
         None => None,
     };
     let mut native_note: Option<String> = None;
-    if opts.native && !native_possible {
-        native_note = Some(
-            "disc images run in the interpreter (native code does not support them yet)".into(),
-        );
-    }
 
     // 2. Output folder: new, empty, or a previous package.
     prepare_out(&opts.out)?;
@@ -941,7 +937,20 @@ pub fn build_package(
     let mut native_library: Option<PathBuf> = None;
     if opts.native && native_possible {
         rep.step("Building the native library (this can take a while)", 0, 0);
-        match build_native(&game_dst, &native_dir, opts.cc.as_deref(), &mut rep) {
+        // A disc: build from the boot ELF copy the launcher's run also uses.
+        let native_src = match kind {
+            GameKind::Disc => crate::disc::open_if_disc(&game_dst)
+                .context("the packaged disc image does not open")
+                .and_then(|image| crate::disc::boot_elf(&image))
+                .and_then(|boot| {
+                    crate::write_boot_elf_copy(Some(&game_dst), Some(&native_dir), &boot)
+                })
+                .map_err(|e| format!("{e:#}")),
+            GameKind::Elf => Ok(game_dst.clone()),
+        };
+        match native_src
+            .and_then(|src| build_native(&src, &native_dir, opts.cc.as_deref(), &mut rep))
+        {
             Ok(p) => native_library = Some(p),
             Err(e) => {
                 native_note = Some(format!(

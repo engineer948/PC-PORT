@@ -399,20 +399,11 @@ impl App {
 
                 ui.label("Native code");
                 ui.vertical(|ui| {
-                    ui.add_enabled_ui(!disc, |ui| {
-                        let mut on = self.form.native && !disc;
-                        if ui.checkbox(&mut on, "Build native code").changed() {
-                            self.form.native = on;
-                        }
-                    });
-                    help(
-                        ui,
-                        if disc {
-                            st::HELP_NATIVE_DISC
-                        } else {
-                            st::HELP_NATIVE
-                        },
-                    );
+                    let mut on = self.form.native;
+                    if ui.checkbox(&mut on, "Build native code").changed() {
+                        self.form.native = on;
+                    }
+                    help(ui, st::HELP_NATIVE);
                 });
                 ui.end_row();
 

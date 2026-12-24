@@ -35,7 +35,7 @@ pub struct Form {
     /// Defaults written into the package's settings file. `native` here is
     /// unused; the form has its own `native` flag.
     pub settings: Settings,
-    /// Build the native library (ignored for disc images).
+    /// Build the native library (a disc: from its boot ELF, D116).
     pub native: bool,
     pub zip: bool,
     /// What `game` points at; refreshed by [`Form::refresh_kind`].
@@ -157,7 +157,7 @@ impl Form {
             o.name = Some(self.name.trim().to_string());
         }
         o.settings = self.settings;
-        o.native = self.native && !disc;
+        o.native = self.native;
         o.zip = self.zip;
         Ok(o)
     }
@@ -596,8 +596,6 @@ pub const HELP_RENDERER: &str =
     "How the picture is drawn. Software is the most exact; Vulkan is faster on a capable GPU.";
 pub const HELP_NATIVE: &str =
     "Translate the game's code to native code now, so it runs faster. The build can take a while.";
-pub const HELP_NATIVE_DISC: &str =
-    "Not available for disc images yet: the package runs in the interpreter.";
 pub const HELP_SCALE: &str = "Internal resolution: 1 = original, 2 or 4 = sharper but slower.";
 pub const HELP_UPSCALE: &str =
     "How the picture is enlarged when the window is bigger than the frame.";
@@ -706,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn disc_default_form_is_interpreter_without_assets() {
+    fn disc_default_form_is_native_without_assets() {
         let d = tmp();
         let g = write(d.path(), "game.iso", b"CD001 not an elf");
         std::fs::create_dir(d.path().join("assets")).unwrap();
@@ -714,7 +712,10 @@ mod tests {
         f.assets = d.path().join("assets").display().to_string();
         assert_eq!(f.kind, Some(GameKind::Disc));
         let o = f.to_options().unwrap();
-        assert!(!o.native);
+        assert!(
+            o.native,
+            "a disc builds native code from its boot ELF (D116)"
+        );
         assert!(o.assets.is_none());
     }
 

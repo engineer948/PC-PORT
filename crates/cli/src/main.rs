@@ -1407,6 +1407,27 @@ fn learn_native_entries(
     }
 }
 
+/// Writes a disc's boot ELF next to the native library of `disc` (D116):
+/// `<native dir>/<disc file stem>.boot.elf`, rewritten only when it changed.
+pub(crate) fn write_boot_elf_copy(
+    disc: Option<&std::path::Path>,
+    dir: Option<&std::path::Path>,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    let disc = disc.context("the disc image path is unknown")?;
+    let cache = pc_port_runtime_ps2::nativelib::cache_dir_for(disc, dir);
+    let stem = disc
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "disc".into());
+    let path = cache.join(format!("{stem}.boot.elf"));
+    if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+        std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(path)
+}
+
 /// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a
 /// message) when Vulkan is unavailable, then the software renderer stays.
 fn vulkan_renderer(
@@ -1580,10 +1601,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             cd.is_none(),
             "{file} is a disc image already; --cd is for running an ELF with a disc"
         );
-        anyhow::ensure!(
-            native_flag != Some(true),
-            "--native does not support disc images yet; run the ELF with `--cd`"
-        );
         let bytes = disc::boot_elf(&image)?;
         let path = std::fs::canonicalize(file).with_context(|| format!("reading {file}"))?;
         (bytes, Some(image), Some(path))
@@ -1610,10 +1627,17 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     }
     let vulkan = renderer.unwrap_or(settings.renderer) == Renderer::Vulkan && trace_pc.is_none();
     let mut native_wanted = native_flag.unwrap_or(settings.native) && trace_pc.is_none();
+    // Native code is built from an ELF file: a disc boot writes its boot ELF
+    // into the native folder and builds from that copy (D116).
+    let mut native_elf = elf.clone();
     if native_wanted && from_disc {
-        // Only reachable through the settings file (the flag is rejected above).
-        eprintln!("native: off (disc images are not supported yet); using the interpreter");
-        native_wanted = false;
+        match write_boot_elf_copy(elf.as_deref(), native_opts.dir.as_deref(), &bytes) {
+            Ok(p) => native_elf = Some(p),
+            Err(e) => {
+                eprintln!("native: off ({e:#}); using the interpreter");
+                native_wanted = false;
+            }
+        }
     }
     if !native_wanted && trace_pc.is_none() {
         anyhow::ensure!(
@@ -1659,7 +1683,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         }
         let mut session = Session::new(&m);
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
@@ -1734,7 +1758,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("{}", vulkan_summary(&h.borrow()));
         }
         if let (true, Some(n)) = (native_on, &native) {
-            learn_native_entries(&session, elf.as_deref(), n);
+            learn_native_entries(&session, native_elf.as_deref(), n);
         }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
@@ -1742,7 +1766,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     } else {
         let mut session = Session::new(&m);
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
@@ -1800,7 +1824,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("{}", vulkan_summary(&h.borrow()));
         }
         if let (true, Some(n)) = (native_on, &native) {
-            learn_native_entries(&session, elf.as_deref(), n);
+            learn_native_entries(&session, native_elf.as_deref(), n);
         }
         (session.report(), Vec::new())
     };

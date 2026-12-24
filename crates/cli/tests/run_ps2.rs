@@ -842,8 +842,10 @@ fn run_boots_the_elf_named_by_system_cnf() {
     bad(&[("SYSTEM.CNF", &not_elf), ("A.TXT", b"text")], "");
 }
 
+/// A disc boot with `--native` builds from a copy of the boot ELF in the
+/// native folder (D116); `--cd` next to a disc image still conflicts.
 #[test]
-fn disc_with_native_is_rejected_and_cd_with_disc_conflicts() {
+fn disc_with_native_builds_from_the_boot_elf_and_cd_with_disc_conflicts() {
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("game.iso");
     let c = cnf("BOOT2 = cdrom0:\\MAIN.ELF;1");
@@ -853,8 +855,19 @@ fn disc_with_native_is_rejected_and_cd_with_disc_conflicts() {
     )
     .unwrap();
     let o = run_args(&iso, &["--native"]);
-    assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("--native does not support disc images"));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let copy = dir.path().join("pcport-native").join("game.boot.elf");
+    assert_eq!(std::fs::read(&copy).unwrap(), elf(0));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("native: on") || err.contains("native: off"),
+        "{err}"
+    );
     let o = run_args(&iso, &["--cd", iso.to_str().unwrap()]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("disc image already"));

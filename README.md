@@ -212,7 +212,7 @@ pc-port gui
 4. Press **Build**. The bar and log show the steps; the native build can take a while and cannot be cancelled. When it is done, **Open folder** shows the package and **Play** starts it.
 5. Every game you build appears under **Your games** at the top of the window, with **Play**, **Open folder** and **Remove** (removes it from the list; the folder stays). Play starts the game with the app itself (`pc-port play <folder>`), so it also works inside the Flatpak. While you play, code paths the native build could not see are recorded and compiled at the next start.
 
-**Games that read their disc:** most commercial discs load their data through the PS2 disc drive, so give PC-PORT the disc image you dumped (`.iso`), not only the extracted ELF. From the command line: `pc-port run <ELF> --cd <disc.iso> --window --native`, or `pc-port run <disc.iso> --window` (interpreter only for now).
+**Games that read their disc:** most commercial discs load their data through the PS2 disc drive, so give PC-PORT the disc image you dumped (`.iso`), not only the extracted ELF. From the command line: `pc-port run <ELF> --cd <disc.iso> --window --native`, or `pc-port run <disc.iso> --window --native`.
 
 The window remembers your last folders and options (a small text file in your config folder). Building from source: `cargo build --release -p pc-port --features gui` (the release packages already have it). On Linux it needs a desktop session (X11 or Wayland) and OpenGL; no GTK. The Browse button uses the desktop's file chooser portal (xdg-desktop-portal); without one, type the path instead.
 

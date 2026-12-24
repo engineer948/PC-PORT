@@ -1985,3 +1985,9 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   (0 = Japanese). `SetOsdConfigParam` stores it; `sceSifStopDma` returns 0 (SIF DMA always completes at once).
 - **Effect:** TyraCraft now takes another path through its menus: with the same pad script its world seed is
   2123327254 (was 2024900272) — reference frames at VSync 2800 changed; the world still loads.
+
+## D116 — 2026-12-24 — Native code for disc images
+- Native code is built from an ELF file, so a disc boot (`run <disc.iso> --native`, or a package made from a disc
+  image) writes the boot ELF to `<native dir>/<disc stem>.boot.elf` (rewritten only when it changed) and builds
+  and caches the library from that copy. The package builder does the same at build time, so its launcher finds
+  the library. The GUI's native checkbox now applies to disc images too. Learned entries live next to the copy.

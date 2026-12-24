@@ -371,3 +371,33 @@ fn play_starts_a_package_folder() {
     );
     assert!(out.join("saves").is_dir());
 }
+
+/// A disc image package builds native code from the disc's boot ELF (D116):
+/// the copy sits in the package's native folder, next to the library.
+#[test]
+fn disc_package_builds_native_code_from_the_boot_elf() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("game.iso");
+    std::fs::write(
+        &iso,
+        pc_port_runtime_ps2::iso9660::build(&[
+            ("SYSTEM.CNF", b"BOOT2 = cdrom0:\\MAIN.ELF;1\r\n"),
+            ("MAIN.ELF", &elf()),
+        ]),
+    )
+    .unwrap();
+    let out = dir.path().join("pkg");
+    let (o, v) = package_json(
+        dir.path(),
+        &[iso.to_str().unwrap(), "--out", out.to_str().unwrap()],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(v["kind"], "disc");
+    if v["mode"] != "native" {
+        eprintln!("skipping native part: {}", v["native_note"]);
+        return;
+    }
+    let copy = out.join("pcport-native").join("game.boot.elf");
+    assert_eq!(std::fs::read(&copy).unwrap(), elf());
+    assert!(out.join(v["native_library"].as_str().unwrap()).is_file());
+}
