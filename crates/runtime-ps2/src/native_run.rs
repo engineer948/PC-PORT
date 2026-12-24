@@ -120,6 +120,9 @@ impl NativeHost for Host<'_> {
         limit: &mut u64,
     ) -> Option<u64> {
         self.at(clk);
+        if let Some(p) = self.hs.devices.profile.as_mut() {
+            p.native_stats.bus_reads += 1;
+        }
         let v = Bus::read(&mut self.hs.devices, mem, addr, n);
         self.collect();
         *limit = self.limit();
@@ -135,6 +138,9 @@ impl NativeHost for Host<'_> {
         limit: &mut u64,
     ) -> bool {
         self.at(clk);
+        if let Some(p) = self.hs.devices.profile.as_mut() {
+            p.native_stats.bus_writes += 1;
+        }
         let claimed = Bus::write(&mut self.hs.devices, mem, addr, n, v);
         self.collect();
         *limit = self.limit();

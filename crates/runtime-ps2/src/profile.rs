@@ -41,6 +41,9 @@ pub struct NativeStats {
     pub stop_service: u64,
     pub stop_syscall: u64,
     pub stop_need_interp: u64,
+    /// Device-range accesses lifted code handed to the host (D111).
+    pub bus_reads: u64,
+    pub bus_writes: u64,
     /// pc where the interpreter took over → (times, instructions it ran
     /// until the next lifted entry). Capped at [`MAX_FALLBACK_PCS`] pcs.
     pub fallback: std::collections::HashMap<u32, (u64, u64)>,

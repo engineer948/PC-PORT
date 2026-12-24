@@ -1983,6 +1983,10 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                     ns.stop_syscall,
                     ns.stop_need_interp
                 );
+                eprintln!(
+                    "[pc-port] native device accesses: {} reads, {} writes",
+                    ns.bus_reads, ns.bus_writes
+                );
                 eprintln!("[pc-port] top interpreted pcs (pc, times, insns):");
                 for (pc, c, i) in ns.top_fallbacks(15) {
                     eprintln!(
