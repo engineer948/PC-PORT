@@ -323,9 +323,17 @@ impl HleIop {
     pub(crate) fn import(&mut self, cpu: &mut IopCpu, lib: [u8; 8], fno: u16, pc: u32) {
         let f = fno as u32;
         if crate::iop::trace_enabled() {
-            // Debug aid (D118): the first library calls with thread and ISR flag.
+            // Debug aid (D118): the first library calls with thread and ISR
+            // flag; `PCPORT_TRACE_IOP_CALLS=N` changes how many (default 3000).
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+            static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let max = *MAX.get_or_init(|| {
+                std::env::var("PCPORT_TRACE_IOP_CALLS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3000)
+            });
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < max {
                 eprintln!(
                     "[iop] import {}#{f} thread {} isr {} a0 {:08x} a1 {:08x}",
                     crate::irx::lib_name(&lib),
