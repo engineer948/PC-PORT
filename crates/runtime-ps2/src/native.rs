@@ -145,7 +145,14 @@ fn code_pointers(
 ) -> BTreeSet<u64> {
     let word_at = |a: u64| isa::fetch(image, a);
     let is_nop = |a: u64| word_at(a) == Some(0);
-    let is_jr_ra = |a: u64| word_at(a).is_some_and(|w| matches!(isa::decode(w), Op::Jr { rs: 31 }));
+    // A jump that leaves the function: `jr` with any register (returns and
+    // tail calls through a register) or `j` (tail calls); D121 extends D97
+    // rule (a), which only knew `jr ra`. Always-taken branches (`b`) are
+    // left out: compilers use them inside functions.
+    let ends_flow = |a: u64| {
+        word_at(a)
+            .is_some_and(|w| matches!(isa::decode(w), Op::Jr { .. } | Op::J { link: false, .. }))
+    };
     // Valid code address that is no delay slot.
     let candidate = |v: u64| -> bool {
         let Some(w) = word_at(v) else {
@@ -159,11 +166,12 @@ fn code_pointers(
             None => true,
         }
     };
-    // The words before `v` end a function: `jr ra` + slot, then at most 4 nops.
+    // The words before `v` end a function: `jr` or `j` + its slot, then at
+    // most 4 nops.
     let after_return = |v: u64| -> bool {
         let mut p = v.wrapping_sub(4);
         for _ in 0..=MAX_PAD_NOPS {
-            if is_jr_ra(p.wrapping_sub(4)) {
+            if ends_flow(p.wrapping_sub(4)) {
                 return true;
             }
             if !is_nop(p) {
@@ -1211,6 +1219,25 @@ mod tests {
     fn vtable_word_at_function_start_accepted() {
         let img = image(&two_functions(), &[(BASE + 0x10) as u32]);
         assert_eq!(scan(&img, 100), BTreeSet::from([BASE + 0x10]));
+    }
+
+    /// D121: a function start after a tail jump (`j` or `jr` with any
+    /// register) + slot is accepted; after an always-taken branch it is not.
+    #[test]
+    fn vtable_word_after_tail_jump_accepted() {
+        let j_base = 0x0800_0000 | ((BASE as u32 >> 2) & 0x03FF_FFFF);
+        let jr_t9 = 0x0320_0008;
+        let b_back = 0x1000_FFFF; // beq zero, zero, -1
+        for (jump, ok) in [(j_base, true), (jr_t9, true), (b_back, false)] {
+            let code = [ADDIU_V0_1, jump, 0, ADDIU_V0_2, JR_RA, 0];
+            let img = image(&code, &[(BASE + 12) as u32]);
+            let want = if ok {
+                BTreeSet::from([BASE + 12])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(scan(&img, 100), want, "{jump:#x}");
+        }
     }
 
     #[test]
