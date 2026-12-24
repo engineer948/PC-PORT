@@ -229,6 +229,9 @@ impl Libsd {
             29 => self.spu2_handler.1,
             // StopTrans(chan): like BlockTrans STOP.
             30 => self.stop(chan),
+            // ProcBatchEx, effect attributes / work area (reverb is not
+            // modelled): accepted, 0 (as in D109).
+            16 | 23 | 24 | 25 | 31 => 0,
             _ => return None,
         })
     }

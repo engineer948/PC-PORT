@@ -1231,6 +1231,10 @@ fn libsd_set_get_round_trips_and_init_state() {
     assert_eq!(direct(&mut iop, b"libsd", 13, &[60, 0, 61, 0]), 0x10f4);
     assert_eq!(direct(&mut iop, b"libsd", 14, &[60, 0, 0x1000]), 60 << 8);
     assert_eq!(direct(&mut iop, b"libsd", 14, &[60, 0, 0x2000]), 72 << 8);
+    // Effect calls stay accepted (reverb is not modelled).
+    for f in [16, 23, 24, 25, 31] {
+        assert_eq!(direct(&mut iop, b"libsd", f, &[0, 0, 0, 0]), 0);
+    }
     assert!(iop.unimplemented_imports.is_empty());
 }
 
