@@ -306,6 +306,8 @@ pub struct HleIop {
     pub file_writes: Vec<FileWriteJob>,
     /// Pad driver HLE (D67).
     pub pads: crate::pad::Pads,
+    /// SIO2 devices for program-run pad / memory-card drivers (D114).
+    pub sio2: crate::sio2::Sio2,
     /// Audio server HLE (D71).
     pub audsrv: crate::audsrv::Audsrv,
     /// CDVD servers (D91); the disc image itself is `files.cd`.
@@ -1077,6 +1079,8 @@ impl HleIop {
             // belongs to the host, not the IOP: it survives the reboot,
             // while the open pads are forgotten (D71 fix).
             pads: std::mem::take(&mut self.pads).after_iop_reboot(),
+            // Controllers and memory cards are not part of the IOP.
+            sio2: std::mem::take(&mut self.sio2),
             // Likewise the audio sink and its timeline (D75).
             audsrv: std::mem::take(&mut self.audsrv).after_iop_reboot(),
             // Run-report counters of the CDVD servers survive; the drive's

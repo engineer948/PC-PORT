@@ -43,6 +43,7 @@ pub mod perf;
 pub mod port;
 pub mod probe;
 pub mod profile;
+pub mod sio2;
 pub mod spu2;
 pub mod threads;
 pub mod timers;
@@ -104,6 +105,10 @@ pub struct RunReport {
     /// IOP CPU instructions executed and traps in IOP code (D104).
     pub iop_steps: u64,
     pub iop_faults: Vec<iopcpu::IopFault>,
+    /// SIO2 transfers by program-run pad / card drivers and memory-card
+    /// write-data commands (D114).
+    pub sio2_transfers: u64,
+    pub memcard_writes: u64,
     /// EE thread register swaps (D43; 0 = the program used no threads).
     pub thread_switches: u64,
     /// EE threads and semaphores at the end of the run (stall diagnosis).
@@ -419,6 +424,8 @@ pub(crate) fn make_report(
         unimplemented_iop_imports: hs.iop.unimplemented_imports.clone(),
         iop_steps: hs.iop.iop_steps,
         iop_faults: hs.iop.iop_faults.clone(),
+        sio2_transfers: hs.iop.sio2.transfers,
+        memcard_writes: hs.iop.sio2.cards.iter().map(|c| c.writes).sum(),
         file_opens: hs.iop.files.opens.clone(),
         thread_switches: hs.threads.switches,
         threads: hs.threads.snapshot(),

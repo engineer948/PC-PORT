@@ -882,4 +882,93 @@ fn ee_reads_copy_into_iop_ram() {
     assert_eq!(&iop.ram[0x2000..0x2004], &[0, 1, 2, 3]);
     assert!(iop.ee_reads.is_empty());
     iop.serve_ee_reads(&|_| panic!("nothing pending"));
+/// D114 end to end: a module drives sio2man like Sony's pad and card
+/// drivers. A PIO pad poll on port 0 sees the host input; a DMA card probe
+/// on port 2 sees an inserted card; secrman authentication succeeds; the
+/// transfer lock is balanced afterwards.
+#[test]
+fn sio2man_pad_poll_and_memory_card_probe() {
+    let mut a = Asm::new(&[(b"sio2man", &[51, 61, 62, 63]), (b"secrman", &[4, 6])]);
+    a.data.resize(0x800, 0);
+    let (td1, pin, pout) = (D, D + 0xA0, D + 0xB0);
+    let (td2, mcin, mcout, res) = (D + 0x100, D + 0x200, D + 0x300, D + 0x400);
+    let start = a.here();
+    a.enter();
+    a.call(b"sio2man", 61);
+    a.la(A0, td1);
+    a.call(b"sio2man", 51);
+    a.la(T0, res);
+    a.sw(V0, T0, 0);
+    a.call(b"sio2man", 62);
+    a.call(b"sio2man", 63);
+    a.la(A0, td2);
+    a.call(b"sio2man", 51);
+    a.call(b"sio2man", 62);
+    a.la(A0, start);
+    a.call(b"secrman", 4);
+    a.li(A0, 2);
+    a.li(A1, 0);
+    a.li(A2, 0);
+    a.call(b"secrman", 6);
+    a.la(T0, res);
+    a.sw(V0, T0, 4);
+    a.li(S0, RESIDENT_END);
+    a.leave(S0);
+    // td1: regdata[0] = port 0, 5 bytes each way; PIO in/out.
+    a.data_word(td1 + 40, 0x40 | 5 << 8 | 5 << 18);
+    a.data_word(td1 + 108, 5);
+    a.data_word(td1 + 112, 5);
+    a.data_ptr(td1 + 116, pin);
+    a.data_ptr(td1 + 120, pout);
+    a.data[(pin - D) as usize..(pin - D) as usize + 2].copy_from_slice(&[0x01, 0x42]);
+    // td2: port 2 (card slot 0), 4 bytes; one 144-byte DMA block each way.
+    a.data_word(td2 + 40, 2 | 0x70 | 4 << 8 | 4 << 18);
+    a.data_ptr(td2 + 124, mcin);
+    a.data_word(td2 + 128, 0x24);
+    a.data_word(td2 + 132, 1);
+    a.data_ptr(td2 + 136, mcout);
+    a.data_word(td2 + 140, 0x24);
+    a.data_word(td2 + 144, 1);
+    a.data[(mcin - D) as usize..(mcin - D) as usize + 2].copy_from_slice(&[0x81, 0x11]);
+    a.data[(mcout - D) as usize..(mcout - D) as usize + 0x90].fill(0xEE);
+    let irx = a.build(b"sio2test", start);
+    let mut iop = HleIop::default();
+    iop.pads.input = crate::pad::PadInput::pressed(crate::pad::BTN_CROSS);
+    let r = load(&mut iop, &irx);
+    assert_eq!(r[1], RESIDENT_END);
+    assert!(
+        iop.unimplemented_imports.is_empty(),
+        "{:?}",
+        iop.unimplemented_imports
+    );
+    let base = iop.modules.last().unwrap().base;
+    let (got, lock) = iop.with_cpu(|_, cpu| {
+        let rd = |o: u32, n: u32| cpu.read_bytes(base + o, n);
+        let w = |o: u32| cpu.r32(base + o);
+        let lock = cpu.semas[cpu.sio2_lock as usize - 1]
+            .as_ref()
+            .unwrap()
+            .count;
+        (
+            (
+                rd(pout, 5),
+                w(td1),
+                w(td1 + 36),
+                rd(mcout, 0x90),
+                w(td2),
+                w(res),
+                w(res + 4),
+            ),
+            lock,
+        )
+    });
+    assert_eq!(got.0, [0xFF, 0x41, 0x5A, 0xFF, 0xBF], "cross is held");
+    assert_eq!((got.1, got.2), (0x1100, 0xF), "pad answered");
+    assert_eq!(&got.3[..4], &[0, 0, 0x2B, 0x55], "card probe");
+    assert!(got.3[4..].iter().all(|&b| b == 0), "rest of the DMA block");
+    assert_eq!(got.4 & 0xF000, 0x1000, "card answered");
+    assert_eq!((got.5, got.6), (1, 1), "transfer and SecrAuthCard return 1");
+    assert_eq!(lock, 1, "init/reset pairs leave the lock free");
+    assert_eq!(iop.sio2.transfers, 2);
+    assert_eq!(iop.sio2.secr_handlers[0], base + start);
 }

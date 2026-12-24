@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! IOP kernel libraries in Rust, called from IRX import stubs (DECISIONS
 //! D104): loadcore, sysmem, intrman, thbase, thsemap, thevent, sifman,
-//! sifcmd, stdio, sysclib, ioman/iomanX, cdvdman, modload.
+//! sifcmd, stdio, sysclib, ioman/iomanX, cdvdman, modload (sio2man and
+//! secrman: [`crate::sio2`]).
 //!
 //! Function numbers (the `N` of an import stub) and structure layouts are
 //! facts from ps2sdk's public headers (`DECLARE_IMPORT(N, name)` in
@@ -32,6 +33,8 @@ const MODLOAD: [u8; 8] = lib_key(b"modload");
 const VBLANK: [u8; 8] = lib_key(b"vblank");
 const TIMRMAN: [u8; 8] = lib_key(b"timrman");
 const LIBSD: [u8; 8] = lib_key(b"libsd");
+const SIO2MAN: [u8; 8] = lib_key(b"sio2man");
+const SECRMAN: [u8; 8] = lib_key(b"secrman");
 
 /// Longest formatted output / format string / C string handled.
 const MAX_FORMAT_OUT: usize = 4096;
@@ -333,6 +336,8 @@ impl HleIop {
             VBLANK => vblank(cpu, f),
             TIMRMAN => timrman(cpu, f),
             LIBSD => libsd(cpu, f),
+            SIO2MAN => self.sio2man(cpu, f),
+            SECRMAN => self.secrman(cpu, f),
             _ => None,
         };
         match r {
@@ -1498,6 +1503,72 @@ fn sema_mut(cpu: &mut IopCpu, id: u32) -> Option<&mut Sema> {
     cpu.semas.get_mut((id as usize).wrapping_sub(1))?.as_mut()
 }
 
+/// Creates a semaphore (attr 0) for an HLE library; its id.
+pub(crate) fn new_sema(cpu: &mut IopCpu, init: i32, max: i32) -> Option<u32> {
+    let s = Sema {
+        attr: 0,
+        option: 0,
+        init,
+        max,
+        count: init,
+        waiters: Default::default(),
+    };
+    new_id(&mut cpu.semas, MAX_SEMAS, s)
+}
+
+/// `SignalSema(id)`: wakes the first (or highest-priority) waiter, else
+/// counts up.
+pub(crate) fn sema_signal(cpu: &mut IopCpu, id: u32) -> Option<Ret> {
+    let prio_order = |cpu: &IopCpu, s: &Sema| -> Option<usize> {
+        if s.attr & SA_THPRI != 0 {
+            (0..s.waiters.len()).min_by_key(|&i| {
+                cpu.slot_of(s.waiters[i])
+                    .map_or(u32::MAX, |t| cpu.thread(t).prio)
+            })
+        } else if s.waiters.is_empty() {
+            None
+        } else {
+            Some(0)
+        }
+    };
+    let Some(s) = sema_mut(cpu, id) else {
+        return v(KE_UNKNOWN_SEMID);
+    };
+    let s = s.clone();
+    match prio_order(cpu, &s) {
+        Some(i) => {
+            let sm = sema_mut(cpu, id).expect("checked");
+            let tid = sm.waiters.remove(i).expect("index in range");
+            if let Some(t) = cpu.slot_of(tid).filter(|_| tid != 0) {
+                cpu.finish_wait(t, 0);
+            }
+        }
+        None if s.count >= s.max => return v(KE_SEMA_OVF),
+        None => sema_mut(cpu, id).expect("checked").count += 1,
+    }
+    v(KE_OK)
+}
+
+/// `WaitSema(id)` / `PollSema(id)` (`poll`): takes one count or blocks.
+pub(crate) fn sema_wait(cpu: &mut IopCpu, id: u32, poll: bool) -> Option<Ret> {
+    let me = cpu.cur_id();
+    let Some(s) = sema_mut(cpu, id) else {
+        return v(KE_UNKNOWN_SEMID);
+    };
+    if s.count > 0 {
+        s.count -= 1;
+        return v(KE_OK);
+    }
+    if poll {
+        return v(KE_SEMA_ZERO);
+    }
+    if me == 0 {
+        return v(KE_ILLEGAL_CONTEXT);
+    }
+    s.waiters.push_back(me);
+    Some(Ret::Block(Wait::Sema(id)))
+}
+
 fn thsemap(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
     let av = args8(cpu);
     let a = |i: u32| av[i as usize];
@@ -1536,57 +1607,9 @@ fn thsemap(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
             v(KE_OK)
         }
         // SignalSema / iSignalSema(id)
-        6 | 7 => {
-            let id = a(0);
-            let prio_order = |cpu: &IopCpu, s: &Sema| -> Option<usize> {
-                if s.attr & SA_THPRI != 0 {
-                    (0..s.waiters.len()).min_by_key(|&i| {
-                        cpu.slot_of(s.waiters[i])
-                            .map_or(u32::MAX, |t| cpu.thread(t).prio)
-                    })
-                } else if s.waiters.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                }
-            };
-            let Some(s) = sema_mut(cpu, id) else {
-                return v(KE_UNKNOWN_SEMID);
-            };
-            let s = s.clone();
-            match prio_order(cpu, &s) {
-                Some(i) => {
-                    let sm = sema_mut(cpu, id).expect("checked");
-                    let tid = sm.waiters.remove(i).expect("index in range");
-                    if let Some(t) = cpu.slot_of(tid).filter(|_| tid != 0) {
-                        cpu.finish_wait(t, 0);
-                    }
-                }
-                None if s.count >= s.max => return v(KE_SEMA_OVF),
-                None => sema_mut(cpu, id).expect("checked").count += 1,
-            }
-            v(KE_OK)
-        }
+        6 | 7 => sema_signal(cpu, a(0)),
         // WaitSema(id) / PollSema(id)
-        8 | 9 => {
-            let id = a(0);
-            let me = cpu.cur_id();
-            let Some(s) = sema_mut(cpu, id) else {
-                return v(KE_UNKNOWN_SEMID);
-            };
-            if s.count > 0 {
-                s.count -= 1;
-                return v(KE_OK);
-            }
-            if f == 9 {
-                return v(KE_SEMA_ZERO);
-            }
-            if me == 0 {
-                return v(KE_ILLEGAL_CONTEXT);
-            }
-            s.waiters.push_back(me);
-            Some(Ret::Block(Wait::Sema(id)))
-        }
+        8 | 9 => sema_wait(cpu, a(0), f == 9),
         // ReferSemaStatus(id, info): attr, option, initial, max, current, waiters.
         11 | 12 => {
             let p = a(1);

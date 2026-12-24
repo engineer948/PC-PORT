@@ -82,7 +82,7 @@ const PRESS_ON: u32 = 0xFFF;
 /// Button bit of each pressure byte, in `padButtonStatus` order (data bytes
 /// 8..20): right, left, up, down, triangle, circle, cross, square, L1, R1,
 /// L2, R2.
-const PRESSURE_ORDER: [u16; 12] = [
+pub const PRESSURE_ORDER: [u16; 12] = [
     0x0020, 0x0080, 0x0010, 0x0040, 0x1000, 0x2000, 0x4000, 0x8000, 0x0400, 0x0800, 0x0100, 0x0200,
 ];
 
