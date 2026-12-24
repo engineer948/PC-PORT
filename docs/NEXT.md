@@ -15,17 +15,22 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
 - GUI (D101): game list + Play (`pc-port play <dir>`), empty output → `~/PC-PORT Games/<name>`. Never opened here.
 - TyraCraft: ~15 FPS even with Vulkan (owner). Software profile/VSync: GS 74 ms, VIF/VU1 14 ms, EE native 13 ms.
 ## ORDER
-1. **Owner retests the commercial ELF** with the IOP CPU (D104): `./gow probe <elf> --stop-at-vsync 600
-   --pc-histogram-from 100 --profile --no-images --max-seconds 600 --max-steps 5000000000` (limits: steps ≤ 5e9,
-   seconds ≤ 600) + `disasm` of the hot loop + `--json run … | python3 -c` printing `unimplemented_syscalls`,
-   `unimplemented_rpc_calls`, `iop_modules`, `unimplemented_iop_imports`, `iop_faults`. Give one-line commands
-   (long pasted lines get split). Expect next: libsd imports, IOP→EE RPC, alarms (D104 open list).
-2. **Release 1.0 (21e):** version is 1.0.0, notes in `docs/RELEASE_NOTES.md`; merge the PR after CI, then the owner
-   publishes a release with tag v1.0.0 (session cannot tag; AUTOMATION §5). Windows CI test is still red (main is
-   green → caused on this branch; needs the job log from the owner).
-3. **Speed:** Vulkan path — ask the owner for the `renderer vulkan: … replay N ms` line on TyraCraft (GS replay was
-   ~35 ms/VSync on an RTX 5060). VU recompiler idea (D105: est. 5–10× on VU1). GS on its own thread.
-4. Background compile while playing (D107 deferred part); SCHEDULE 22 memory card onward.
+0. **Agents may be running (worktrees under `.claude/worktrees/`, each based on this branch):** D110 GS on its own
+   thread, D111 native EE overhead (exits are NOT the cost: learned entries cut exits 6.6 M → 38 K but native time
+   stayed ~11 ms/VSync), D112 VU1 recompiler, D114 SIO2 pad + memory card (sio2man/secrman for Sony drivers).
+   On "stop": TaskStop them, keep worktrees; on "devam et": SendMessage the same agents. Merge = cherry-pick, re-run
+   tests, mutation-check, TyraCraft frame (native vs interpreter of the SAME build).
+1. **Owner's own commercial disc** (owner copied it into the container under `/home/node/games/` — ELF + ISO; it
+   never goes into the repo, and no name, serial, string or screenshot of it may appear in commits or docs): run the
+   ELF with `--cd <iso> --native --cc gcc --native-dir /home/node/gwork/native --stop-at-vsync 4000 --save-dir
+   /home/node/gwork/saves --frame-at 4000:/home/node/gwork/fr/x.png` from the ELF's folder. State: boots, 8 own IRX
+   modules run on the IOP CPU, its first screen is drawn every frame, then it waits — likely pad/memory-card
+   detection over SIO2 (D114 agent). `PCPORT_TRACE_IOP=1` logs SIF traffic.
+2. **FPS (owner: Vulkan also ~15 FPS on TyraCraft):** CPU side per VSync 11 ms native + 8 ms VU1 + ~4 ms rest; GS
+   replay on the owner's GPU was ~35 ms and synchronous → D110 overlap. Ask the owner for the `renderer vulkan: …`
+   exit line when convenient.
+3. **Release 1.0:** version 1.0.0, notes `docs/RELEASE_NOTES.md`; the session cannot tag (no token) — owner
+   publishes. CI: lint fixed for Rust 1.101 (3956e8c); Windows + macOS test jobs red (logs need auth).
 ## Smaller open items
 - Unimplemented syscalls seen: 74/75, 111, 90, 91, 107, 116. Leftovers: VIF0, VU pipeline timing, native traps on
   VCALLMS/CTC2 CMSAR1 (D93), timers (D64), GS (mipmaps, CSM2, DATE, fog). SPU2 (D76) ADSR/reverb/interp.
