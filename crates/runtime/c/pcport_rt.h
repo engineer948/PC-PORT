@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #define PCP_STATUS_EXIT 0u
 #define PCP_STATUS_HALT 1u
@@ -64,9 +65,31 @@ static inline uint64_t pcp_load_be(const uint8_t *mem, uint64_t mask, uint64_t a
     for (i = 0; i < n; i++) v = (v << 8) | mem[(addr + i) & mask];
     return v;
 }
+/* Little-endian hosts read and write an access that does not wrap around the
+ * end of memory with one host access (D111); n is a constant at every call
+ * site, so the memcpy is a single load or store. The byte loops below are the
+ * reference and handle wrapping. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define PCP_HOST_LE 1
+#else
+#define PCP_HOST_LE 0
+#endif
 static inline uint64_t pcp_load_le(const uint8_t *mem, uint64_t mask, uint64_t addr, unsigned n) {
     uint64_t v = 0;
     unsigned i;
+#if PCP_HOST_LE
+    uint64_t o = addr & mask;
+    if (o + (n - 1u) <= mask) {
+        switch (n) {
+        case 1: return mem[o];
+        case 2: { uint16_t x; memcpy(&x, mem + o, 2); return x; }
+        case 4: { uint32_t x; memcpy(&x, mem + o, 4); return x; }
+        case 8: { uint64_t x; memcpy(&x, mem + o, 8); return x; }
+        default: break;
+        }
+    }
+#endif
     for (i = 0; i < n; i++) v |= (uint64_t)mem[(addr + i) & mask] << (8 * i);
     return v;
 }
@@ -76,6 +99,18 @@ static inline void pcp_store_be(uint8_t *mem, uint64_t mask, uint64_t addr, uint
 }
 static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint64_t v, unsigned n) {
     unsigned i;
+#if PCP_HOST_LE
+    uint64_t o = addr & mask;
+    if (o + (n - 1u) <= mask) {
+        switch (n) {
+        case 1: mem[o] = (uint8_t)v; return;
+        case 2: { uint16_t x = (uint16_t)v; memcpy(mem + o, &x, 2); return; }
+        case 4: { uint32_t x = (uint32_t)v; memcpy(mem + o, &x, 4); return; }
+        case 8: memcpy(mem + o, &v, 8); return;
+        default: break;
+        }
+    }
+#endif
     for (i = 0; i < n; i++) mem[(addr + i) & mask] = (uint8_t)(v >> (8 * i));
 }
 

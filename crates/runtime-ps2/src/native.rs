@@ -431,17 +431,15 @@ static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t
 static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
                           uint64_t a, uint64_t v, unsigned n);
 #define PCP_IS_DEV(a) ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u)
-#define PCP_BUS_LOAD(ctx, a, n) \
-    (PCP_IS_DEV(a) ? pcp_dev_load((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
-                                  &(ctx)->r_clk_limit, (a), (n)) \
-                   : pcp_load_le((ctx)->mem, (ctx)->mem_mask, (a), (n)))
-#define PCP_BUS_STORE(ctx, a, v, n) \
+#define PCP_BUS_LOAD(ctx, mem, mask, clk, a, n) \
+    (PCP_IS_DEV(a) ? pcp_dev_load((mem), (mask), (clk), &(ctx)->r_clk_limit, (a), (n)) \
+                   : pcp_load_le((mem), (mask), (a), (n)))
+#define PCP_BUS_STORE(ctx, mem, mask, clk, a, v, n) \
     do { \
         if (PCP_IS_DEV(a)) \
-            pcp_dev_store((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
-                          &(ctx)->r_clk_limit, (a), (v), (n)); \
+            pcp_dev_store((mem), (mask), (clk), &(ctx)->r_clk_limit, (a), (v), (n)); \
         else \
-            pcp_store_le((ctx)->mem, (ctx)->mem_mask, (a), (v), (n)); \
+            pcp_store_le((mem), (mask), (a), (v), (n)); \
     } while (0)
 "#;
 
@@ -473,7 +471,7 @@ extern void pcp_rt_flush(void);
 #define PCP_RT_NATIVE 0u
 #define PCP_RT_EXIT 1u
 
-static pcp_fn pcp_lookup(uint32_t pc) {
+static pcp_fn pcp_search(uint32_t pc) {
     uint32_t lo = 0, hi = PCP_NENTRIES;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -481,6 +479,23 @@ static pcp_fn pcp_lookup(uint32_t pc) {
         if (pcp_table[mid].pc < pc) lo = mid + 1u; else hi = mid;
     }
     return 0;
+}
+/* Direct-mapped cache of found entries in front of the binary search (D111):
+ * every call and return passes through the dispatcher. A slot holds pc + 1
+ * (0 = empty) and is only filled with a found function, so a hit returns
+ * exactly what the search would. */
+#define PCP_LOOKUP_SLOTS 4096u
+static struct { uint32_t key; pcp_fn fn; } pcp_lookup_cache[PCP_LOOKUP_SLOTS];
+static pcp_fn pcp_lookup(uint32_t pc) {
+    uint32_t i = (pc >> 2) & (PCP_LOOKUP_SLOTS - 1u);
+    pcp_fn fn;
+    if (pcp_lookup_cache[i].key == pc + 1u) return pcp_lookup_cache[i].fn;
+    fn = pcp_search(pc);
+    if (fn) {
+        pcp_lookup_cache[i].key = pc + 1u;
+        pcp_lookup_cache[i].fn = fn;
+    }
+    return fn;
 }
 static uint32_t pcp_is_entry(uint32_t pc) { return pcp_lookup(pc) != 0; }
 
@@ -578,7 +593,7 @@ PCP_EXPORT const uint32_t *pcp_native_entries(uint32_t *n) {
     *n = PCP_NENTRIES;
     return pcp_entry_pcs;
 }
-static pcp_fn pcp_lookup(uint32_t pc) {
+static pcp_fn pcp_search(uint32_t pc) {
     uint32_t lo = 0, hi = PCP_NENTRIES;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -586,6 +601,23 @@ static pcp_fn pcp_lookup(uint32_t pc) {
         if (pcp_table[mid].pc < pc) lo = mid + 1u; else hi = mid;
     }
     return 0;
+}
+/* Direct-mapped cache of found entries in front of the binary search (D111):
+ * every call and return passes through the dispatcher. A slot holds pc + 1
+ * (0 = empty) and is only filled with a found function, so a hit returns
+ * exactly what the search would. */
+#define PCP_LOOKUP_SLOTS 4096u
+static struct { uint32_t key; pcp_fn fn; } pcp_lookup_cache[PCP_LOOKUP_SLOTS];
+static pcp_fn pcp_lookup(uint32_t pc) {
+    uint32_t i = (pc >> 2) & (PCP_LOOKUP_SLOTS - 1u);
+    pcp_fn fn;
+    if (pcp_lookup_cache[i].key == pc + 1u) return pcp_lookup_cache[i].fn;
+    fn = pcp_search(pc);
+    if (fn) {
+        pcp_lookup_cache[i].key = pc + 1u;
+        pcp_lookup_cache[i].fn = fn;
+    }
+    return fn;
 }
 PCP_EXPORT uint32_t pcp_native_run(const pcp_host *h, uint8_t *mem, uint64_t mem_mask,
                                    uint64_t *regs, uint32_t nregs, uint32_t *trap_code) {
@@ -646,6 +678,11 @@ pub const WINDOW_SHIFT: u32 = 14;
 /// A window with more functions than this is split into consecutive chunks
 /// of this many functions (by ascending entry).
 pub const MAX_FUNCS_PER_PART: usize = 400;
+/// A chunk also ends before the function that would take its C text over
+/// this many bytes (D111), so one huge function (which compiles at `-O0`,
+/// see [`crate::nativelib::BIG_PART_BYTES`]) gets a part of its own instead
+/// of taking a whole window of ordinary functions down to `-O0` with it.
+pub const MAX_PART_FUNC_BYTES: usize = 4 << 20;
 
 /// One compilation unit of the library: the prelude plus the functions of
 /// one guest address window (chunk). Text depends only on those functions,
@@ -670,7 +707,8 @@ impl LibraryParts {
     }
 
     /// Function parts grouped by guest window (see [`WINDOW_SHIFT`],
-    /// [`MAX_FUNCS_PER_PART`]), ordered by (window, chunk). Deterministic.
+    /// [`MAX_FUNCS_PER_PART`], [`MAX_PART_FUNC_BYTES`]), ordered by (window,
+    /// chunk). Deterministic.
     pub fn window_parts(&self) -> Vec<Part> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -680,17 +718,29 @@ impl LibraryParts {
             while j < self.funcs.len() && (self.entries[j] >> WINDOW_SHIFT) as u32 == window {
                 j += 1;
             }
-            for (chunk, c) in self.funcs[i..j].chunks(MAX_FUNCS_PER_PART).enumerate() {
+            let mut chunk = 0u32;
+            let mut k = i;
+            while k < j {
+                let (mut e, mut bytes) = (k, 0usize);
+                while e < j
+                    && e - k < MAX_FUNCS_PER_PART
+                    && (e == k || bytes + self.funcs[e].1.len() <= MAX_PART_FUNC_BYTES)
+                {
+                    bytes += self.funcs[e].1.len();
+                    e += 1;
+                }
                 let mut text = self.header.clone();
-                for (_, f) in c {
+                for (_, f) in &self.funcs[k..e] {
                     text.push_str(f);
                     text.push('\n');
                 }
                 out.push(Part {
                     window,
-                    chunk: chunk as u32,
+                    chunk,
                     text,
                 });
+                chunk += 1;
+                k = e;
             }
             i = j;
         }
@@ -1037,6 +1087,49 @@ pub fn parse_entry_list(text: &str) -> Result<BTreeSet<u64>, String> {
 mod tests {
     use super::*;
     use pc_port_core::Segment;
+
+    /// Parts with functions of the given C sizes, all in one window.
+    fn parts_of(sizes: &[usize]) -> Vec<Vec<usize>> {
+        let lp = LibraryParts {
+            header: String::new(),
+            funcs: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (format!("f{i}"), "x".repeat(n - 1)))
+                .collect(),
+            entries: (0..sizes.len() as u64).map(|i| 0x10_0000 + 4 * i).collect(),
+            tail: String::new(),
+            functions: sizes.len(),
+            lift_failures: vec![],
+            static_code_pointers: 0,
+        };
+        // Each function's text is `n - 1` bytes plus a newline.
+        lp.window_parts()
+            .iter()
+            .map(|p| {
+                assert_eq!(p.window, 0x40);
+                p.text.split_inclusive('\n').map(str::len).collect()
+            })
+            .collect()
+    }
+
+    /// D111: a huge function gets a part of its own; ordinary functions stay
+    /// together up to `MAX_PART_FUNC_BYTES` (so they compile at -O1).
+    #[test]
+    fn huge_function_gets_its_own_part() {
+        const M: usize = 1 << 20;
+        let p = parts_of(&[M, M, 18 * M, 2 * M, 2 * M, M]);
+        assert_eq!(
+            p,
+            vec![vec![M, M], vec![18 * M], vec![2 * M, 2 * M], vec![M]]
+        );
+        // The function-count limit still applies.
+        let small = parts_of(&vec![10; MAX_FUNCS_PER_PART + 1]);
+        assert_eq!(
+            small.iter().map(Vec::len).collect::<Vec<_>>(),
+            [MAX_FUNCS_PER_PART, 1]
+        );
+    }
 
     const BASE: u64 = 0x0010_0000;
     const DATA: u64 = 0x0020_0000;

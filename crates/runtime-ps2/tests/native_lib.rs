@@ -638,6 +638,85 @@ fn panic_in_bus_callback_unwinds_after_the_c_call() {
     }));
 }
 
+/// D83/D111: a device access that lowers `clk_limit` (an interrupt became
+/// due) makes lifted code leave at the very next loop back edge, although the
+/// function keeps the other registers in C locals.
+#[test]
+fn device_access_lowering_the_limit_stops_at_the_next_back_edge() {
+    if !have_cc() {
+        return;
+    }
+    /// Claims every read (value 0) and makes the clock due at the first one.
+    struct DueNow(u32);
+    impl NativeHost for DueNow {
+        fn bus_read(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            clk: u64,
+            limit: &mut u64,
+        ) -> Option<u64> {
+            self.0 += 1;
+            *limit = if self.0 == 1 { clk } else { u64::MAX };
+            Some(0)
+        }
+        fn bus_write(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            _: u64,
+            _: u64,
+            limit: &mut u64,
+        ) -> bool {
+            *limit = u64::MAX;
+            false
+        }
+    }
+    // t2 = 0; t3 = 100; do { t1 = TIMER0_COUNT; t2 += 1 } while (t2 != t3)
+    let mut ops: Vec<Op> = la(T0, 0x1000_0000).to_vec();
+    ops.extend([li(T2, 0), li(T3, 100)]);
+    let top = ops.len();
+    ops.push(lw(T1, T0, 0));
+    ops.push(imm(AluImm::Addiu, T2, T2, 1));
+    ops.push(br(Br2::Bne, T2, T3, ops.len(), top));
+    ops.push(NOP);
+    ops.extend(exit_with(T2));
+    let elf = elf_bytes(&ops, &[0; 16]);
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("prog.elf");
+    std::fs::write(&elf_path, &elf).unwrap();
+    let mut m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
+    let mut lib = load_or_build(
+        m.image(),
+        &elf_path,
+        Some(&dir.path().join("cache")),
+        None,
+        false,
+        &mut |_| {},
+    )
+    .expect("native library");
+    assert!(lib.is_entry(CODE));
+    let (clk, lim) = (
+        pc_port_arch_mips::CLK.0 as usize,
+        pc_port_arch_mips::CLK_LIMIT.0 as usize,
+    );
+    m.state.regs[clk] = 0;
+    m.state.regs[lim] = u64::MAX;
+    let mut host = DueNow(0);
+    let stop = lib.run(&mut m.state.regs, &mut m.state.mem, &mut host);
+    assert_eq!(stop, NativeStop::Service);
+    assert_eq!(host.0, 1, "one device read before the back edge");
+    assert_eq!(m.state.regs[T2 as usize], 1, "left at the first back edge");
+    assert_eq!(
+        m.state.regs[pc_port_arch_mips::PC.0 as usize],
+        (CODE + 4 * top as u32) as u64
+    );
+    // la (2) + li (2) + lw + addiu + bne + its slot.
+    assert_eq!(m.state.regs[clk], 8);
+}
+
 /// COP0 performance counters (D95) count retired instructions, the same in
 /// the interpreter and with a lifted callee (counted per native chunk).
 #[test]
@@ -675,6 +754,48 @@ fn performance_counters_count_native_chunks() {
     let r = assert_same_report(&ops, &[0u8; 16]);
     // jal + slot, li, 3000 loop, jr + slot, and the disabling mtps.
     assert_eq!(r.outcome, Outcome::Exited(3006));
+}
+
+/// D111: the dispatcher's lookup cache is direct-mapped on `pc >> 2`; two
+/// lifted functions 16 KiB apart share a slot and must still each run.
+#[test]
+fn colliding_entries_in_the_lookup_cache() {
+    if !have_cc() {
+        return;
+    }
+    let (f1, f2) = (CODE + 0x1000, CODE + 0x5000);
+    let call = |f: u32| Op::J {
+        link: true,
+        index: f >> 2,
+    };
+    let mut ops = vec![call(f1), NOP];
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: V0,
+        rt: ZERO,
+    });
+    ops.extend([call(f2), NOP, call(f1), NOP]);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: S0,
+        rt: V0,
+    });
+    ops.extend([call(f2), NOP]);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: S0,
+        rt: V0,
+    });
+    ops.extend(exit_with(S0));
+    for (f, v) in [(f1, 1), (f2, 0x20)] {
+        ops.resize(((f - CODE) / 4) as usize, NOP);
+        ops.extend([Op::Jr { rs: RA }, li(V0, v)]);
+    }
+    let r = assert_same_report(&ops, &[0u8; 16]);
+    assert_eq!(r.outcome, Outcome::Exited(0x22));
 }
 
 #[path = "common/iop_program.rs"]

@@ -6,9 +6,10 @@
 //! typedef struct pcp_ctx { uint8_t *mem; uint64_t mem_mask; uint32_t trap_code; uint32_t r_r0; ... } pcp_ctx;
 //! uint32_t pcp_fn_<name>(pcp_ctx *ctx);   // returns PCP_STATUS_*
 //! ```
-//! Blocks become labels + `goto`; IR values become `const` locals. All
-//! arithmetic is done on `uint64_t` and then truncated, which avoids C's integer
-//! promotion traps (e.g. `uint16_t * uint16_t` promotes to signed `int` and can
+//! Blocks become labels + `goto`; IR values become `const` locals. Guest
+//! registers a function uses live in C locals between its entry and its one
+//! common exit (D111). All arithmetic is done on `uint64_t` and then
+//! truncated, which avoids C's integer promotion traps (e.g. `uint16_t * uint16_t` promotes to signed `int` and can
 //! overflow = UB).
 //!
 //! **Security:** no text taken from a guest binary (symbol names, strings) is
@@ -84,8 +85,12 @@ pub fn emit_function(f: &Function, rf: &RegFile, mm: &MemModel) -> Result<String
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmitOptions {
     /// Device-bus mode (little-endian only): loads and stores are emitted as
-    /// `PCP_BUS_LOAD(ctx, addr, n)` / `PCP_BUS_STORE(ctx, addr, value, n)`
-    /// macros that the embedding program defines (D83).
+    /// `PCP_BUS_LOAD(ctx, mem, mask, clk, addr, n)` / `PCP_BUS_STORE(ctx, mem,
+    /// mask, clk, addr, value, n)` macros that the embedding program defines
+    /// (D83); `mem`/`mask` are the context's RAM pointer and mask, `clk` is
+    /// the current value of the register named `clk` (0 without one), and the
+    /// register named `clk_limit` is accessed as `ctx->r_clk_limit` (the
+    /// macros may lower it).
     pub bus: bool,
 }
 
@@ -107,9 +112,23 @@ pub fn emit_function_with(
         Endian::Big => "be",
         Endian::Little => "le",
     };
+    let regs = RegLocals::new(f, rf, opts);
     let mut s = String::new();
     let _ = writeln!(s, "/* guest function at {:#x} */", f.entry_addr);
     let _ = writeln!(s, "uint32_t {sym}(pcp_ctx *ctx) {{");
+    s.push_str("    uint32_t pcp_st = 0;\n");
+    if regs.mem {
+        // Stores into guest RAM may alias the context, so the RAM pointer
+        // and mask are read once (the context's are never changed by
+        // generated code).
+        s.push_str("    uint8_t *const pcp_mem = ctx->mem;\n");
+        s.push_str("    const uint64_t pcp_mem_mask = ctx->mem_mask;\n");
+    }
+    for &r in &regs.cached {
+        let name = &rf.get(r).name;
+        let _ = writeln!(s, "    {} r_{name} = ctx->r_{name};", c_type(rf.get(r).ty));
+    }
+    let mut returns = false;
     for b in &f.blocks {
         match b.guest_addr {
             Some(a) => {
@@ -120,7 +139,7 @@ pub fn emit_function_with(
             }
         }
         for i in &b.insts {
-            let _ = writeln!(s, "    {}", inst_c(i, f, rf, end, opts.bus));
+            let _ = writeln!(s, "    {}", inst_c(i, f, rf, end, opts.bus, &regs));
         }
         let t = match b.term {
             Terminator::Jump(t) => format!("goto bb{};", t.0),
@@ -134,20 +153,121 @@ pub fn emit_function_with(
                     cond.0, then_bb.0, else_bb.0
                 )
             }
-            Terminator::Exit { next_pc } => format!(
-                "ctx->{} = v{}; return PCP_STATUS_EXIT;",
-                reg_field(rf, rf.pc),
-                next_pc.0
-            ),
-            Terminator::Halt => "return PCP_STATUS_HALT;".into(),
+            Terminator::Exit { next_pc } => {
+                returns = true;
+                format!(
+                    "{} = v{}; pcp_st = PCP_STATUS_EXIT; goto pcp_out;",
+                    regs.lvalue(rf, rf.pc),
+                    next_pc.0
+                )
+            }
+            Terminator::Halt => {
+                returns = true;
+                "pcp_st = PCP_STATUS_HALT; goto pcp_out;".into()
+            }
             Terminator::Trap { code } => {
-                format!("ctx->trap_code = {code}u; return PCP_STATUS_TRAP;")
+                returns = true;
+                format!("ctx->trap_code = {code}u; pcp_st = PCP_STATUS_TRAP; goto pcp_out;")
             }
         };
         let _ = writeln!(s, "    {t}\n}}");
     }
+    if returns {
+        // One epilogue for every exit: the written registers go back to the
+        // context (D111).
+        s.push_str("pcp_out:\n");
+        for &r in &regs.written {
+            let name = &rf.get(r).name;
+            let _ = writeln!(s, "    ctx->r_{name} = r_{name};");
+        }
+        s.push_str("    return pcp_st;\n");
+    }
     s.push_str("}\n");
     Ok(s)
+}
+
+/// Registers a function keeps in C locals (D111): loaded from the context
+/// at entry, written back once at the common exit. Locals cannot alias guest
+/// RAM (a `uint8_t` array, which may alias any object reached through a
+/// pointer), so the C compiler can keep guest registers in host registers.
+/// In bus mode the register named `clk_limit` stays in the context, because
+/// device callbacks lower it through a pointer while the function runs (D83);
+/// the register named `clk` is passed to the bus macros by value.
+struct RegLocals {
+    /// Cached registers in register-file order.
+    cached: Vec<RegId>,
+    /// Cached registers the function may change (written back at exit).
+    written: Vec<RegId>,
+    /// Bus mode: the clock register, if the register file has one.
+    clk: Option<RegId>,
+    /// The function loads or stores.
+    mem: bool,
+}
+
+impl RegLocals {
+    fn new(f: &Function, rf: &RegFile, opts: &EmitOptions) -> Self {
+        let mut used = vec![false; rf.len()];
+        let mut set = vec![false; rf.len()];
+        let mut mem = false;
+        for b in &f.blocks {
+            for i in &b.insts {
+                match *i {
+                    Inst::GetReg { reg, .. } => used[reg.0 as usize] = true,
+                    Inst::SetReg { reg, .. } => {
+                        used[reg.0 as usize] = true;
+                        set[reg.0 as usize] = true;
+                    }
+                    Inst::Load { .. } | Inst::Store { .. } => mem = true,
+                    _ => {}
+                }
+            }
+            if matches!(b.term, Terminator::Exit { .. }) {
+                used[rf.pc.0 as usize] = true;
+                set[rf.pc.0 as usize] = true;
+            }
+        }
+        let clk = if opts.bus { rf.find("clk") } else { None };
+        if let (Some(c), true) = (clk, mem) {
+            used[c.0 as usize] = true;
+        }
+        if let Some(l) = opts.bus.then(|| rf.find("clk_limit")).flatten() {
+            used[l.0 as usize] = false;
+            set[l.0 as usize] = false;
+        }
+        let ids = |v: &[bool]| -> Vec<RegId> {
+            (0..v.len())
+                .filter(|&i| v[i])
+                .map(|i| RegId(i as u32))
+                .collect()
+        };
+        RegLocals {
+            cached: ids(&used),
+            written: ids(&set),
+            clk,
+            mem,
+        }
+    }
+
+    fn is_cached(&self, r: RegId) -> bool {
+        self.cached.binary_search(&r).is_ok()
+    }
+
+    /// C lvalue of register `r` inside the function.
+    fn lvalue(&self, rf: &RegFile, r: RegId) -> String {
+        if self.is_cached(r) {
+            reg_field(rf, r)
+        } else {
+            format!("ctx->{}", reg_field(rf, r))
+        }
+    }
+
+    /// The clock argument of the bus macros.
+    fn clk_expr(&self, rf: &RegFile) -> String {
+        match self.clk {
+            Some(c) => self.lvalue(rf, c),
+            None => "UINT64_C(0)".into(),
+        }
+    }
 }
 
 /// Truncates a `uint64_t` expression to type `t`.
@@ -162,7 +282,7 @@ fn u(v: Value) -> String {
     format!("(uint64_t)v{}", v.0)
 }
 
-fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str, bus: bool) -> String {
+fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str, bus: bool, regs: &RegLocals) -> String {
     let decl = |d: Value| format!("const {} v{} =", c_type(f.ty(d)), d.0);
     match *i {
         Inst::Const { dst, value } => {
@@ -172,25 +292,34 @@ fn inst_c(i: &Inst, f: &Function, rf: &RegFile, end: &str, bus: bool) -> String 
                 wrap(f.ty(dst), &format!("UINT64_C({value:#x})"))
             )
         }
-        Inst::GetReg { dst, reg } => format!("{} ctx->{};", decl(dst), reg_field(rf, reg)),
-        Inst::SetReg { reg, src } => format!("ctx->{} = v{};", reg_field(rf, reg), src.0),
+        Inst::GetReg { dst, reg } => format!("{} {};", decl(dst), regs.lvalue(rf, reg)),
+        Inst::SetReg { reg, src } => format!("{} = v{};", regs.lvalue(rf, reg), src.0),
         Inst::Load { dst, addr } => {
             let t = f.ty(dst);
             let n = t.bytes().unwrap_or(1);
             let e = if bus {
-                format!("PCP_BUS_LOAD(ctx, {}, {n})", u(addr))
+                format!(
+                    "PCP_BUS_LOAD(ctx, pcp_mem, pcp_mem_mask, {}, {}, {n})",
+                    regs.clk_expr(rf),
+                    u(addr)
+                )
             } else {
-                format!("pcp_load_{end}(ctx->mem, ctx->mem_mask, {}, {n})", u(addr))
+                format!("pcp_load_{end}(pcp_mem, pcp_mem_mask, {}, {n})", u(addr))
             };
             format!("{} {};", decl(dst), wrap(t, &e))
         }
         Inst::Store { addr, src } => {
             let n = f.ty(src).bytes().unwrap_or(1);
             if bus {
-                format!("PCP_BUS_STORE(ctx, {}, {}, {n});", u(addr), u(src))
+                format!(
+                    "PCP_BUS_STORE(ctx, pcp_mem, pcp_mem_mask, {}, {}, {}, {n});",
+                    regs.clk_expr(rf),
+                    u(addr),
+                    u(src)
+                )
             } else {
                 format!(
-                    "pcp_store_{end}(ctx->mem, ctx->mem_mask, {}, {}, {n});",
+                    "pcp_store_{end}(pcp_mem, pcp_mem_mask, {}, {}, {n});",
                     u(addr),
                     u(src)
                 )
@@ -332,7 +461,8 @@ mod tests {
         let plain = emit_module(std::slice::from_ref(&f), &rf, &mm).unwrap();
         let same = emit_module_with(std::slice::from_ref(&f), &rf, &mm, &Default::default());
         assert_eq!(plain, same.unwrap());
-        assert!(plain.contains("pcp_load_le(ctx->mem, ctx->mem_mask, (uint64_t)v0, 4)"));
+        assert!(plain.contains("pcp_load_le(pcp_mem, pcp_mem_mask, (uint64_t)v0, 4)"));
+        // No clock register in this register file: the macros get 0.
         let bus = emit_module_with(
             std::slice::from_ref(&f),
             &rf,
@@ -340,8 +470,13 @@ mod tests {
             &EmitOptions { bus: true },
         )
         .unwrap();
-        assert!(bus.contains("PCP_BUS_LOAD(ctx, (uint64_t)v0, 4)"), "{bus}");
-        assert!(bus.contains("PCP_BUS_STORE(ctx, (uint64_t)v0, (uint64_t)v1, 4);"));
+        assert!(
+            bus.contains("PCP_BUS_LOAD(ctx, pcp_mem, pcp_mem_mask, UINT64_C(0), (uint64_t)v0, 4)"),
+            "{bus}"
+        );
+        assert!(bus.contains(
+            "PCP_BUS_STORE(ctx, pcp_mem, pcp_mem_mask, UINT64_C(0), (uint64_t)v0, (uint64_t)v1, 4);"
+        ));
         // Only the runtime header's helper definitions mention pcp_load_le.
         let body = &bus[bus.find("uint32_t pcp_fn_f").unwrap()..];
         assert!(!body.contains("pcp_load_le") && !body.contains("pcp_store_le"));
