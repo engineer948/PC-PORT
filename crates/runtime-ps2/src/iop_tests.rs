@@ -592,6 +592,25 @@ fn sysclib_string_and_memory_functions() {
     });
 }
 
+/// strtok (sysclib#35) splits at any delimiter, skips runs of them and
+/// keeps its position between calls.
+#[test]
+fn sysclib_strtok_walks_tokens() {
+    let mut iop = HleIop::default();
+    iop.dma_to_iop(0x5000, b",,a,bc,,d\0");
+    iop.dma_to_iop(0x5100, b",\0");
+    assert_eq!(direct(&mut iop, b"sysclib", 35, &[0x5000, 0x5100]), 0x5002);
+    assert_eq!(direct(&mut iop, b"sysclib", 35, &[0, 0x5100]), 0x5004);
+    assert_eq!(direct(&mut iop, b"sysclib", 35, &[0, 0x5100]), 0x5008);
+    assert_eq!(direct(&mut iop, b"sysclib", 35, &[0, 0x5100]), 0);
+    assert_eq!(direct(&mut iop, b"sysclib", 35, &[0, 0x5100]), 0);
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.cstr(0x5002, 8), b"a");
+        assert_eq!(cpu.cstr(0x5004, 8), b"bc");
+        assert_eq!(cpu.cstr(0x5008, 8), b"d");
+    });
+}
+
 #[test]
 fn semaphore_and_event_flag_calls() {
     let mut iop = HleIop::default();

@@ -520,6 +520,35 @@ impl HleIop {
                 cpu.write_bytes(a(0), &s);
                 a(0)
             }
+            // strtok(s, delim): the position is kept in `cpu.strtok_next`.
+            35 => {
+                if a(0) != 0 {
+                    cpu.strtok_next = a(0);
+                }
+                let delim = cpu.cstr(a(1), MAX_STR);
+                let mut p = cpu.strtok_next;
+                let mut steps = 0;
+                while p != 0 && cpu.r8(p) != 0 && delim.contains(&cpu.r8(p)) && steps < MAX_STR {
+                    p = p.wrapping_add(1);
+                    steps += 1;
+                }
+                if p == 0 || cpu.r8(p) == 0 {
+                    cpu.strtok_next = p;
+                    0
+                } else {
+                    let start = p;
+                    while cpu.r8(p) != 0 && !delim.contains(&cpu.r8(p)) && steps < MAX_STR {
+                        p = p.wrapping_add(1);
+                        steps += 1;
+                    }
+                    if cpu.r8(p) != 0 {
+                        cpu.w8(p, 0);
+                        p = p.wrapping_add(1);
+                    }
+                    cpu.strtok_next = p;
+                    start
+                }
+            }
             // strstr(h, n)
             34 => {
                 let h = cpu.cstr(a(0), MAX_STR);

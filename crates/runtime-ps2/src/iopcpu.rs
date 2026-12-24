@@ -304,6 +304,8 @@ pub struct IopCpu {
     pub vblank_handlers: Vec<(u32, u32)>,
     /// timrman hardware timers (D109).
     pub hard_timers: Vec<HardTimer>,
+    /// sysclib `strtok` position (0 = none).
+    pub strtok_next: u32,
     /// libsd transfer interrupt handlers per DMA channel: (handler, arg).
     pub sd_trans: [(u32, u32); 2],
     /// Handlers to run in interrupt context: (entry, a0..a3).
@@ -355,6 +357,7 @@ impl Default for IopCpu {
             vblank_handlers: Vec::new(),
             hard_timers: Vec::new(),
             sd_trans: [(0, 0); 2],
+            strtok_next: 0,
             pending_isr: VecDeque::new(),
             isr_stack: 0,
             cmd_buf: 0,

@@ -294,7 +294,6 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   sampling starts at the first chunk boundary after that VSync: a program shorter than one chunk (¼ VSync) gives no
   samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
   responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
-- **Timed IOP answers** (D92): data + RPC_END are delayed together (`HleIop::delayed`).
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
   +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
   buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds
