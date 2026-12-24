@@ -11,6 +11,11 @@
 //! interpolation (sample-and-hold), no ADSR (KON = full envelope, KOFF and a
 //! non-repeating end = instant mute), no volume sweeps, no reverb, no core
 //! master volumes, no noise or pitch modulation, no IRQ address.
+//!
+//! D122 adds what libsd drives: a loop address set by software (it wins
+//! over the START flag until the next KON, UNVERIFIED), the ADSR registers
+//! (stored only) and the cores' AutoDMA PCM input, mixed into the output
+//! when the core's MMIX enables its dry input (bits 6/7).
 
 /// Sound RAM size in bytes.
 pub const RAM_BYTES: usize = 2 * 1024 * 1024;
@@ -27,6 +32,10 @@ pub const MAX_PITCH: u16 = 0x3fff;
 pub const FLAG_END: u8 = 1;
 pub const FLAG_REPEAT: u8 = 2;
 pub const FLAG_START: u8 = 4;
+
+/// MMIX bits: the core's dry sound data input, left / right.
+pub const MMIX_INPUT_L: u16 = 0x80;
+pub const MMIX_INPUT_R: u16 = 0x40;
 
 /// Prediction filter coefficients (positive, negative), in 1/64.
 const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
@@ -73,6 +82,12 @@ pub struct Voice {
     pub pitch: u16,
     pub voll: u16,
     pub volr: u16,
+    /// ADSR registers (stored; the envelope is not modelled).
+    pub adsr1: u16,
+    pub adsr2: u16,
+    /// LSA was written by software since the last KON: it stays (the
+    /// START flag does not replace it; KON keeps it once and clears this).
+    pub lsa_fixed: bool,
     /// Playing (keyed on and not ended / keyed off).
     pub active: bool,
     counter: u32,
@@ -92,6 +107,11 @@ pub struct Spu2 {
     /// played: all set at reset, UNVERIFIED — libsd/audsrv treat a set bit
     /// as "voice free").
     pub endx: [u32; CORES],
+    /// AutoDMA PCM input per core (L, R at 48 kHz), consumed one frame per
+    /// rendered frame (D122).
+    pub input: [std::collections::VecDeque<(i16, i16)>; CORES],
+    /// MMIX per core (bit 7 / 6 = dry input left / right).
+    pub mmix: [u16; CORES],
 }
 
 impl Default for Spu2 {
@@ -100,6 +120,8 @@ impl Default for Spu2 {
             ram: Vec::new(),
             voices: vec![Voice::default(); CORES * VOICES],
             endx: [(1 << VOICES) - 1; CORES],
+            input: Default::default(),
+            mmix: [0; CORES],
         }
     }
 }
@@ -148,6 +170,34 @@ impl Spu2 {
         self.voice_mut(core, v).ssa = (addr & !15) % RAM_BYTES as u32;
     }
 
+    /// Sets LSA from software (byte address, 16-byte aligned): START
+    /// blocks no longer replace it; the next KON keeps it once (UNVERIFIED
+    /// precedence, after psx-spx's description of the repeat address).
+    pub fn set_lsa(&mut self, core: usize, v: usize, addr: u32) {
+        let vo = self.voice_mut(core, v);
+        vo.lsa = (addr & !15) % RAM_BYTES as u32;
+        vo.lsa_fixed = true;
+    }
+
+    /// Moves NAX (byte address, 16-byte aligned); a playing voice goes on
+    /// from the block there.
+    pub fn set_nax(&mut self, core: usize, v: usize, addr: u32) {
+        let i = vi(core, v);
+        self.voices[i].nax = (addr & !15) % RAM_BYTES as u32;
+        if self.voices[i].active {
+            self.load_block(i);
+        }
+    }
+
+    /// Envelope level as ENVX reads it: full while playing (no ADSR, D76).
+    pub fn envx(&self, core: usize, v: usize) -> u16 {
+        if self.voice(core, v).active {
+            0x7fff
+        } else {
+            0
+        }
+    }
+
     pub fn set_pitch(&mut self, core: usize, v: usize, pitch: u16) {
         self.voice_mut(core, v).pitch = pitch;
     }
@@ -163,7 +213,7 @@ impl Spu2 {
         let nax = self.voices[i].nax;
         let b = self.block_at(nax);
         let vo = &mut self.voices[i];
-        if b[1] & FLAG_START != 0 {
+        if b[1] & FLAG_START != 0 && !vo.lsa_fixed {
             vo.lsa = nax;
         }
         vo.flags = b[1];
@@ -178,7 +228,11 @@ impl Spu2 {
             let i = vi(core, v);
             let vo = &mut self.voices[i];
             vo.nax = vo.ssa;
-            vo.lsa = vo.ssa;
+            // A loop address written before KON is kept (a START block
+            // still replaces it); one written after KON wins over START.
+            if !std::mem::take(&mut vo.lsa_fixed) {
+                vo.lsa = vo.ssa;
+            }
             vo.counter = 0;
             vo.hist = (0, 0);
             vo.active = true;
@@ -213,10 +267,21 @@ impl Spu2 {
         self.load_block(i);
     }
 
-    /// Renders one 48 kHz output frame: the sum of all active voices,
-    /// before clamping.
+    /// Renders one 48 kHz output frame: the sum of all active voices and
+    /// the cores' AutoDMA input (where MMIX lets it through), before
+    /// clamping.
     pub fn render_frame(&mut self) -> (i32, i32) {
         let (mut l, mut r) = (0i32, 0i32);
+        for c in 0..CORES {
+            if let Some((il, ir)) = self.input[c].pop_front() {
+                if self.mmix[c] & MMIX_INPUT_L != 0 {
+                    l += il as i32;
+                }
+                if self.mmix[c] & MMIX_INPUT_R != 0 {
+                    r += ir as i32;
+                }
+            }
+        }
         for i in 0..self.voices.len() {
             if !self.voices[i].active {
                 continue;
@@ -241,6 +306,11 @@ impl Spu2 {
     /// Any voice playing.
     pub fn any_active(&self) -> bool {
         self.voices.iter().any(|v| v.active)
+    }
+
+    /// Anything to render: a voice playing or AutoDMA input waiting.
+    pub fn busy(&self) -> bool {
+        self.any_active() || self.input.iter().any(|q| !q.is_empty())
     }
 }
 
@@ -396,5 +466,50 @@ mod tests {
             s.render_frame();
         }
         assert_eq!(s.render_frame().0, 3840 / 2);
+    }
+
+    #[test]
+    fn software_loop_address_and_start_flag_precedence() {
+        // b0, b1 = START, b2 = END+REPEAT, b3 (only reached via LSA).
+        let b0 = block(0x00, 0, &[1; 28]);
+        let b1 = block(0x00, FLAG_START, &[2; 28]);
+        let b2 = block(0x00, FLAG_END | FLAG_REPEAT, &[3; 28]);
+        let mut s = spu_with(&[b0, b1, b2], 0x1000);
+        s.set_pitch(1, 3, 0x1000);
+        // LSA written before KON: kept, but the START block replaces it.
+        s.set_lsa(1, 3, 0x1000);
+        s.key_on(1, 8);
+        assert_eq!(s.voice(1, 3).lsa, 0x1000);
+        for _ in 0..28 * 2 {
+            s.render_frame();
+        }
+        assert_eq!(s.voice(1, 3).lsa, 0x1010, "START replaced it");
+        // Written after KON: wins over START.
+        s.key_on(1, 8);
+        s.set_lsa(1, 3, 0x1020);
+        for _ in 0..28 * 3 {
+            s.render_frame();
+        }
+        assert_eq!(s.voice(1, 3).nax, 0x1020, "looped to the software LSA");
+        // KON without a write starts over with LSA = SSA.
+        s.key_on(1, 8);
+        s.key_on(1, 8);
+        assert_eq!(s.voice(1, 3).lsa, 0x1000);
+        assert!(!s.voice(1, 3).lsa_fixed);
+    }
+
+    #[test]
+    fn core_input_mixes_through_mmix() {
+        let mut s = Spu2::default();
+        assert!(!s.busy());
+        s.input[0].extend([(100, -200), (300, 400)]);
+        s.input[1].push_back((5, 6));
+        s.mmix = [MMIX_INPUT_L | MMIX_INPUT_R, MMIX_INPUT_R];
+        assert!(s.busy() && !s.any_active());
+        assert_eq!(s.render_frame(), (100, -200 + 6));
+        s.mmix[0] = MMIX_INPUT_L;
+        assert_eq!(s.render_frame(), (300, 0));
+        assert!(!s.busy());
+        assert_eq!(s.render_frame(), (0, 0));
     }
 }

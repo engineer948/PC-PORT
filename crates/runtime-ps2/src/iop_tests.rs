@@ -1007,3 +1007,317 @@ fn cdvdman_sc_answers_version_and_defaults() {
     assert_eq!(sc(&mut iop, -100), 0);
     assert!(iop.unimplemented_imports.is_empty());
 }
+
+// ---- libsd (D122) ----
+
+/// libsd entries: `SD_VOICE(core, v)` plus a parameter number in bits 8..15.
+fn sd(param: u32, core: u32, voice: u32) -> u32 {
+    (param << 8) | core | (voice << 1)
+}
+const SD_PITCH: u32 = 0x02;
+const SD_ENVX: u32 = 0x05;
+const SD_KON: u32 = 0x15;
+const SD_ENDX: u32 = 0x17;
+const SD_SSA: u32 = 0x20;
+const SD_LSAX: u32 = 0x21;
+const SD_NAX: u32 = 0x22;
+
+/// ADPCM blocks of a constant level (nibble 1, filter 0); the last one
+/// carries `last_flags`.
+fn adpcm(blocks: usize, last_flags: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    for b in 0..blocks {
+        let mut blk = [0x11u8; 16];
+        blk[0] = 0;
+        blk[1] = if b + 1 == blocks { last_flags } else { 0 };
+        v.extend_from_slice(&blk);
+    }
+    v
+}
+
+/// VoiceTrans (libsd#17) copies IOP RAM into sound RAM in whole 64-byte
+/// DMA blocks and queues the channel's handler with (channel, argument);
+/// READ copies back; I/O mode copies halfwords and raises no interrupt.
+#[test]
+fn libsd_voice_trans_copies_between_iop_and_sound_ram() {
+    let mut iop = HleIop::default();
+    let data: Vec<u8> = (0..100u32).map(|i| (i * 7 + 1) as u8).collect();
+    iop.dma_to_iop(0x8000, &data);
+    iop.audsrv.spu.write_ram(0x10000, &[0xee; 256]);
+    assert_eq!(direct(&mut iop, b"libsd", 26, &[1, 0x7000, 0x55]), 0);
+    assert_eq!(
+        direct(&mut iop, b"libsd", 17, &[1, 0, 0x8000, 0x10000, 100]),
+        100
+    );
+    let spu = &iop.audsrv.spu;
+    assert!((0..100).all(|i| spu.ram_byte(0x10000 + i) == data[i as usize]));
+    assert_eq!(
+        spu.ram_byte(0x10000 + 100),
+        0,
+        "the 64-byte block is copied"
+    );
+    assert_eq!(spu.ram_byte(0x10000 + 127), 0);
+    assert_eq!(spu.ram_byte(0x10000 + 128), 0xee, "nothing past it");
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.pending_isr.back(), Some(&(0x7000, [1, 0x55, 0, 0])));
+    });
+    assert_eq!(direct(&mut iop, b"libsd", 19, &[1, 0]), 1, "complete");
+    // READ: sound RAM back into IOP RAM.
+    assert_eq!(
+        direct(&mut iop, b"libsd", 17, &[0, 1, 0x9000, 0x10000, 64]),
+        64
+    );
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.read_bytes(0x9000, 64), data[..64].to_vec());
+    });
+    // I/O mode (8): 3 bytes → 2 halfwords, no interrupt for channel 0.
+    let queued = iop.with_cpu(|_, cpu| cpu.pending_isr.len());
+    assert_eq!(
+        direct(&mut iop, b"libsd", 17, &[0, 8, 0x8000, 0x20000, 3]),
+        3
+    );
+    assert_eq!(iop.audsrv.spu.ram_byte(0x20003), data[3]);
+    assert_eq!(iop.audsrv.spu.ram_byte(0x20004), 0);
+    assert_eq!(iop.with_cpu(|_, cpu| cpu.pending_isr.len()), queued);
+    assert!(iop.unimplemented_imports.is_empty());
+}
+
+/// A module's own sound code (libsd imports from a hand-built IRX) keys a
+/// voice on; with guest time the voice advances NAX block by block and
+/// sets ENDX at its END block, and ENVX drops to 0.
+#[test]
+fn libsd_key_on_from_a_module_advances_nax_and_sets_endx() {
+    let mut a = Asm::new(&[(b"libsd", &[4, 5, 7, 9])]);
+    let start = a.here();
+    a.enter();
+    a.li(A0, 0);
+    a.call(b"libsd", 4); // sceSdInit(0)
+    a.li(A0, sd(SD_SSA, 1, 0));
+    a.li(A1, 0x10000);
+    a.call(b"libsd", 9); // SetAddr(SSA)
+    a.li(A0, sd(SD_PITCH, 1, 0));
+    a.li(A1, 0x1000);
+    a.call(b"libsd", 5); // SetParam(PITCH)
+    a.li(A0, sd(SD_KON, 1, 0));
+    a.li(A1, 1);
+    a.call(b"libsd", 7); // SetSwitch(KON, voice 0)
+    a.li(S0, NO_RESIDENT_END);
+    a.leave(S0);
+    let irx = a.build(b"sdtest", start);
+    let mut iop = HleIop::default();
+    // 40 blocks = 1120 samples, the last one ends without repeat.
+    iop.audsrv
+        .spu
+        .write_ram(0x10000, &adpcm(40, crate::spu2::FLAG_END));
+    assert_eq!(load(&mut iop, &irx), [1, NO_RESIDENT_END]);
+    assert!(iop.unimplemented_imports.is_empty());
+    let nax = |iop: &mut HleIop| direct(iop, b"libsd", 10, &[sd(SD_NAX, 1, 0)]);
+    let endx = |iop: &mut HleIop| direct(iop, b"libsd", 8, &[sd(SD_ENDX, 1, 0)]);
+    assert_eq!(nax(&mut iop), 0x10000);
+    assert_eq!(endx(&mut iop) & 1, 0, "init and KON clear ENDX");
+    assert_eq!(direct(&mut iop, b"libsd", 6, &[sd(SD_ENVX, 1, 0)]), 0x7fff);
+    // First VSync: one 512-frame block = sample 512 = ADPCM block 18.
+    iop.audsrv_vsync();
+    assert_eq!(nax(&mut iop), 0x10000 + 18 * 16);
+    assert_eq!(endx(&mut iop) & 1, 0);
+    // Second VSync: two more blocks (1536 frames > 1120): ended.
+    iop.audsrv_vsync();
+    assert_eq!(endx(&mut iop) & 1, 1, "END block sets ENDX");
+    assert_eq!(direct(&mut iop, b"libsd", 6, &[sd(SD_ENVX, 1, 0)]), 0);
+    assert!(!iop.audsrv.spu.voice(1, 0).active);
+    // Writing ENDX clears it.
+    direct(&mut iop, b"libsd", 7, &[sd(SD_ENDX, 1, 0), 0]);
+    assert_eq!(endx(&mut iop), 0);
+}
+
+/// A loop address set with SetAddr(LSAX) before KON makes the voice repeat
+/// there (no START flag in the data): it keeps sounding, ENDX is set at
+/// each loop end and NAX stays inside the loop.
+#[test]
+fn libsd_lsax_loops_the_voice() {
+    let mut iop = HleIop::default();
+    direct(&mut iop, b"libsd", 4, &[0]);
+    let flags = crate::spu2::FLAG_END | crate::spu2::FLAG_REPEAT;
+    iop.audsrv.spu.write_ram(0x20000, &adpcm(10, flags));
+    direct(&mut iop, b"libsd", 9, &[sd(SD_SSA, 0, 3), 0x20000]);
+    direct(
+        &mut iop,
+        b"libsd",
+        9,
+        &[sd(SD_LSAX, 0, 3), 0x20000 + 6 * 16],
+    );
+    direct(&mut iop, b"libsd", 5, &[sd(SD_PITCH, 0, 3), 0x1000]);
+    direct(&mut iop, b"libsd", 7, &[sd(SD_KON, 0, 3), 1 << 3]);
+    // 3 VSyncs = 4 SPU2 blocks = 2048 frames: 280 to the first loop end,
+    // then 1768 = 15·112 + 88 into the 4-block loop: block 6 + 3 (looping
+    // from SSA would be at block 2048 % 280 / 28 = 3).
+    for _ in 0..3 {
+        iop.audsrv_vsync();
+    }
+    let nax = direct(&mut iop, b"libsd", 10, &[sd(SD_NAX, 0, 3)]);
+    assert!(iop.audsrv.spu.voice(0, 3).active, "repeats");
+    assert_eq!(direct(&mut iop, b"libsd", 8, &[sd(SD_ENDX, 0, 0)]), 1 << 3);
+    assert_eq!(nax, 0x20000 + 9 * 16, "inside the loop");
+    assert_eq!(
+        direct(&mut iop, b"libsd", 10, &[sd(SD_LSAX, 0, 3)]),
+        0x20000 + 6 * 16
+    );
+}
+
+/// Parameters, switches, addresses and core attributes read back what was
+/// set (with the hardware's address granularity), and sceSdInit leaves the
+/// library's documented state.
+#[test]
+fn libsd_set_get_round_trips_and_init_state() {
+    let mut iop = HleIop::default();
+    direct(&mut iop, b"libsd", 4, &[0]);
+    let get = |iop: &mut HleIop, e: u32| direct(iop, b"libsd", 6, &[e]);
+    assert_eq!(get(&mut iop, sd(SD_PITCH, 1, 5)), 0x3fff, "init pitch");
+    assert_eq!(get(&mut iop, 0x0800), 0xff0, "core 0 MMIX");
+    assert_eq!(get(&mut iop, 0x0801), 0xffc, "core 1 MMIX");
+    assert_eq!(iop.audsrv.spu.mmix, [0xff0, 0xffc]);
+    assert_eq!(
+        direct(&mut iop, b"libsd", 10, &[sd(SD_SSA, 1, 5)]),
+        crate::libsd::INIT_BLOCK
+    );
+    assert_eq!(direct(&mut iop, b"libsd", 10, &[0x1d00]), 0x1d_ffff, "EEA");
+    for (p, v) in [
+        (0, 0x1234),
+        (1, 0x3fff),
+        (2, 0x0800),
+        (3, 0x80ff),
+        (4, 0x1fc0),
+    ] {
+        direct(&mut iop, b"libsd", 5, &[sd(p, 1, 5), v]);
+        assert_eq!(get(&mut iop, sd(p, 1, 5)), v, "voice param {p}");
+    }
+    let vo = iop.audsrv.spu.voice(1, 5);
+    assert_eq!((vo.voll, vo.volr, vo.pitch), (0x1234, 0x3fff, 0x0800));
+    assert_eq!(
+        get(&mut iop, sd(SD_PITCH, 0, 5)),
+        0x3fff,
+        "other core untouched"
+    );
+    // Core parameters (bit 7): MVOLL core 1, MMIX core 0.
+    direct(&mut iop, b"libsd", 5, &[0x0981, 0x3fff]);
+    assert_eq!(get(&mut iop, 0x0981), 0x3fff);
+    assert_eq!(get(&mut iop, 0x0980), 0);
+    direct(&mut iop, b"libsd", 5, &[0x0800, 0x0f30]);
+    assert_eq!(iop.audsrv.spu.mmix[0], 0x0f30);
+    // Switches: PMON round trip (24 bits).
+    direct(&mut iop, b"libsd", 7, &[0x1301, 0x1ff_ffff]);
+    assert_eq!(direct(&mut iop, b"libsd", 8, &[0x1301]), 0xff_ffff);
+    // Addresses: 16-byte granularity.
+    direct(&mut iop, b"libsd", 9, &[sd(SD_SSA, 0, 7), 0x12345]);
+    assert_eq!(direct(&mut iop, b"libsd", 10, &[sd(SD_SSA, 0, 7)]), 0x12340);
+    direct(&mut iop, b"libsd", 9, &[0x1c01, 0x1f_0008]); // ESA core 1
+    assert_eq!(direct(&mut iop, b"libsd", 10, &[0x1c01]), 0x1f_0000);
+    // Core attributes: effects enable (2), mute (6), noise clock (8).
+    assert_eq!(
+        direct(&mut iop, b"libsd", 12, &[2]),
+        0,
+        "no effects after init(0)"
+    );
+    assert_eq!(direct(&mut iop, b"libsd", 12, &[6]), 1, "muted after init");
+    direct(&mut iop, b"libsd", 11, &[3, 1]);
+    assert_eq!(direct(&mut iop, b"libsd", 12, &[3]), 1);
+    assert_eq!(direct(&mut iop, b"libsd", 12, &[2]), 0);
+    direct(&mut iop, b"libsd", 11, &[8, 0x25]);
+    assert_eq!(direct(&mut iop, b"libsd", 12, &[8]), 0x25);
+    // Note2Pitch: centre → 0x1000, octaves double / halve.
+    assert_eq!(direct(&mut iop, b"libsd", 13, &[60, 0, 60, 0]), 0x1000);
+    assert_eq!(direct(&mut iop, b"libsd", 13, &[60, 0, 72, 0]), 0x2000);
+    assert_eq!(direct(&mut iop, b"libsd", 13, &[60, 0, 48, 0]), 0x800);
+    assert_eq!(direct(&mut iop, b"libsd", 13, &[60, 0, 61, 0]), 0x10f4);
+    assert_eq!(direct(&mut iop, b"libsd", 14, &[60, 0, 0x1000]), 60 << 8);
+    assert_eq!(direct(&mut iop, b"libsd", 14, &[60, 0, 0x2000]), 72 << 8);
+    assert!(iop.unimplemented_imports.is_empty());
+}
+
+/// ProcBatch runs SET/GET commands in order and stores the results.
+#[test]
+fn libsd_proc_batch_sets_and_gets() {
+    let mut iop = HleIop::default();
+    let cmd = |f: u16, e: u32, v: u32| {
+        let mut b = f.to_le_bytes().to_vec();
+        b.extend_from_slice(&(e as u16).to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+        b
+    };
+    let batch: Vec<u8> = [
+        cmd(1, sd(SD_PITCH, 0, 2), 0x0abc),
+        cmd(0x11, sd(SD_PITCH, 0, 2), 0),
+        cmd(3, sd(SD_SSA, 0, 2), 0x3000),
+        cmd(0x13, sd(SD_SSA, 0, 2), 0),
+    ]
+    .concat();
+    iop.dma_to_iop(0x6000, &batch);
+    assert_eq!(direct(&mut iop, b"libsd", 15, &[0x6000, 0x6100, 4]), 4);
+    iop.with_cpu(|_, cpu| {
+        let r: Vec<u32> = (0..4).map(|i| cpu.r32(0x6100 + 4 * i)).collect();
+        assert_eq!(r, [0, 0x0abc, 0, 0x3000]);
+    });
+    iop.dma_to_iop(0x6200, &cmd(0x99, 0, 0));
+    assert_eq!(direct(&mut iop, b"libsd", 15, &[0x6200, 0, 1]) as i32, -1);
+}
+
+/// BlockTrans in write+loop mode streams IOP RAM into the core input as
+/// guest time passes (1024 bytes per 256 frames: 512 bytes of left, then
+/// right samples); the transfer handler is queued once per finished half,
+/// BlockTransStatus reports (half << 24) | DMA address and the PCM reaches
+/// the output through MMIX. A one-shot transfer stops after its buffer.
+#[test]
+fn libsd_block_trans_streams_with_a_handler_per_half() {
+    let mut iop = HleIop::default();
+    iop.audsrv.capture = true;
+    direct(&mut iop, b"libsd", 4, &[0]);
+    direct(&mut iop, b"libsd", 26, &[0, 0x7100, 9]);
+    // 0x2000 bytes: two halves of 4 chunks (1024 frames) each.
+    let mut pcm = Vec::new();
+    for _ in 0..8 {
+        pcm.extend(std::iter::repeat_n(1000i16.to_le_bytes(), 256).flatten());
+        pcm.extend(std::iter::repeat_n((-2000i16).to_le_bytes(), 256).flatten());
+    }
+    iop.dma_to_iop(0x40000, &pcm);
+    assert_eq!(
+        direct(&mut iop, b"libsd", 18, &[0, 0x10, 0x40000, 0x2000]),
+        0
+    );
+    let status = |iop: &mut HleIop| direct(iop, b"libsd", 20, &[0, 0]);
+    let isrs = |iop: &mut HleIop, h: u32| {
+        iop.with_cpu(|_, cpu| cpu.pending_isr.iter().filter(|i| i.0 == h).count())
+    };
+    assert_eq!(status(&mut iop), 0x40000);
+    iop.audsrv_vsync(); // 512 frames: 2 chunks of half 0
+    assert_eq!(isrs(&mut iop, 0x7100), 0);
+    assert_eq!(status(&mut iop), 0x40800);
+    let out = iop.audsrv.take_output();
+    assert_eq!(out.len(), 2 * 512);
+    assert!(
+        out.chunks(2).all(|f| f == [1000, -2000]),
+        "PCM through MMIX"
+    );
+    iop.audsrv_vsync(); // 1024 more: half 0 done at frame 1024
+    assert_eq!(isrs(&mut iop, 0x7100), 1);
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.pending_isr.back(), Some(&(0x7100, [0, 9, 0, 0])));
+    });
+    assert_eq!(status(&mut iop), (1 << 24) | (0x41000 + 0x800));
+    iop.audsrv_vsync(); // 512: half 1 done at frame 2048
+    iop.audsrv_vsync(); // 1024: half 0 again done at 3072
+    assert_eq!(isrs(&mut iop, 0x7100), 3);
+    assert_eq!(status(&mut iop) >> 24, 1);
+    // STOP returns the DMA address and ends the stream.
+    assert_ne!(direct(&mut iop, b"libsd", 18, &[0, 2, 0, 0]), 0);
+    assert_eq!(status(&mut iop) & 0xff_ffff, 0);
+    // One-shot on core 1: 0x800 bytes = 512 frames, then off with the MMIX
+    // dry input cleared.
+    direct(&mut iop, b"libsd", 26, &[1, 0x7200, 4]);
+    assert_eq!(direct(&mut iop, b"libsd", 18, &[1, 0, 0x40000, 0x800]), 0);
+    iop.audsrv_vsync();
+    iop.audsrv_vsync();
+    assert_eq!(isrs(&mut iop, 0x7200), 1);
+    assert_eq!(direct(&mut iop, b"libsd", 20, &[1, 0]) & 0xff_ffff, 0);
+    assert_eq!(iop.audsrv.spu.mmix[1] & 0xc0, 0);
+    assert!(iop.unimplemented_imports.is_empty());
+}

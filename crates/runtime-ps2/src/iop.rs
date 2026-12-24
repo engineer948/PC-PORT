@@ -310,6 +310,9 @@ pub struct HleIop {
     pub sio2: crate::sio2::Sio2,
     /// Audio server HLE (D71).
     pub audsrv: crate::audsrv::Audsrv,
+    /// libsd state for programs' own sound modules (D122); the voices are
+    /// `audsrv.spu`.
+    pub sd: crate::libsd::Libsd,
     /// CDVD servers (D91); the disc image itself is `files.cd`.
     pub cdvd: crate::cdvd::Cdvd,
     /// EE clock of the SIF DMA being handled (set by the syscall, D92).
@@ -1107,6 +1110,17 @@ impl HleIop {
     /// One guest VSync of the audio server (D71/D75): SPU2 blocks, callback
     /// calls and bind retries; their packets are queued for the EE.
     pub fn audsrv_vsync(&mut self) {
+        // libsd block transfers feed the frames this VSync renders; each
+        // finished (half) buffer raises its transfer interrupt (D122).
+        if self.sd.adma.iter().any(|a| a.active) {
+            let frames = self.audsrv.blocks_next_vsync() as u32 * crate::audsrv::BLOCK_FRAMES;
+            let done = self.sd.stream(&mut self.audsrv.spu, &self.ram, frames);
+            if let Some(cpu) = self.cpu.as_mut() {
+                for chan in done {
+                    self.sd.interrupt(cpu, chan);
+                }
+            }
+        }
         self.audsrv.vsync();
         for p in self.audsrv.take_packets() {
             self.send(p);

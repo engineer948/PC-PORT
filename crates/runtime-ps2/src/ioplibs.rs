@@ -360,7 +360,8 @@ impl HleIop {
             MODLOAD => self.modload(cpu, f),
             VBLANK => vblank(cpu, f),
             TIMRMAN => timrman(cpu, f),
-            LIBSD => libsd(cpu, f),
+            // libsd (D109, D122): [`crate::libsd`] on the SPU2 model.
+            LIBSD => self.sd.call(&mut self.audsrv.spu, cpu, f).map(Ret::V),
             SIO2MAN => self.sio2man(cpu, f),
             SECRMAN => self.secrman(cpu, f),
             _ => None,
@@ -1485,42 +1486,6 @@ fn timrman(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
             }
             None => v(KE_ILLEGAL_TIMERID),
         },
-        _ => None,
-    }
-}
-
-/// libsd (D109), first step: transfers complete at once (the sound data is
-/// not yet copied into SPU2 RAM) and call the channel's transfer interrupt
-/// handler; settings are accepted, reads return 0. Function numbers from
-/// ps2sdk's libsd headers (facts only).
-fn libsd(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
-    let av = args8(cpu);
-    let a = |i: u32| av[i as usize];
-    let chan = (a(0) as u16 as i16).clamp(0, 1) as usize;
-    match f {
-        // Quit, Init, SetParam, SetSwitch, SetAddr, SetCoreAttr, ProcBatch(Ex),
-        // SetEffectAttr, ClearEffectWorkArea, StopTrans, CleanEffectWorkArea
-        2 | 4 | 5 | 7 | 9 | 11 | 15 | 16 | 23 | 25 | 30 | 31 => v(0),
-        // GetParam, GetSwitch, GetAddr, GetCoreAttr, Pitch2Note, GetEffectAttr
-        6 | 8 | 10 | 12 | 14 | 24 => v(0),
-        13 => v(0x1000), // Note2Pitch: the base pitch
-        // VoiceTrans(chan, mode, iopaddr, spuaddr, size) → size
-        17 => {
-            let (h, arg) = cpu.sd_trans[chan];
-            cpu.queue_isr(h, [chan as u32, arg, 0, 0]);
-            Some(Ret::V(a(4)))
-        }
-        18 => v(0),           // BlockTrans: no streaming yet
-        19 => v(1),           // VoiceTransStatus: done
-        20 => v(0),           // BlockTransStatus: position 0
-        21 | 22 | 27 => v(0), // callbacks / SPU2 interrupt handler: never called
-        // SetTransIntrHandler(chan, func, arg) → the previous handler
-        26 => {
-            let old = cpu.sd_trans[chan].0;
-            cpu.sd_trans[chan] = (a(1), a(2));
-            Some(Ret::V(old))
-        }
-        28 => Some(Ret::V(cpu.sd_trans[chan].1)), // GetTransIntrHandlerArgument
         _ => None,
     }
 }

@@ -35,6 +35,7 @@ pub mod ioplibs;
 pub mod irx;
 pub mod iso9660;
 pub mod libhle;
+pub mod libsd;
 pub mod native;
 pub mod native_run;
 pub mod nativelib;
