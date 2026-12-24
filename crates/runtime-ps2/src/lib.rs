@@ -535,7 +535,29 @@ pub fn interp_loop(
 ) -> (LoopEnd, u64) {
     let mut steps = 0;
     let count = pc_port_arch_mips::cop0(9);
+    // Debugging aid (D119): `PCPORT_WATCH=<hex address>` logs every change
+    // of that RAM word with the pc after the change (interpreter only).
+    let watch: Option<usize> = std::env::var("PCPORT_WATCH")
+        .ok()
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .map(|a| a as usize & (st.mem.len() - 4) & !3);
+    let rd = |st: &GuestState, a: usize| {
+        u32::from_le_bytes([st.mem[a], st.mem[a + 1], st.mem[a + 2], st.mem[a + 3]])
+    };
+    let mut wv = watch.map_or(0, |a| rd(st, a));
     while steps < max_steps {
+        if let Some(a) = watch {
+            let v = rd(st, a);
+            if v != wv {
+                eprintln!(
+                    "[watch] {a:#x}: {wv:#010x} -> {v:#010x} pc {:#010x} ra {:#010x} vsync {}",
+                    st.reg(PC) as u32,
+                    st.reg(gpr(31)) as u32,
+                    hs.intc.vblanks
+                );
+                wv = v;
+            }
+        }
         // A thread function returned: ExitThread (D43).
         if st.reg(PC) as u32 == threads::THREAD_EXIT && st.reg(DS) == 0 {
             hs.threads.exit_live();

@@ -244,3 +244,47 @@ fn chain_zero_qwc_ref_moves_nothing_and_keeps_sadr() {
     chain(&mut d, &mut m, TO, 0x2000, 0, 0);
     assert_eq!(rd(&mut d, &mut m, DMA_CHANNELS[TO] + 0x80), 0);
 }
+
+/// fromSPR chain mode is a destination chain (D119): each tag sits in the
+/// scratchpad in front of its data and names the RAM destination; CNTS (0)
+/// and CNT (1) go on, END (7) stops after its data. TADR and the RAM at
+/// TADR play no part.
+#[test]
+fn from_spr_chain_follows_destination_tags_in_the_scratchpad() {
+    let (mut d, mut m) = setup();
+    let put =
+        |d: &mut Devices, at: usize, b: &[u8]| d.scratchpad[at..at + b.len()].copy_from_slice(b);
+    put(&mut d, 0x100, &tag(1, 1, false, 0x3000));
+    put(&mut d, 0x110, &bytes(0x10..0x20));
+    put(&mut d, 0x120, &tag(1, 0, false, 0x3800));
+    put(&mut d, 0x130, &bytes(0x20..0x30));
+    put(&mut d, 0x140, &tag(2, 7, false, 0x4000));
+    put(&mut d, 0x150, &bytes(0x30..0x50));
+    put(&mut d, 0x170, &tag(1, 1, false, 0x5000)); // after END: not moved
+    put(&mut d, 0x180, &bytes(0x60..0x70));
+    m[0x2000..0x2010].copy_from_slice(&tag(1, 1, false, 0x6000)); // at TADR
+    chain(&mut d, &mut m, FROM, 0x2000, 0x100, 0);
+    assert_eq!(m[0x3000..0x3010], bytes(0x10..0x20)[..]);
+    assert_eq!(m[0x3800..0x3810], bytes(0x20..0x30)[..]);
+    assert_eq!(m[0x4000..0x4020], bytes(0x30..0x50)[..]);
+    assert_eq!(m[0x5000..0x5010], [0; 16], "nothing after END");
+    assert_eq!(m[0x6000..0x6010], [0; 16], "no RAM tags");
+    let b = DMA_CHANNELS[FROM];
+    assert_eq!(rd(&mut d, &mut m, b + 0x80), 0x170, "SADR past END's data");
+    assert_eq!(rd(&mut d, &mut m, b + 0x10), 0x4020, "MADR after the data");
+    assert_eq!(rd(&mut d, &mut m, b) & 0xFFFF_0000, 0x7000_0000);
+    assert_eq!(rd(&mut d, &mut m, b) & 0x100, 0, "STR cleared");
+}
+
+/// A destination-chain tag with IRQ stops the chain when CHCR.TIE is set.
+#[test]
+fn from_spr_chain_tag_irq_stops_with_tie() {
+    for (tie, sadr_after) in [(true, 0x20), (false, 0x40)] {
+        let (mut d, mut m) = setup();
+        d.scratchpad[0..16].copy_from_slice(&tag(1, 1, true, 0x3000));
+        d.scratchpad[0x20..0x30].copy_from_slice(&tag(1, 7, false, 0x3800));
+        chain(&mut d, &mut m, FROM, 0, 0, if tie { 0x80 } else { 0 });
+        let b = DMA_CHANNELS[FROM];
+        assert_eq!(rd(&mut d, &mut m, b + 0x80), sadr_after, "tie={tie}");
+    }
+}

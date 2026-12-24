@@ -11,8 +11,11 @@
 //!   of RAM are skipped — the skip applies to the RAM side only, the
 //!   scratchpad side stays contiguous. The skip also follows the last block.
 //!   D_SQWC holds two 8-bit fields (SQWC bits 0..7, TQWC bits 16..23).
-//! * Chain mode follows source-chain tags in RAM for both directions' RAM
-//!   side; the tag address advances past the tag (REFE included).
+//! * toSPR chain mode follows source-chain tags in RAM; the tag address
+//!   advances past the tag (REFE included).
+//! * fromSPR chain mode is a destination chain (D119; behaviour as
+//!   documented by PCSX2's SPR DMA, GPL-3.0-or-later, facts only): tags sit
+//!   in the scratchpad before their data and name the RAM destination.
 
 use super::*;
 
@@ -67,6 +70,34 @@ impl Devices {
         let mut tadr = self.reg(base + 0x30, 4) as u32;
         let mut sadr = self.reg(base + SADR_OFF, 4) as u32 & SADR_MASK;
         match (chcr >> 2) & 3 {
+            // fromSPR chain = destination chain (D119): the tags are in the
+            // scratchpad, each followed by its data; the tag's ADDR is the
+            // RAM destination. CNTS (0) and CNT (1) go on, END (7) ends;
+            // a QWC left in the channel is moved first.
+            1 if !to_spr => {
+                let mut end = qwc > 0 && (chcr >> 28) & 7 == 7;
+                if qwc > 0 {
+                    self.spr_move(mem, false, madr, sadr, qwc);
+                    sadr = sadr.wrapping_add(16 * qwc) & SADR_MASK;
+                    madr = madr.wrapping_add(16 * qwc);
+                    qwc = 0;
+                }
+                for _ in 0..MAX_TAGS {
+                    if end {
+                        break;
+                    }
+                    let s = (sadr & (SCRATCHPAD_SIZE - 1)) as usize;
+                    let t = u64::from_le_bytes(self.scratchpad[s..s + 8].try_into().unwrap());
+                    let (n, id, irq) = ((t & 0xFFFF) as u32, (t >> 28) & 7, (t >> 31) & 1 == 1);
+                    chcr = chcr & 0xFFFF | (t as u32 & 0xFFFF_0000);
+                    sadr = sadr.wrapping_add(16) & SADR_MASK;
+                    madr = (t >> 32) as u32 & 0x7FFF_FFFF;
+                    self.spr_move(mem, false, madr, sadr, n);
+                    sadr = sadr.wrapping_add(16 * n) & SADR_MASK;
+                    madr = madr.wrapping_add(16 * n);
+                    end = id == 7 || (irq && chcr & CHCR_TIE != 0);
+                }
+            }
             1 => {
                 let mut asr: Vec<u32> = Vec::new();
                 for _ in 0..MAX_TAGS {
