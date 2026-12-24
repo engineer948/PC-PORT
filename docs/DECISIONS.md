@@ -2062,3 +2062,16 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - sceCdSC: -9 → 0x0226, -13/-12 → 1, others 0. Debug: `PCPORT_WATCH=<hex>` logs writes to one RAM word.
 - Result: the owner's disc reaches its main menu and accepts the pad; after "New Game" it waits — next: wire libsd
   (SetParam/SetAddr/SetSwitch/GetAddr/GetSwitch/VoiceTrans) to `spu2.rs` so NAX/ENDX advance.
+
+## D120 — 2026-12-24 — Band-parallel software GS rasterizer (bit-identical)
+- `raster::setup` (register reads, counters, in order) is split from `raster::draw(Mem, Job, Rows)`; VRAM is
+  accessed as relaxed atomics (no data race; serial speed unchanged). Inside `gif_qwords` primitives form segments
+  drawn by the GS thread plus a persistent std-thread pool taking 16-row stripes from a counter (jobs sorted per
+  stripe, every primitive in order); late workers do not join, so a descheduled thread cannot stall a segment.
+- Exactness: each frame/Z buffer stays in a rectangle where its mapping cannot alias (words shared only inside
+  aligned 8/16-row blocks → one stripe owns each word); different buffers use disjoint pages; no texture reads a
+  written page (conservative page sets). A breaking primitive ends the segment or is drawn alone. CLUT snapshots
+  per indexed primitive; transfers and local copies flush.
+- `PCPORT_GS_THREADS` (1 = serial; default min(cores, 4)); segments under 4096 estimated pixels draw serially.
+- TyraCraft 2800 VSyncs: `gs_thr_draw` 157 → 52 s (4 threads), frame identical; whole run ≈171 → ≈70 s.
+- Rejected: fixed row shares per thread (stragglers: 6 threads slower than 4); stepped Gouraud/Z division (slower).
