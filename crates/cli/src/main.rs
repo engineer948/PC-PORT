@@ -12,6 +12,8 @@ use settings::Renderer;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "gui")]
+mod build_window;
 mod capture;
 mod disc;
 mod fps;
@@ -1175,6 +1177,7 @@ fn attach_native(
     m: &pc_port_runtime_ps2::Machine,
     elf: Option<&std::path::Path>,
     opts: &NativeOpts,
+    show_progress: bool,
 ) -> bool {
     let Some(elf) = elf else {
         eprintln!("native: off (cannot locate the ELF file); using the interpreter");
@@ -1192,12 +1195,51 @@ fn attach_native(
     if !known.is_empty() {
         eprintln!("native: {} learned entries", known.len());
     }
+    let game = elf.file_stem().map_or_else(
+        || "the game".to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    eprintln!(
+        "native: preparing the native library for {game} (a build after an update takes \
+         a few minutes; a cached library loads at once)"
+    );
+    // D123: a window run shows a progress window while the library is built.
+    let mut rebuild = opts.rebuild;
+    #[cfg(feature = "gui")]
+    if show_progress && display_available(&|k| std::env::var_os(k)) {
+        let outcome = build_window::run_with_window(&game, |log| {
+            nativelib::load_or_build_with(
+                m.image(),
+                elf,
+                opts.dir.as_deref(),
+                opts.cc.as_deref(),
+                rebuild,
+                &known,
+                log,
+            )
+            .map(drop)
+        });
+        match outcome {
+            build_window::Outcome::Cancelled => {
+                eprintln!("native: build cancelled; quitting (finished parts stay cached)");
+                std::process::exit(0);
+            }
+            build_window::Outcome::Finished(Err(e)) => {
+                eprintln!("native: off ({e}); using the interpreter");
+                return false;
+            }
+            // The library is in the cache now: load it below.
+            build_window::Outcome::Finished(Ok(())) => rebuild = false,
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    let _ = show_progress;
     match nativelib::load_or_build_with(
         m.image(),
         elf,
         opts.dir.as_deref(),
         opts.cc.as_deref(),
-        opts.rebuild,
+        rebuild,
         &known,
         &mut |s| eprintln!("{s}"),
     ) {
@@ -1708,7 +1750,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         let mut session = Session::new(&m);
         session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n, true);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
@@ -1790,7 +1832,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         let mut session = Session::new(&m);
         session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n, false);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
