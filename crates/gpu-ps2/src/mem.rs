@@ -270,6 +270,37 @@ impl Locator {
         })
     }
 
+    /// Whether `other` maps every pixel to the same place (same format
+    /// table, field size, base and width).
+    pub(crate) fn same_as(&self, other: &Locator) -> bool {
+        std::ptr::eq(self.cells, other.cells)
+            && (self.base, self.ppr, self.pw_log, self.ph_log, self.bits)
+                == (
+                    other.base,
+                    other.ppr,
+                    other.pw_log,
+                    other.ph_log,
+                    other.bits,
+                )
+    }
+
+    /// Page number (counted from `base`) of pixel (x, y), as [`Locator::at`]
+    /// computes it: (y / page height) · pages per row + x / page width.
+    pub(crate) fn page_of(&self, x: u32, y: u32) -> u32 {
+        (y >> self.ph_log) * self.ppr + (x >> self.pw_log)
+    }
+
+    /// Width in pixels of one row of pages (pages per row × page width):
+    /// pixels at x ≥ this alias the next row of pages.
+    pub(crate) fn row_width(&self) -> u32 {
+        self.ppr << self.pw_log
+    }
+
+    /// First VRAM word (unmasked) of the buffer.
+    pub(crate) fn base(&self) -> u32 {
+        self.base
+    }
+
     /// Same as `locate(psm, base, bw, x, y).unwrap()`.
     #[inline]
     pub fn at(&self, x: u32, y: u32) -> Loc {

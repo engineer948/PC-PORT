@@ -17,23 +17,176 @@
 //! bounding box, and the hot per-pixel paths avoid redundant work. Every
 //! shortcut is bit-exact; `raster/reference.rs` keeps the old implementation
 //! as the oracle of a randomized differential test (`raster/tests.rs`).
+//!
+//! Bands (D120): a primitive is set up once ([`setup`]: registers → [`Job`])
+//! and drawn by [`draw`] restricted to a set of [`Rows`], so several band
+//! workers can draw one batch of jobs at the same time (`raster/par.rs`
+//! decides when that is exact). VRAM is accessed as relaxed atomics
+//! ([`Mem`]) so that sharing it between workers is never a data race; on
+//! the targets we build for these are plain loads and stores.
 
 use crate::{bits, mem, reg, Gs, Vertex};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+pub(crate) mod par;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
 mod tests;
 
-struct Target {
+/// GS memory as the rasterizer sees it: VRAM words as relaxed atomics and
+/// the CLUT (read only while drawing).
+#[derive(Clone, Copy)]
+pub(crate) struct Mem<'a> {
+    vram: &'a [AtomicU32],
+    clut: &'a [u32],
+}
+
+impl<'a> Mem<'a> {
+    pub(crate) fn new(vram: &'a mut [u32], clut: &'a [u32]) -> Mem<'a> {
+        Mem {
+            vram: atomic_view(vram),
+            clut,
+        }
+    }
+
+    #[inline]
+    fn word(&self, i: usize) -> u32 {
+        self.vram[i].load(Relaxed)
+    }
+
+    #[inline]
+    fn set_word(&self, i: usize, v: u32) {
+        self.vram[i].store(v, Relaxed)
+    }
+
+    /// [`mem::read`].
+    #[inline]
+    fn read(&self, l: mem::Loc) -> u32 {
+        (self.word(l.word) >> l.shift) & l.mask()
+    }
+
+    /// [`mem::write`].
+    #[inline]
+    fn write(&self, l: mem::Loc, v: u32, keep: u32) {
+        let m = l.mask();
+        let w = self.word(l.word);
+        let old = (w >> l.shift) & m;
+        let new = ((old & keep) | (v & !keep)) & m;
+        self.set_word(l.word, (w & !(m << l.shift)) | (new << l.shift));
+    }
+}
+
+/// `v` as atomics, for as long as it is exclusively borrowed.
+fn atomic_view(v: &mut [u32]) -> &[AtomicU32] {
+    const _: () = assert!(std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>());
+    // SAFETY: `AtomicU32` has the size and bit validity of `u32` and (checked
+    // above) its alignment; the exclusive borrow rules out any non-atomic
+    // access to the words while the view lives.
+    unsafe { &*(v as *mut [u32] as *const [AtomicU32]) }
+}
+
+/// log2 of the band stripe height in rows.
+pub(crate) const STRIPE_LOG: u32 = 4;
+
+/// The rows one band worker draws: stripes of 16 rows (aligned to y = 0)
+/// dealt round-robin to `parts` workers. Every GS block is 8 or 16 rows
+/// high and aligned, and pixels that share a memory word lie in one block
+/// row group, so a word is only ever touched by one worker (`par.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rows {
+    pub(crate) part: u32,
+    pub(crate) parts: u32,
+}
+
+impl Rows {
+    /// Every row (the serial renderer).
+    pub(crate) const ALL: Rows = Rows { part: 0, parts: 1 };
+
+    /// Whether row `y` (≥ 0) is drawn.
+    #[inline]
+    fn owns(self, y: i32) -> bool {
+        self.parts == 1 || (y as u32 >> STRIPE_LOG) % self.parts == self.part
+    }
+
+    /// Calls `f(a, b)` for every maximal run a..=b of drawn rows inside
+    /// lo..=hi (lo ≥ 0), top to bottom.
+    #[inline]
+    fn runs(self, lo: i32, hi: i32, mut f: impl FnMut(i32, i32)) {
+        if lo > hi {
+            return;
+        }
+        if self.parts == 1 {
+            f(lo, hi);
+            return;
+        }
+        let first = lo as u32 >> STRIPE_LOG;
+        let mut s = first + (self.part + self.parts - first % self.parts) % self.parts;
+        loop {
+            let a = lo.max((s << STRIPE_LOG) as i32);
+            if a > hi {
+                return;
+            }
+            f(a, hi.min(((s + 1) << STRIPE_LOG) as i32 - 1));
+            s += self.parts;
+        }
+    }
+}
+
+/// A primitive's shape: its kicked vertices.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Shape {
+    Point(Vertex),
+    Line(Vertex, Vertex, bool),
+    Sprite(Vertex, Vertex),
+    Triangle([Vertex; 3], bool),
+}
+
+/// One primitive ready to draw: its shape and the register state it was
+/// kicked with ([`setup`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Job {
+    pub(crate) t: Target,
+    pub(crate) shape: Shape,
+}
+
+/// Reads the registers for a primitive (counting unsupported features as
+/// the immediate renderer always did).
+pub(crate) fn setup(gs: &mut Gs, ctxt: usize, shape: Shape) -> Job {
+    Job {
+        t: target(gs, ctxt),
+        shape,
+    }
+}
+
+/// Draws the rows `rows` of `job`.
+pub(crate) fn draw(m: Mem, job: &Job, rows: Rows) {
+    let t = &job.t;
+    match job.shape {
+        Shape::Point(a) => point_job(m, t, a, rows),
+        Shape::Line(a, b, g) => line_job(m, t, a, b, g, rows),
+        Shape::Sprite(a, b) => sprite_job(m, t, a, b, rows),
+        Shape::Triangle(v, g) => triangle_job(m, t, v, g, rows),
+    }
+}
+
+/// Sets up and draws one primitive at once (the tests' entry point).
+#[cfg(test)]
+fn immediate(gs: &mut Gs, ctxt: usize, shape: Shape) {
+    let job = setup(gs, ctxt, shape);
+    draw(Mem::new(&mut gs.vram, &gs.clut), &job, Rows::ALL);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Target {
     /// Frame buffer pixel locator, `None` for formats the GS does not know.
-    loc: Option<mem::Locator>,
+    pub(crate) loc: Option<mem::Locator>,
     mask: u32,
-    sc: (i32, i32, i32, i32), // x0, x1, y0, y1 inclusive
+    pub(crate) sc: (i32, i32, i32, i32), // x0, x1, y0, y1 inclusive
     /// ALPHA register fields when blending is on (PRIM.ABE).
     alpha: Option<Blend>,
-    tex: Option<Tex>,
-    depth: Option<Depth>,
+    pub(crate) tex: Option<Tex>,
+    pub(crate) depth: Option<Depth>,
     /// Alpha test (TEST.ATE): ATST, AREF, AFAIL.
     atest: Option<(u64, u8, u64)>,
 }
@@ -62,27 +215,27 @@ impl Blend {
 
 /// Depth buffer and test (TEST.ZTE, ZBUF), D46.
 #[derive(Clone, Copy)]
-struct Depth {
-    loc: mem::Locator,
+pub(crate) struct Depth {
+    pub(crate) loc: mem::Locator,
     ztst: u64,
     write: bool,
 }
 
 /// Texture state of one primitive (TEX0, CLAMP, TEXA, PRIM.FST).
 #[derive(Clone, Copy)]
-struct Tex {
-    loc: mem::Locator,
-    w: i32,
-    h: i32,
+pub(crate) struct Tex {
+    pub(crate) loc: mem::Locator,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
     tcc: bool,
     tfx: u8,
     /// CLAMP fields (WMS, WMT, MINU, MAXU, MINV, MAXV), extracted once.
-    wms: u64,
-    wmt: u64,
-    minu: i32,
-    maxu: i32,
-    minv: i32,
-    maxv: i32,
+    pub(crate) wms: u64,
+    pub(crate) wmt: u64,
+    pub(crate) minu: i32,
+    pub(crate) maxu: i32,
+    pub(crate) minv: i32,
+    pub(crate) maxv: i32,
     texa: u64,
     fst: bool,
     /// CLUT entry format and offset (CSA) for indexed textures (D47).
@@ -216,15 +369,15 @@ fn target(gs: &mut Gs, ctxt: usize) -> Target {
     }
 }
 
-fn plot(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
-    if x < t.sc.0 || x > t.sc.1 || y < t.sc.2 || y > t.sc.3 || x < 0 || y < 0 {
+fn plot(m: Mem, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32, rows: Rows) {
+    if x < t.sc.0 || x > t.sc.1 || y < t.sc.2 || y > t.sc.3 || x < 0 || y < 0 || !rows.owns(y) {
         return;
     }
-    plot_in(gs, t, x, y, c, z);
+    plot_in(m, t, x, y, c, z);
 }
 
 /// [`plot`] for a pixel already known to be inside the scissor and >= 0.
-fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
+fn plot_in(m: Mem, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     // Alpha test: on failure AFAIL picks what is still written
     // (0 nothing, 1 frame only, 2 Z only, 3 frame RGB only).
     let (mut write_fb, mut write_z, mut mask) = (true, true, t.mask);
@@ -257,7 +410,7 @@ fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
     if let Some(d) = &t.depth {
         let za = d.loc.at(x as u32, y as u32);
         let max = za.mask();
-        let (z, old) = (z.min(max), mem::read(&gs.vram, za));
+        let (z, old) = (z.min(max), m.read(za));
         let pass = match d.ztst {
             0 => false,
             1 => true,
@@ -270,9 +423,9 @@ fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
         if write_z && d.write {
             if za.bits == 32 {
                 // A full-word field: `mem::write(.., z, 0)` stores z as is.
-                gs.vram[za.word] = z;
+                m.set_word(za.word, z);
             } else {
-                mem::write(&mut gs.vram, za, z, 0);
+                m.write(za, z, 0);
             }
         }
     }
@@ -284,15 +437,15 @@ fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
         if l.bits == 32 {
             // Full-word field (shift 0, mask u32::MAX): `mem::read` is the
             // word and `mem::write(v, keep)` is `(old & keep) | (v & !keep)`.
-            let old = gs.vram[l.word];
+            let old = m.word(l.word);
             let c = match &t.alpha {
                 Some(al) => blend(al, c, old.to_le_bytes()),
                 None => c,
             };
-            gs.vram[l.word] = (old & mask) | (u32::from_le_bytes(c) & !mask);
+            m.set_word(l.word, (old & mask) | (u32::from_le_bytes(c) & !mask));
             return;
         }
-        let old = mem::read(&gs.vram, l);
+        let old = m.read(l);
         let c16 = l.bits == 16;
         let c = match &t.alpha {
             // A 16-bit destination's alpha is 0x80 when its A bit is set.
@@ -301,9 +454,9 @@ fn plot_in(gs: &mut Gs, t: &Target, x: i32, y: i32, c: [u8; 4], z: u32) {
             None => c,
         };
         if c16 {
-            mem::write(&mut gs.vram, l, mem::pack16(c), mem::mask16(mask));
+            m.write(l, mem::pack16(c), mem::mask16(mask));
         } else {
-            mem::write(&mut gs.vram, l, u32::from_le_bytes(c), mask);
+            m.write(l, u32::from_le_bytes(c), mask);
         }
     }
 }
@@ -350,9 +503,9 @@ fn wrap(mode: u64, c: i32, size: i32, lo: i32, hi: i32) -> i32 {
 
 /// Texel colour at (u, v) in texels, after wrapping. PSMCT24 and 16-bit
 /// alpha come from TEXA; indexed formats go through the CLUT (D47).
-fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
+fn texel(m: Mem, t: &Tex, u: i32, v: i32) -> [u8; 4] {
     texel_wrapped(
-        gs,
+        m,
         t,
         wrap(t.wms, u, t.w, t.minu, t.maxu),
         wrap(t.wmt, v, t.h, t.minv, t.maxv),
@@ -360,16 +513,16 @@ fn texel(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
 }
 
 /// [`texel`] for coordinates that already went through [`wrap`].
-fn texel_wrapped(gs: &Gs, t: &Tex, u: i32, v: i32) -> [u8; 4] {
+fn texel_wrapped(m: Mem, t: &Tex, u: i32, v: i32) -> [u8; 4] {
     let l = t.loc.at(u as u32 & 0x7FF, v as u32 & 0x7FF);
-    let raw = mem::read(&gs.vram, l);
+    let raw = m.read(l);
     let (raw, fmt) = if t.indexed {
         let i = if l.bits == 4 {
             t.csa * 16 + raw as usize
         } else {
             raw as usize
         };
-        (gs.clut[i & 511], t.fmt)
+        (m.clut[i & 511], t.fmt)
     } else {
         (raw, t.fmt)
     };
@@ -410,7 +563,7 @@ fn tfx(tx: &Tex, t: [u8; 4], f: [u8; 4]) -> [u8; 4] {
 
 /// Shades one pixel: texture lookup at coordinates `c` (see [`tc`]; for
 /// FST = 1 `c[0..2]` are 1/16 texels and `c[2]` = 1).
-fn shade(gs: &Gs, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
+fn shade(m: Mem, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
     let Some(tx) = &t.tex else { return f };
     let (u, v) = if tx.fst {
         (c[0] / 16.0, c[1] / 16.0)
@@ -421,9 +574,9 @@ fn shade(gs: &Gs, t: &Target, c: [f64; 3], f: [u8; 4]) -> [u8; 4] {
     };
     let q = if tx.fst { 1.0 } else { c[2].abs() };
     let tc = if tx.lin.unwrap_or_else(|| linear(tx, q)) {
-        bilinear(gs, tx, u, v)
+        bilinear(m, tx, u, v)
     } else {
-        texel(gs, tx, floor_i32(u), floor_i32(v))
+        texel(m, tx, floor_i32(u), floor_i32(v))
     };
     tfx(tx, tc, f)
 }
@@ -464,7 +617,7 @@ fn linear(tx: &Tex, q: f64) -> bool {
 
 /// Bilinear sample at (u, v) texels: the four texels around the point
 /// (u − 0.5, v − 0.5), each wrapped by CLAMP, weighted in 1/16 steps.
-fn bilinear(gs: &Gs, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
+fn bilinear(m: Mem, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
     let fix = |c: f64| floor_i32(c * 16.0).wrapping_sub(8);
     let (uu, vv) = (fix(u), fix(v));
     let (u0, v0) = (uu >> 4, vv >> 4);
@@ -480,10 +633,10 @@ fn bilinear(gs: &Gs, tx: &Tex, u: f64, v: f64) -> [u8; 4] {
         wrap(tx.wmt, v0 + 1, tx.h, tx.minv, tx.maxv),
     ];
     let t = [
-        texel_wrapped(gs, tx, wu[0], wv[0]),
-        texel_wrapped(gs, tx, wu[1], wv[0]),
-        texel_wrapped(gs, tx, wu[0], wv[1]),
-        texel_wrapped(gs, tx, wu[1], wv[1]),
+        texel_wrapped(m, tx, wu[0], wv[0]),
+        texel_wrapped(m, tx, wu[1], wv[0]),
+        texel_wrapped(m, tx, wu[0], wv[1]),
+        texel_wrapped(m, tx, wu[1], wv[1]),
     ];
     let w = [
         (16 - fu) * (16 - fv),
@@ -507,15 +660,19 @@ fn ceil_px(v: i32) -> i32 {
     (v + 15).div_euclid(16)
 }
 
+#[cfg(test)]
 pub fn sprite(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex) {
-    let t = target(gs, ctxt);
+    immediate(gs, ctxt, Shape::Sprite(a, b));
+}
+
+fn sprite_job(m: Mem, t: &Target, a: Vertex, b: Vertex, rows: Rows) {
     let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
     let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
     // Clip to the scissor before looping (sprites can be huge).
     let (px0, px1) = (ceil_px(x0).max(t.sc.0), (ceil_px(x1) - 1).min(t.sc.1));
     let (py0, py1) = (ceil_px(y0).max(t.sc.2), (ceil_px(y1) - 1).min(t.sc.3));
     // Texture coordinates run linearly from vertex a to vertex b.
-    let (ca, cb) = (coords(&t, &a), coords(&t, &b));
+    let (ca, cb) = (coords(t, &a), coords(t, &b));
     let at = |p: i32, p0: i32, p1: i32, i: usize, sw: bool| {
         let (c0, c1) = if sw { (cb[i], ca[i]) } else { (ca[i], cb[i]) };
         if p1 == p0 {
@@ -535,26 +692,32 @@ pub fn sprite(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex) {
         Vec::new()
     };
     let q = if swx { cb[2] } else { ca[2] };
-    for y in py0..=py1 {
-        if !textured {
-            // No texture: every pixel is the flat colour (inside the scissor
-            // by construction, so no bounds test).
-            for x in px0..=px1 {
-                plot_in(gs, &t, x, y, b.rgba, b.z);
+    rows.runs(py0, py1, |ra, rb| {
+        for y in ra..=rb {
+            if !textured {
+                // No texture: every pixel is the flat colour (inside the
+                // scissor by construction, so no bounds test).
+                for x in px0..=px1 {
+                    plot_in(m, t, x, y, b.rgba, b.z);
+                }
+                continue;
             }
-            continue;
+            let cv = at(y, y0, y1, 1, swy);
+            for (i, x) in (px0..=px1).enumerate() {
+                let px = shade(m, t, [cu[i], cv, q], b.rgba);
+                plot_in(m, t, x, y, px, b.z);
+            }
         }
-        let cv = at(y, y0, y1, 1, swy);
-        for (i, x) in (px0..=px1).enumerate() {
-            let px = shade(gs, &t, [cu[i], cv, q], b.rgba);
-            plot_in(gs, &t, x, y, px, b.z);
-        }
-    }
+    });
 }
 
+#[cfg(test)]
 pub fn point(gs: &mut Gs, ctxt: usize, a: Vertex) {
-    let t = target(gs, ctxt);
-    plot(gs, &t, (a.x + 8) >> 4, (a.y + 8) >> 4, a.rgba, a.z);
+    immediate(gs, ctxt, Shape::Point(a));
+}
+
+fn point_job(m: Mem, t: &Target, a: Vertex, rows: Rows) {
+    plot(m, t, (a.x + 8) >> 4, (a.y + 8) >> 4, a.rgba, a.z, rows);
 }
 
 fn lerp(c0: [u8; 4], c1: [u8; 4], num: i64, den: i64) -> [u8; 4] {
@@ -564,8 +727,12 @@ fn lerp(c0: [u8; 4], c1: [u8; 4], num: i64, den: i64) -> [u8; 4] {
     std::array::from_fn(|i| (c0[i] as i64 + (c1[i] as i64 - c0[i] as i64) * num / den) as u8)
 }
 
+#[cfg(test)]
 pub fn line(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex, gouraud: bool) {
-    let t = target(gs, ctxt);
+    immediate(gs, ctxt, Shape::Line(a, b, gouraud));
+}
+
+fn line_job(m: Mem, t: &Target, a: Vertex, b: Vertex, gouraud: bool, rows: Rows) {
     let (x0, y0, x1, y1) = (
         (a.x + 8) >> 4,
         (a.y + 8) >> 4,
@@ -590,12 +757,16 @@ pub fn line(gs: &mut Gs, ctxt: usize, a: Vertex, b: Vertex, gouraud: bool) {
         } else {
             (a.z as i64 + (b.z as i64 - a.z as i64) * i as i64 / n as i64) as u32
         };
-        plot(gs, &t, x, y, c, z);
+        plot(m, t, x, y, c, z, rows);
     }
 }
 
+#[cfg(test)]
 pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
-    let t = target(gs, ctxt);
+    immediate(gs, ctxt, Shape::Triangle(v, gouraud));
+}
+
+fn triangle_job(m: Mem, t: &Target, v: [Vertex; 3], gouraud: bool, rows: Rows) {
     let e = |a: Vertex, b: Vertex, px: i64, py: i64| -> i64 {
         (b.x as i64 - a.x as i64) * (py - a.y as i64)
             - (b.y as i64 - a.y as i64) * (px - a.x as i64)
@@ -616,7 +787,7 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
     // With this winding a top edge runs left → right and a left edge upwards.
     let incl = |a: Vertex, b: Vertex| (a.y == b.y && b.x > a.x) || b.y < a.y;
     let edges = [(v[1], v[2]), (v[2], v[0]), (v[0], v[1])];
-    let cs: [[f64; 3]; 3] = std::array::from_fn(|k| coords(&t, &v[k]));
+    let cs: [[f64; 3]; 3] = std::array::from_fn(|k| coords(t, &v[k]));
 
     // Edge function k at pixel (px, py) is exactly
     //   w_k = ca_k + sx_k * px,   ca_k = dx_k * (16 py - a.y) + dy_k * a.x,
@@ -651,70 +822,72 @@ pub fn triangle(gs: &mut Gs, ctxt: usize, v: [Vertex; 3], gouraud: bool) {
     let chan_const: [bool; 4] =
         std::array::from_fn(|i| v[0].rgba[i] == v[1].rgba[i] && v[1].rgba[i] == v[2].rgba[i]);
 
-    let mut base = row_base(miny);
-    for py in miny..=maxy {
-        // Exact [lo, hi] of the pixels with all three tests passing.
-        let (mut lo, mut hi) = (minx as i64, maxx as i64);
-        for k in 0..3 {
-            let (c, s) = (base[k], sx[k]);
-            if s == 0 {
-                if c < thr[k] {
-                    hi = lo - 1;
-                }
-            } else if s > 0 {
-                // c + s*px >= thr  <=>  px >= ceil((thr - c) / s)
-                lo = lo.max((thr[k] - c + s - 1).div_euclid(s));
-            } else {
-                // c + s*px >= thr  <=>  px <= floor((c - thr) / -s)
-                hi = hi.min((c - thr[k]).div_euclid(-s));
-            }
-        }
-        if lo <= hi {
-            let mut w: [i64; 3] = std::array::from_fn(|k| base[k] + sx[k] * lo);
-            for px in lo as i32..=hi as i32 {
-                let c = if gouraud {
-                    std::array::from_fn(|i| {
-                        if chan_const[i] {
-                            // sum(w_k) c / area = c exactly.
-                            return v[0].rgba[i];
-                        }
-                        let s: i64 = (0..3).map(|k| w[k] * v[k].rgba[i] as i64).sum();
-                        (s / area).clamp(0, 255) as u8
-                    })
+    rows.runs(miny, maxy, |ra, rb| {
+        let mut base = row_base(ra);
+        for py in ra..=rb {
+            // Exact [lo, hi] of the pixels with all three tests passing.
+            let (mut lo, mut hi) = (minx as i64, maxx as i64);
+            for k in 0..3 {
+                let (c, s) = (base[k], sx[k]);
+                if s == 0 {
+                    if c < thr[k] {
+                        hi = lo - 1;
+                    }
+                } else if s > 0 {
+                    // c + s*px >= thr  <=>  px >= ceil((thr - c) / s)
+                    lo = lo.max((thr[k] - c + s - 1).div_euclid(s));
                 } else {
-                    flat
-                };
-                // Edge weight k belongs to the vertex opposite edge k.
-                // Same float expression and order as ever (no stepping).
-                let c = if textured {
-                    let tcs = std::array::from_fn(|i| {
-                        if fst && i == 2 {
-                            return 0.0; // q is 1.0 for FST, never read
-                        }
-                        (0..3).map(|k| w[k] as f64 * cs[k][i]).sum::<f64>() / area as f64
-                    });
-                    shade(gs, &t, tcs, c)
-                } else {
-                    c
-                };
-                let z = if !need_z {
-                    0
-                } else if z_const {
-                    v[0].z
-                } else if z_small {
-                    ((0..3).map(|k| w[k] * v[k].z as i64).sum::<i64>() / area) as u32
-                } else {
-                    ((0..3).map(|k| w[k] as i128 * v[k].z as i128).sum::<i128>() / area as i128)
-                        .clamp(0, u32::MAX as i128) as u32
-                };
-                plot_in(gs, &t, px, py, c, z);
-                for k in 0..3 {
-                    w[k] += sx[k];
+                    // c + s*px >= thr  <=>  px <= floor((c - thr) / -s)
+                    hi = hi.min((c - thr[k]).div_euclid(-s));
                 }
             }
+            if lo <= hi {
+                let mut w: [i64; 3] = std::array::from_fn(|k| base[k] + sx[k] * lo);
+                for px in lo as i32..=hi as i32 {
+                    let c = if gouraud {
+                        std::array::from_fn(|i| {
+                            if chan_const[i] {
+                                // sum(w_k) c / area = c exactly.
+                                return v[0].rgba[i];
+                            }
+                            let s: i64 = (0..3).map(|k| w[k] * v[k].rgba[i] as i64).sum();
+                            (s / area).clamp(0, 255) as u8
+                        })
+                    } else {
+                        flat
+                    };
+                    // Edge weight k belongs to the vertex opposite edge k.
+                    // Same float expression and order as ever (no stepping).
+                    let c = if textured {
+                        let tcs = std::array::from_fn(|i| {
+                            if fst && i == 2 {
+                                return 0.0; // q is 1.0 for FST, never read
+                            }
+                            (0..3).map(|k| w[k] as f64 * cs[k][i]).sum::<f64>() / area as f64
+                        });
+                        shade(m, t, tcs, c)
+                    } else {
+                        c
+                    };
+                    let z = if !need_z {
+                        0
+                    } else if z_const {
+                        v[0].z
+                    } else if z_small {
+                        ((0..3).map(|k| w[k] * v[k].z as i64).sum::<i64>() / area) as u32
+                    } else {
+                        ((0..3).map(|k| w[k] as i128 * v[k].z as i128).sum::<i128>() / area as i128)
+                            .clamp(0, u32::MAX as i128) as u32
+                    };
+                    plot_in(m, t, px, py, c, z);
+                    for k in 0..3 {
+                        w[k] += sx[k];
+                    }
+                }
+            }
+            for k in 0..3 {
+                base[k] += 16 * dx[k];
+            }
         }
-        for k in 0..3 {
-            base[k] += 16 * dx[k];
-        }
-    }
+    });
 }

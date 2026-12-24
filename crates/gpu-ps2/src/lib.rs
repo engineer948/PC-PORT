@@ -30,6 +30,7 @@ mod raster;
 pub mod xfer;
 
 pub use mem::{PSMCT16, PSMCT16S, PSMCT24, PSMCT32, PSMT4, PSMT8, VRAM_WORDS};
+pub use raster::par::BandStats;
 
 /// General GS register numbers (A+D addresses).
 pub mod reg {
@@ -234,6 +235,8 @@ pub struct Gs {
     /// Use the frozen pre-speed-up transfer code (test oracle, see
     /// [`Gs::set_reference`]).
     reference: bool,
+    /// Band-parallel drawing (D120): settings and the pending segment.
+    bands: raster::par::Bands,
 }
 
 /// Internal resolution factors [`Gs::set_scale`] accepts (D79).
@@ -276,6 +279,7 @@ impl Default for Gs {
             hw_replay: false,
             hw_dropped: 0,
             reference: false,
+            bands: raster::par::Bands::new(raster::par::default_threads()),
         }
     }
 }
@@ -397,6 +401,77 @@ impl Gs {
         Ok(())
     }
 
+    /// Workers that draw a batch of primitives together (D120; 1 = the
+    /// serial renderer). The result is bit-identical for any count.
+    pub fn draw_threads(&self) -> u32 {
+        self.bands.threads
+    }
+
+    /// Sets [`Gs::draw_threads`] (clamped to 1..=16); shadows follow. The
+    /// default comes from `PCPORT_GS_THREADS`.
+    pub fn set_draw_threads(&mut self, n: u32) {
+        self.bands.threads = n.clamp(1, 16);
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.set_draw_threads(n);
+            }
+        }
+    }
+
+    /// Test/tuning knob (D120): the least estimated pixels of a segment for
+    /// drawing it with several workers (0 = always when threads > 1).
+    #[doc(hidden)]
+    pub fn set_draw_min_work(&mut self, px: u64) {
+        self.bands.min_work = px;
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.set_draw_min_work(px);
+            }
+        }
+    }
+
+    /// Test knob (D120): draw the band parts of a segment one after another
+    /// in reverse order instead of in parallel (must not change anything).
+    #[doc(hidden)]
+    pub fn set_draw_reversed(&mut self, on: bool) {
+        self.bands.reversed = on;
+        if let Some(u) = self.upscale.as_mut() {
+            for s in &mut u.shadows {
+                s.set_draw_reversed(on);
+            }
+        }
+    }
+
+    /// Band renderer counters since this `Gs` was made (D120).
+    pub fn band_stats(&self) -> BandStats {
+        self.bands.stats
+    }
+
+    /// Starts collecting kicked primitives into band segments (D120) when
+    /// more than one draw thread is set; [`Gs::end_deferred`] draws them.
+    pub(crate) fn begin_deferred(&mut self) {
+        self.bands.defer = self.bands.threads > 1;
+    }
+
+    /// Draws everything collected since [`Gs::begin_deferred`].
+    pub(crate) fn end_deferred(&mut self) {
+        self.flush_draws();
+        self.bands.defer = false;
+    }
+
+    /// Draws the pending band segment (before anything reads or writes VRAM
+    /// or the CLUT outside the rasterizer). Timed as drawing.
+    pub(crate) fn flush_draws(&mut self) {
+        if !self.bands.pending() {
+            return;
+        }
+        let t = self.tick();
+        self.bands.flush(&mut self.vram, &self.clut);
+        if let (Some(t), Some(g)) = (t, self.timing.as_mut()) {
+            g.draw += t.elapsed();
+        }
+    }
+
     /// Whether every textured sample is forced to bilinear (D81).
     pub fn texture_filter(&self) -> bool {
         self.force_bilinear
@@ -430,18 +505,24 @@ impl Gs {
             reg::XYZ3 => self.vertex(v, false, false),
             reg::XYZF3 => self.vertex(v, false, true),
             reg::TEX0_1 | reg::TEX0_2 => {
-                let t = self.tick();
-                self.clut_load(v);
-                self.tock(t, false);
+                if self.clut_due(v) {
+                    self.flush_draws();
+                    let t = self.tick();
+                    self.clut_load(v);
+                    self.tock(t, false);
+                }
             }
             reg::TEX2_1 | reg::TEX2_2 => {
                 // TEX2 replaces PSM and the CLUT fields of TEX0 (D47).
                 let t0 = (reg::TEX0_1 + (addr - reg::TEX2_1)) as usize;
                 let m = 0x3F << 20 | 0x7FF_FFFF << 37;
                 self.regs[t0] = (self.regs[t0] & !m) | (v & m);
-                let t = self.tick();
-                self.clut_load(self.regs[t0]);
-                self.tock(t, false);
+                if self.clut_due(self.regs[t0]) {
+                    self.flush_draws();
+                    let t = self.tick();
+                    self.clut_load(self.regs[t0]);
+                    self.tock(t, false);
+                }
             }
             // SIGNAL / LABEL: ID bits selected by the mask (upper word)
             // replace SIGID / LBLID. FINISH: drawing is immediate here, so
@@ -461,6 +542,7 @@ impl Gs {
                 match bits(v, 0, 2) {
                     1 => self.unsupported.local_to_host += 1,
                     2 => {
+                        self.flush_draws();
                         let t = self.tick();
                         self.local_copy();
                         self.tock(t, false);
@@ -572,13 +654,28 @@ impl Gs {
                 return;
             }
             let t = self.tick();
-            match prim {
-                0 => raster::point(self, ctxt, vs[0]),
-                1 | 2 => raster::line(self, ctxt, vs[0], vs[1], gouraud),
-                6 => raster::sprite(self, ctxt, vs[0], vs[1]),
-                5 => raster::triangle(self, ctxt, [self.queue[0], vs[1], vs[2]], gouraud),
-                3 | 4 => raster::triangle(self, ctxt, [vs[0], vs[1], vs[2]], gouraud),
-                _ => {} // 7: reserved
+            let shape = match prim {
+                0 => Some(raster::Shape::Point(vs[0])),
+                1 | 2 => Some(raster::Shape::Line(vs[0], vs[1], gouraud)),
+                6 => Some(raster::Shape::Sprite(vs[0], vs[1])),
+                5 => Some(raster::Shape::Triangle(
+                    [self.queue[0], vs[1], vs[2]],
+                    gouraud,
+                )),
+                3 | 4 => Some(raster::Shape::Triangle([vs[0], vs[1], vs[2]], gouraud)),
+                _ => None, // 7: reserved
+            };
+            if let Some(shape) = shape {
+                let job = raster::setup(self, ctxt, shape);
+                if self.bands.defer {
+                    self.bands.push(job, &mut self.vram, &self.clut);
+                } else {
+                    raster::draw(
+                        raster::Mem::new(&mut self.vram, &self.clut),
+                        &job,
+                        raster::Rows::ALL,
+                    );
+                }
             }
             self.tock(t, true);
             self.prims_drawn += 1;
@@ -608,12 +705,25 @@ impl Gs {
     /// CSM1 layout: PSMT4 → 8×2 entries; PSMT8 → 16×16 entries with index
     /// bits 3 and 4 swapped. PSMT4 entries go to CSA × 16 (UNVERIFIED, D47).
     fn clut_load(&mut self, t0: u64) {
-        let psm = bits(t0, 20, 6) as u8;
-        if !mem::indexed(psm) {
+        if bits(t0, 55, 1) == 1 {
+            self.unsupported.clut_csm2 += 1;
             return;
         }
+        if let Some(other) = xfer::load_clut(&self.vram, &mut self.clut, t0) {
+            self.note_format(other);
+        }
+        self.push_op(GsOp::Clut { tex0: t0 });
+    }
+
+    /// The CLD decision of a TEX0/TEX2 write: whether [`Gs::clut_load`]
+    /// must run (updates CBP0/CBP1 like the hardware).
+    fn clut_due(&mut self, t0: u64) -> bool {
+        let psm = bits(t0, 20, 6) as u8;
+        if !mem::indexed(psm) {
+            return false;
+        }
         let cbp = bits(t0, 37, 14) as u32;
-        let load = match bits(t0, 61, 3) {
+        match bits(t0, 61, 3) {
             1 => true,
             2 => {
                 self.cbp[0] = cbp;
@@ -630,18 +740,7 @@ impl Gs {
                 changed
             }
             _ => false,
-        };
-        if !load {
-            return;
         }
-        if bits(t0, 55, 1) == 1 {
-            self.unsupported.clut_csm2 += 1;
-            return;
-        }
-        if let Some(other) = xfer::load_clut(&self.vram, &mut self.clut, t0) {
-            self.note_format(other);
-        }
-        self.push_op(GsOp::Clut { tex0: t0 });
     }
 
     /// Local→local transfer (TRXDIR 2, D48): copies the TRXREG rectangle
@@ -674,6 +773,7 @@ impl Gs {
     /// little-endian at the format's size (24-bit formats: 3 bytes; 4-bit:
     /// low nibble first).
     pub fn image_qword(&mut self, q: &[u8; 16]) {
+        self.flush_draws();
         if let Some(u) = self.upscale.as_mut() {
             for s in &mut u.shadows {
                 s.image_qword(q);
@@ -739,6 +839,7 @@ impl Gs {
     /// leaves (the per-qword path is used where that could differ: shadow
     /// renderers, a full record).
     pub fn image_qwords(&mut self, qs: &[[u8; 16]]) {
+        self.flush_draws();
         let per_qword = |gs: &mut Gs| {
             for q in qs {
                 gs.image_qword(q);

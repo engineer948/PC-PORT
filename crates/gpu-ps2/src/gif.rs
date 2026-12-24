@@ -52,10 +52,14 @@ impl Gs {
     /// [`Gs::gif_qword`] for each, but runs of IMAGE data go to
     /// [`Gs::image_qwords`] in one piece (one timing section per run).
     pub fn gif_qwords(&mut self, qs: &[[u8; 16]]) {
+        // Primitives of the batch may be drawn together by band workers
+        // (D120); everything is drawn before returning.
+        self.begin_deferred();
         let mut i = 0;
         while i < qs.len() {
             if self.gif.mode == Mode::Image && !self.reference() {
                 let n = (self.gif.nloop as usize).min(qs.len() - i);
+                self.flush_draws();
                 let t = self.tick();
                 self.image_qwords(&qs[i..i + n]);
                 self.tock(t, false);
@@ -69,6 +73,7 @@ impl Gs {
                 i += 1;
             }
         }
+        self.end_deferred();
     }
 
     /// Feeds one qword of GIF data (PATH3).
@@ -95,6 +100,7 @@ impl Gs {
                 }
             }
             Mode::Image => {
+                self.flush_draws();
                 let t = self.tick();
                 self.image_qword(qw);
                 self.tock(t, false);
