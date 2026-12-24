@@ -11,7 +11,7 @@
 //! return 0. All guest pointers and sizes are untrusted: memory accesses
 //! wrap inside IOP RAM and every length is capped.
 
-use crate::iop::{HleIop, IOP_RAM_SIZE};
+use crate::iop::{EeRead, HleIop, IOP_RAM_SIZE, MAX_EE_READS};
 use crate::iopcpu::*;
 use crate::irx::lib_key;
 
@@ -783,7 +783,7 @@ impl HleIop {
                     ThState::Ready => (2, 0, 0),
                     ThState::Dormant => (0x10, 0, 0),
                     ThState::Wait(w) => match w {
-                        Wait::Sleep | Wait::RpcLoop(_) | Wait::Vblank => (4, 1, 0),
+                        Wait::Sleep | Wait::RpcLoop(_) | Wait::Vblank | Wait::EeRead => (4, 1, 0),
                         Wait::Delay(_) => (4, 2, 0),
                         Wait::Sema(id) => (4, 3, id),
                         Wait::Event { id, .. } => (4, 4, id),
@@ -905,6 +905,22 @@ impl HleIop {
         let a = |i: u32| av[i as usize];
         match f {
             4 | 14 => v(KE_OK), // sceSifInitCmd, sceSifInitRpc
+            // sceSifGetOtherData(rd, src (EE), dest (IOP), size, mode): the
+            // EE memory is only reachable from the runtime, which copies it
+            // at its next service point and wakes the thread (D113).
+            23 => {
+                let (src, dest, size) = (a(1), a(2), a(3));
+                if self.ee_reads.len() >= MAX_EE_READS {
+                    return v(KE_ERROR);
+                }
+                self.ee_reads.push(EeRead {
+                    src,
+                    dest,
+                    size: size.min(IOP_RAM_SIZE as u32),
+                    thread: cpu.cur_id(),
+                });
+                Some(Ret::Block(Wait::EeRead))
+            }
             // sceSifAddCmdHandler(cid, handler, harg)
             10 => {
                 let (cid, h, harg) = (a(0), a(1), a(2));

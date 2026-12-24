@@ -269,6 +269,8 @@ pub struct HleIop {
     rpc_ready: bool,
     /// A reset was requested and the IOP has not come back yet.
     pub rebooting: bool,
+    /// `sceSifGetOtherData` requests waiting for EE memory (D113).
+    pub ee_reads: Vec<EeRead>,
     /// LOADFILE version word of the running IOP image (D108): set from the
     /// `IOPRPnnn` name of the reset that booted it; `None` = no such image.
     loadfile_version: Option<u32>,
@@ -351,6 +353,43 @@ pub fn ioprp_loadfile_version(p: &[u8]) -> Option<u32> {
 pub(crate) fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PCPORT_TRACE_IOP").is_some_and(|v| !v.is_empty()))
+}
+
+/// One IOP-side read of EE memory (`sceSifGetOtherData`, D113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EeRead {
+    pub src: u32,
+    pub dest: u32,
+    pub size: u32,
+    /// The waiting IOP thread.
+    pub thread: u32,
+}
+
+/// Most pending EE reads (a thread waits for each, so few are ever queued).
+pub const MAX_EE_READS: usize = 64;
+
+impl HleIop {
+    /// Copies the pending EE reads into IOP RAM and wakes their threads
+    /// (D113); `ee` reads one EE byte. Call outside an IOP session.
+    pub fn serve_ee_reads(&mut self, ee: &dyn Fn(u32) -> u8) {
+        if self.ee_reads.is_empty() {
+            return;
+        }
+        if self.ram.is_empty() {
+            self.ram = vec![0; IOP_RAM_SIZE];
+        }
+        for r in std::mem::take(&mut self.ee_reads) {
+            for k in 0..r.size {
+                let d = (r.dest.wrapping_add(k) as usize) & (IOP_RAM_SIZE - 1);
+                self.ram[d] = ee(r.src.wrapping_add(k));
+            }
+            if let Some(cpu) = self.cpu.as_mut() {
+                if let Some(slot) = cpu.slot_of(r.thread) {
+                    cpu.finish_wait(slot, 0);
+                }
+            }
+        }
+    }
 }
 
 fn word(p: &[u8], i: usize) -> u32 {

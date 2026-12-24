@@ -136,6 +136,8 @@ pub enum Wait {
     RpcLoop(u32),
     /// `WaitVblankStart` & co.: until the next guest VSync.
     Vblank,
+    /// `sceSifGetOtherData`: until the runtime copied the EE data (D113).
+    EeRead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

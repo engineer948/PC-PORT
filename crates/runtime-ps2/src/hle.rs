@@ -566,6 +566,10 @@ pub fn drain_iop_output(
             st.mem[a as usize] = *b;
         }
     }
+    // IOP reads of EE memory (sceSifGetOtherData, D113).
+    let mem = &st.mem;
+    hs.iop
+        .serve_ee_reads(&|a| mem[(a as u64 & mem_mask) as usize]);
 }
 
 /// Human-readable name of a known syscall number (our own static strings).

@@ -847,3 +847,20 @@ fn hard_timer_fires_every_period() {
     };
     assert_eq!(hline.period(), 23_430);
 }
+
+/// sceSifGetOtherData (D113): the runtime copies EE memory into IOP RAM at
+/// its next service point; the size is capped, addresses wrap in IOP RAM.
+#[test]
+fn ee_reads_copy_into_iop_ram() {
+    let mut iop = HleIop::default();
+    iop.ee_reads.push(EeRead {
+        src: 0x100,
+        dest: 0x2000,
+        size: 4,
+        thread: 99, // no such thread: nothing to wake
+    });
+    iop.serve_ee_reads(&|a| (a & 0xff) as u8);
+    assert_eq!(&iop.ram[0x2000..0x2004], &[0, 1, 2, 3]);
+    assert!(iop.ee_reads.is_empty());
+    iop.serve_ee_reads(&|_| panic!("nothing pending"));
+}

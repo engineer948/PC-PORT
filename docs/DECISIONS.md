@@ -1973,3 +1973,8 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - **libsd first step:** VoiceTrans completes at once and calls the channel's transfer interrupt handler,
   VoiceTransStatus = done, settings accepted, reads 0. The data is not copied into SPU2 RAM yet (no sound).
 - **Effect on the D108 disc:** 345 k GS primitives by VSync 4000 (was 2); still on its legal screen.
+
+## D113 — 2026-12-24 — IOP `sceSifGetOtherData` (IOP reads EE memory)
+- The IOP CPU cannot see EE RAM, so `sifcmd#23` queues an `EeRead` and blocks the thread (`Wait::EeRead`);
+  `hle::drain_iop_output` (runs after SIF commands and every VSync, with EE RAM at hand) copies the bytes into IOP
+  RAM and wakes the thread. Latency: until the next service point (UNVERIFIED against real SIF DMA timing).
