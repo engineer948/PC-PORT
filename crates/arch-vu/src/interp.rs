@@ -412,6 +412,15 @@ impl Vu {
         self.vf_ready = [[0; 4]; 32];
     }
 
+    /// Test hook (D112): pairs [`Vu::run`] executed as whole blocks, block
+    /// timing variants compiled, and those of them for an entry state with
+    /// latencies still pending, since this unit was created or cloned.
+    #[doc(hidden)]
+    pub fn block_stats(&self) -> (u64, u64, u64) {
+        let b = &self.blocks.0;
+        (b.pairs_run, b.variants, b.keyed)
+    }
+
     /// Completes the FDIV operation in flight (end of a microprogram: the
     /// EE reads Q only afterwards, by then the result is written).
     pub(crate) fn drain_pipeline(&mut self) {
@@ -487,21 +496,16 @@ impl Vu {
         while left > 0 {
             // A whole block when the pc sequence is the plain one (D112).
             if !self.end_pending && self.npc == self.next_pc(self.pc) {
-                if let Some(b) = blocks.get(self, &mut cache, self.pc) {
-                    if b.len() as u64 <= left {
-                        let n = b.len() as u64;
-                        match self.run_block(b) {
-                            block::Exit::Continue => {
-                                left -= n;
-                                continue;
-                            }
-                            block::Exit::Ended => {
-                                stop = Stop::Ended;
-                                break;
-                            }
-                            block::Exit::Declined => {}
-                        }
+                match blocks.run(self, &mut cache, left) {
+                    Some((block::Exit::Continue, n)) => {
+                        left -= n;
+                        continue;
                     }
+                    Some((block::Exit::Ended, _)) => {
+                        stop = Stop::Ended;
+                        break;
+                    }
+                    Some((block::Exit::Declined, _)) | None => {}
                 }
             }
             left -= 1;

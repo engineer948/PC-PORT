@@ -244,12 +244,6 @@ pub(super) struct Block {
     checked: u64,
 }
 
-impl Block {
-    pub(super) fn len(&self) -> usize {
-        self.decs.len()
-    }
-}
-
 /// Blocks by start pair, host-side state of [`Vu`] (ignored by `==`).
 #[derive(Default)]
 pub(super) struct BlockCache {
@@ -257,6 +251,11 @@ pub(super) struct BlockCache {
     map: Vec<Option<Box<Block>>>,
     /// Incremented by every `Vu::run`.
     epoch: u64,
+    /// Test statistics: pairs executed in blocks, timing variants compiled.
+    pub(super) pairs_run: u64,
+    pub(super) variants: u64,
+    /// Variants for an entry state with pending latencies (key != 0).
+    pub(super) keyed: u64,
 }
 
 impl Clone for BlockCache {
@@ -276,10 +275,11 @@ impl BlockCache {
         self.epoch += 1;
     }
 
-    /// The valid block starting at byte pc `pc` (built or rebuilt from
-    /// `micro` as needed); `None` when no block of at least two pairs can
-    /// start there.
-    pub(super) fn get(&mut self, v: &Vu, cache: &mut [Dec], pc: u32) -> Option<&mut Block> {
+    /// Runs the block starting at the unit's pc if one of at least two
+    /// pairs starts there and fits the remaining budget `left`: the exit
+    /// and the pairs it ran. `None` (or `Exit::Declined`): step a pair.
+    pub(super) fn run(&mut self, v: &mut Vu, cache: &mut [Dec], left: u64) -> Option<(Exit, u64)> {
+        let pc = v.pc;
         let slot = (pc as usize >> 3) & (self.map.len() - 1);
         let epoch = self.epoch;
         let ok = match &mut self.map[slot] {
@@ -296,7 +296,20 @@ impl BlockCache {
             self.map[slot] = Some(Box::new(b));
         }
         let b = self.map[slot].as_deref_mut().unwrap();
-        (b.decs.len() >= 2).then_some(b)
+        let n = b.decs.len() as u64;
+        if n < 2 || n > left {
+            return None;
+        }
+        let nv = b.variants.len();
+        let exit = v.run_block(b);
+        if b.variants.len() != nv {
+            self.variants += 1;
+            self.keyed += (b.variants[nv].key != 0) as u64;
+        }
+        if !matches!(exit, Exit::Declined) {
+            self.pairs_run += n;
+        }
+        Some((exit, n))
     }
 }
 
