@@ -89,6 +89,9 @@ pub const RA: u8 = 31;
 pub const KE_OK: i32 = 0;
 pub const KE_ERROR: i32 = -1;
 pub const KE_ILLEGAL_CONTEXT: i32 = -100;
+/// timrman errors (ps2sdk `kerr.h`, facts only; D109).
+pub const KE_NO_TIMER: i32 = -150;
+pub const KE_ILLEGAL_TIMERID: i32 = -151;
 pub const KE_ILLEGAL_OBJECT: i32 = -201;
 pub const KE_LIBRARY_FOUND: i32 = -212;
 pub const KE_LIBRARY_NOTFOUND: i32 = -213;
@@ -297,6 +300,10 @@ pub struct IopCpu {
     pub cd_callback: u32,
     /// `RegisterVblankHandler`: (handler, arg), run every VSync.
     pub vblank_handlers: Vec<(u32, u32)>,
+    /// timrman hardware timers (D109).
+    pub hard_timers: Vec<HardTimer>,
+    /// libsd transfer interrupt handlers per DMA channel: (handler, arg).
+    pub sd_trans: [(u32, u32); 2],
     /// Handlers to run in interrupt context: (entry, a0..a3).
     pub pending_isr: VecDeque<(u32, [u32; 4])>,
     isr_stack: u32,
@@ -344,6 +351,8 @@ impl Default for IopCpu {
             intr_handlers: Vec::new(),
             cd_callback: 0,
             vblank_handlers: Vec::new(),
+            hard_timers: Vec::new(),
+            sd_trans: [(0, 0); 2],
             pending_isr: VecDeque::new(),
             isr_stack: 0,
             cmd_buf: 0,
@@ -920,11 +929,77 @@ impl IopCpu {
         }
     }
 
+    /// Queues the time-up handlers of running hard timers that are due
+    /// (D109), at most [`MAX_TIMER_CATCHUP`] per timer and call (the IOP runs
+    /// in slices, so several periods can pass between calls). UNVERIFIED:
+    /// the handler's return value (next compare, 0 = stop) is ignored; the
+    /// timer keeps its period.
+    pub fn fire_timers(&mut self) {
+        let now = self.time;
+        let mut due = Vec::new();
+        for t in self
+            .hard_timers
+            .iter_mut()
+            .filter(|t| t.running && t.handler != 0)
+        {
+            let period = t.period();
+            let mut n = 0;
+            while t.next_due <= now && n < MAX_TIMER_CATCHUP {
+                due.push((t.handler, t.common));
+                t.next_due += period;
+                n += 1;
+            }
+            if t.next_due <= now {
+                t.next_due = now + period;
+            }
+        }
+        for (h, common) in due {
+            self.queue_isr(h, [common, 0, 0, 0]);
+        }
+    }
+
     /// Queues a handler to run in interrupt context.
     pub fn queue_isr(&mut self, entry: u32, args: [u32; 4]) {
         if entry != 0 && self.pending_isr.len() < MAX_PENDING_ISR {
             self.pending_isr.push_back((entry, args));
         }
+    }
+}
+
+/// Most hard timers (the IOP has six counters).
+pub const MAX_HARD_TIMERS: usize = 6;
+/// Most time-up interrupts queued per timer by one [`IopCpu::fire_timers`].
+pub const MAX_TIMER_CATCHUP: u32 = 8;
+
+/// One timrman hardware timer (D109).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HardTimer {
+    pub id: u32,
+    /// Counter input: 1 = system clock, 2 = pixel clock, 4 = H-line.
+    pub source: u32,
+    pub prescale: u32,
+    pub compare: u32,
+    pub handler: u32,
+    pub common: u32,
+    pub running: bool,
+    /// IOP clock of `StartHardTimer` and of the next time-up.
+    pub started: u64,
+    pub next_due: u64,
+}
+
+impl HardTimer {
+    /// IOP clocks per counter tick (pixel 13.5 MHz, H-line NTSC 15 734 Hz).
+    pub fn clocks_per_tick(&self) -> u64 {
+        let base = match self.source {
+            2 => 3,    // 36.864 / 13.5 ≈ 2.73
+            4 => 2343, // 36 864 000 / 15 734
+            _ => 1,
+        };
+        base * self.prescale.max(1) as u64
+    }
+    /// IOP clocks between two time-ups (at least one clock).
+    pub fn period(&self) -> u64 {
+        (self.compare.max(1) as u64 * self.clocks_per_tick()).max(1)
     }
 }
 
@@ -961,6 +1036,7 @@ impl HleIop {
         let mut scratch = std::mem::take(&mut cpu.scratch);
         let mut steps = 0;
         while steps < budget {
+            cpu.fire_timers();
             if !cpu.pending_isr.is_empty()
                 && !cpu.threads.iter().flatten().any(|t| t.kind == ThKind::Isr)
             {

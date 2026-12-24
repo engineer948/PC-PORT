@@ -805,3 +805,45 @@ fn wait_vblank_start_wakes_once_per_vsync() {
     }
     assert!(iop.unimplemented_imports.is_empty());
 }
+
+/// timrman (D109): a started timer queues its handler every `compare` ticks
+/// (system clock / prescale), at most MAX_TIMER_CATCHUP per call; a stopped
+/// timer is silent; GetSystemTimeLow-style time comes from `cpu.time`.
+#[test]
+fn hard_timer_fires_every_period() {
+    let mut cpu = IopCpu::default();
+    let t = HardTimer {
+        id: 1 << 28,
+        source: 1,
+        prescale: 256,
+        compare: 144, // 1 ms at 36.864 MHz / 256
+        handler: 0x1000,
+        common: 7,
+        running: true,
+        started: 0,
+        next_due: 36_864,
+    };
+    assert_eq!(t.period(), 36_864);
+    cpu.hard_timers.push(t);
+    cpu.time = 36_864 * 3;
+    cpu.fire_timers();
+    assert_eq!(cpu.pending_isr.len(), 3);
+    assert_eq!(cpu.pending_isr[0], (0x1000, [7, 0, 0, 0]));
+    cpu.fire_timers();
+    assert_eq!(cpu.pending_isr.len(), 3, "nothing new is due");
+    cpu.time += 36_864 * 100;
+    cpu.fire_timers();
+    assert_eq!(cpu.pending_isr.len(), 3 + MAX_TIMER_CATCHUP as usize);
+    cpu.hard_timers[0].running = false;
+    cpu.time += 36_864 * 5;
+    let before = cpu.pending_isr.len();
+    cpu.fire_timers();
+    assert_eq!(cpu.pending_isr.len(), before);
+    let hline = HardTimer {
+        source: 4,
+        prescale: 1,
+        compare: 10,
+        ..t
+    };
+    assert_eq!(hline.period(), 23_430);
+}

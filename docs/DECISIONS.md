@@ -1963,3 +1963,13 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   request and FILEIO open on stderr.
 - **Result there:** 8 IRX modules load from the disc and run on the IOP CPU (D104), no unanswered RPC, first GS
   primitives. Next missing: sio2man/libsd/timrman/secrman imports, syscalls 74/75/107, `thbase#43`.
+
+## D109 — 2026-12-24 — IOP: timrman hard timers, GetSystemTimeLow, first libsd
+- **timrman** (export numbers/id layout from ps2sdk, facts only): Alloc/Free/SetTimerHandler/SetupHardTimer/
+  Start/StopHardTimer/GetTimerCounter; a running timer queues its time-up handler as an IOP interrupt every
+  `compare` ticks (system clock / prescale, pixel, H-line), at most 8 catch-up interrupts per scheduler step.
+  UNVERIFIED: the handler's return value (next compare, 0 = stop) is ignored.
+- **thbase#43 GetSystemTimeLow** = low word of the IOP clock (sound/stream modules polled it 112× and saw 0).
+- **libsd first step:** VoiceTrans completes at once and calls the channel's transfer interrupt handler,
+  VoiceTransStatus = done, settings accepted, reads 0. The data is not copied into SPU2 RAM yet (no sound).
+- **Effect on the D108 disc:** 345 k GS primitives by VSync 4000 (was 2); still on its legal screen.

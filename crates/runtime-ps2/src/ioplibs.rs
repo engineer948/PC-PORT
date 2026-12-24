@@ -30,6 +30,8 @@ const IOMANX: [u8; 8] = lib_key(b"iomanx");
 const CDVDMAN: [u8; 8] = lib_key(b"cdvdman");
 const MODLOAD: [u8; 8] = lib_key(b"modload");
 const VBLANK: [u8; 8] = lib_key(b"vblank");
+const TIMRMAN: [u8; 8] = lib_key(b"timrman");
+const LIBSD: [u8; 8] = lib_key(b"libsd");
 
 /// Longest formatted output / format string / C string handled.
 const MAX_FORMAT_OUT: usize = 4096;
@@ -329,6 +331,8 @@ impl HleIop {
             CDVDMAN => self.cdvdman(cpu, f),
             MODLOAD => self.modload(cpu, f),
             VBLANK => vblank(cpu, f),
+            TIMRMAN => timrman(cpu, f),
+            LIBSD => libsd(cpu, f),
             _ => None,
         };
         match r {
@@ -852,6 +856,8 @@ impl HleIop {
                 cpu.w32(p + 4, (t >> 32) as u32);
                 v(KE_OK)
             }
+            // GetSystemTimeLow(): the low word of the system clock (D109).
+            43 => Some(Ret::V(cpu.time as u32)),
             // USec2SysClock(usec, clock *)
             39 => {
                 let c = a(0) as u64 * IOP_CLOCKS_PER_MS / 1000;
@@ -1303,6 +1309,119 @@ fn vblank(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
             cpu.vblank_handlers.retain(|x| x.0 != h);
             v(KE_OK)
         }
+        _ => None,
+    }
+}
+
+/// timrman (D109): hardware timers whose time-up handler runs in interrupt
+/// context every `compare` counter ticks ([`IopCpu::fire_timers`]). Export
+/// numbers and the timer-id layout from ps2sdk's timrman (facts only).
+fn timrman(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
+    let av = args8(cpu);
+    let a = |i: u32| av[i as usize];
+    let slot = |cpu: &IopCpu, id: u32| cpu.hard_timers.iter().position(|t| t.id == id);
+    match f {
+        3 => v(0), // GetTimersTable: no table in IOP RAM
+        // AllocHardTimer(source, size, prescale) → timer id
+        4 => {
+            if cpu.hard_timers.len() >= MAX_HARD_TIMERS {
+                return v(KE_NO_TIMER);
+            }
+            let idx = (0..MAX_HARD_TIMERS as u32)
+                .find(|i| !cpu.hard_timers.iter().any(|t| t.id >> 28 == i + 1))
+                .unwrap_or(0);
+            let id = (idx + 1) << 28 | 0x0148_0000 >> 4 | idx << 4;
+            cpu.hard_timers.push(HardTimer {
+                id,
+                source: a(0),
+                prescale: a(2).max(1),
+                ..HardTimer::default()
+            });
+            Some(Ret::V(id))
+        }
+        // FreeHardTimer(id)
+        6 => match slot(cpu, a(0)) {
+            Some(s) => {
+                cpu.hard_timers.remove(s);
+                v(KE_OK)
+            }
+            None => v(KE_ILLEGAL_TIMERID),
+        },
+        // GetTimerCounter(id): ticks since the start
+        10 => {
+            let t = slot(cpu, a(0)).map(|s| cpu.hard_timers[s]);
+            let n = t.map_or(0, |t| {
+                (cpu.time.saturating_sub(t.started) / t.clocks_per_tick().max(1)) as u32
+            });
+            Some(Ret::V(n))
+        }
+        // SetTimerHandler(id, compare, handler, common)
+        20 => match slot(cpu, a(0)) {
+            Some(s) => {
+                let t = &mut cpu.hard_timers[s];
+                (t.compare, t.handler, t.common) = (a(1), a(2), a(3));
+                v(KE_OK)
+            }
+            None => v(KE_ILLEGAL_TIMERID),
+        },
+        21 => v(KE_OK), // SetOverflowHandler: overflows are not modelled
+        // SetupHardTimer(id, source, mode, prescale)
+        22 => match slot(cpu, a(0)) {
+            Some(s) => {
+                let t = &mut cpu.hard_timers[s];
+                (t.source, t.prescale) = (a(1), a(3).max(1));
+                v(KE_OK)
+            }
+            None => v(KE_ILLEGAL_TIMERID),
+        },
+        // StartHardTimer(id) / StopHardTimer(id)
+        23 | 24 => match slot(cpu, a(0)) {
+            Some(s) => {
+                let now = cpu.time;
+                let t = &mut cpu.hard_timers[s];
+                t.running = f == 23;
+                t.started = now;
+                t.next_due = now + t.period();
+                v(KE_OK)
+            }
+            None => v(KE_ILLEGAL_TIMERID),
+        },
+        _ => None,
+    }
+}
+
+/// libsd (D109), first step: transfers complete at once (the sound data is
+/// not yet copied into SPU2 RAM) and call the channel's transfer interrupt
+/// handler; settings are accepted, reads return 0. Function numbers from
+/// ps2sdk's libsd headers (facts only).
+fn libsd(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
+    let av = args8(cpu);
+    let a = |i: u32| av[i as usize];
+    let chan = (a(0) as u16 as i16).clamp(0, 1) as usize;
+    match f {
+        // Quit, Init, SetParam, SetSwitch, SetAddr, SetCoreAttr, ProcBatch(Ex),
+        // SetEffectAttr, ClearEffectWorkArea, StopTrans, CleanEffectWorkArea
+        2 | 4 | 5 | 7 | 9 | 11 | 15 | 16 | 23 | 25 | 30 | 31 => v(0),
+        // GetParam, GetSwitch, GetAddr, GetCoreAttr, Pitch2Note, GetEffectAttr
+        6 | 8 | 10 | 12 | 14 | 24 => v(0),
+        13 => v(0x1000), // Note2Pitch: the base pitch
+        // VoiceTrans(chan, mode, iopaddr, spuaddr, size) → size
+        17 => {
+            let (h, arg) = cpu.sd_trans[chan];
+            cpu.queue_isr(h, [chan as u32, arg, 0, 0]);
+            Some(Ret::V(a(4)))
+        }
+        18 => v(0),           // BlockTrans: no streaming yet
+        19 => v(1),           // VoiceTransStatus: done
+        20 => v(0),           // BlockTransStatus: position 0
+        21 | 22 | 27 => v(0), // callbacks / SPU2 interrupt handler: never called
+        // SetTransIntrHandler(chan, func, arg) → the previous handler
+        26 => {
+            let old = cpu.sd_trans[chan].0;
+            cpu.sd_trans[chan] = (a(1), a(2));
+            Some(Ret::V(old))
+        }
+        28 => Some(Ret::V(cpu.sd_trans[chan].1)), // GetTransIntrHandlerArgument
         _ => None,
     }
 }
