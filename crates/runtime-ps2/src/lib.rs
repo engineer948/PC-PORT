@@ -105,6 +105,8 @@ pub struct RunReport {
     /// IOP CPU instructions executed and traps in IOP code (D104).
     pub iop_steps: u64,
     pub iop_faults: Vec<iopcpu::IopFault>,
+    /// IOP threads at the end of the run: (id, entry, priority, state, pc).
+    pub iop_threads: Vec<(u32, u32, u32, String, u32)>,
     /// SIO2 transfers by program-run pad / card drivers and memory-card
     /// write-data commands (D114).
     pub sio2_transfers: u64,
@@ -424,6 +426,11 @@ pub(crate) fn make_report(
         unimplemented_iop_imports: hs.iop.unimplemented_imports.clone(),
         iop_steps: hs.iop.iop_steps,
         iop_faults: hs.iop.iop_faults.clone(),
+        iop_threads: hs
+            .iop
+            .cpu
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.thread_summary()),
         sio2_transfers: hs.iop.sio2.transfers,
         memcard_writes: hs.iop.sio2.cards.iter().map(|c| c.writes).sum(),
         file_opens: hs.iop.files.opens.clone(),

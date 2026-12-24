@@ -1892,6 +1892,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func, "run": m.run.name(), "version": format!("{:#06x}", m.version), "load_address": format!("{:#010x}", m.base), "started": m.started, "resident": m.resident, "start_result": m.start_result})).collect::<Vec<_>>()},
             "unimplemented_iop_imports": {"untrusted": true, "imports": r.unimplemented_iop_imports.iter().map(|u| serde_json::json!({"library": pc_port_scan::escape_untrusted(&pc_port_runtime_ps2::irx::lib_name(&u.lib), 16).0, "function": u.fno, "count": u.count, "first_pc": format!("{:#010x}", u.first_pc)})).collect::<Vec<_>>()},
             "iop_steps": r.iop_steps,
+            "iop_threads": r.iop_threads.iter().map(|(id, entry, prio, state, pc)| serde_json::json!({"id": id, "entry": format!("{entry:#010x}"), "prio": prio, "state": state, "pc": format!("{pc:#010x}")})).collect::<Vec<_>>(),
             "sio2": {"transfers": r.sio2_transfers, "memcard_writes": r.memcard_writes},
             "iop_faults": r.iop_faults.iter().map(|f| serde_json::json!({"pc": format!("{:#010x}", f.pc), "code": f.code, "thread": f.thread})).collect::<Vec<_>>(),
             "thread_switches": r.thread_switches,

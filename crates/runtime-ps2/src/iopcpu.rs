@@ -966,6 +966,18 @@ impl IopCpu {
         }
     }
 
+    /// Every thread for the run report: (id, entry, priority, state, pc).
+    pub fn thread_summary(&self) -> Vec<(u32, u32, u32, String, u32)> {
+        self.threads
+            .iter()
+            .flatten()
+            .map(|t| {
+                let pc = t.regs.get(PC.0 as usize).map_or(0, |&v| v as u32);
+                (t.id, t.entry, t.prio, format!("{:?}", t.state), pc)
+            })
+            .collect()
+    }
+
     /// Queues a handler to run in interrupt context.
     pub fn queue_isr(&mut self, entry: u32, args: [u32; 4]) {
         if entry != 0 && self.pending_isr.len() < MAX_PENDING_ISR {

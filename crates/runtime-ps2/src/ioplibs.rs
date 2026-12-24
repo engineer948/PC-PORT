@@ -319,6 +319,20 @@ impl HleIop {
     /// pc is on the stub at `pc`.
     pub(crate) fn import(&mut self, cpu: &mut IopCpu, lib: [u8; 8], fno: u16, pc: u32) {
         let f = fno as u32;
+        if crate::iop::trace_enabled() {
+            // Debug aid (D118): the first library calls with thread and ISR flag.
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+                eprintln!(
+                    "[iop] import {}#{f} thread {} isr {} a0 {:08x} a1 {:08x}",
+                    crate::irx::lib_name(&lib),
+                    cpu.cur_id(),
+                    cpu.in_isr(),
+                    cpu.arg(0),
+                    cpu.arg(1)
+                );
+            }
+        }
         let r = match lib {
             SYSCLIB => self.sysclib(cpu, f),
             STDIO => self.stdio(cpu, f),
@@ -1375,6 +1389,15 @@ fn vblank(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
 fn timrman(cpu: &mut IopCpu, f: u32) -> Option<Ret> {
     let av = args8(cpu);
     let a = |i: u32| av[i as usize];
+    if crate::iop::trace_enabled() {
+        eprintln!(
+            "[iop] timrman#{f} args {:08x} {:08x} {:08x} {:08x}",
+            a(0),
+            a(1),
+            a(2),
+            a(3)
+        );
+    }
     let slot = |cpu: &IopCpu, id: u32| cpu.hard_timers.iter().position(|t| t.id == id);
     match f {
         3 => v(0), // GetTimersTable: no table in IOP RAM

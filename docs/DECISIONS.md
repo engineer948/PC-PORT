@@ -2023,3 +2023,8 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - Result: native_code ≈ 5.5–6 ms/VSync, identical run counts, frame at 2800 and diverge (9462 checks, none).
 - Rejected: a fast + slow copy of every function (2× C over the 1 GiB budget); `restrict` on ctx (does not stop
   char aliasing through `ctx->mem`). Next: -O2/clang, direct calls between lifted functions, tail-call starts.
+
+## D118 — 2026-12-24 — IOP debugging aids
+- Run report: `iop_threads` (id, entry, priority, state incl. what it waits for, saved pc) at the end of the run.
+- `PCPORT_TRACE_IOP=1` additionally logs timrman calls and the first 3000 IOP library calls (library#number,
+  thread id, interrupt context, a0/a1).
