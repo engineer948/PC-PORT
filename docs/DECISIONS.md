@@ -2008,3 +2008,18 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 ## D117 — 2026-12-24 — sifman `sceSifSetDmaIntr`
 - `sifman#32 (dmat, count, callback, userdata)`: the same instant IOP→EE copy as `sceSifSetDma`, then the
   completion callback is queued as an IOP interrupt with `userdata`.
+
+## D111 — 2026-12-24 — Native EE: cheaper lifted code per instruction
+- Measured (TyraCraft, 3000 VSyncs): native_code 11.7 ms/VSync for ~2.9 M instructions; exits were not the cost
+  (learning cut them 6.6 M → 38 K with no speed-up). Causes: guest registers lived in `pcp_ctx` and every RAM
+  byte store (a `uint8_t` store may alias anything) forced gcc to keep them in memory; RAM accesses were byte
+  loops; every instruction of a function with `jr` was a dispatch target; a 43k-entry binary search per
+  call/return; ~650 ordinary functions compiled at -O0 next to two huge ones.
+- Decisions: registers a function uses are C locals, written back in one epilogue (`clk_limit` stays in ctx:
+  device callbacks lower it); one-access RAM helpers on little-endian hosts when the access does not wrap (the
+  byte loop stays the reference); a 4096-slot lookup cache before the search; parts end before 4 MiB of C;
+  dynamic jumps dispatch to block starts only, other in-function targets exit with the exact oracle state
+  (difftests finish such runs in the oracle: `resume_inside`). `--profile` counts native device accesses.
+- Result: native_code ≈ 5.5–6 ms/VSync, identical run counts, frame at 2800 and diverge (9462 checks, none).
+- Rejected: a fast + slow copy of every function (2× C over the 1 GiB budget); `restrict` on ctx (does not stop
+  char aliasing through `ctx->mem`). Next: -O2/clang, direct calls between lifted functions, tail-call starts.
