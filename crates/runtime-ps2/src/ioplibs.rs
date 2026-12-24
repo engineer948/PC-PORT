@@ -916,8 +916,14 @@ impl HleIop {
         match f {
             5 | 6 => v(KE_OK), // sceSifInit, sceSifSetDChain
             // sceSifSetDma(SifDmaTransfer_t *, count): src (IOP), dest (EE),
-            // size, attr — an instant copy into EE RAM.
-            7 => {
+            // size, attr — an instant copy into EE RAM. sceSifSetDmaIntr
+            // (dmat, count, callback, userdata) is the same transfer whose
+            // completion callback then runs in interrupt context (D117).
+            7 | 32 => {
+                if f == 32 {
+                    let (cb, arg) = (cpu.arg(2), cpu.arg(3));
+                    cpu.queue_isr(cb, [arg, 0, 0, 0]);
+                }
                 let (p, n) = (cpu.arg(0), cpu.arg(1).min(32));
                 for i in 0..n {
                     let e = p + 16 * i;

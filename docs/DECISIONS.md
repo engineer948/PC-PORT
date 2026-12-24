@@ -1991,3 +1991,20 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   image) writes the boot ELF to `<native dir>/<disc stem>.boot.elf` (rewritten only when it changed) and builds
   and caches the library from that copy. The package builder does the same at build time, so its launcher finds
   the library. The GUI's native checkbox now applies to disc images too. Learned entries live next to the copy.
+
+## D114 — 2026-12-24 — SIO2 HLE for a program's own pad and memory-card drivers
+- `sio2man` and `secrman` stay HLE modules; their exports run in Rust (`runtime-ps2/src/sio2.rs`): transfers
+  complete synchronously, each sub-transfer goes to the device its first byte selects (0x01 pad, 0x81 card;
+  anything else answers 0xFF with the missing-device status). Port 0 = DualShock 2 fed by the host pad input or
+  `--pad-script`; port 1 = a neutral pad. Each card slot holds an 8 MiB card in the raw 528-byte-page `.ps2`
+  format at `<save dir>/mcdN.ps2`: blank until the first write, then written through; a wrong-sized file or a
+  symlink is never touched (card absent). The transfer lock is a real IOP semaphore (as in ps2sdk).
+- MagicGate is not emulated: SecrAuthCard returns success, handler registrations are recorded, the card answers
+  the F0/F3/F7/BF steps. SIO2 interrupts and multitap callbacks are recorded, never run.
+- Reply bytes adapted from PCSX2 (GPL-3.0-or-later, CREDITS.md); export numbers and layouts are ps2sdk facts.
+  Report: `sio2.transfers`, `sio2.memcard_writes`. Rejected: real SIO2MAN on SIO2 registers (needs a dmacman/
+  intrman IRQ model); an RPC-level mcserv HLE (the program brings its own drivers).
+
+## D117 — 2026-12-24 — sifman `sceSifSetDmaIntr`
+- `sifman#32 (dmat, count, callback, userdata)`: the same instant IOP→EE copy as `sceSifSetDma`, then the
+  completion callback is queued as an IOP interrupt with `userdata`.

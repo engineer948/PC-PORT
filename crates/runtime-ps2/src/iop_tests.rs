@@ -882,6 +882,8 @@ fn ee_reads_copy_into_iop_ram() {
     assert_eq!(&iop.ram[0x2000..0x2004], &[0, 1, 2, 3]);
     assert!(iop.ee_reads.is_empty());
     iop.serve_ee_reads(&|_| panic!("nothing pending"));
+}
+
 /// D114 end to end: a module drives sio2man like Sony's pad and card
 /// drivers. A PIO pad poll on port 0 sees the host input; a DMA card probe
 /// on port 2 sees an inserted card; secrman authentication succeeds; the
@@ -971,4 +973,23 @@ fn sio2man_pad_poll_and_memory_card_probe() {
     assert_eq!(lock, 1, "init/reset pairs leave the lock free");
     assert_eq!(iop.sio2.transfers, 2);
     assert_eq!(iop.sio2.secr_handlers[0], base + start);
+}
+
+/// sceSifSetDmaIntr (sifman#32, D117): the transfer is copied into EE RAM
+/// like sceSifSetDma and the completion callback is queued as an interrupt.
+#[test]
+fn sif_set_dma_intr_copies_and_queues_the_callback() {
+    let mut iop = HleIop::default();
+    iop.dma_to_iop(0x5000, b"abcd");
+    let mut desc = Vec::new();
+    for w in [0x5000u32, 0x0020_0000, 4, 0] {
+        desc.extend_from_slice(&w.to_le_bytes());
+    }
+    iop.dma_to_iop(0x6000, &desc);
+    let id = direct(&mut iop, b"sifman", 32, &[0x6000, 1, 0x7000, 0x1234]);
+    assert_ne!(id, 0);
+    assert_eq!(iop.ee_writes, vec![(0x0020_0000, b"abcd".to_vec())]);
+    iop.with_cpu(|_, cpu| {
+        assert_eq!(cpu.pending_isr.back(), Some(&(0x7000, [0x1234, 0, 0, 0])));
+    });
 }

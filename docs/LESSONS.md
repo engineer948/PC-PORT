@@ -277,11 +277,12 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **IOP RAM ownership (D104):** it lives in `HleIop.ram` except inside `with_cpu`; HLE code inside a session must
   use the CPU accessors (`self.read8` sees an empty RAM there). A library call that switches the thread out must set
   the return value before switching. IRX export tables end at a NULL pointer.
-- **TyraCraft reference frames change with kernel answers** (D115: English OSD config → other world seed); compare
-  native vs interpreter of the same build, never against frames from an older build.
+- **TyraCraft reference frames change with kernel answers** (D115): compare frames of the same build only.
 - **Profiling here:** `perf_event_open` is blocked; A/B runs in alternation (timing drifts ±10 %) and knock-out
   experiments beat a SIGPROF sampler. VU1 work is branch-misprediction bound. After a PC restart a resumed agent and
   a second instance can share one worktree — resume one agent only.
+- **SIO2 drivers** address cards as port 2/3 in `regdata` (physical port = `port & 1`, the 0x81 byte selects the
+  card), use 0x24-word DMA blocks per sub-transfer and test `stat6c & 0xF000 == 0x1000` for "device answered".
 - **Worktree agents start from `main`, not from the work branch:** cherry-pick their commits (CREDITS.md conflicts are
   the usual ones); in worktrees heredocs/`$(…)` Bash commands are refused — agents use script files.
 - **`SetSyscall` targets can be kernel RAM** (D100): only handlers inside the loaded image may run.
