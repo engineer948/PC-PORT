@@ -21,8 +21,10 @@
 //! PS2 GS documentation as remembered — UNVERIFIED until checked against a
 //! hardware capture or a second implementation (LESSONS).
 
+pub mod front;
 pub mod gif;
 pub mod mem;
+pub mod pipe;
 pub mod png;
 mod raster;
 pub mod xfer;
@@ -178,6 +180,10 @@ pub struct GsTiming {
     pub draws: u64,
     pub xfer: std::time::Duration,
     pub xfers: u64,
+    /// External replays of the record (the Vulkan renderer's per-chunk
+    /// flush, D82), timed by their caller (D110).
+    pub replay: std::time::Duration,
+    pub replays: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
