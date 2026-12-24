@@ -7,9 +7,9 @@ use pc_port_core::Loader;
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{
-    SYSCALL_TABLE, SYS_DECI2_CALL, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE,
-    SYS_GET_ENTRY_ADDRESS, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP, SYS_SETUP_THREAD,
-    SYS_SET_SYSCALL,
+    DEFAULT_OSD_CONFIG, SYSCALL_TABLE, SYS_DECI2_CALL, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE,
+    SYS_GET_ENTRY_ADDRESS, SYS_GET_OSD_CONFIG, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP,
+    SYS_SETUP_THREAD, SYS_SET_OSD_CONFIG, SYS_SET_SYSCALL,
 };
 use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
 
@@ -344,6 +344,49 @@ fn set_syscall_installs_a_guest_handler() {
     assert_eq!(reg(S0), (CODE + HANDLER as u32) as u64, "GetEntryAddress");
     assert_eq!(reg(S1), 0, "GetEntryAddress of a built-in call");
     assert_eq!((reg(T0), reg(T2), reg(RA)), (77, 0, 99), "restored");
+}
+
+/// `GetOsdConfigParam` (D115) writes the default settings word (English,
+/// 4:3) until `SetOsdConfigParam` stores another one.
+#[test]
+fn osd_config_defaults_to_english_and_can_be_set() {
+    let ops = [
+        Op::Lui {
+            rt: A0,
+            imm: (DATA >> 16) as u16,
+        },
+        li(V1, SYS_GET_OSD_CONFIG as i16),
+        SYSCALL,
+        Op::Mem {
+            op: Mem::Lw,
+            rt: T0,
+            base: A0,
+            imm: 0,
+        },
+        imm(AluImm::Ori, T1, ZERO, 0x55),
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T1,
+            base: A0,
+            imm: 4,
+        },
+        imm(AluImm::Addiu, A0, A0, 4),
+        li(V1, SYS_SET_OSD_CONFIG as i16),
+        SYSCALL,
+        imm(AluImm::Addiu, A0, A0, 4),
+        li(V1, SYS_GET_OSD_CONFIG as i16),
+        SYSCALL,
+        li(A0, 0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0u8; 16]);
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(0));
+    let word =
+        |a: u32| u32::from_le_bytes(m.state.mem[a as usize..a as usize + 4].try_into().unwrap());
+    assert_eq!(m.state.regs[T0 as usize] as u32, DEFAULT_OSD_CONFIG);
+    assert_eq!((DEFAULT_OSD_CONFIG >> 16) & 31, 1, "English");
+    assert_eq!(word(DATA + 8), 0x55, "the stored value comes back");
 }
 
 /// `Deci2Call` (D103): no DECI2 host on a retail console, every operation

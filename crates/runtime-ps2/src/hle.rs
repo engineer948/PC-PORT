@@ -63,6 +63,16 @@ pub const SYS_GET_ENTRY_ADDRESS: i32 = 91;
 /// -1 and programs skip their debug output (D103). Answering 0 made a
 /// program wait forever for a send to complete.
 pub const SYS_DECI2_CALL: i32 = 124;
+/// `SetOsdConfigParam(ConfigParam *)` / `GetOsdConfigParam(ConfigParam *)`
+/// (`0x4A`/`0x4B`): the console's system settings word (D115).
+pub const SYS_SET_OSD_CONFIG: i32 = 74;
+pub const SYS_GET_OSD_CONFIG: i32 = 75;
+/// Default `ConfigParam` (ps2sdk `osd_config.h` bit layout, facts only): 4:3
+/// screen, RGB, non-Japanese (bit 4), OSD version 2 (bits 13–15), English
+/// (language 1, bits 16–20), GMT. Programs that read 0 see Japanese.
+pub const DEFAULT_OSD_CONFIG: u32 = 1 << 4 | 2 << 13 | 1 << 16;
+/// `sceSifStopDma()` (`0x6B`): SIF DMA always finishes at once in the HLE.
+pub const SYS_SIF_STOP_DMA: i32 = 107;
 /// Kernel (kseg0) address of the HLE's syscall table: one word per number,
 /// 0 = the HLE's built-in call (D100). Handlers outside the program's code
 /// (kernel code a program copied into kernel RAM, as ps2sdk's kernel patches
@@ -154,6 +164,8 @@ pub struct HleState {
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
+    /// `SetOsdConfigParam` value; `None` = [`DEFAULT_OSD_CONFIG`] (D115).
+    pub osd_config: Option<u32>,
     /// `argv` for `main`, written into `SetupThread`'s argument block (D108).
     pub boot_argv: Vec<Vec<u8>>,
     /// `SetSyscall` was called: [`SYSCALL_TABLE`] in guest RAM is consulted
@@ -437,6 +449,19 @@ fn syscall_inner(
             st.set_reg(rf, gpr(V0), 0);
         }
         SYS_DECI2_CALL => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
+        SYS_SET_OSD_CONFIG => {
+            hs.osd_config = Some(rd(st, st.reg(gpr(A0)) as u32));
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_GET_OSD_CONFIG => {
+            let v = hs.osd_config.unwrap_or(DEFAULT_OSD_CONFIG);
+            let p = st.reg(gpr(A0)) as u32;
+            for (k, b) in v.to_le_bytes().into_iter().enumerate() {
+                st.mem[(p.wrapping_add(k as u32) as u64 & mem_mask) as usize] = b;
+            }
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_SIF_STOP_DMA => st.set_reg(rf, gpr(V0), 0),
         SYS_GET_ENTRY_ADDRESS => {
             let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
             let v = if n < SYSCALL_TABLE_LEN {
@@ -595,6 +620,9 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SET_SYSCALL => Some("SetSyscall"),
         SYS_GET_ENTRY_ADDRESS => Some("GetEntryAddress"),
         SYS_DECI2_CALL => Some("Deci2Call"),
+        SYS_SET_OSD_CONFIG => Some("SetOsdConfigParam"),
+        SYS_GET_OSD_CONFIG => Some("GetOsdConfigParam"),
+        SYS_SIF_STOP_DMA => Some("sceSifStopDma"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }

@@ -1978,3 +1978,10 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - The IOP CPU cannot see EE RAM, so `sifcmd#23` queues an `EeRead` and blocks the thread (`Wait::EeRead`);
   `hle::drain_iop_output` (runs after SIF commands and every VSync, with EE RAM at hand) copies the bytes into IOP
   RAM and wakes the thread. Latency: until the next service point (UNVERIFIED against real SIF DMA timing).
+
+## D115 — 2026-12-24 — Get/SetOsdConfigParam (74/75) and sceSifStopDma (107)
+- `GetOsdConfigParam` writes the stored settings word, default `DEFAULT_OSD_CONFIG` = English, 4:3, RGB, OSD
+  version 2, GMT (ps2sdk `osd_config.h` layout, facts only); before, programs read whatever was in their buffer
+  (0 = Japanese). `SetOsdConfigParam` stores it; `sceSifStopDma` returns 0 (SIF DMA always completes at once).
+- **Effect:** TyraCraft now takes another path through its menus: with the same pad script its world seed is
+  2123327254 (was 2024900272) — reference frames at VSync 2800 changed; the world still loads.
