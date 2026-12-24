@@ -2052,3 +2052,13 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - Result: TyraCraft `vif_vu1` 10.2–10.6 → 6.5–6.8 ms/VSync (loaded machine, ≈1.55×), frame and report identical.
   3× needs blocks compiled to C (vf lanes in locals, dead flags/lanes removed by the compiler). Rejected:
   dest-mask specialised handlers (~20 % slower), forced inlining of soft-float (noise).
+
+## D119 — 2026-12-24 — EE boot Status / EIE model; fromSPR destination chain; sceCdSC
+- Programs and started threads begin with COP0 Status 0x70030C11 (what a loader leaves on a real PS2); EI/DI
+  toggle EIE (interpreter + lifter); INTC/DMA-end handlers and SIF packets wait while IE/EIE is off or EXL/ERL is
+  set and run once per pending cause at EI (device state keeps going; the idle loop always takes interrupts).
+  Before, Status 0 made a disc's thread-start wrapper skip StartThread (stuck first screen).
+- fromSPR (DMA 8) chain mode is a destination chain (tags in the scratchpad, ADDR = RAM destination).
+- sceCdSC: -9 → 0x0226, -13/-12 → 1, others 0. Debug: `PCPORT_WATCH=<hex>` logs writes to one RAM word.
+- Result: the owner's disc reaches its main menu and accepts the pad; after "New Game" it waits — next: wire libsd
+  (SetParam/SetAddr/SetSwitch/GetAddr/GetSwitch/VoiceTrans) to `spu2.rs` so NAX/ENDX advance.

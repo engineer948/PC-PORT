@@ -15,11 +15,10 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
 - GUI (D101): game list + Play (`pc-port play <dir>`), empty output → `~/PC-PORT Games/<name>`. Never opened here.
 - TyraCraft: ~15 FPS even with Vulkan (owner). Software profile/VSync: GS 74 ms, VIF/VU1 14 ms, EE native 13 ms.
 ## ORDER
-0. **Merged today:** D110 GS thread, D111 native per-instruction cost (11.7 → ~5.5 ms/VSync), D112 VU block engine
-   (≈1.55×), D114 SIO2. TyraCraft (software GS) ≈101 → ≈59 ms/VSync, frame identical. **Agents may be running**
-   (worktrees under `.claude/worktrees/`, based on this branch): D119+ disc boot blocker, D120 parallel software GS
-   rasterizer, D121 native -O2/direct calls. On "stop": TaskStop all, keep worktrees; on "devam et": SendMessage
-   them. Merge = cherry-pick, tests, mutation check, TyraCraft frame of the same build.
+0. **Merged today:** D110 GS thread, D111 native cost, D112 VU blocks, D114 SIO2, D119 boot Status/fromSPR (disc
+   reaches its main menu). **Stopped agents (usage limit), worktrees kept under `.claude/worktrees/`:** D120
+   parallel software GS rasterizer, D121 native -O2/direct calls — check `git -C <wt> log origin/<branch>..` and
+   resume or redo. **Next for the disc:** libsd → spu2 voice model (NAX/ENDX advance), memory-card save flow.
 1. **Owner's own commercial disc** (owner copied it into the container under `/home/node/games/` — ELF + ISO; it
    never goes into the repo, and no name, serial, string or screenshot of it may appear in commits or docs): run the
    ELF with `--cd <iso> --native --cc gcc --native-dir /home/node/gwork/native --stop-at-vsync 4000 --save-dir
