@@ -88,11 +88,27 @@ fn state(r: &mut Rng, c: u8, out: &mut Vec<(u8, u64)>) {
         | r.below(4) << 17;
     out.push((reg::TEST_1 + c, test));
     out.push((reg::ALPHA_1 + c, r.next() & 0xFF_0000_00FF));
+    texture(r, c, out);
+}
+
+/// TEX0 (often with a CLUT load), TEX1 and CLAMP of context `c`.
+fn texture(r: &mut Rng, c: u8, out: &mut Vec<(u8, u64)>) {
     let tpsm = r.pick(&[
         0u64, 0, 1, 2, 0x0A, 0x13, 0x13, 0x14, 0x14, 0x1B, 0x24, 0x2C, 0x30,
     ]);
     let off = r.below(32);
-    let tbp = page(r) * 32 + r.pick(&[0, 0, off]);
+    // Textures and CLUTs mostly away from the frame and Z pages.
+    let tp = if r.chance(3) {
+        page(r)
+    } else {
+        r.pick(&[20, 24, 28])
+    };
+    let tbp = tp * 32 + r.pick(&[0, 0, off]);
+    let cp = if r.chance(2) {
+        page(r)
+    } else {
+        r.pick(&[21, 25])
+    };
     let tex0 = tbp
         | r.pick(&[1u64, 2, 4]) << 14
         | tpsm << 20
@@ -100,7 +116,7 @@ fn state(r: &mut Rng, c: u8, out: &mut Vec<(u8, u64)>) {
         | r.range_tw() << 30
         | r.below(2) << 34
         | r.below(4) << 35
-        | (page(r) * 32 + r.below(4) * 4) << 37
+        | (cp * 32 + r.below(4) * 4) << 37
         | r.pick(&[0u64, 2, 0x0A]) << 51
         | r.below(32) << 56
         | r.below(6) << 61;
@@ -180,9 +196,15 @@ fn stream(r: &mut Rng) -> Vec<[u8; 16]> {
     for _ in 0..16 + r.below(24) {
         let mut w = Vec::new();
         match r.below(12) {
-            0..=2 => {
+            0 => {
                 let c = r.below(2) as u8;
                 state(r, c, &mut w)
+            }
+            1..=2 => {
+                // Texture only: primitives before and after can share a
+                // segment, with a CLUT load in between.
+                let c = r.below(2) as u8;
+                texture(r, c, &mut w)
             }
             3 => {
                 // Host→local image (then the IMAGE data packet below).
@@ -245,7 +267,7 @@ fn stream(r: &mut Rng) -> Vec<[u8; 16]> {
 /// A `Gs` with random VRAM and CLUT.
 fn base(r: &mut Rng) -> Gs {
     let mut gs = Gs::default();
-    for v in gs.vram.iter_mut().take(20 * 2048) {
+    for v in gs.vram.iter_mut().take(32 * 2048) {
         *v = r.next() as u32;
     }
     for c in gs.clut.iter_mut() {
@@ -333,4 +355,95 @@ fn band_workers_match_the_serial_renderer() {
 fn band_workers_match_the_serial_renderer_upscaled() {
     check(6, 2, 0x5EED_0002);
     check(2, 4, 0x5EED_0004);
+}
+
+/// Feeds one batch with several band workers (every segment parallel) and
+/// returns the GS; the serial renderer must give the same state.
+fn batch(writes: &[(u8, u64)]) -> Gs {
+    let mut s = Vec::new();
+    ad(&mut s, writes);
+    let mut serial = Gs::default();
+    serial.set_draw_threads(1);
+    serial.gif_qwords(&s);
+    let mut par = Gs::default();
+    par.set_draw_threads(4);
+    par.set_draw_min_work(0);
+    par.gif_qwords(&s);
+    assert!(
+        par == serial,
+        "band workers differ from the serial renderer"
+    );
+    let mut rev = Gs::default();
+    rev.set_draw_threads(4);
+    rev.set_draw_min_work(0);
+    rev.set_draw_reversed(true);
+    rev.gif_qwords(&s);
+    assert!(
+        rev == serial,
+        "reversed stripes differ from the serial renderer"
+    );
+    par
+}
+
+/// 64×64 CT32 frame at page 0, no Z, full scissor.
+fn frame_at_page_0() -> Vec<(u8, u64)> {
+    vec![
+        (reg::FRAME_1, 1 << 16),
+        (reg::SCISSOR_1, 63 << 16 | 63 << 48),
+        (reg::XYOFFSET_1, 0),
+        (reg::TEST_1, 0),
+    ]
+}
+
+/// A sprite over the whole 64×64 frame, UV from `uv0` to `uv1`.
+fn sprite(prim_attrs: u64, rgba: u64, uv0: u64, uv1: u64) -> Vec<(u8, u64)> {
+    vec![
+        (reg::PRIM, 6 | prim_attrs),
+        (reg::RGBAQ, rgba),
+        (reg::UV, uv0),
+        (reg::XYZ2, 0),
+        (reg::UV, uv1),
+        (reg::XYZ2, (64 * 16) | ((64 * 16) << 16)),
+    ]
+}
+
+#[test]
+fn clut_load_waits_for_pending_draws_into_its_page() {
+    let mut w = frame_at_page_0();
+    w.extend(sprite(0, 0x8012_3456, 0, 0));
+    // PSMT8 texture, CLUT from block 0 (the frame just drawn), CLD = 1.
+    w.push((reg::TEX0_1, 0x13 << 20 | 1 << 61));
+    let gs = batch(&w);
+    assert!(
+        gs.clut[..256].iter().all(|&c| c == 0x8012_3456),
+        "{:x?}",
+        &gs.clut[..4]
+    );
+}
+
+#[test]
+fn render_to_texture_in_one_batch_samples_the_new_pixels() {
+    let mut w = frame_at_page_0();
+    // Rows 0..31 red, 32..63 green.
+    w.extend(sprite(0, 0x8000_00FF, 0, 0));
+    w.push((reg::SCISSOR_1, 63 << 16 | 32 << 32 | 63 << 48));
+    w.extend(sprite(0, 0x8000_FF00, 0, 0));
+    // Second pass: frame at page 8, textured (DECAL, UV) from page 0,
+    // upside down: row y samples texel row 63 - y (another stripe).
+    w.push((reg::SCISSOR_1, 63 << 16 | 63 << 48));
+    w.push((reg::FRAME_1, 8 | 1 << 16));
+    w.push((reg::TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35));
+    w.extend(sprite(
+        1 << 4 | 1 << 8,
+        0x8080_8080,
+        (64 * 16) << 16,
+        64 * 16,
+    ));
+    let gs = batch(&w);
+    let at = |x, y| {
+        gs.vram[pc_port_gpu_ps2::mem::locate(0, 8 * 2048, 1, x, y)
+            .unwrap()
+            .word]
+    };
+    assert_eq!((at(10, 5), at(10, 50)), (0x8000_FF00, 0x8000_00FF));
 }

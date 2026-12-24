@@ -466,7 +466,7 @@ impl Gs {
             return;
         }
         let t = self.tick();
-        self.bands.flush(&mut self.vram, &self.clut);
+        self.bands.flush(&mut self.vram);
         if let (Some(t), Some(g)) = (t, self.timing.as_mut()) {
             g.draw += t.elapsed();
         }
@@ -506,10 +506,7 @@ impl Gs {
             reg::XYZF3 => self.vertex(v, false, true),
             reg::TEX0_1 | reg::TEX0_2 => {
                 if self.clut_due(v) {
-                    self.flush_draws();
-                    let t = self.tick();
                     self.clut_load(v);
-                    self.tock(t, false);
                 }
             }
             reg::TEX2_1 | reg::TEX2_2 => {
@@ -518,10 +515,7 @@ impl Gs {
                 let m = 0x3F << 20 | 0x7FF_FFFF << 37;
                 self.regs[t0] = (self.regs[t0] & !m) | (v & m);
                 if self.clut_due(self.regs[t0]) {
-                    self.flush_draws();
-                    let t = self.tick();
                     self.clut_load(self.regs[t0]);
-                    self.tock(t, false);
                 }
             }
             // SIGNAL / LABEL: ID bits selected by the mask (upper word)
@@ -709,10 +703,18 @@ impl Gs {
             self.unsupported.clut_csm2 += 1;
             return;
         }
+        // Pending band primitives keep their own CLUT snapshots; only a
+        // load from a page they write must wait for them (D120).
+        if self.bands.clut_load_waits(bits(t0, 37, 14) as u32) {
+            self.flush_draws();
+        }
+        let t = self.tick();
         if let Some(other) = xfer::load_clut(&self.vram, &mut self.clut, t0) {
             self.note_format(other);
         }
+        self.bands.clut_changed();
         self.push_op(GsOp::Clut { tex0: t0 });
+        self.tock(t, false);
     }
 
     /// The CLD decision of a TEX0/TEX2 write: whether [`Gs::clut_load`]

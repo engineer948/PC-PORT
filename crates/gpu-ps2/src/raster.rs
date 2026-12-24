@@ -89,46 +89,44 @@ fn atomic_view(v: &mut [u32]) -> &[AtomicU32] {
 /// log2 of the band stripe height in rows.
 pub(crate) const STRIPE_LOG: u32 = 4;
 
-/// The rows one band worker draws: stripes of 16 rows (aligned to y = 0)
-/// dealt round-robin to `parts` workers. Every GS block is 8 or 16 rows
-/// high and aligned, and pixels that share a memory word lie in one block
-/// row group, so a word is only ever touched by one worker (`par.rs`).
+/// The rows a band worker draws: `lo..=hi`. Band workers get whole 16-row
+/// stripes (aligned to y = 0): every GS block is 8 or 16 rows high and
+/// aligned, and pixels that share a memory word lie in one block, so a word
+/// is only ever touched by one worker (`par.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rows {
-    pub(crate) part: u32,
-    pub(crate) parts: u32,
+    pub(crate) lo: i32,
+    pub(crate) hi: i32,
 }
 
 impl Rows {
     /// Every row (the serial renderer).
-    pub(crate) const ALL: Rows = Rows { part: 0, parts: 1 };
+    pub(crate) const ALL: Rows = Rows {
+        lo: 0,
+        hi: i32::MAX,
+    };
 
-    /// Whether row `y` (≥ 0) is drawn.
-    #[inline]
-    fn owns(self, y: i32) -> bool {
-        self.parts == 1 || (y as u32 >> STRIPE_LOG) % self.parts == self.part
+    /// Stripe `s` (rows 16 s ..= 16 s + 15).
+    pub(crate) fn stripe(s: u32) -> Rows {
+        let lo = (s << STRIPE_LOG) as i32;
+        Rows {
+            lo,
+            hi: lo + (1 << STRIPE_LOG) - 1,
+        }
     }
 
-    /// Calls `f(a, b)` for every maximal run a..=b of drawn rows inside
-    /// lo..=hi (lo ≥ 0), top to bottom.
+    /// Whether row `y` is drawn.
+    #[inline]
+    fn owns(self, y: i32) -> bool {
+        y >= self.lo && y <= self.hi
+    }
+
+    /// Calls `f(a, b)` for the drawn rows a..=b inside lo..=hi, if any.
     #[inline]
     fn runs(self, lo: i32, hi: i32, mut f: impl FnMut(i32, i32)) {
-        if lo > hi {
-            return;
-        }
-        if self.parts == 1 {
-            f(lo, hi);
-            return;
-        }
-        let first = lo as u32 >> STRIPE_LOG;
-        let mut s = first + (self.part + self.parts - first % self.parts) % self.parts;
-        loop {
-            let a = lo.max((s << STRIPE_LOG) as i32);
-            if a > hi {
-                return;
-            }
-            f(a, hi.min(((s + 1) << STRIPE_LOG) as i32 - 1));
-            s += self.parts;
+        let (a, b) = (lo.max(self.lo), hi.min(self.hi));
+        if a <= b {
+            f(a, b);
         }
     }
 }
