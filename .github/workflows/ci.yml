@@ -76,8 +76,19 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
+      # --no-fail-fast runs every test binary; on failure the failing test
+      # names and panic lines become annotations (readable through the
+      # public API without a login, unlike job logs).
       - name: Test
-        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked --no-fail-fast --features pc-port/gamepad,pc-port/audio,pc-port/gui 2>&1 | tee test.log; then
+            grep -E "^test .* FAILED$|panicked at|^---- .* stdout ----$" test.log | head -40 | while IFS= read -r line; do
+              echo "::error title=test failure::${line//%/%25}"
+            done
+            exit 1
+          fi
 
   # Fedora: build and test with the distribution's own Rust and clang
   # packages (no rustup), inside the official Fedora container image.
