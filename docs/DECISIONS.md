@@ -2028,3 +2028,27 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - Run report: `iop_threads` (id, entry, priority, state incl. what it waits for, saved pc) at the end of the run.
 - `PCPORT_TRACE_IOP=1` additionally logs timrman calls and the first 3000 IOP library calls (library#number,
   thread id, interrupt context, a0/a1).
+
+## D110 — 2026-12-24 — The GS on its own thread, pipelined with EE/VU (bit-identical)
+- `gpu-ps2::pipe::GsPipe`: the `Gs` behind `Arc<Mutex>` + optional worker thread; GIF data in 4096-qword batches
+  over a `sync_channel(64)` (back-pressure); commands run strictly in order, so the `Gs` passes through exactly the
+  single-threaded states. Guest-visible answers of GIF data (SIGNAL/FINISH → CSR/INTC, SIGLBLID) come from
+  `gpu-ps2::front::GifFront` on the EE side (same GIFtag walk), so the EE never waits for drawing; local→host is
+  only counted (no GS data reaches EE RAM).
+- Sync points (`GsPipe::lock` drains): `frame()`, reports, scale/filter/profile/reference switches, Vulkan attach.
+  `request()` runs a closure at the queue position without waiting (`Session::request_frame`); the window shows
+  each frame one chunk later. Vulkan: `GsFlush` is `Send` and queued at chunk ends; `HwGs` (not `Send`) lives in a
+  CLI thread-local on the GS thread (compile-checked only; CI lavapipe is the first real test).
+- On by default in run/probe/MCP; `PCPORT_GS_THREAD=0` = off; profile rows `gs_thr_*` = parallel worker time.
+- TyraCraft: frames and report identical threaded vs not; ≈101 → ≈79 ms/VSync with the software renderer, whose
+  rasterizer is now the critical path; Vulkan estimate ≈ max(CPU 23, GPU 35) ms instead of their sum.
+
+## D112 — 2026-12-24 — VU block engine: straight-line runs with timing resolved per entry state
+- `Vu::run` executes blocks (up to a branch + delay slot, the pair after an E bit, a stopping pair, 96 pairs) cached
+  per start pc; raw words are checked once per run. A block's D95 stalls depend only on its entry state (ready
+  cycles of vf lanes read by its first three pairs, a pending FDIV); per key the timing is simulated once and
+  compiled into fn-pointer steps (decode-cache handlers, clock steps before DIV/CLIP/clip-flag pairs, land-Q steps,
+  final clock and vf ready cycles). `step()` and the oracle are unchanged.
+- Result: TyraCraft `vif_vu1` 10.2–10.6 → 6.5–6.8 ms/VSync (loaded machine, ≈1.55×), frame and report identical.
+  3× needs blocks compiled to C (vf lanes in locals, dead flags/lanes removed by the compiler). Rejected:
+  dest-mask specialised handlers (~20 % slower), forced inlining of soft-float (noise).
