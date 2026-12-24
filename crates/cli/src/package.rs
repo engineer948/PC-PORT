@@ -1522,7 +1522,13 @@ mod tests {
         o.zip = true;
         let (r, _) = build(&o).unwrap();
         let zp = PathBuf::from(r.zip.unwrap());
-        assert_eq!(zp, PathBuf::from(format!("{}.zip", f.out.display())));
+        // The report gives the canonical path (`\\?\` on Windows, `/private`
+        // temp folders on macOS): compare canonical forms.
+        let want = PathBuf::from(format!("{}.zip", f.out.display()));
+        assert_eq!(
+            std::fs::canonicalize(&zp).unwrap(),
+            std::fs::canonicalize(&want).unwrap()
+        );
         let mut z = zip::ZipArchive::new(std::fs::File::open(&zp).unwrap()).unwrap();
         let names: Vec<String> = (0..z.len())
             .map(|i| z.by_index(i).unwrap().name().to_string())
