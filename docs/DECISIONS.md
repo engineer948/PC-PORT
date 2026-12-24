@@ -2075,3 +2075,11 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - `PCPORT_GS_THREADS` (1 = serial; default min(cores, 4)); segments under 4096 estimated pixels draw serially.
 - TyraCraft 2800 VSyncs: `gs_thr_draw` 157 → 52 s (4 threads), frame identical; whole run ≈171 → ≈70 s.
 - Rejected: fixed row shares per thread (stragglers: 6 threads slower than 4); stepped Gouraud/Z division (slower).
+
+## D123 — 2026-12-24 — Progress window while the native library builds before play
+- A window run (launcher, `play`, `--window`) that has to build the native library shows a small egui window
+  (progress from the build's `native:` lines: "N to compile", "compiled i/N parts", "linking"); the build runs on
+  a worker thread; the window opens only on a real build, never on a cache hit. Cancel quits (compiled parts stay
+  cached, D87). The main thread reloads the library from the cache afterwards (it cannot cross threads; the code
+  is lifted twice, seconds). Without `gui`, without a display, or headless: unchanged; a first stderr line always
+  says a build after an update takes a few minutes. Untested here (no display); macOS second event loop unchecked.
