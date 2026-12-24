@@ -12,6 +12,9 @@ mod reference;
 #[path = "interp_fast.rs"]
 mod fast;
 
+#[path = "interp_block.rs"]
+mod block;
+
 /// 1.0 as a float bit pattern (vf0.w).
 const ONE: u32 = 0x3F80_0000;
 /// vf0 = (0, 0, 0, 1.0); reads always give this, writes are dropped.
@@ -138,6 +141,25 @@ pub struct Vu {
     /// every fetch (so direct writes to `micro` never need invalidation).
     /// Host-side cache: ignored by `==` and `Debug`.
     decoded: DecodeCache,
+    /// Blocks with resolved timing used by [`Vu::run`] (D112). Host-side
+    /// cache like `decoded`.
+    blocks: BlockSlot,
+}
+
+/// [`block::BlockCache`] ignored by `==` and `Debug`.
+#[derive(Clone, Default)]
+struct BlockSlot(block::BlockCache);
+
+impl PartialEq for BlockSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for BlockSlot {}
+impl std::fmt::Debug for BlockSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlockCache")
+    }
 }
 
 /// Pipeline footprint of a pair (D95), precomputed at decode.
@@ -324,6 +346,7 @@ impl Vu {
             data: vec![0; n],
             gif_out: Vec::new(),
             decoded: DecodeCache::default(),
+            blocks: BlockSlot::default(),
         }
     }
 
@@ -453,12 +476,35 @@ impl Vu {
     /// microprogram or on an unimplemented/reserved instruction (the unit
     /// stays at that pc, `running` stays true).
     pub fn run(&mut self, max_steps: u64) -> Stop {
-        // The cache is taken out for the run so a decoded pair can be
-        // borrowed while the handlers mutate the unit (D105).
+        // The caches are taken out for the run so a decoded pair or block
+        // can be borrowed while the handlers mutate the unit (D105).
         let mut cache = std::mem::take(&mut self.decoded.0);
         self.size_cache(&mut cache);
+        let mut blocks = std::mem::take(&mut self.blocks.0);
+        blocks.begin_run(self.micro.len() / 8);
         let mut stop = Stop::StepLimit;
-        for _ in 0..max_steps {
+        let mut left = max_steps;
+        while left > 0 {
+            // A whole block when the pc sequence is the plain one (D112).
+            if !self.end_pending && self.npc == self.next_pc(self.pc) {
+                if let Some(b) = blocks.get(self, &mut cache, self.pc) {
+                    if b.len() as u64 <= left {
+                        let n = b.len() as u64;
+                        match self.run_block(b) {
+                            block::Exit::Continue => {
+                                left -= n;
+                                continue;
+                            }
+                            block::Exit::Ended => {
+                                stop = Stop::Ended;
+                                break;
+                            }
+                            block::Exit::Declined => {}
+                        }
+                    }
+                }
+            }
+            left -= 1;
             match self.step_cached(&mut cache) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -472,6 +518,7 @@ impl Vu {
             }
         }
         self.decoded.0 = cache;
+        self.blocks.0 = blocks;
         stop
     }
 
