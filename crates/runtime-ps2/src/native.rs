@@ -422,7 +422,8 @@ pub fn emit_native_program(
 /// `ctx->r_clk` before `pcp_ctx` exists. The generated code only passes
 /// side-effect-free `(uint64_t)vN` as `a`, so evaluating it twice is fine.
 /// `PCP_IS_DEV` is a superset of what the Rust `Devices` claim (top nibble
-/// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM.
+/// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM. Main RAM (top
+/// nibble 0) is ruled out by one compare first (D121).
 const BUS_EXE_PRELUDE_C: &str = r#"
 typedef struct pcp_rt pcp_rt;
 static pcp_rt *pcp_g_rt;
@@ -439,7 +440,8 @@ static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t
                              uint64_t a, unsigned n);
 static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
                           uint64_t a, uint64_t v, unsigned n);
-#define PCP_IS_DEV(a) ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u)
+#define PCP_IS_DEV(a) \
+    ((uint32_t)(a) >= 0x10000000u && ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u))
 #define PCP_BUS_LOAD(ctx, mem, mask, clk, a, n) \
     (PCP_IS_DEV(a) ? pcp_dev_load((mem), (mask), (clk), &(ctx)->r_clk_limit, (a), (n)) \
                    : pcp_load_le((mem), (mask), (a), (n)))

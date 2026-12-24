@@ -68,7 +68,10 @@ static inline uint64_t pcp_load_be(const uint8_t *mem, uint64_t mask, uint64_t a
 /* Little-endian hosts read and write an access that does not wrap around the
  * end of memory with one host access (D111); n is a constant at every call
  * site, so the memcpy is a single load or store. The byte loops below are the
- * reference and handle wrapping. */
+ * reference and handle wrapping. A naturally aligned access never wraps
+ * (memory is a power of two of at least n bytes); testing that first lets
+ * the C compiler drop the end check after the lifter's alignment trap
+ * check (D121). */
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define PCP_HOST_LE 1
@@ -80,7 +83,7 @@ static inline uint64_t pcp_load_le(const uint8_t *mem, uint64_t mask, uint64_t a
     unsigned i;
 #if PCP_HOST_LE
     uint64_t o = addr & mask;
-    if (o + (n - 1u) <= mask) {
+    if (((addr & (n - 1u)) == 0 && mask >= n - 1u) || o + (n - 1u) <= mask) {
         switch (n) {
         case 1: return mem[o];
         case 2: { uint16_t x; memcpy(&x, mem + o, 2); return x; }
@@ -101,7 +104,7 @@ static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint
     unsigned i;
 #if PCP_HOST_LE
     uint64_t o = addr & mask;
-    if (o + (n - 1u) <= mask) {
+    if (((addr & (n - 1u)) == 0 && mask >= n - 1u) || o + (n - 1u) <= mask) {
         switch (n) {
         case 1: mem[o] = (uint8_t)v; return;
         case 2: { uint16_t x = (uint16_t)v; memcpy(mem + o, &x, 2); return; }
