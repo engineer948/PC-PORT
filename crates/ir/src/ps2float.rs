@@ -512,6 +512,33 @@ mod tests {
         );
     }
 
+    /// D121: the closed form of the C helper `pcp_f_booth` (pcport_rt.h)
+    /// equals the reference for every 24-bit y and a spread of x (the C
+    /// helper itself is cross-checked in `difftest/tests/ps2float_c.rs`).
+    #[test]
+    fn booth_product_closed_form() {
+        let closed = |x: u64, y: u64| {
+            let t = y & x & 1;
+            x * y - if (y >> 1) & 1 == 1 { 2 - t } else { t }
+        };
+        for x in [0x80_0000, 0xAA_AAAB] {
+            for y in 0x80_0000..0x100_0000u64 {
+                assert_eq!(booth_product(x, y), closed(x, y), "{x:#x} {y:#x}");
+            }
+        }
+        let mut v: u64 = 7;
+        for _ in 0..200_000 {
+            v ^= v << 13;
+            v ^= v >> 7;
+            v ^= v << 17;
+            let (x, y) = (
+                0x80_0000 | (v & 0x7F_FFFF),
+                0x80_0000 | ((v >> 32) & 0x7F_FFFF),
+            );
+            assert_eq!(booth_product(x, y), closed(x, y), "{x:#x} {y:#x}");
+        }
+    }
+
     /// The Booth product never exceeds the exact one and differs from it
     /// only by lost low carries (a few units of 2^BOOTH_DROP).
     #[test]

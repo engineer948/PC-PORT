@@ -121,10 +121,15 @@ static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint
  * are small ints (|e| < 600, no overflow), everything else is unsigned. */
 #define PCP_F_SIGN UINT32_C(0x80000000)
 
+/* Index of the highest set bit of v != 0. */
 static inline int pcp_f_top(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return 63 - __builtin_clzll(v);
+#else
     int p = 63;
     while (!((v >> p) & 1u)) p--;
     return p;
+#endif
 }
 
 /* *fl gets 1 = underflow (packed as +-0), 2 = overflow (saturated), else 0
@@ -215,31 +220,15 @@ static inline uint32_t pcp_f_mulou(uint32_t a, uint32_t b) {
 }
 
 /* FPU multiplier significand product (D94, ps2float::booth_product): radix-4
- * Booth partial products of x in two's complement, columns below
- * PCP_F_BOOTH_DROP dropped (their carries are lost). */
-#define PCP_F_BOOTH_DROP 1
+ * Booth partial products of x in two's complement, column 0 dropped (its
+ * carry is lost), for 24-bit significands x, y. Closed form (D121): the
+ * digits sum to y, and every row i >= 1 (mag or -mag - 4^i, plus 4^i) has
+ * a zero bit 0, so only digit 0 = -2*y1 + y0 loses anything: its bit 0
+ * (positive digit: (y0 & x0)), or for a negative digit the row's bit 0 and
+ * the +1 (2 - (y0 & x0)). Exhaustive over y in tests (ps2float). */
 static inline uint64_t pcp_f_booth(uint64_t x, uint64_t y) {
-    uint64_t keep = ~((UINT64_C(1) << PCP_F_BOOTH_DROP) - 1), tot = 0;
-    int i;
-    for (i = 0; i < 13; i++) {
-        uint64_t b1 = (y >> (2 * i + 1)) & 1, b0 = (y >> (2 * i)) & 1;
-        uint64_t bm = i > 0 ? (y >> (2 * i - 1)) & 1 : 0;
-        uint64_t one = UINT64_C(1) << (2 * i), row, hot = 0, mag;
-        /* d = -2*b1 + b0 + bm in {-2..2}: magnitude and sign */
-        uint64_t pos = b0 + bm, neg = 2 * b1;
-        if (pos == neg) continue;
-        if (pos > neg) {
-            mag = ((pos - neg) * x) << (2 * i);
-            row = mag;
-        } else {
-            mag = ((neg - pos) * x) << (2 * i);
-            row = (UINT64_C(0) - mag) - one;
-            hot = one;
-        }
-        if ((hot & keep) == 0) hot = 0;
-        tot += (row & keep) + hot;
-    }
-    return tot;
+    uint64_t t = y & x & 1u;
+    return x * y - (((y >> 1) & 1u) ? 2u - t : t);
 }
 
 static inline uint32_t pcp_f_mulbf(uint32_t a, uint32_t b, uint32_t *fl) {
