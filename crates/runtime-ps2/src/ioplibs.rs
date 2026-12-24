@@ -35,6 +35,9 @@ const TIMRMAN: [u8; 8] = lib_key(b"timrman");
 const LIBSD: [u8; 8] = lib_key(b"libsd");
 const SIO2MAN: [u8; 8] = lib_key(b"sio2man");
 const SECRMAN: [u8; 8] = lib_key(b"secrman");
+/// The version our HLE cdvdman reports (`sceCdSC(-9)`, D119): 2.38, the
+/// version of ps2sdk's open cdvdman.
+pub(crate) const CDVDMAN_VERSION: u16 = 0x0226;
 
 /// Longest formatted output / format string / C string handled.
 const MAX_FORMAT_OUT: usize = 4096;
@@ -1208,6 +1211,15 @@ impl HleIop {
                 let old = std::mem::replace(&mut cpu.cd_callback, a(0));
                 Some(Ret::V(old))
             }
+            // sceCdSC(code, param *) (D119), codes from ps2sdk's cdvdman
+            // (facts only): -9 = the driver's module version, -13 = boot-mode
+            // media setup done, -12 = media mode matches the disc; every other
+            // code answers 0 like the driver's default case.
+            50 => match a(0) as i32 {
+                -9 => v(CDVDMAN_VERSION as i32),
+                -13 | -12 => v(1),
+                _ => v(0),
+            },
             75 => v(1), // sceCdMmode
             _ => None,
         }

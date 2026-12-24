@@ -171,6 +171,13 @@ pub struct HleState {
     /// `SetSyscall` was called: [`SYSCALL_TABLE`] in guest RAM is consulted
     /// before the built-in calls (D100, `crate::syscall`).
     pub user_syscalls: bool,
+    /// Interrupt work (DMA-end handlers, SIF packets, due INTC causes) was
+    /// held back because the running code had interrupts disabled; it runs
+    /// at the first service point with them enabled again (D119).
+    pub irq_deferred: bool,
+    /// INTC causes raised while interrupts were disabled; their handlers
+    /// run once when they are enabled again (D119).
+    pub deferred_causes: u32,
 }
 
 /// One `AddDmacHandler` registration.
@@ -586,6 +593,10 @@ pub fn drain_iop_output(
     }
     // RPC return data / RPC_RDATA: instant IOP -> EE DMA.
     for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
+        if crate::iop::trace_enabled() {
+            let head = &data[..data.len().min(64)];
+            eprintln!("[iop] ee write {addr:#010x} len {} {head:02x?}", data.len());
+        }
         for (k, b) in data.iter().enumerate() {
             let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
             st.mem[a as usize] = *b;

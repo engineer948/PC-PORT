@@ -59,6 +59,11 @@ pub const RAM_SIZE: u64 = 32 << 20;
 /// Initial stack pointer (top of RAM minus a small red zone). Real ps2sdk
 /// programs set their own stack through the kernel; this is only a default.
 pub const INITIAL_SP: u64 = RAM_SIZE - 0x100;
+/// COP0 Status a program starts with (D119): user mode (KSU 2) with IE, the
+/// INTC and DMAC interrupt lines (IM2, IM3), EIE + EDI (EI/DI usable) and
+/// COP0..2 usable — the value a loader leaves a launched ELF with on a real
+/// PS2. Libraries test IE / EIE before entering critical sections.
+pub const INITIAL_STATUS: u32 = 0x7003_0C11;
 /// Maximum recorded hits of [`Machine::run_interp_traced`].
 pub const MAX_TRACE: usize = 100_000;
 pub use hle::{MAX_STDOUT, MAX_UNIMPLEMENTED};
@@ -181,6 +186,11 @@ impl Machine {
         state.set_reg(&rf, NPC, entry.wrapping_add(4) as u64);
         state.set_reg(&rf, DS, 0);
         state.set_reg(&rf, gpr(SP), INITIAL_SP);
+        state.set_reg(
+            &rf,
+            pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS),
+            INITIAL_STATUS as u64,
+        );
         Ok(Machine {
             rf,
             mm,
@@ -535,11 +545,10 @@ pub fn interp_loop(
             }
             continue;
         }
-        // Interrupts due now (VSync, D44), between two instructions.
-        if hs.intc.clock >= next_event(hs) {
-            match service_interrupts(image, mm, rf, st, hs, out)
-                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
-            {
+        // Interrupts due now (VSync, D44), between two instructions; held
+        // back while the program has them disabled (D119).
+        if hs.irq_deferred || hs.intc.clock >= next_event(hs) {
+            match service_enabled(image, mm, rf, st, hs, out) {
                 Ok(n) => steps += n,
                 Err(o) => return (LoopEnd::Done(o), steps),
             }
@@ -569,7 +578,7 @@ pub fn interp_loop(
                     Ok((_, n)) => steps += n,
                     Err(o) => return (LoopEnd::Done(o), steps),
                 }
-                match deliver_iop_packets(image, mm, rf, st, hs, out)
+                match deliver_if_enabled(image, mm, rf, st, hs, out)
                     .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
                 {
                     Ok(n) => steps += n,
@@ -600,11 +609,15 @@ pub fn interp_loop(
         }
         // DMA-end interrupts of transfers this instruction finished (D55).
         if hs.devices.dma_irq != 0 {
-            match dma_end_interrupts(image, mm, rf, st, hs, out)
-                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
-            {
-                Ok(n) => steps += n,
-                Err(o) => return (LoopEnd::Done(o), steps),
+            if interrupts_enabled(st) {
+                match dma_end_interrupts(image, mm, rf, st, hs, out)
+                    .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
+                {
+                    Ok(n) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
+                }
+            } else {
+                hs.irq_deferred = true;
             }
         }
         if stop(st) {
@@ -612,6 +625,86 @@ pub fn interp_loop(
         }
     }
     (LoopEnd::Done(Outcome::StepLimit), steps)
+}
+
+/// Whether the running code takes interrupts (D119): COP0 Status has IE and
+/// EIE set and neither EXL nor ERL. `DI` clears EIE, so a program's
+/// critical sections are not entered by interrupt handlers or SIF packets.
+pub fn interrupts_enabled(st: &GuestState) -> bool {
+    let s = st.reg(pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS)) as u32;
+    s & 1 != 0 && s & pc_port_arch_mips::STATUS_EIE != 0 && s & 6 == 0
+}
+
+/// A service point (D44, D119): with interrupts enabled, the held-back
+/// DMA-end handlers and SIF packets run, then the interrupts due now (with
+/// the thread switch); with them disabled everything waits
+/// ([`hle::HleState::irq_deferred`]). Returns handler instructions.
+pub fn service_enabled(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    if !interrupts_enabled(st) {
+        // The device side (VSync, I_STAT, IOP time) goes on; handlers wait.
+        hs.irq_deferred = true;
+        if hs.intc.clock >= next_event(hs) {
+            return service_interrupts_as(image, mm, rf, st, hs, out, false);
+        }
+        return Ok(0);
+    }
+    let mut steps = take_deferred(image, mm, rf, st, hs, out)?;
+    if hs.intc.clock >= next_event(hs) {
+        steps += service_interrupts_as(image, mm, rf, st, hs, out, true)?;
+    }
+    Ok(steps + schedule(image, mm, rf, st, hs, out)?)
+}
+
+/// Runs what waited for interrupts to be enabled (D119): DMA-end
+/// handlers, SIF packets, then the handlers of the INTC causes raised
+/// meanwhile (once per cause, like a pending I_STAT bit).
+fn take_deferred(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    if hs.devices.dma_irq != 0 {
+        steps += dma_end_interrupts(image, mm, rf, st, hs, out)?;
+    }
+    if !std::mem::take(&mut hs.irq_deferred) {
+        return Ok(steps);
+    }
+    if !hs.iop.pending.is_empty() {
+        steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+    }
+    let causes = std::mem::take(&mut hs.deferred_causes);
+    for cause in (0..32).filter(|c| causes & 1 << c != 0) {
+        steps += intc_handlers(image, mm, rf, st, hs, out, cause)?;
+    }
+    Ok(steps)
+}
+
+/// [`deliver_iop_packets`] after a syscall, held back while interrupts are
+/// disabled (D119).
+pub fn deliver_if_enabled(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    if !interrupts_enabled(st) {
+        hs.irq_deferred |= !hs.iop.pending.is_empty();
+        return Ok(0);
+    }
+    deliver_iop_packets(image, mm, rf, st, hs, out)
 }
 
 /// Clock of the next interrupt event: VSync/INTC (D44) or a timer (D64).
@@ -644,14 +737,18 @@ pub fn schedule(
             return Ok(steps);
         }
         hs.intc.clock = hs.intc.clock.max(next_event(hs));
-        steps += service_interrupts(image, mm, rf, st, hs, out)?;
+        // Idle: nothing runs, interrupts are taken (D119).
+        steps += take_deferred(image, mm, rf, st, hs, out)?;
+        steps += service_interrupts_as(image, mm, rf, st, hs, out, true)?;
     }
     Err(deadlock(st))
 }
 
 /// Raises the interrupts due at the current clock (D44): VSync sets GS CSR
 /// VSINT/FIELD, every cause sets its I_STAT bit, and the enabled handlers of
-/// enabled causes run as nested calls `handler(cause, arg, 0)`.
+/// enabled causes run as nested calls `handler(cause, arg, 0)` — or, while
+/// the running code has interrupts disabled, once when it enables them
+/// again (D119; the device side happens now either way).
 pub fn service_interrupts(
     image: &CodeImage,
     mm: &MemModel,
@@ -659,6 +756,21 @@ pub fn service_interrupts(
     st: &mut GuestState,
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let enabled = interrupts_enabled(st);
+    service_interrupts_as(image, mm, rf, st, hs, out, enabled)
+}
+
+/// [`service_interrupts`] with the interrupt-enable state given: the idle
+/// loop (every thread waits) always takes interrupts.
+fn service_interrupts_as(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    enabled: bool,
 ) -> Result<u64, Outcome> {
     let mut steps = 0;
     // Delayed IOP completions due by now (D92 CD timing): data first, then
@@ -673,7 +785,11 @@ pub fn service_interrupts(
             }
             hs.iop.queue(d.packet);
         }
-        steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+        if enabled {
+            steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+        } else {
+            hs.irq_deferred = true;
+        }
     }
     // Timer events due by now (D64) join the device causes.
     hs.devices.sync_timers(hs.intc.clock);
@@ -700,27 +816,52 @@ pub fn service_interrupts(
             }
             hs.devices.prof_out(prof);
             if hs.iop.cpu.is_some() && !hs.iop.pending.is_empty() {
-                steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+                if enabled {
+                    steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+                } else {
+                    hs.irq_deferred = true;
+                }
             }
         }
         hs.devices.raise(cause);
-        for (addr, arg) in hs.intc.handlers_for(cause) {
-            let n = call_handler(
-                image,
-                mm,
-                rf,
-                st,
-                hs,
-                out,
-                addr,
-                [cause, arg, 0, 0],
-                HANDLER_MAX_STEPS,
-            )?;
-            hs.intc.clock += n;
-            steps += n;
-            if (hs.handler_ret as i32) < 0 {
-                break; // a negative return cancels the rest of the chain
-            }
+        if enabled {
+            steps += intc_handlers(image, mm, rf, st, hs, out, cause)?;
+        } else {
+            hs.deferred_causes |= 1 << cause;
+            hs.irq_deferred = true;
+        }
+    }
+    Ok(steps)
+}
+
+/// Runs the INTC handlers of `cause` as nested calls; a negative return
+/// value cancels the rest of the chain.
+fn intc_handlers(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    cause: u32,
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    for (addr, arg) in hs.intc.handlers_for(cause) {
+        let n = call_handler(
+            image,
+            mm,
+            rf,
+            st,
+            hs,
+            out,
+            addr,
+            [cause, arg, 0, 0],
+            HANDLER_MAX_STEPS,
+        )?;
+        hs.intc.clock += n;
+        steps += n;
+        if (hs.handler_ret as i32) < 0 {
+            break; // a negative return cancels the rest of the chain
         }
     }
     Ok(steps)

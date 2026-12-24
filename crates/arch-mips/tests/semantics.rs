@@ -2697,3 +2697,35 @@ mod vu_sem {
         }
     }
 }
+
+/// EI sets and DI clears Status.EIE (bit 16) and nothing else (D119), so a
+/// library's "DI, then spin until EIE reads 0" loop ends.
+#[test]
+fn ei_di_toggle_status_eie() {
+    use pc_port_arch_mips::{cop0, COP0_STATUS, STATUS_EIE};
+    let mut c = Cpu::new(&[
+        Op::Di,
+        Op::Mfc0 {
+            rt: V0,
+            rd: COP0_STATUS,
+        },
+        Op::Ei,
+        Op::Mfc0 {
+            rt: T0,
+            rd: COP0_STATUS,
+        },
+        Op::Ei,
+    ]);
+    let st = |c: &Cpu| c.st.regs[cop0(COP0_STATUS).0 as usize] as u32;
+    c.st.regs[cop0(COP0_STATUS).0 as usize] = 0x7003_0C11;
+    c.ok();
+    assert_eq!(st(&c), 0x7002_0C11);
+    c.ok();
+    assert_eq!(c.r(V0) as u32 & STATUS_EIE, 0);
+    c.ok();
+    assert_eq!(st(&c), 0x7003_0C11);
+    c.ok();
+    assert_eq!(c.r(T0) as u32 & STATUS_EIE, STATUS_EIE);
+    c.ok();
+    assert_eq!(st(&c), 0x7003_0C11, "EI twice keeps the other bits");
+}

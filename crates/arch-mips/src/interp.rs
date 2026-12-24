@@ -864,8 +864,21 @@ fn exec(m: &mut MemBus, st: &mut GuestState, op: &Op) -> Result<(), u32> {
         }
         Op::Syscall { .. } => return Err(TRAP_SYSCALL),
         Op::Break { .. } => return Err(TRAP_BREAK),
-        // No caches and no interrupts are modelled yet (DECISIONS D27).
-        Op::Sync { .. } | Op::NoEffect { .. } | Op::Ei | Op::Di => {}
+        // No caches are modelled (DECISIONS D27).
+        Op::Sync { .. } | Op::NoEffect { .. } => {}
+        // EI / DI set / clear Status.EIE (D119). UNVERIFIED corner: in user
+        // mode without Status.EDI the R5900 raises Coprocessor Unusable;
+        // here they always work (programs start with EDI set).
+        Op::Ei | Op::Di => {
+            let r = crate::cop0(crate::COP0_STATUS);
+            let s = st.reg(r) as u32;
+            let s = if *op == Op::Ei {
+                s | crate::STATUS_EIE
+            } else {
+                s & !crate::STATUS_EIE
+            };
+            st.regs[r.0 as usize] = s as u64;
+        }
         Op::TrapR { op, rs, rt, .. } => {
             let a = gpr(st, rs);
             let b = gpr(st, rt);

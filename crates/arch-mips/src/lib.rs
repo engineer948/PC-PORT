@@ -208,6 +208,9 @@ pub const FCR31_READ_MASK: u32 = 0x0083_C078;
 pub const FCR31_READ_ONES: u32 = 0x0100_0001;
 pub const COP0_COUNT: u8 = 9;
 pub const COP0_STATUS: u8 = 12;
+/// Status.EIE (bit 16), the master interrupt enable that `EI` sets and `DI`
+/// clears (D119).
+pub const STATUS_EIE: u32 = 0x0001_0000;
 
 /// Float patterns that exercise the FPU edge cases (see `ps2float`).
 const INTERESTING_FLOATS: [u32; 16] = [

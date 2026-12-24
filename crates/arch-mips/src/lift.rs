@@ -770,7 +770,20 @@ impl Lifter {
                 self.trap_now(TRAP_BREAK, at);
                 return Ok(false);
             }
-            Op::Sync { .. } | Op::NoEffect { .. } | Op::Ei | Op::Di => {}
+            Op::Sync { .. } | Op::NoEffect { .. } => {}
+            // Status.EIE (D119), as the oracle.
+            Op::Ei | Op::Di => {
+                let r = crate::cop0(crate::COP0_STATUS);
+                let s = self.b.get_reg(r, Ty::I32);
+                let v = if *op == Op::Ei {
+                    let m = self.k32(crate::STATUS_EIE);
+                    self.b.bin(BinOp::Or, s, m)
+                } else {
+                    let m = self.k32(!crate::STATUS_EIE);
+                    self.b.bin(BinOp::And, s, m)
+                };
+                self.b.set_reg(r, v);
+            }
             Op::TrapR { op, rs, rt, .. } => {
                 let a = self.gpr(rs);
                 let b = self.gpr(rt);

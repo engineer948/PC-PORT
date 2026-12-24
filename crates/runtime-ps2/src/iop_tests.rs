@@ -993,3 +993,17 @@ fn sif_set_dma_intr_copies_and_queues_the_callback() {
         assert_eq!(cpu.pending_isr.back(), Some(&(0x7000, [0x1234, 0, 0, 0])));
     });
 }
+
+/// `sceCdSC` (D119): -9 reports the driver version, -13 / -12 answer 1,
+/// unknown codes 0 (the driver's default case), and the import is no longer
+/// unimplemented.
+#[test]
+fn cdvdman_sc_answers_version_and_defaults() {
+    let mut iop = HleIop::default();
+    let sc = |iop: &mut HleIop, code: i32| direct(iop, b"cdvdman", 50, &[code as u32, 0x5000]);
+    assert_eq!(sc(&mut iop, -9), 0x0226);
+    assert_eq!(sc(&mut iop, -13), 1);
+    assert_eq!(sc(&mut iop, -12), 1);
+    assert_eq!(sc(&mut iop, -100), 0);
+    assert!(iop.unimplemented_imports.is_empty());
+}

@@ -18,7 +18,7 @@
 //! Guest data is embedded as C byte arrays (capped at [`MAX_EMBEDDED_BYTES`]).
 //! No text from the binary reaches the C source: only numbers.
 
-use crate::{INITIAL_SP, RAM_SIZE};
+use crate::{INITIAL_SP, INITIAL_STATUS, RAM_SIZE};
 use pc_port_arch_mips::isa::{self, Br1, Op};
 use pc_port_arch_mips::{discover, lift, MipsArch, TRAP_SYSCALL};
 use pc_port_codegen_c::{emit_module_with, fn_symbol, EmitOptions};
@@ -395,6 +395,7 @@ pub fn emit_native_program(
     let _ = writeln!(s, "#define PCP_RAM_SIZE {RAM_SIZE}u");
     let _ = writeln!(s, "#define PCP_ENTRY {:#x}u", image.entry as u32);
     let _ = writeln!(s, "#define PCP_INITIAL_SP UINT64_C({INITIAL_SP:#x})");
+    let _ = writeln!(s, "#define PCP_INITIAL_STATUS {INITIAL_STATUS:#x}u");
     let _ = writeln!(s, "#define PCP_TRAP_SYSCALL {TRAP_SYSCALL}u");
     let _ = writeln!(s, "#define PCP_EXIT_TRAP {EXIT_TRAP}");
     let _ = writeln!(s, "#define PCP_NREGS {}u", rf.len());
@@ -514,6 +515,7 @@ int main(void) {
     ctx.r_clk = 0;
     ctx.r_clk_limit = 0; /* the first service call sets the real limit */
     ctx.r_r29 = PCP_INITIAL_SP;
+    ctx.r_c0r12 = PCP_INITIAL_STATUS;
     for (;;) {
         pcp_fn fn = ctx.r_ds ? 0 : pcp_lookup(ctx.r_pc);
         uint32_t st;

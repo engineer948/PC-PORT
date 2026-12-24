@@ -996,3 +996,52 @@ fn ee_program_loads_and_calls_its_own_iop_module() {
     assert!(r.iop_faults.is_empty());
     assert!(r.iop_steps > 0);
 }
+
+/// A program starts in user mode with IE, EIE and EDI set (D119); a
+/// library-style "DI, then spin until Status.EIE reads 0" loop ends, and EI
+/// sets the bit again. Exit code: the Status read at entry.
+#[test]
+fn boot_status_and_di_spin_loop() {
+    use pc_port_arch_mips::isa::Shift;
+    use pc_port_runtime_ps2::INITIAL_STATUS;
+    let status = 12;
+    let ops = vec![
+        Op::Mfc0 { rt: A0, rd: status },
+        Op::Di, // index 1: the DIntr loop
+        Op::Mfc0 { rt: T0, rd: status },
+        Op::Shift {
+            op: Shift::Srl,
+            rd: T0,
+            rt: T0,
+            sa: 16,
+        },
+        imm(AluImm::Andi, T0, T0, 1),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: T0,
+            rt: ZERO,
+            off: -5,
+        },
+        NOP,
+        Op::Ei,
+        Op::Mfc0 { rt: T1, rd: status },
+        Op::Lui {
+            rt: A1,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T1,
+            base: A1,
+            imm: 0,
+        },
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0; 16]);
+    let r = m.run_interp(1_000);
+    assert_eq!(INITIAL_STATUS, 0x7003_0C11);
+    assert_eq!(r.outcome, Outcome::Exited(INITIAL_STATUS as i32), "{r:?}");
+    let a = DATA as usize;
+    assert_eq!(&m.state.mem[a..a + 4], &INITIAL_STATUS.to_le_bytes());
+}

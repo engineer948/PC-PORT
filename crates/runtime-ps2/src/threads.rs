@@ -773,7 +773,8 @@ impl Threads {
     }
 
     /// `StartThread(id, arg)`: fresh registers, `a0 = arg`, `ra` =
-    /// [`THREAD_EXIT`], `sp` = 16-byte aligned stack top.
+    /// [`THREAD_EXIT`], `sp` = 16-byte aligned stack top, COP0 Status =
+    /// [`crate::INITIAL_STATUS`].
     fn start_thread(&mut self, id: u32, arg: u32, rf: &RegFile) -> u32 {
         let seq = self.next_seq();
         let Some(t) = self.get(id) else { return ERR };
@@ -793,6 +794,12 @@ impl Threads {
         s.set_reg(rf, gpr(28), sx(t.gp));
         s.set_reg(rf, gpr(29), sx(sp));
         s.set_reg(rf, gpr(31), sx(THREAD_EXIT));
+        // A new thread runs in user mode with interrupts enabled (D119).
+        s.set_reg(
+            rf,
+            pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS),
+            crate::INITIAL_STATUS as u64,
+        );
         t.regs = s.regs;
         t.status = THS_READY;
         t.prio = t.init_prio;

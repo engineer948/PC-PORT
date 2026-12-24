@@ -14,10 +14,7 @@
 //! * a SYSCALL counts as one step and is handled like in `interp_loop`;
 //! * an unlifted pc runs in the interpreter until the pc is a lifted entry.
 
-use crate::{
-    deliver_iop_packets, dma_end_interrupts, hle, interp_loop, next_event, schedule,
-    service_interrupts, LoopEnd, Outcome,
-};
+use crate::{hle, interp_loop, next_event, schedule, LoopEnd, Outcome};
 use pc_port_arch_mips::interp::Bus;
 use pc_port_arch_mips::{CLK, CLK_LIMIT, DS, PC};
 use pc_port_core::CodeImage;
@@ -103,7 +100,7 @@ impl Host<'_> {
 }
 
 fn limit(hs: &hle::HleState, chunk_end: u64) -> u64 {
-    if hs.devices.dma_irq != 0 {
+    if hs.devices.dma_irq != 0 || hs.irq_deferred {
         0
     } else {
         next_event(hs).min(chunk_end)
@@ -158,17 +155,11 @@ fn service_due(
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
 ) -> Result<u64, Outcome> {
-    let mut steps = 0;
     hs.devices.clock = hs.intc.clock;
-    if hs.devices.dma_irq != 0 {
-        steps += dma_end_interrupts(image, mm, rf, st, hs, out)?;
-        steps += schedule(image, mm, rf, st, hs, out)?;
+    if hs.irq_deferred || hs.devices.dma_irq != 0 || hs.intc.clock >= next_event(hs) {
+        return crate::service_enabled(image, mm, rf, st, hs, out);
     }
-    if hs.intc.clock >= next_event(hs) {
-        steps += service_interrupts(image, mm, rf, st, hs, out)?;
-        steps += schedule(image, mm, rf, st, hs, out)?;
-    }
-    Ok(steps)
+    Ok(0)
 }
 
 /// [`crate::interp_loop`] with lifted code: runs at most about `max_steps`
@@ -272,7 +263,7 @@ pub fn native_loop(
                     Ok((_, n)) => steps += n,
                     Err(o) => return (LoopEnd::Done(o), steps),
                 }
-                match deliver_iop_packets(image, mm, rf, st, hs, out)
+                match crate::deliver_if_enabled(image, mm, rf, st, hs, out)
                     .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
                 {
                     Ok(n) => steps += n,
