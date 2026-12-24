@@ -150,7 +150,7 @@ fn vu1_microprogram_draws_a_triangle_through_xgkick() {
     }
     // The whole packet (2 tags + 3 A+D + RGBAQ + 3 XYZ2) went to the GIF.
     assert_eq!(d.gif_log.len(), 9);
-    assert_eq!(d.gs.prims_drawn, 1);
+    assert_eq!(d.gs.lock().prims_drawn, 1);
     let f = show(&mut d, &mut mem);
     for (x, y) in [(5, 5), (6, 6), (15, 5), (5, 15), (11, 11)] {
         assert_eq!(rgb(&f, x, y), [0xFF, 0, 0], "inside at ({x},{y})");

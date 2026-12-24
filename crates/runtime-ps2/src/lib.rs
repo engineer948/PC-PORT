@@ -246,13 +246,21 @@ pub struct Session {
     end: Option<Outcome>,
     /// Called with the GS at the end of every [`Session::run`] chunk (D82:
     /// the Vulkan renderer replays the chunk's recorded draws there).
-    gs_flush: Option<GsFlush>,
+    gs_flush: Option<std::sync::Arc<std::sync::Mutex<GsFlush>>>,
     /// Lifted code run instead of the interpreter where possible (D84).
     native: Option<Box<dyn native_run::NativeCode>>,
 }
 
+/// Whether front ends should run the GS on its own thread (D110):
+/// on unless the environment sets `PCPORT_GS_THREAD=0` (results are the
+/// same either way; the switch is for A/B timing and bisecting).
+pub fn gs_thread_from_env() -> bool {
+    std::env::var("PCPORT_GS_THREAD").map_or(true, |v| v.trim() != "0")
+}
+
 /// See [`Session::set_gs_flush`].
-pub type GsFlush = Box<dyn FnMut(&mut pc_port_gpu_ps2::Gs)>;
+/// `Send`: with the GS thread (D110) it runs there.
+pub type GsFlush = Box<dyn FnMut(&mut pc_port_gpu_ps2::Gs) + Send>;
 
 impl Session {
     /// Fresh runtime state for a run of `machine` from its current state
@@ -284,8 +292,13 @@ impl Session {
     /// run chunk, before frames are read (D82). With the GS in hardware
     /// replay mode (`Gs::set_hw_replay`) the hook must replay the recorded
     /// ops; time spent in it counts as GS drawing in `--profile`.
+    ///
+    /// With the GS thread (D110) the hook runs on that thread, in queue
+    /// order, while the EE goes on; state it needs on the GS side belongs in
+    /// a thread-local set up through `devices.gs.request` (the CLI keeps the
+    /// Vulkan renderer there). Choose the GS thread mode before installing.
     pub fn set_gs_flush(&mut self, f: Option<GsFlush>) {
-        self.gs_flush = f;
+        self.gs_flush = f.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     }
 
     /// Runs at most about `max_steps` more instructions (interrupt handlers and
@@ -334,18 +347,19 @@ impl Session {
                 stop,
             ),
         };
-        if let Some(f) = self.gs_flush.as_mut() {
-            let t = self
-                .hs
-                .devices
-                .profile
-                .is_some()
-                .then(std::time::Instant::now);
-            f(&mut self.hs.devices.gs);
-            if let (Some(t), Some(p)) = (t, self.hs.devices.profile.as_mut()) {
-                p.gs_vulkan.time += t.elapsed();
-                p.gs_vulkan.calls += 1;
-            }
+        if let Some(f) = self.gs_flush.clone() {
+            // At this chunk's end of the GS queue (D110): on the GS thread
+            // without waiting, or here at once without it.
+            let prof = self.hs.devices.profile.is_some();
+            self.hs.devices.gs.run(move |gs| {
+                let t = prof.then(std::time::Instant::now);
+                (f.lock().unwrap())(gs);
+                if let (Some(t), Some(g)) = (t, gs.timing.as_mut()) {
+                    g.replay += t.elapsed();
+                    g.replays += 1;
+                }
+            });
+            self.hs.devices.prof_gs();
         }
         if let (Some(t0), Some(p)) = (t0, self.hs.devices.profile.as_mut()) {
             p.total += t0.elapsed();
@@ -377,18 +391,38 @@ impl Session {
     /// before running; it does not change what the guest does.
     pub fn set_profile(&mut self, on: bool) {
         self.hs.devices.profile = on.then(profile::Profile::default);
-        self.hs.devices.gs.timing = on.then(Default::default);
+        self.hs.devices.gs.lock().timing = on.then(Default::default);
     }
 
     /// Sets the GS internal resolution factor (1, 2 or 4; D79): frames get
     /// N× larger, the guest sees no difference.
     pub fn set_scale(&mut self, n: u32) -> Result<(), String> {
-        self.hs.devices.gs.set_scale(n)
+        self.hs.devices.gs.lock().set_scale(n)
     }
 
     /// Forces bilinear texture sampling in the GS (D81), shadows included.
     pub fn set_texture_filter(&mut self, bilinear: bool) {
-        self.hs.devices.gs.set_texture_filter(bilinear);
+        self.hs.devices.gs.lock().set_texture_filter(bilinear);
+    }
+
+    /// Runs the GS on its own thread (D110) or on the EE thread (`false`,
+    /// the default). Results are identical either way; only wall time
+    /// changes. Can be switched between chunks.
+    pub fn set_gs_thread(&mut self, on: bool) {
+        self.hs.devices.gs.set_threaded(on);
+    }
+
+    /// Whether the GS runs on its own thread (D110).
+    pub fn gs_thread(&self) -> bool {
+        self.hs.devices.gs.is_threaded()
+    }
+
+    /// The frame the GS displays right now, delivered later (D110): with
+    /// the GS thread the run can go on while the GS finishes drawing it.
+    /// [`devices::FrameTicket::wait`] gives exactly what [`Session::frame`]
+    /// gives at this point.
+    pub fn request_frame(&mut self) -> devices::FrameTicket {
+        self.hs.devices.request_frame()
     }
 
     /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
@@ -416,6 +450,23 @@ pub(crate) fn make_report(
     steps: u64,
     stdout: Vec<u8>,
 ) -> RunReport {
+    let (prims, unsupported, timing) = {
+        let g = hs.devices.gs.lock();
+        (g.prims_drawn, g.unsupported.clone(), g.timing)
+    };
+    let mut profile = hs.devices.profile.clone();
+    if let (Some(p), true) = (profile.as_mut(), hs.devices.gs.is_threaded()) {
+        // The GS thread's own (parallel) draw / transfer time (D110).
+        p.gs_thread = true;
+        if let Some(t) = timing {
+            p.gs_draw.time += t.draw;
+            p.gs_draw.calls += t.draws;
+            p.gs_transfer.time += t.xfer;
+            p.gs_transfer.calls += t.xfers;
+            p.gs_vulkan.time += t.replay;
+            p.gs_vulkan.calls += t.replays;
+        }
+    }
     RunReport {
         outcome: end.unwrap_or(Outcome::StepLimit),
         steps,
@@ -441,10 +492,10 @@ pub(crate) fn make_report(
         unknown_iop_commands: hs.iop.unknown.clone(),
         dma_qwords: hs.devices.dma_qwords,
         dma_transfers: hs.devices.dma_transfers,
-        gs_prims: hs.devices.gs.prims_drawn,
+        gs_prims: prims,
         frame: hs.devices.frame(),
-        gs_unsupported: hs.devices.gs.unsupported.clone(),
-        profile: hs.devices.profile.clone(),
+        gs_unsupported: unsupported,
+        profile,
     }
 }
 

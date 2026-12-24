@@ -217,7 +217,7 @@ fn bulk_vif1_paths_equal_reference() {
             "seed {seed}: {:x?}",
             a.vif1.stopped
         );
-        assert!(a.vif1.vu_runs > 0 && a.gs.gif_is_idle());
+        assert!(a.vif1.vu_runs > 0 && a.gs.lock().gif_is_idle());
     }
     assert!(stalls > 100, "{stalls}");
 }

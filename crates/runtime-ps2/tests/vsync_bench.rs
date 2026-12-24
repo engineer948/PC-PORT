@@ -361,13 +361,13 @@ fn run_frame(d: &mut Devices, mem: &mut [u8], fr: &Frame) -> usize {
     for &t in g {
         kick(d, mem, DMA_GIF, t);
     }
-    let rec = d.gs.record.replace(Vec::new()).unwrap_or_default();
+    let rec = d.gs.lock().record.replace(Vec::new()).unwrap_or_default();
     rec.len()
 }
 
 fn devices(reference: bool) -> Devices {
     let mut d = Devices::default();
-    d.gs.set_hw_replay(true).unwrap();
+    d.gs.lock().set_hw_replay(true).unwrap();
     d.reference_paths(reference);
     d
 }
@@ -389,16 +389,16 @@ fn vsync_workload_fast_paths_equal_reference() {
             kick(&mut a, &mut ma, DMA_GIF, t);
             kick(&mut b, &mut mb, DMA_GIF, t);
         }
-        assert_eq!(a.gs.record, b.gs.record, "GS record");
-        assert!(a.gs.record.as_ref().unwrap().len() > 100);
-        a.gs.record = Some(Vec::new());
-        b.gs.record = Some(Vec::new());
+        assert_eq!(a.gs.lock().record, b.gs.lock().record, "GS record");
+        assert!(a.gs.lock().record.as_ref().unwrap().len() > 100);
+        a.gs.lock().record = Some(Vec::new());
+        b.gs.lock().record = Some(Vec::new());
     }
     assert_eq!(a.vif1.vu_stop, None);
     assert!(a.vif1.stopped.is_none() && a.vif1.vu_runs >= 24);
-    assert!(a.gs.prims_drawn > 900, "{}", a.gs.prims_drawn);
+    assert!(a.gs.lock().prims_drawn > 900, "{}", a.gs.lock().prims_drawn);
     assert_eq!(a.vu1, b.vu1, "VU1 state");
-    assert_eq!(a.gs.vram, b.gs.vram, "VRAM");
+    assert_eq!(a.gs.lock().vram, b.gs.lock().vram, "VRAM");
     assert_eq!(a.gif_log, b.gif_log, "GIF log");
     b.reference_paths(true);
     assert!(a == b, "device state");
@@ -409,7 +409,7 @@ fn time_frames(profile: bool, frames: &[Frame], mem: &mut [u8]) -> (Duration, De
     let mut d = devices(false);
     if profile {
         d.profile = Some(Default::default());
-        d.gs.timing = Some(Default::default());
+        d.gs.lock().timing = Some(Default::default());
     }
     // One warm-up frame.
     run_frame(&mut d, mem, &frames[0]);
@@ -442,7 +442,7 @@ fn vsync_workload_bench() {
         let per = el.as_secs_f64() * 1000.0 / (n - 1) as f64;
         println!(
             "profile={profile}: {per:.2} ms per VSync ({} VU runs, {} prims, {} DMA qwords VIF1 / {} GIF)",
-            d.vif1.vu_runs, d.gs.prims_drawn, d.dma_qwords[DMA_VIF1], d.dma_qwords[DMA_GIF]
+            d.vif1.vu_runs, d.gs.lock().prims_drawn, d.dma_qwords[DMA_VIF1], d.dma_qwords[DMA_GIF]
         );
         if let Some(p) = &d.profile {
             for (name, ms, calls, pct) in p.lines() {

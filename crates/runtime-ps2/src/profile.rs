@@ -102,6 +102,10 @@ pub struct Profile {
     pub native: Stat,
     /// Native vs interpreter instruction split (`run --native`).
     pub native_stats: NativeStats,
+    /// The GS ran on its own thread (D110): `gs_draw` / `gs_transfer` /
+    /// `gs_vulkan` are that thread's busy time, parallel to the rest and not
+    /// part of [`Profile::sum`].
+    pub gs_thread: bool,
     cur: Cat,
     last: Option<Instant>,
     /// Time credited to other categories during the current section.
@@ -121,6 +125,7 @@ impl Default for Profile {
             gs_vulkan: Stat::default(),
             native: Stat::default(),
             native_stats: NativeStats::default(),
+            gs_thread: false,
             cur: Cat::Ee,
             last: None,
             sub: Duration::ZERO,
@@ -184,9 +189,15 @@ impl Profile {
         }
     }
 
-    /// Sum of all categories except the derived base.
+    /// Sum of all categories except the derived base (and the parallel GS
+    /// thread rows, D110).
     pub fn sum(&self) -> Duration {
-        self.rows().iter().map(|r| r.1.time).sum()
+        let par = if self.gs_thread {
+            self.gs_draw.time + self.gs_transfer.time + self.gs_vulkan.time
+        } else {
+            Duration::ZERO
+        };
+        self.rows().iter().map(|r| r.1.time).sum::<Duration>() - par
     }
 
     /// `total - sum()`, saturating at zero: the EE interpreter and
@@ -196,15 +207,23 @@ impl Profile {
     }
 
     /// The timed categories in report order.
+    /// With the GS thread (D110) the GS rows are named `gs_thr_draw` /
+    /// `gs_thr_xfer` / `gs_thr_vk`: time on that thread, overlapping the
+    /// other rows.
     pub fn rows(&self) -> [(&'static str, Stat); 8] {
+        let (d, x, v) = if self.gs_thread {
+            ("gs_thr_draw", "gs_thr_xfer", "gs_thr_vk")
+        } else {
+            ("gs_draw", "gs_transfer", "gs_vulkan")
+        };
         [
-            ("gs_draw", self.gs_draw),
-            ("gs_transfer", self.gs_transfer),
+            (d, self.gs_draw),
+            (x, self.gs_transfer),
             ("vif_vu1", self.vif_vu1),
             ("dma_other", self.dma_other),
             ("iop_vsync", self.iop_vsync),
             ("syscall", self.syscall),
-            ("gs_vulkan", self.gs_vulkan),
+            (v, self.gs_vulkan),
             ("native_code", self.native),
         ]
     }

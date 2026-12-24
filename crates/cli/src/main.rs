@@ -1428,45 +1428,69 @@ pub(crate) fn write_boot_elf_copy(
     Ok(path)
 }
 
-/// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a
+thread_local! {
+    /// The Vulkan GS renderer (D82) of a run, kept on the thread that runs
+    /// the GS: the GS thread (D110) or the main thread without it. Only
+    /// closures run through `devices.gs` touch it.
+    static HW_GS: std::cell::RefCell<Option<pc_port_gpu_vk::hwgs::HwGs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Switches `session`'s GS to the Vulkan renderer (D82); `false` (with a
 /// message) when Vulkan is unavailable, then the software renderer stays.
-fn vulkan_renderer(
-    session: &mut pc_port_runtime_ps2::Session,
-    bilinear: bool,
-) -> Option<std::rc::Rc<std::cell::RefCell<pc_port_gpu_vk::hwgs::HwGs>>> {
-    let mut hw = match pc_port_gpu_vk::hwgs::HwGs::new() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("renderer vulkan: unavailable ({e}); using the software renderer");
-            return None;
+/// The renderer is created, attached and flushed on the GS's own thread
+/// (D110), so the replay of a chunk overlaps with emulating the next one.
+fn vulkan_renderer(session: &mut pc_port_runtime_ps2::Session, bilinear: bool) -> bool {
+    let made = session
+        .hs
+        .devices
+        .gs
+        .request(|gs| -> Result<String, String> {
+            let mut hw = pc_port_gpu_vk::hwgs::HwGs::new().map_err(|e| {
+                format!("renderer vulkan: unavailable ({e}); using the software renderer")
+            })?;
+            hw.attach(gs)
+                .map_err(|e| format!("renderer vulkan: {e}; using the software renderer"))?;
+            let name = hw.device_name().to_string();
+            HW_GS.with(|h| *h.borrow_mut() = Some(hw));
+            Ok(name)
+        })
+        .wait();
+    match made {
+        Ok(name) => eprintln!("renderer: vulkan on {name}"),
+        Err(msg) => {
+            eprintln!("{msg}");
+            return false;
         }
-    };
-    if let Err(e) = hw.attach(&mut session.hs.devices.gs) {
-        eprintln!("renderer vulkan: {e}; using the software renderer");
-        return None;
     }
-    eprintln!("renderer: vulkan on {}", hw.device_name());
     if bilinear {
         eprintln!("renderer vulkan: texture_filter = bilinear is ignored (software renderer only)");
     }
-    let hw = std::rc::Rc::new(std::cell::RefCell::new(hw));
-    let h = hw.clone();
-    session.set_gs_flush(Some(Box::new(move |gs| {
+    session.set_gs_flush(Some(Box::new(|gs| {
         if !gs.hw_replay() {
             return;
         }
-        if let Err(e) = h.borrow_mut().flush(gs) {
-            eprintln!("renderer vulkan: {e}; switching to the software renderer");
-            let _ = gs.set_hw_replay(false);
-        }
+        HW_GS.with(|h| {
+            if let Some(hw) = h.borrow_mut().as_mut() {
+                if let Err(e) = hw.flush(gs) {
+                    eprintln!("renderer vulkan: {e}; switching to the software renderer");
+                    let _ = gs.set_hw_replay(false);
+                }
+            }
+        });
     })));
-    Some(hw)
+    true
 }
 
-/// One line about the Vulkan renderer's work (D82).
-fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
-    let s = hw.stats;
-    format!(
+/// One line about the Vulkan renderer's work (D82), after the GS caught up.
+fn vulkan_summary(session: &mut pc_port_runtime_ps2::Session) -> Option<String> {
+    let s = session
+        .hs
+        .devices
+        .gs
+        .request(|_| HW_GS.with(|h| h.borrow().as_ref().map(|hw| hw.stats)))
+        .wait()?;
+    Some(format!(
         "renderer vulkan: {} primitives drawn on the GPU, {} skipped, {} ops dropped, {} flushes, \
          {} GPU submissions, {} dispatches; replay {:.0} ms = GPU (submit + wait) {:.0} ms + CPU {:.0} ms",
         s.drawn,
@@ -1478,7 +1502,7 @@ fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
         s.draw_ns as f64 / 1e6,
         s.gpu_ns as f64 / 1e6,
         s.draw_ns.saturating_sub(s.gpu_ns) as f64 / 1e6
-    )
+    ))
 }
 
 /// Rejects flag combinations `run` cannot honour.
@@ -1682,6 +1706,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
             native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
         }
@@ -1696,9 +1721,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
-        let hw = vulkan
-            .then(|| vulkan_renderer(&mut session, bilinear))
-            .flatten();
+        let hw = vulkan && vulkan_renderer(&mut session, bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -1754,8 +1777,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 path.display()
             ));
         }
-        if let Some(h) = &hw {
-            eprintln!("{}", vulkan_summary(&h.borrow()));
+        if let Some(line) = hw.then(|| vulkan_summary(&mut session)).flatten() {
+            eprintln!("{line}");
         }
         if let (true, Some(n)) = (native_on, &native) {
             learn_native_entries(&session, native_elf.as_deref(), n);
@@ -1765,6 +1788,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
             native_on = attach_native(&mut session, &m, native_elf.as_deref(), n);
         }
@@ -1779,9 +1803,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
-        let hw = vulkan
-            .then(|| vulkan_renderer(&mut session, bilinear))
-            .flatten();
+        let hw = vulkan && vulkan_renderer(&mut session, bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -1820,8 +1842,8 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         } else {
             cap_report = capture::run_headless(&mut session, &mut m, max_steps, &cap, None)?.1;
         }
-        if let Some(h) = &hw {
-            eprintln!("{}", vulkan_summary(&h.borrow()));
+        if let Some(line) = hw.then(|| vulkan_summary(&mut session)).flatten() {
+            eprintln!("{line}");
         }
         if let (true, Some(n)) = (native_on, &native) {
             learn_native_entries(&session, native_elf.as_deref(), n);

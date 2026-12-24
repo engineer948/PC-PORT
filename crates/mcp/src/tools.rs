@@ -696,6 +696,7 @@ pub fn diverge(
         .then(|| m.host_root.as_ref().map(|r| r.join("pcport-saves")))
         .flatten();
     let mut session = Session::new(&m);
+    session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
     if let Some(p) = pads {
         session.hs.iop.pads.script = p;
     }
@@ -1228,6 +1229,7 @@ pub fn run_probe(
             .collect();
     }
     let mut session = Session::new(&m);
+    session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
     if let Some(p) = pads {
         session.hs.iop.pads.script = p;
     }

@@ -420,8 +420,8 @@ fn direct_vs_gif(cmd: u32) {
     assert_eq!(d.gif_log, g.gif_log);
     assert_eq!(d.vif1.mark, 0x4242);
     assert!(d.vif1.idle());
-    assert_eq!(d.gs.prims_drawn, 1);
-    assert_eq!(d.gs.prims_drawn, g.gs.prims_drawn);
+    assert_eq!(d.gs.lock().prims_drawn, 1);
+    assert_eq!(d.gs.lock().prims_drawn, g.gs.lock().prims_drawn);
     let (fd, fg) = (show(&mut d, &mut dm), show(&mut g, &mut gm));
     assert_eq!(fd, fg);
     let px = |x: usize, y: usize| fd[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
