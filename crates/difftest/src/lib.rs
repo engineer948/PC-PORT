@@ -191,6 +191,27 @@ pub fn run_oracle(
     Outcome::Limit
 }
 
+/// Lifted code may leave its function early at an instruction boundary
+/// inside the function (D111: a dynamic jump to an address that is not a
+/// block start exits with the exact state there, and the runtime resumes at
+/// that pc). For the comparison the reference interpreter finishes such a
+/// run: `out` is the lifted outcome on `st`; an `Exit` whose `pc` is still
+/// inside `f` continues in [`run_oracle`] (same step budget).
+pub fn resume_inside(
+    arch: &dyn Arch,
+    image: &CodeImage,
+    f: &FunctionInfo,
+    out: Outcome,
+    st: &mut GuestState,
+    max_steps: u64,
+) -> Outcome {
+    if out == Outcome::Exit && f.contains(st.reg(arch.reg_file().pc)) {
+        run_oracle(arch, image, f, st, max_steps)
+    } else {
+        out
+    }
+}
+
 fn compare(
     rf: &RegFile,
     layer: Layer,
@@ -307,6 +328,7 @@ pub fn run(
             let mut act = init.clone();
             let ir_budget = cfg.max_steps.saturating_mul(IR_BLOCKS_PER_STEP).max(1);
             let ir_out = eval_function(&ir, rf, mm, &mut act, ir_budget);
+            let ir_out = resume_inside(arch, image, f, ir_out, &mut act, cfg.max_steps);
             if let Some(m) = compare(rf, Layer::Ir, i, &init, (&out, &exp), (&ir_out, &act)) {
                 rep.ir_mismatches += 1;
                 rep.first_mismatch.get_or_insert(m);
@@ -349,13 +371,16 @@ pub fn run(
         match run_c(arch, &lifted, &lifted_slot, &cases, cfg) {
             Ok((cc_name, results)) => {
                 c_compiler = Some(cc_name);
-                for (case, (status, trap, st)) in cases.iter().zip(results) {
+                for (case, (status, trap, mut st)) in cases.iter().zip(results) {
                     let out = match status {
                         0 => Outcome::Exit,
                         1 => Outcome::Halt,
                         2 => Outcome::Trap(trap),
                         _ => Outcome::Limit,
                     };
+                    // One report per function, in order: slot = index in `funcs`.
+                    let f = &funcs[case.fn_slot];
+                    let out = resume_inside(arch, image, f, out, &mut st, cfg.max_steps);
                     let rep = &mut reports[case.fn_slot];
                     rep.c_checked = true;
                     let exp = (&case.expected.0, &case.expected.1);

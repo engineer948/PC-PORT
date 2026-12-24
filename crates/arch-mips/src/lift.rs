@@ -14,10 +14,14 @@
 //!   (taken path; not-taken path unless *likely*).
 //! - A dynamic target (`jr`/`jalr`) is kept in the `npc` register (which is
 //!   exactly the oracle's state while the slot executes) and dispatched after
-//!   the slot: an address inside the function continues there (the oracle keeps
-//!   stepping while `pc` is in the set), anything else exits. To make every
-//!   instruction a valid dispatch target, a function containing a dynamic jump
-//!   gets one block per instruction.
+//!   the slot: a block start inside the function continues there, anything
+//!   else exits with the exact oracle state at the target (D111). Exiting at
+//!   an address inside the function is a prefix of the oracle run; the
+//!   runtime resumes there and the differential tests finish such a run in
+//!   the oracle (`pc_port_difftest::resume_inside`). Before D111 every
+//!   instruction of a function with a dynamic jump was a block, so every one
+//!   was a dispatch target — which made each instruction a control-flow merge
+//!   point and kept the C compiler from optimizing across instructions.
 //! - Static branch/jump targets inside the set are jumps; outside, exits. This
 //!   includes calls (`jal`, `bltzal`, ...): a call into the function's own
 //!   instruction set (e.g. direct recursion) is a jump, because the oracle
@@ -156,11 +160,10 @@ fn static_target(op: &Op, pc: u32) -> Option<u32> {
 
 /// Block leaders: the entry, in-function static targets, the address after a
 /// branch's delay slot, the address after an always-trapping instruction, and
-/// addresses not reachable by fall-through. With a dynamic jump in the
-/// function, every instruction is a leader (a possible dispatch target).
+/// addresses not reachable by fall-through. Dynamic jumps dispatch to these
+/// only (D111).
 fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
     let mut l = BTreeSet::from([entry]);
-    let mut dynamic = false;
     let has_slot_branch = ops
         .iter()
         .any(|(&a, o)| o.is_branch() && ops.get(&a.wrapping_add(4)).is_some_and(|s| s.is_branch()));
@@ -183,7 +186,6 @@ fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
                     l.insert(t.wrapping_add(4));
                 }
             }
-            dynamic |= matches!(op, Op::Jr { .. } | Op::Jalr { .. });
         }
         let next = a.wrapping_add(4);
         if matches!(
@@ -201,9 +203,6 @@ fn leaders(ops: &BTreeMap<u32, Op>, entry: u32) -> BTreeSet<u32> {
         if !ops.contains_key(&a.wrapping_sub(4)) {
             l.insert(a);
         }
-    }
-    if dynamic {
-        l.extend(ops.keys().copied());
     }
     l
 }
@@ -525,7 +524,8 @@ impl Lifter {
             }
         }
         if let Some(root) = self.dispatch {
-            let addrs: Vec<u32> = self.ops.keys().copied().collect();
+            // Only block starts are dispatch targets (D111).
+            let addrs: Vec<u32> = self.blocks.keys().copied().collect();
             let dyn_exit = self.b.new_block(None);
             // A dynamic jump may close a loop too (D83): leave when due.
             let search = self.b.new_block(None);

@@ -11,7 +11,9 @@ use pc_port_arch_mips::lift::{lift_mutated, Mutation};
 use pc_port_arch_mips::mmi::Pmmi;
 use pc_port_arch_mips::{MipsArch, DS, NPC, PC, RA, TRAP_ADEL, TRAP_OV};
 use pc_port_core::{Arch, CodeImage, FunctionInfo, Insn, LiftError, SplitMix64, StepResult};
-use pc_port_difftest::{random_state, run, run_oracle, DiffConfig, DiffReport, FnStatus};
+use pc_port_difftest::{
+    random_state, resume_inside, run, run_oracle, DiffConfig, DiffReport, FnStatus,
+};
 use pc_port_ir::{eval_function, validate, Function, GuestState, MemModel, Outcome, RegFile};
 
 const BASE: u32 = 0x0010_0000;
@@ -114,6 +116,7 @@ fn oracle_vs_ir(img: &CodeImage, init: &GuestState) -> (Outcome, GuestState) {
     let out = run_oracle(&arch, img, f, &mut exp, 100_000);
     let mut act = init.clone();
     let ir_out = eval_function(&ir, arch.reg_file(), arch.mem_model(), &mut act, 100_000);
+    let ir_out = resume_inside(&arch, img, f, ir_out, &mut act, 100_000);
     assert_eq!(out, ir_out);
     assert_eq!(exp, act, "IR state differs from the oracle");
     (out, exp)
@@ -802,6 +805,64 @@ fn jr_exits_to_dynamic_target_and_dispatches_inside() {
     assert_eq!(out, Outcome::Exit);
     assert_eq!(st.regs[V1 as usize], 1);
     assert_eq!(pc_npc_ds(&st), (0x2000, 0x2004, 0));
+}
+
+/// D111: a dynamic jump dispatches only to block starts; a target inside the
+/// function that is not one exits with the exact oracle state there (and the
+/// differential harness finishes the run in the oracle).
+#[test]
+fn jr_to_a_non_block_start_inside_exits_there() {
+    // 0: bne a1, zero, +3 (→ 4)
+    // 1:   nop
+    // 2: jr a0
+    // 3:   nop
+    // 4: addiu v0, v0, 1      block start (branch target, after the slot)
+    // 5: addiu v1, v1, 1      not a block start
+    // 6: jr ra
+    // 7:   nop
+    let ops = [
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: A1,
+            rt: 0,
+            off: 3,
+        },
+        NOP,
+        Op::Jr { rs: A0 },
+        NOP,
+        addiu(V0, V0, 1),
+        addiu(V1, V1, 1),
+        JR_RA,
+        NOP,
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    let arch = MipsArch::new();
+    let f = &arch.discover_functions(&img)[0];
+    let ir = arch.lift_function(&img, f).unwrap();
+    let run_ir = |target: u32| {
+        let mut st = state(
+            BASE,
+            &[(A1, 0), (A0, target as u64), (V0, 0), (V1, 0), (31, 0x2000)],
+        );
+        let out = eval_function(&ir, arch.reg_file(), arch.mem_model(), &mut st, 1000);
+        (out, st)
+    };
+    // Block start: continues inside, leaves through `jr ra`.
+    let (out, st) = run_ir(BASE + 16);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(pc_npc_ds(&st), (0x2000, 0x2004, 0));
+    assert_eq!((st.regs[V0 as usize], st.regs[V1 as usize]), (1, 1));
+    // Not a block start: exits right at the target, nothing of it executed.
+    let (out, st) = run_ir(BASE + 20);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(pc_npc_ds(&st), (BASE as u64 + 20, BASE as u64 + 24, 0));
+    assert_eq!((st.regs[V0 as usize], st.regs[V1 as usize]), (0, 0));
+    // Both agree with the oracle once the harness finishes the run.
+    verify(&img, 200);
+    oracle_vs_ir(
+        &img,
+        &state(BASE, &[(A1, 0), (A0, BASE as u64 + 20), (31, 0x2000)]),
+    );
 }
 
 #[test]
