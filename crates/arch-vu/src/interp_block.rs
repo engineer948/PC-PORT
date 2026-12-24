@@ -44,22 +44,170 @@ const MAX_KEY_LANES: usize = 28;
 /// pending Q (0 none, else `ready - cycle + 1`, saturated).
 type Key = u64;
 
-/// One step of a compiled block.
+/// One step of a compiled block: a handler, its decoded pair and one
+/// argument (the pair's pc for control flow, the I immediate, a clock
+/// delta). One indirect call per step, no dispatch on a step kind.
 #[derive(Clone, Copy)]
-enum Op {
-    /// Upper handler of pair `.1`.
-    Up(fast::UpFn, u16),
-    /// Lower handler of pair `.1`, fetched at pc `.2`.
-    Lo(fast::LoFn, u16, u32),
-    /// The general effect path of pair `.0` at pc `.1` (see `Vu::exec`).
-    Gen(u16, u32),
-    /// I-bit immediate write.
-    SetI(u32),
-    /// The pair about to run issues at entry cycle + `.0` and touches the
-    /// clock-dependent state: set the clock, let due clip results land.
-    Clock(u64),
-    /// The pending FDIV result lands now (before this pair's handlers).
-    LandQ,
+struct Op {
+    f: OpFn,
+    x: u32,
+    d: Dec,
+}
+
+type OpFn = fn(&mut Vu, &Op);
+
+impl Op {
+    fn new(f: OpFn, x: u32, d: &Dec) -> Op {
+        Op { f, x, d: *d }
+    }
+}
+
+// Upper halves: the decode cache handlers (D105), called directly so they
+// inline into one step function each.
+
+fn op_fmac<const O: u8, const S: u8, const ACC: bool>(v: &mut Vu, op: &Op) {
+    fast::up_fmac::<O, S, ACC>(v, &op.d);
+}
+
+fn op_up_generic(v: &mut Vu, op: &Op) {
+    fast::up_generic(v, &op.d);
+}
+
+fn op_un(v: &mut Vu, op: &Op) {
+    fast::up_un(v, &op.d);
+}
+
+fn op_clip(v: &mut Vu, op: &Op) {
+    fast::up_clip(v, &op.d);
+}
+
+/// The step of upper operation `u` (`None` for NOP).
+fn up_op(u: &Upper) -> Option<OpFn> {
+    Some(match *u {
+        Upper::Arith { op, src, acc, .. } => {
+            let s = match src {
+                isa::VuSrc::Vec => 0,
+                isa::VuSrc::Bc(_) => 1,
+                isa::VuSrc::I => 2,
+                isa::VuSrc::Q => 3,
+            };
+            macro_rules! forms {
+                ($o:literal) => {
+                    match (s, acc) {
+                        (0, false) => op_fmac::<$o, 0, false>,
+                        (1, false) => op_fmac::<$o, 1, false>,
+                        (2, false) => op_fmac::<$o, 2, false>,
+                        (3, false) => op_fmac::<$o, 3, false>,
+                        (0, true) => op_fmac::<$o, 0, true>,
+                        (1, true) => op_fmac::<$o, 1, true>,
+                        (2, true) => op_fmac::<$o, 2, true>,
+                        _ => op_fmac::<$o, 3, true>,
+                    }
+                };
+            }
+            use pc_port_ir::ps2vu::VuArith as A;
+            match op {
+                A::Add => forms!(0),
+                A::Sub => forms!(1),
+                A::Mul => forms!(2),
+                A::Madd => forms!(3),
+                A::Msub => forms!(4),
+                A::Max => forms!(5),
+                A::Min => forms!(6),
+                A::Op => op_up_generic,
+            }
+        }
+        Upper::Un { .. } => op_un,
+        Upper::Clip { .. } => op_clip,
+        Upper::Nop | Upper::Reserved(_) => return None,
+    })
+}
+
+// Lower halves. Only branches and jumps use the pc (link value, target);
+// they leave the pc of the pair after the delay slot in `npc` (the target
+// when taken), which `run_block` turns into the exit pc / npc.
+
+macro_rules! lo_steps {
+    ($($name:ident => $h:path),* $(,)?) => {
+        $(fn $name(v: &mut Vu, op: &Op) {
+            $h(v, &op.d, 0);
+        })*
+    };
+}
+
+lo_steps! {
+    op_lq => fast::lo_lq,
+    op_sq => fast::lo_sq,
+    op_lqx => fast::lo_lqx,
+    op_sqx => fast::lo_sqx,
+    op_iaddiu => fast::lo_iaddiu,
+    op_iaddi => fast::lo_iaddi,
+    op_isw => fast::lo_isw,
+    op_div_keep_status => fast::lo_div_keep_status,
+    op_lo_generic => fast::lo_generic,
+}
+
+/// A branch or jump at pc `op.x`.
+fn op_branch(v: &mut Vu, op: &Op) {
+    let mask = v.pc_mask();
+    let after = op.x.wrapping_add(16) & mask;
+    let t = (op.d.lo)(v, &op.d, op.x);
+    v.npc = t.unwrap_or(after);
+}
+
+/// A pair of the general effect path at pc `op.x` (see `Vu::exec`).
+fn op_general(v: &mut Vu, op: &Op) {
+    let effect = v.upper(op.d.upper);
+    if let Some(l) = op.d.lower {
+        let t = v.lower(l, op.x);
+        if matches!(l, Lower::Branch { .. } | Lower::Jump { .. }) {
+            v.npc = t.unwrap_or(op.x.wrapping_add(16) & v.pc_mask());
+        }
+    }
+    v.apply(effect);
+}
+
+/// The step of the lower operation of `d` (`None` for NOP / I bit).
+fn lo_op(d: &Dec) -> Option<OpFn> {
+    let l = d.lower?;
+    // DIV next to a flag-setting FMAC keeps the status (as the decode
+    // cache chose it).
+    if matches!(l, Lower::Div { .. }) && fast::order(&d.upper, Some(&l)).1 {
+        return Some(op_div_keep_status);
+    }
+    Some(match l {
+        Lower::Lq { .. } => op_lq,
+        Lower::Sq { .. } => op_sq,
+        Lower::Lqx { .. } => op_lqx,
+        Lower::Sqx { .. } => op_sqx,
+        Lower::Iaddiu { .. } => op_iaddiu,
+        Lower::Iaddi { .. } => op_iaddi,
+        Lower::Isw { .. } => op_isw,
+        Lower::Branch { .. } | Lower::Jump { .. } => op_branch,
+        _ => op_lo_generic,
+    })
+}
+
+/// I-bit immediate write.
+fn op_set_i(v: &mut Vu, op: &Op) {
+    v.i = op.x;
+}
+
+/// The next pair touches the clock-dependent state (DIV, CLIP, clip-flag
+/// ops): advance the clock by `op.x` to its issue cycle and let due clip
+/// results land, as `Vu::issue` does.
+fn op_clock(v: &mut Vu, op: &Op) {
+    v.cycle += op.x as u64;
+    if !v.clip_q.is_empty() {
+        v.clip_tick();
+    }
+}
+
+/// The pending FDIV result lands (before the next pair's handlers).
+fn op_land_q(v: &mut Vu, _: &Op) {
+    if let Some((_, q)) = v.q_pending.take() {
+        v.q = q;
+    }
 }
 
 /// One compiled timing variant.
@@ -79,6 +227,8 @@ pub(super) struct Block {
     decs: Vec<Dec>,
     /// Byte pc of the first pair.
     start: u32,
+    /// Byte mask of micro memory.
+    mem_mask: u32,
     /// Index of the pair holding the branch or jump, if any (the last or
     /// the second-to-last pair).
     branch_at: Option<usize>,
@@ -181,6 +331,7 @@ fn build(v: &Vu, cache: &mut [Dec], pc: u32) -> Block {
         raw: Vec::new(),
         decs: Vec::new(),
         start: pc,
+        mem_mask: v.pc_mask(),
         branch_at: None,
         ends: false,
         e_last: false,
@@ -289,6 +440,8 @@ fn compile(b: &Block, key: Key) -> Variant {
     let mut ops = Vec::with_capacity(b.decs.len() * 2 + 4);
     let mut issue_at = vec![0u64; b.decs.len()];
     let mut pc = b.start;
+    // Issue offset the clock was last set to by an `op_clock` step.
+    let mut clock = 0u64;
     for (k, d) in b.decs.iter().enumerate() {
         let t = &d.t;
         let mut at = cycle;
@@ -304,26 +457,24 @@ fn compile(b: &Block, key: Key) -> Variant {
                 at = at.max(qr);
             }
             if qr <= at {
-                ops.push(Op::LandQ);
+                ops.push(Op::new(op_land_q, 0, d));
                 q_ready = None;
             }
         }
         cycle = at;
         issue_at[k] = at - BASE;
         if uses_clock(d) {
-            ops.push(Op::Clock(at - BASE));
+            let off = at - BASE;
+            ops.push(Op::new(op_clock, (off - clock) as u32, d));
+            clock = off;
         }
-        let kk = k as u16;
+        let pc_m = pc & b.mem_mask;
+        let up = up_op(&d.upper).map(|f| Op::new(f, pc_m, d));
+        let lo = lo_op(d).map(|f| Op::new(f, pc_m, d));
         match d.order {
-            fast::Order::UpperFirst => {
-                push_up(&mut ops, d, kk);
-                push_lo(&mut ops, d, kk, pc);
-            }
-            fast::Order::LowerFirst => {
-                push_lo(&mut ops, d, kk, pc);
-                push_up(&mut ops, d, kk);
-            }
-            fast::Order::General => ops.push(Op::Gen(kk, pc)),
+            fast::Order::UpperFirst => ops.extend(up.into_iter().chain(lo)),
+            fast::Order::LowerFirst => ops.extend(lo.into_iter().chain(up)),
+            fast::Order::General => ops.push(Op::new(op_general, pc_m, d)),
         }
         if let Some(Lower::Div { op, .. }) = d.lower {
             q_ready = Some(at + super::fdiv_latency(op));
@@ -338,7 +489,7 @@ fn compile(b: &Block, key: Key) -> Variant {
         cycle += 1;
         let uw = (d.raw >> 32) as u32;
         if uw & isa::BIT_I != 0 {
-            ops.push(Op::SetI(d.raw as u32));
+            ops.push(Op::new(op_set_i, d.raw as u32, d));
         }
         pc = pc.wrapping_add(8);
     }
@@ -389,18 +540,6 @@ fn uses_clock(d: &Dec) -> bool {
         )
 }
 
-fn push_up(ops: &mut Vec<Op>, d: &Dec, k: u16) {
-    if !matches!(d.upper, Upper::Nop) {
-        ops.push(Op::Up(d.up, k));
-    }
-}
-
-fn push_lo(ops: &mut Vec<Op>, d: &Dec, k: u16, pc: u32) {
-    if d.lower.is_some() {
-        ops.push(Op::Lo(d.lo, k, pc));
-    }
-}
-
 /// How a block run ended.
 pub(super) enum Exit {
     Continue,
@@ -431,38 +570,8 @@ impl Vu {
         };
         let var = &b.variants[vi];
         let base = self.cycle;
-        let mut target = None;
         for op in &var.ops {
-            match *op {
-                Op::Up(f, k) => f(self, &b.decs[k as usize]),
-                Op::Lo(f, k, pc) => {
-                    if let Some(t) = f(self, &b.decs[k as usize], pc & self.pc_mask()) {
-                        target = Some(t);
-                    }
-                }
-                Op::Gen(k, pc) => {
-                    let d = &b.decs[k as usize];
-                    let effect = self.upper(d.upper);
-                    if let Some(l) = d.lower {
-                        if let Some(t) = self.lower(l, pc & self.pc_mask()) {
-                            target = Some(t);
-                        }
-                    }
-                    self.apply(effect);
-                }
-                Op::SetI(x) => self.i = x,
-                Op::Clock(off) => {
-                    self.cycle = base + off;
-                    if !self.clip_q.is_empty() {
-                        self.clip_tick();
-                    }
-                }
-                Op::LandQ => {
-                    if let Some((_, q)) = self.q_pending.take() {
-                        self.q = q;
-                    }
-                }
-            }
+            (op.f)(self, op);
         }
         // The interpreter lets due clip results land at every issue: the
         // last one is the last pair's.
@@ -483,15 +592,11 @@ impl Vu {
         let mask = self.pc_mask();
         let n = b.decs.len();
         let end = b.start.wrapping_add(8 * n as u32) & mask;
+        // A branch step left the pc after its delay slot in `npc`.
         match b.branch_at {
-            Some(k) if k + 1 == n => {
-                let after = b.start.wrapping_add(8 * (k as u32 + 2)) & mask;
-                self.pc = end;
-                self.npc = target.unwrap_or(after);
-            }
-            Some(k) => {
-                let after = b.start.wrapping_add(8 * (k as u32 + 2)) & mask;
-                self.pc = target.unwrap_or(after);
+            Some(k) if k + 1 == n => self.pc = end,
+            Some(_) => {
+                self.pc = self.npc;
                 self.npc = self.next_pc(self.pc);
             }
             None => {

@@ -318,7 +318,7 @@ fn up_fn(u: &Upper) -> UpFn {
 }
 
 /// `VuArith` of the `up_fmac` const parameter.
-const fn arith_of(o: u8) -> VuArith {
+pub(super) const fn arith_of(o: u8) -> VuArith {
     match o {
         0 => VuArith::Add,
         1 => VuArith::Sub,
@@ -333,7 +333,7 @@ const fn arith_of(o: u8) -> VuArith {
 fn up_nop(_: &mut Vu, _: &Dec) {}
 
 /// Any upper op through the general effect path.
-fn up_generic(v: &mut Vu, d: &Dec) {
+pub(super) fn up_generic(v: &mut Vu, d: &Dec) {
     let e = v.upper(d.upper);
     v.apply(e);
 }
@@ -341,7 +341,7 @@ fn up_generic(v: &mut Vu, d: &Dec) {
 /// ADD/SUB/MUL/MADD/MSUB/MAX/MINI and their ACC forms: operation `O`
 /// (see [`arith_of`]), operand `S` (0 vector, 1 broadcast, 2 I, 3 Q).
 /// Same values as `Vu::upper` + `Vu::apply`.
-fn up_fmac<const O: u8, const S: u8, const ACC: bool>(v: &mut Vu, d: &Dec) {
+pub(super) fn up_fmac<const O: u8, const S: u8, const ACC: bool>(v: &mut Vu, d: &Dec) {
     let Upper::Arith {
         src,
         dest,
@@ -395,7 +395,7 @@ fn up_fmac<const O: u8, const S: u8, const ACC: bool>(v: &mut Vu, d: &Dec) {
 }
 
 /// ABS / ITOFn / FTOIn: only the `dest` lanes are converted.
-fn up_un(v: &mut Vu, d: &Dec) {
+pub(super) fn up_un(v: &mut Vu, d: &Dec) {
     let Upper::Un { op, dest, ft, fs } = d.upper else {
         return;
     };
@@ -415,7 +415,7 @@ fn up_un(v: &mut Vu, d: &Dec) {
 }
 
 /// CLIPw.xyz.
-fn up_clip(v: &mut Vu, d: &Dec) {
+pub(super) fn up_clip(v: &mut Vu, d: &Dec) {
     let Upper::Clip { fs, ft } = d.upper else {
         return;
     };
@@ -451,7 +451,7 @@ fn ix(v: &Vu, n: u8, imm: i16) -> u32 {
     (v.vi(n) as u32).wrapping_add(imm as i32 as u32)
 }
 
-fn lo_lq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_lq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Lq { dest, ft, is, imm }) = d.lower {
         let x = v.load_q(ix(v, is, imm));
         let r = vu::merge(v.vf(ft), x, dest);
@@ -460,7 +460,7 @@ fn lo_lq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_sq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_sq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Sq { dest, fs, it, imm }) = d.lower {
         let at = ix(v, it, imm);
         v.store_q(at, v.vf(fs), dest);
@@ -468,7 +468,7 @@ fn lo_sq(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_lqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_lqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Lqx { step, dest, ft, is }) = d.lower {
         let n = v.step_vi(step, is);
         let x = v.load_q(n);
@@ -478,7 +478,7 @@ fn lo_lqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_sqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_sqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Sqx { step, dest, fs, it }) = d.lower {
         let n = v.step_vi(step, it);
         v.store_q(n, v.vf(fs), dest);
@@ -486,7 +486,7 @@ fn lo_sqx(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_iaddiu(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_iaddiu(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Iaddiu { it, is, imm, sub }) = d.lower {
         let a = v.vi(is);
         let r = if sub {
@@ -499,7 +499,7 @@ fn lo_iaddiu(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_iaddi(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_iaddi(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Iaddi { it, is, imm }) = d.lower {
         let r = v.vi(is).wrapping_add(imm as i16 as u16);
         v.set_vi(it, r);
@@ -507,7 +507,7 @@ fn lo_iaddi(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_isw(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
+pub(super) fn lo_isw(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     if let Some(Lower::Isw { dest, it, is, imm }) = d.lower {
         let x = v.vi(it) as u32;
         let at = ix(v, is, imm);
@@ -516,7 +516,7 @@ fn lo_isw(v: &mut Vu, d: &Dec, _: u32) -> Option<u32> {
     None
 }
 
-fn lo_branch(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
+pub(super) fn lo_branch(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
     let Some(Lower::Branch {
         cond,
         it,
@@ -552,7 +552,7 @@ fn lo_none(_: &mut Vu, _: &Dec, _: u32) -> Option<u32> {
 
 /// DIV/SQRT/RSQRT whose status write an FMAC of the same pair overwrites
 /// (see [`order`]): only the FDIV result is started.
-fn lo_div_keep_status(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
+pub(super) fn lo_div_keep_status(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
     let status = v.status;
     let t = lo_generic(v, d, pc);
     v.status = status;
@@ -560,7 +560,7 @@ fn lo_div_keep_status(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
 }
 
 /// Any lower op through the general interpreter.
-fn lo_generic(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
+pub(super) fn lo_generic(v: &mut Vu, d: &Dec, pc: u32) -> Option<u32> {
     match d.lower {
         Some(l) => v.lower(l, pc),
         None => None,
