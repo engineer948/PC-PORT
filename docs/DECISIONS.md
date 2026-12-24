@@ -2083,3 +2083,13 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   cached, D87). The main thread reloads the library from the cache afterwards (it cannot cross threads; the code
   is lifted twice, seconds). Without `gui`, without a display, or headless: unchanged; a first stderr line always
   says a build after an update takes a few minutes. Untested here (no display); macOS second event loop unchecked.
+
+## D121 — 2026-12-24 — Native EE: the next ~2× (TyraCraft native_code −46 % A/B)
+- A SIGPROF sampler showed `pcp_f_mulbf` (FPU MUL Booth loop, 13 unpredictable branches) at 33 % of native time.
+  Only Booth column 0 is dropped, so booth(x, y) = x·y − (y1 ? 2 − (y0&x0) : (y0&x0)); `pcp_f_top` uses clz.
+- Direct exits: an exit to a constant lifted entry with ds = 0 tail-calls it while clk < clk_limit, at most 64 per
+  dispatch; `-foptimize-sibling-calls` makes gcc -O1 jump; functions over 1 MB never chain (−7 %). Aligned RAM
+  accesses skip the end check; `PCP_IS_DEV` rules out main RAM with one compare (−6 %).
+- D97 rule (a) also accepts function starts after `j`/`jr` + slot (not `b`): need-interpreter 40238 → 29240.
+- Rejected: -O2 (gcc 12: no gain, ~1.8× build time), another sign-extension form (gcc already emits movslq), a
+  scratchpad pointer (device accesses ≈ 0.1 ms/VSync). Identical run counts, frame at 2800, diverge none.
