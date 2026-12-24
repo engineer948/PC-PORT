@@ -23,8 +23,8 @@ use crate::fileio::{
 pub const SIF_CMD_SYSTEM: u32 = 0x8000_0000;
 pub const SIF_CMD_SET_SREG: u32 = SIF_CMD_SYSTEM | 1;
 pub const SIF_CMD_INIT_CMD: u32 = SIF_CMD_SYSTEM | 2;
-/// IOP reset/reboot request (`sceSifIopReset`); the module path in the
-/// packet is not used by the HLE.
+/// IOP reset/reboot request (`sceSifIopReset`); the HLE only reads the
+/// `IOPRPnnn` image name in its argument string (D108).
 pub const SIF_CMD_RESET_CMD: u32 = SIF_CMD_SYSTEM | 3;
 pub const SIF_CMD_RPC_END: u32 = SIF_CMD_SYSTEM | 8;
 pub const SIF_CMD_RPC_BIND: u32 = SIF_CMD_SYSTEM | 9;
@@ -55,9 +55,13 @@ pub const SID_LOADFILE: u32 = 0x8000_0006;
 pub const SID_IOPHEAP: u32 = 0x8000_0003;
 pub const LF_F_MOD_LOAD: u32 = 0;
 pub const LF_F_MOD_BUF_LOAD: u32 = 6;
-/// `LF_F_GET_VERSION` and its answer (ps2sdk `loadfile.c`, facts only).
+/// `LF_F_GET_VERSION` (ps2sdk `loadfile.c`, facts only) and the answer of
+/// the boot ROM's LOADFILE (D108): "3000". Sony's EE loadfile client refuses
+/// to load modules when the word is not its own version; a disc that talks
+/// to the ROM LOADFILE before any IOP reboot needs "3000" (ps2sdk's own IOP
+/// LOADFILE answers "3100", but homebrew clients never ask).
 pub const LF_F_GET_VERSION: u32 = 0xFF;
-pub const LOADFILE_VERSION: u32 = 0x3030_3133;
+pub const LOADFILE_VERSION: u32 = 0x3030_3033;
 /// Path / argument area size of LOADFILE requests (`LF_PATH_MAX`).
 const LF_PATH_MAX: usize = 252;
 /// Largest module file read for loading.
@@ -265,6 +269,11 @@ pub struct HleIop {
     rpc_ready: bool,
     /// A reset was requested and the IOP has not come back yet.
     pub rebooting: bool,
+    /// LOADFILE version word of the running IOP image (D108): set from the
+    /// `IOPRPnnn` name of the reset that booted it; `None` = no such image.
+    loadfile_version: Option<u32>,
+    /// The same for the reset in progress (applied by [`Self::finish_reboot`]).
+    next_loadfile_version: Option<u32>,
     /// Completed IOP reboots.
     pub reboots: u32,
     /// IOP RAM, allocated on first use ([`IOP_RAM_SIZE`] bytes). Moved
@@ -323,6 +332,27 @@ const MAX_DELAYED: usize = 64;
 /// A FILEIO host-file write job: fd, then (head bytes, EE address, length).
 pub type FileWriteJob = (i32, (Vec<u8>, u32, u32));
 
+/// LOADFILE version word for a reset packet that boots an `IOPRPnnn` image
+/// (D108): its first two digits, then "00", as the four ASCII bytes Sony's EE
+/// loadfile client compares (`IOPRP300` → "3000", `IOPRP310` → "3100").
+/// `None` when the packet names no such image (the ROM LOADFILE answers).
+pub fn ioprp_loadfile_version(p: &[u8]) -> Option<u32> {
+    let body = p.get(16..)?;
+    let at = body
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"IOPRP"))?;
+    let d = body.get(at + 5..at + 7)?;
+    d.iter()
+        .all(u8::is_ascii_digit)
+        .then(|| u32::from_le_bytes([d[0], d[1], b'0', b'0']))
+}
+
+/// `PCPORT_TRACE_IOP` set (non-empty): log every SIF command (D108).
+pub(crate) fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PCPORT_TRACE_IOP").is_some_and(|v| !v.is_empty()))
+}
+
 fn word(p: &[u8], i: usize) -> u32 {
     p.get(i * 4..i * 4 + 4)
         .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -349,12 +379,26 @@ impl HleIop {
     /// Handles one EE → IOP command packet (`p` = header + payload).
     pub fn command(&mut self, p: &[u8]) {
         let (cid, opt) = (word(p, 2), word(p, 3));
+        if trace_enabled() {
+            // Debug aid (D108): one line per SIF command; words only, so no
+            // program text reaches the terminal unescaped.
+            let n = (p.len() / 4).min(16);
+            let w: Vec<String> = (0..n).map(|i| format!("{:08x}", word(p, i))).collect();
+            eprintln!(
+                "[iop] cmd {cid:#010x} len {} words {}",
+                p.len(),
+                w.join(" ")
+            );
+        }
         match cid {
             // opt 0: sceSifInitCmd announces the EE receive buffer (word 4);
             // opt 1: sceSifInitRpc waits for SET_SREG(RPCINIT, 1), which the
             // IOP sends once its RPC layer is up (always, in the HLE).
             SIF_CMD_INIT_CMD if opt == 0 => self.ee_pktbuf = Some(word(p, 4)),
-            SIF_CMD_RESET_CMD => self.rebooting = true,
+            SIF_CMD_RESET_CMD => {
+                self.rebooting = true;
+                self.next_loadfile_version = ioprp_loadfile_version(p);
+            }
             SIF_CMD_INIT_CMD => {
                 if !self.rpc_ready {
                     self.rpc_ready = true;
@@ -540,6 +584,12 @@ impl HleIop {
             // `rom0:` and unreadable paths are HLE modules (recorded).
             (SID_LOADFILE, LF_F_MOD_LOAD) => {
                 let path = self.cstr(args + 8, LF_PATH_MAX);
+                if trace_enabled() {
+                    let b: Vec<String> = (0..48)
+                        .map(|i| format!("{:02x}", self.read8(args + i)))
+                        .collect();
+                    eprintln!("[iop] loadfile 0 args {args:#x}: {}", b.join(""));
+                }
                 let file = self.read_module_file(&path);
                 let name = file
                     .as_deref()
@@ -557,8 +607,11 @@ impl HleIop {
                     _ => Some(vec![self.add_module(path, func, ModuleRun::Hle), 0]),
                 }
             }
-            // LF_F_GET_VERSION: ps2sdk's LOADFILE answers 0x30303133 ("3100").
-            (SID_LOADFILE, LF_F_GET_VERSION) => Some(vec![LOADFILE_VERSION]),
+            // LF_F_GET_VERSION: the version of the LOADFILE in the IOPRP
+            // image the IOP was rebooted with, else the ROM's (D108).
+            (SID_LOADFILE, LF_F_GET_VERSION) => {
+                Some(vec![self.loadfile_version.unwrap_or(LOADFILE_VERSION)])
+            }
             (SID_IOPHEAP, IH_ALLOC) => Some(vec![self.heap_alloc(self.read32(args))]),
             (SID_IOPHEAP, IH_FREE) => {
                 let addr = self.read32(args);
@@ -928,6 +981,9 @@ impl HleIop {
 
     /// SIF DMA from the EE into IOP RAM (anything but the command buffer).
     pub fn dma_to_iop(&mut self, dest: u32, data: &[u8]) {
+        if trace_enabled() {
+            eprintln!("[iop] dma -> {dest:#010x} len {}", data.len());
+        }
         if self.ram.is_empty() {
             self.ram = vec![0; IOP_RAM_SIZE];
         }
@@ -1000,6 +1056,7 @@ impl HleIop {
             },
             clock: self.clock,
             reboots: self.reboots + 1,
+            loadfile_version: self.next_loadfile_version,
             ..HleIop::default()
         };
     }

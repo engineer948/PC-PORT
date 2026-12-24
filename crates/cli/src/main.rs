@@ -1628,6 +1628,11 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
     let native = native_wanted.then_some(native_opts);
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
+    // The boot ROM hands a disc's program its BOOT2 path as argv[0] (D108);
+    // programs pick `cdrom0:` paths from it.
+    if let Some(a) = cd_image.as_ref().and_then(disc::boot_argv0) {
+        m.boot_argv = vec![a];
+    }
     m.cd_image = cd_image;
     m.cd_timing = cd_timing.unwrap_or(settings.cd_timing);
     // HLE FILEIO reads files next to the ELF, read-only (D42).

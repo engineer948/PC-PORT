@@ -88,6 +88,16 @@ pub fn find(cd: &CdImage, comps: &[Vec<u8>]) -> Result<Option<DirEntry>> {
     }
 }
 
+/// `argv[0]` the boot ROM passes to a disc's program (D108): the BOOT2 path,
+/// `cdrom0:\` + its components joined with `\` (`cdrom0:\SLUS_123.45;1`).
+/// `None` when the image has no usable `SYSTEM.CNF`.
+pub fn boot_argv0(cd: &CdImage) -> Option<Vec<u8>> {
+    let cnf = find(cd, &[b"SYSTEM.CNF".to_vec()]).ok()??;
+    let text = cd.read_file(&cnf, MAX_CNF).ok()?;
+    let comps = parse_boot2(&text).ok()?;
+    Some([b"cdrom0:\\".to_vec(), comps.join(&b'\\')].concat())
+}
+
 /// True if `path` is a regular file that does not start with the ELF magic
 /// but opens as a disc image.
 pub fn open_if_disc(path: &Path) -> Option<CdImage> {

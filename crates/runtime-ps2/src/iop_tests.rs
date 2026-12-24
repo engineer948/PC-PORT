@@ -692,6 +692,35 @@ fn hle_modules_stay_hle_and_loadfile_version_answers() {
     assert!(iop.rpc_calls.is_empty());
 }
 
+/// After a reset that boots an `IOPRPnnn` image, LOADFILE reports that
+/// image's version (D108): Sony's EE loadfile refuses to load modules when
+/// the word differs from its own. Without such an image the ROM's "3000".
+#[test]
+fn loadfile_version_follows_the_ioprp_image() {
+    let version = |iop: &mut HleIop| {
+        let (lf, buf) = bind(iop, SID_LOADFILE);
+        call(iop, lf, buf, LF_F_GET_VERSION, &[], 4)[0].1.clone()
+    };
+    let reset = |path: &str| {
+        let mut p = crate::iop::packet(SIF_CMD_RESET_CMD, &[path.len() as u32, 0]);
+        p.extend_from_slice(path.as_bytes());
+        p.push(0);
+        p
+    };
+    let mut iop = HleIop::default();
+    iop.command(&reset("rom0:UDNL cdrom0:\\IOPRP300.IMG;1"));
+    iop.finish_reboot();
+    assert_eq!(version(&mut iop), b"3000");
+    iop.command(&reset("rom0:UDNL cdrom0:\\ioprp310.img;1"));
+    iop.finish_reboot();
+    assert_eq!(version(&mut iop), b"3100");
+    iop.command(&reset(""));
+    iop.finish_reboot();
+    assert_eq!(version(&mut iop), LOADFILE_VERSION.to_le_bytes());
+    assert_eq!(ioprp_loadfile_version(&reset("x IOPRPab.IMG")), None);
+    assert_eq!(ioprp_loadfile_version(&reset("IOPRP3")), None);
+}
+
 /// A module with a broken relocation is refused (error reply, "failed"),
 /// a module whose `start` traps is reported, the IOP goes on.
 #[test]

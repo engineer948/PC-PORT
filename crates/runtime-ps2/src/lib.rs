@@ -141,6 +141,9 @@ pub struct Machine {
     pub cd_image: Option<iso9660::CdImage>,
     /// When CDVD commands complete (D92; default real).
     pub cd_timing: cdvd::CdTiming,
+    /// `argv` the kernel hands to `main` through `SetupThread` (D108); empty
+    /// = `argc` stays 0. A disc boot passes its BOOT2 path as `argv[0]`.
+    pub boot_argv: Vec<Vec<u8>>,
 }
 
 impl Machine {
@@ -181,6 +184,7 @@ impl Machine {
             save_root: None,
             cd_image: None,
             cd_timing: cdvd::CdTiming::Real,
+            boot_argv: Vec::new(),
         })
     }
 
@@ -252,6 +256,7 @@ impl Session {
         hs.iop.files.save_root = machine.save_root.clone();
         hs.iop.files.cd = machine.cd_image.clone();
         hs.iop.cdvd.timing = machine.cd_timing;
+        hs.boot_argv = machine.boot_argv.clone();
         Session {
             hs,
             stdout: Vec::new(),

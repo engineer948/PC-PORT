@@ -154,6 +154,8 @@ pub struct HleState {
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
+    /// `argv` for `main`, written into `SetupThread`'s argument block (D108).
+    pub boot_argv: Vec<Vec<u8>>,
     /// `SetSyscall` was called: [`SYSCALL_TABLE`] in guest RAM is consulted
     /// before the built-in calls (D100, `crate::syscall`).
     pub user_syscalls: bool,
@@ -243,6 +245,7 @@ const V1: u8 = 3;
 const A0: u8 = 4;
 const A1: u8 = 5;
 const A2: u8 = 6;
+const A3: u8 = 7;
 const GP: u8 = 28;
 
 /// Sign-extends a 32-bit kernel result into a 64-bit GPR value.
@@ -304,6 +307,7 @@ fn syscall_inner(
                 (stack, stack.wrapping_add(size))
             };
             hs.stack_bottom = Some(bottom);
+            write_boot_args(st, mem_mask, st.reg(gpr(A3)) as u32, &hs.boot_argv);
             let gp = st.reg(gpr(A0));
             st.set_reg(rf, gpr(GP), gp);
             st.set_reg(rf, gpr(V0), sx(top & !15));
@@ -374,6 +378,27 @@ fn syscall_inner(
             for i in 0..n as u32 {
                 let e = arr.wrapping_add(16 * i);
                 let (src, dest, size) = (rd(st, e), rd(st, e + 4), rd(st, e + 8));
+                if crate::iop::trace_enabled() {
+                    let attr = rd(st, e + 12);
+                    eprintln!("[iop] sif dma src {src:#010x} dest {dest:#010x} size {size:#x} attr {attr:#x}");
+                    if size <= 0x100 && attr == 0 {
+                        let b: Vec<u8> = (0..size)
+                            .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
+                            .collect();
+                        // Printable ASCII only; everything else as \xNN.
+                        let t: String = b
+                            .iter()
+                            .map(|&c| {
+                                if (0x20..0x7f).contains(&c) {
+                                    (c as char).to_string()
+                                } else {
+                                    format!("\\x{c:02x}")
+                                }
+                            })
+                            .collect();
+                        eprintln!("[iop]   data {t}");
+                    }
+                }
                 if dest == cmd_buf {
                     let len = (size as usize).min(crate::iop::MAX_PACKET);
                     let p: Vec<u8> = (0..len as u32)
@@ -454,6 +479,40 @@ fn syscall_inner(
     }
     resume_after_syscall(st, rf);
     Action::Continue { new_unimplemented }
+}
+
+/// `argv` slots and string bytes of `SetupThread`'s argument block (the crt0
+/// layout: `int argc; char *argv[16]; char payload[256]`, D108).
+pub const BOOT_ARGV_SLOTS: usize = 16;
+pub const BOOT_ARGS_PAYLOAD: usize = 256;
+
+/// Fills the argument block at `args` with `argv` (NUL-terminated strings in
+/// the payload). Nothing is written for `args == 0` or an empty `argv`;
+/// arguments that do not fit in the slots or the payload are dropped.
+fn write_boot_args(st: &mut GuestState, mem_mask: u64, args: u32, argv: &[Vec<u8>]) {
+    if args == 0 || argv.is_empty() {
+        return;
+    }
+    let mut put = |a: u32, b: u8| st.mem[(a as u64 & mem_mask) as usize] = b;
+    let payload = args + 4 + 4 * BOOT_ARGV_SLOTS as u32;
+    let (mut used, mut argc) = (0usize, 0u32);
+    for arg in argv.iter().take(BOOT_ARGV_SLOTS) {
+        if used + arg.len() + 1 > BOOT_ARGS_PAYLOAD {
+            break;
+        }
+        let at = payload + used as u32;
+        for (k, &b) in arg.iter().chain(&[0]).enumerate() {
+            put(at + k as u32, b);
+        }
+        for (k, b) in at.to_le_bytes().into_iter().enumerate() {
+            put(args + 4 + 4 * argc + k as u32, b);
+        }
+        used += arg.len() + 1;
+        argc += 1;
+    }
+    for (k, b) in argc.to_le_bytes().into_iter().enumerate() {
+        put(args + k as u32, b);
+    }
 }
 
 /// Resumes after the syscall exactly like a normal sequential step (also

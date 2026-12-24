@@ -384,6 +384,47 @@ fn set_syscall_outside_the_code_keeps_the_builtin_call() {
     assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(3));
 }
 
+/// `SetupThread` fills the crt0 argument block with `Machine::boot_argv`
+/// (D108): argc at +0, argv pointers at +4, strings in the payload at +0x44.
+#[test]
+fn setup_thread_passes_boot_argv() {
+    const A2: u8 = 6;
+    const A3: u8 = 7;
+    let ops = [
+        Op::Lui {
+            rt: A0,
+            imm: 0x0012,
+        },
+        li(A1, -1),
+        Op::Lui {
+            rt: A2,
+            imm: 0x0001,
+        },
+        Op::Lui {
+            rt: A3,
+            imm: (DATA >> 16) as u16,
+        },
+        li(V1, SYS_SETUP_THREAD as i16),
+        SYSCALL,
+        li(A0, 0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0u8; 0x200]);
+    m.boot_argv = vec![b"cdrom0:\\SLUS_123.45;1".to_vec(), b"-x".to_vec()];
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(0));
+    let mem = &m.state.mem;
+    let word = |a: u32| u32::from_le_bytes(mem[a as usize..a as usize + 4].try_into().unwrap());
+    assert_eq!(word(DATA), 2, "argc");
+    let (p0, p1) = (word(DATA + 4), word(DATA + 8));
+    assert_eq!(p0, DATA + 0x44);
+    assert_eq!(
+        &mem[p0 as usize..p0 as usize + 22],
+        b"cdrom0:\\SLUS_123.45;1\0"
+    );
+    assert_eq!(&mem[p1 as usize..p1 as usize + 3], b"-x\0");
+}
+
 /// An explicit stack and heap size are used as given.
 #[test]
 fn setup_thread_and_heap_with_explicit_sizes() {

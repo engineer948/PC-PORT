@@ -1948,3 +1948,18 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   (D97), so this mostly helps games whose code paths D97 cannot see statically.
 - **Deferred:** a background thread that compiles while the game runs (start-up rebuild then disappears); needs a
   hot-swap of the loaded library and its own cancellation — not worth it before a game shows many fallbacks.
+
+## D108 — 2026-12-24 — Disc boots get argv[0]; ROM LOADFILE version "3000"; mode-0 disc opens; IOP trace
+- **Found on an owner-dumped commercial disc** (never named in the repo), each a generic PS2 rule:
+  - The boot ROM passes a disc program its BOOT2 path as `argv[0]` (`cdrom0:\NAME;1`); programs derive their file
+    device from it (that one built empty module paths with `argc = 0`). `Machine::boot_argv` is written by the
+    `SetupThread` HLE into the crt0 argument block (`argc` +0, `argv[16]` +4, 256-byte payload +0x44); the CLI sets
+    it from SYSTEM.CNF whenever a disc image is attached (`disc::boot_argv0`).
+  - Sony's EE loadfile client compares LOADFILE's GET_VERSION word with its own and refuses module loads
+    otherwise. The ROM LOADFILE answers "3000" (ps2sdk's IOP LOADFILE says "3100"; homebrew never asks); after a
+    reset that boots an `IOPRPnn…` image the answer is "nn00".
+  - The read-only `cdrom0:` device ignores the access bits: mode-0 opens read.
+- **Debug aid:** `PCPORT_TRACE_IOP=1` logs every SIF command, SIF DMA (data as escaped ASCII), LOADFILE path
+  request and FILEIO open on stderr.
+- **Result there:** 8 IRX modules load from the disc and run on the IOP CPU (D104), no unanswered RPC, first GS
+  primitives. Next missing: sio2man/libsd/timrman/secrman imports, syscalls 74/75/107, `thbase#43`.
