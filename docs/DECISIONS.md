@@ -2093,3 +2093,13 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - D97 rule (a) also accepts function starts after `j`/`jr` + slot (not `b`): need-interpreter 40238 → 29240.
 - Rejected: -O2 (gcc 12: no gain, ~1.8× build time), another sign-extension form (gcc already emits movslq), a
   scratchpad pointer (device accesses ≈ 0.1 ms/VSync). Identical run counts, frame at 2800, diverge none.
+
+## D122 — 2026-12-24 — IOP: libsd drives the SPU2 model
+- `runtime-ps2/src/libsd.rs` (state in `HleIop::sd`) on the same SPU2 as audsrv: voice params, KON/KOFF, ENDX
+  (from the model, cleared on write), SSA/LSAX/NAX, core attributes; sceSdInit sets the state ps2sdk's open libsd
+  sets up; VoiceTrans copies IOP↔SPU2 RAM at once (DMA 64-byte blocks → handler/callback; I/O halfwords);
+  BlockTrans AutoDMA (per 256 frames 512 B L + 512 B R) feeds the core input queue each VSync, mixed via MMIX
+  bits 7/6, handler per finished half; status (half<<24)|address. Reverb accepted, ignored; READ not modelled.
+- Loop address: LSAX before KON kept (START may replace it), after KON wins (UNVERIFIED, after psx-spx).
+- Result on the owner's disc: no sound-library errors, no repeated disc reads, real audio in the WAV; it still
+  stalls after "New Game" with all IOP threads idle and EE threads waiting on semaphores → next: EE side.
