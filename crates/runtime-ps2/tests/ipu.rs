@@ -177,13 +177,14 @@ fn assert_close(got: &[i32], want: &[i32], tol: i32, what: &str) {
 fn dct_tables_match_the_standard_code_strings() {
     let f = &mut NoFeed;
     let check = |code: &str, one: bool, first: bool, run: u8, level: u8| {
-        for pad in ['0', '1'] {
-            let mut b = bits(&format!("{code}1"), pad);
+        // Every following bit pattern (sign, padding) must decode the same.
+        for (sign, pad) in [('0', '0'), ('0', '1'), ('1', '0'), ('1', '1')] {
+            let mut b = bits(&format!("{code}{sign}"), pad);
             let d = vlc::dct_code(&mut b, &mut NoFeed, first, one).unwrap();
             assert_eq!(
                 (d.run, d.level, d.len as usize),
                 (run, level, code.len()),
-                "code {code} one={one} first={first}"
+                "code {code} one={one} first={first} sign {sign} pad {pad}"
             );
         }
     };
