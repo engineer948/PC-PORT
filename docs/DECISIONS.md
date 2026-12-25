@@ -2103,3 +2103,16 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - Loop address: LSAX before KON kept (START may replace it), after KON wins (UNVERIFIED, after psx-spx).
 - Result on the owner's disc: no sound-library errors, no repeated disc reads, real audio in the WAV; it still
   stalls after "New Game" with all IOP threads idle and EE threads waiting on semaphores → next: EE side.
+
+## D125 — 2026-12-25 — IPU (MPEG-2 macroblock decoder) with DMA channels 3/4 (SCHEDULE 27–28)
+- `runtime-ps2/src/ipu/` + `devices/ipu_bus.rs`: registers 0x1000_2000..0x40, FIFO windows 0x1000_7000/7010, all
+  10 commands (BCLR, IDEC, BDEC, VDEC, FDEC, SETIQ, SETVQ, CSC, PACK, SETTH). Commands run synchronously in atomic
+  units (one macroblock / one address increment) with bitstream rollback when input runs out; toIPU (normal +
+  source chain) keeps the 8-qword FIFO full; fromIPU (normal) drains; output back-pressure ≤ 8 qwords; command end
+  raises INTC 8, DMA ends set D_STAT. Adapted from PCSX2 (GPL-3.0+ / GPL-2.0+ files, master a06903e8; no GPL-2.0-only
+  file): VLC tables, libmpeg2 integer IDCT, fixed-point CSC, dither, VQ, register/bit-buffer model.
+- Inverse quantisation follows ISO/IEC 13818-2 7.4 where PCSX2 differs (truncation, natural-position matrix,
+  mismatch control): UNVERIFIED, as are IDCT bit-exactness and the IDEC QSC mapping. No decode timing.
+- Verified against our own test encoder and an independent oracle (code tables from the standard, float IDCT):
+  exact for DC-only, ±1 otherwise; IEEE-1180 limits; a guest ELF (interrupt, DMA in, pixels out) in interpreter
+  and native code. Rejected: unbounded FIFO slurping (breaks suspend/rewind of toIPU), a per-bit state machine.
