@@ -1204,6 +1204,7 @@ fn attach_native(
          a few minutes; a cached library loads at once)"
     );
     // D123: a window run shows a progress window while the library is built.
+    #[cfg_attr(not(feature = "gui"), allow(unused_mut))]
     let mut rebuild = opts.rebuild;
     #[cfg(feature = "gui")]
     if show_progress && display_available(&|k| std::env::var_os(k)) {
