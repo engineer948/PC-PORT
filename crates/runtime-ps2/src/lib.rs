@@ -32,6 +32,7 @@ pub mod iop;
 mod iop_tests;
 pub mod iopcpu;
 pub mod ioplibs;
+pub mod ipu;
 pub mod irx;
 pub mod iso9660;
 pub mod libhle;

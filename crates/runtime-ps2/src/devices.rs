@@ -17,6 +17,7 @@
 use pc_port_arch_mips::interp::Bus;
 use std::collections::HashMap;
 
+mod ipu_bus;
 mod spr;
 
 pub const SCRATCHPAD: u32 = 0x7000_0000;
@@ -141,6 +142,8 @@ pub struct Devices {
     /// Route DMA/VIF1/VU1/GS transfers through the frozen pre-speed-up
     /// paths (test oracle, see [`Devices::reference_paths`]).
     reference: bool,
+    /// The IPU with DMA channels 3/4 (D125).
+    pub ipu: crate::ipu::Ipu,
 }
 
 impl Default for Devices {
@@ -166,6 +169,7 @@ impl Default for Devices {
             clock: 0,
             profile: None,
             reference: false,
+            ipu: Default::default(),
         }
     }
 }
@@ -764,7 +768,7 @@ impl Devices {
 }
 
 impl Bus for Devices {
-    fn read(&mut self, _mem: &mut [u8], addr: u32, n: u32) -> Option<u64> {
+    fn read(&mut self, mem: &mut [u8], addr: u32, n: u32) -> Option<u64> {
         if (SCRATCHPAD..SCRATCHPAD + SCRATCHPAD_SIZE).contains(&addr) {
             let o = (addr - SCRATCHPAD) as usize;
             return Some((0..n as usize).fold(0, |v, i| {
@@ -777,6 +781,9 @@ impl Bus for Devices {
         }
         if (VIF0_FIFO..VIF0_FIFO + 16).contains(&a) || (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
             return Some(0);
+        }
+        if let Some(v) = self.ipu_read(mem, a, n) {
+            return Some(v);
         }
         if a & !3 == GIF_STAT {
             let v = (self.reg(GIF_MODE, 4) as u32 & 1) | (self.vif1.mask_path3 as u32) << 1;
@@ -818,6 +825,9 @@ impl Bus for Devices {
                 self.path3_check(mem);
                 return true;
             }
+        }
+        if self.ipu_write(mem, a, n, v) {
+            return true;
         }
         if let Some((t, r)) = crate::timers::decode(a) {
             self.timers.write(t, r, v as u32, self.clock);
