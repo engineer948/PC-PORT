@@ -284,6 +284,62 @@ fn vsync_handler_polled_by_a_native_loop() {
     assert_eq!(r.vblanks, 3);
 }
 
+/// A DMA ends while the program has interrupts disabled (D126): the DMAC
+/// handler must wait for EI, and native code must keep running meanwhile —
+/// the native loop used to retry the (held-back) service forever without
+/// executing a guest instruction.
+#[test]
+fn dma_end_inside_a_di_section_does_not_stall_native_code() {
+    if !have_cc() {
+        return;
+    }
+    let handler = CODE + 4 * 48;
+    let mut ops = Vec::new();
+    ops.push(li(A0, 9)); // toSPR
+    ops.extend(la(A1, handler));
+    ops.push(li(A2, 0));
+    ops.extend(syscall(0x12)); // AddDmacHandler
+    ops.push(li(A0, 9));
+    ops.extend(syscall(0x16)); // _EnableDmac
+    ops.push(Op::Di);
+    ops.extend(la(T0, 0x1000_D400));
+    ops.extend(la(T1, DATA));
+    ops.push(sw(T1, T0, 0x10)); // MADR
+    ops.push(li(T1, 1));
+    ops.push(sw(T1, T0, 0x20)); // QWC
+    ops.push(li(T1, 0x100));
+    ops.push(sw(T1, T0, 0)); // CHCR: STR -> the transfer ends at once
+    ops.push(li(S0, 0));
+    let top = ops.len();
+    ops.push(imm(AluImm::Addiu, S0, S0, 1));
+    ops.push(imm(AluImm::Slti, T2, S0, 2000));
+    ops.push(br(Br2::Bne, T2, ZERO, ops.len(), top));
+    ops.push(NOP);
+    ops.push(Op::Ei);
+    ops.extend(la(T0, DATA + 0x40));
+    let wait = ops.len();
+    ops.push(lw(T1, T0, 0));
+    ops.push(br(Br2::Beq, T1, ZERO, ops.len(), wait));
+    ops.push(NOP);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: T1,
+        rs: T1,
+        rt: S0,
+    });
+    ops.extend(exit_with(T1));
+    assert!(ops.len() <= 48);
+    ops.resize(48, NOP);
+    // handler: flag = 7
+    ops.extend(la(T3, DATA + 0x40));
+    ops.push(li(T4, 7));
+    ops.push(sw(T4, T3, 0));
+    ops.push(Op::Jr { rs: RA });
+    ops.push(NOP);
+    let r = assert_same_report(&ops, &[0u8; 0x80]);
+    assert_eq!(r.outcome, Outcome::Exited(2007));
+}
+
 /// A native loop polls GS CSR.VSINT through the device bus, acknowledges it
 /// and exits after 4 VSyncs.
 #[test]

@@ -211,7 +211,12 @@ pub fn native_loop(
                 Ok(n) => steps += n,
                 Err(o) => return (LoopEnd::Done(o), steps),
             }
-            continue;
+            // With interrupts disabled the service only held the handlers
+            // back (DMA-end bit still set): run guest code now, or nothing
+            // would ever reach the EI (D126).
+            if crate::interrupts_enabled(st) {
+                continue;
+            }
         }
         let start = hs.intc.clock;
         let chunk_end = start + (max_steps - steps);
