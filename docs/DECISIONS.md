@@ -2116,3 +2116,12 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
 - Verified against our own test encoder and an independent oracle (code tables from the standard, float IDCT):
   exact for DC-only, ±1 otherwise; IEEE-1180 limits; a guest ELF (interrupt, DMA in, pixels out) in interpreter
   and native code. Rejected: unbounded FIFO slurping (breaks suspend/rewind of toIPU), a per-bit state machine.
+
+## D124 / D126 — 2026-12-26 — Semaphore trace; DMAC handler argument; native loop under DI
+- D124: `PCPORT_TRACE_SEMA=1` logs EE semaphore calls (thread, pc, ra) to stderr.
+- D126: syscall 0x12 used as `AddDmacHandler2` passes an argument in a3; DMAC (and SIF0) handlers now run as
+  `(channel, arg, 0)` like INTC handlers (before: 0, so a handler counting DMA ends through its argument wrote to
+  address 0 and the main loop waited forever). `native_loop` keeps running guest code when a pending DMA end cannot
+  be delivered because interrupts are disabled (before: it retried the service forever and never reached the EI).
+- Result on the owner's disc (with the D125 IPU): past "New Game" — an IPU movie, then a fully rendered 3D
+  in-engine scene by VSync 3500. Controllable gameplay not yet checked.

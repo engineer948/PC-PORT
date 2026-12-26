@@ -19,12 +19,9 @@ libasound2-dev` (Fedora: `systemd-devel alsa-lib-devel`). **Every web search/fet
    reaches its main menu). **Stopped agents (usage limit), worktrees kept under `.claude/worktrees/`:** D120
    parallel software GS rasterizer, D121 native -O2/direct calls — check `git -C <wt> log origin/<branch>..` and
    resume or redo. **Next for the disc:** libsd → spu2 voice model (NAX/ENDX advance), memory-card save flow.
-1. **Owner's own commercial disc** (owner copied it into the container under `/home/node/games/` — ELF + ISO; it
-   never goes into the repo, and no name, serial, string or screenshot of it may appear in commits or docs): run the
-   ELF with `--cd <iso> --native --cc gcc --native-dir /home/node/gwork/native --stop-at-vsync 4000 --save-dir
-   /home/node/gwork/saves --frame-at 4000:/home/node/gwork/fr/x.png` from the ELF's folder. State: boots, 8 own IRX
-   modules run on the IOP CPU, its first screen is drawn every frame, then it waits — likely pad/memory-card
-   detection over SIO2 (D114 agent). `PCPORT_TRACE_IOP=1` logs SIF traffic.
+1. **Owner's own commercial disc** (under `/home/node/games/`, never in the repo): `scripts/disc-report.sh <elf> <iso>
+   <vsync> [pad] [--interp]`. State 2026-12-26: past "New Game" (IPU movie, then a rendered 3D scene at VSync 3500,
+   D125/D126). Next: run further with pad input, check controllable gameplay, graphics glitches, speed.
 2. **FPS (owner: Vulkan also ~15 FPS on TyraCraft):** CPU side per VSync 11 ms native + 8 ms VU1 + ~4 ms rest; GS
    replay on the owner's GPU was ~35 ms and synchronous → D110 overlap. Ask the owner for the `renderer vulkan: …`
    exit line when convenient.
