@@ -186,6 +186,9 @@ pub struct DmacHandler {
     pub id: u32,
     pub channel: u32,
     pub addr: u32,
+    /// `AddDmacHandler2`'s argument (a3), passed as the handler's second
+    /// argument (D126); 0 for `AddDmacHandler`.
+    pub arg: u32,
     pub enabled: bool,
 }
 
@@ -358,6 +361,7 @@ fn syscall_inner(
                     id: hs.dmac_id,
                     channel: ch,
                     addr: handler,
+                    arg: st.reg(gpr(A3)) as u32,
                     enabled: false,
                 };
                 hs.dmac_handlers.insert(at, h);

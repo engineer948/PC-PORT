@@ -340,6 +340,50 @@ fn dma_end_inside_a_di_section_does_not_stall_native_code() {
     assert_eq!(r.outcome, Outcome::Exited(2007));
 }
 
+/// `AddDmacHandler2` (D126): the fourth argument reaches the handler as its
+/// second argument; the handler counts DMA ends through it.
+#[test]
+fn dmac_handler_gets_its_argument() {
+    if !have_cc() {
+        return;
+    }
+    let handler = CODE + 4 * 48;
+    let mut ops = Vec::new();
+    ops.push(li(A0, 9)); // toSPR
+    ops.extend(la(A1, handler));
+    ops.push(li(A2, 0));
+    ops.extend(la(A3, DATA + 0x40));
+    ops.extend(syscall(0x12)); // AddDmacHandler(2)
+    ops.push(li(A0, 9));
+    ops.extend(syscall(0x16)); // _EnableDmac
+    ops.extend(la(T0, 0x1000_D400));
+    ops.extend(la(T2, DATA + 0x40));
+    // Two transfers, each waited for (native code takes the interrupt at
+    // the loop's back edge).
+    for k in 1..=2 {
+        ops.push(li(T1, 1));
+        ops.push(sw(T1, T0, 0x20)); // QWC
+        ops.push(li(T1, 0x100));
+        ops.push(sw(T1, T0, 0)); // CHCR: STR
+        let wait = ops.len();
+        ops.push(lw(T1, T2, 0));
+        ops.push(imm(AluImm::Slti, T3, T1, k));
+        ops.push(br(Br2::Bne, T3, ZERO, ops.len(), wait));
+        ops.push(NOP);
+    }
+    ops.extend(exit_with(T1));
+    assert!(ops.len() <= 48);
+    ops.resize(48, NOP);
+    // handler(channel, arg): *arg += 1
+    ops.push(lw(T4, A1, 0));
+    ops.push(imm(AluImm::Addiu, T4, T4, 1));
+    ops.push(sw(T4, A1, 0));
+    ops.push(Op::Jr { rs: RA });
+    ops.push(NOP);
+    let r = assert_same_report(&ops, &[0u8; 0x80]);
+    assert_eq!(r.outcome, Outcome::Exited(2));
+}
+
 /// A native loop polls GS CSR.VSINT through the device bus, acknowledges it
 /// and exits after 4 VSyncs.
 #[test]

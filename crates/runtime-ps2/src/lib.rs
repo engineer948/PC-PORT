@@ -911,13 +911,13 @@ pub fn dma_end_interrupts(
         if !hs.devices.dmac_enabled(ch) {
             continue;
         }
-        let handlers: Vec<u32> = hs
+        let handlers: Vec<(u32, u32)> = hs
             .dmac_handlers
             .iter()
             .filter(|h| h.channel == ch && h.enabled)
-            .map(|h| h.addr)
+            .map(|h| (h.addr, h.arg))
             .collect();
-        for h in handlers {
+        for (h, arg) in handlers {
             let n = call_handler(
                 image,
                 mm,
@@ -926,7 +926,7 @@ pub fn dma_end_interrupts(
                 hs,
                 out,
                 h,
-                [ch, 0, 0, 0],
+                [ch, arg, 0, 0],
                 HANDLER_MAX_STEPS,
             )?;
             hs.intc.clock += n;
@@ -984,13 +984,13 @@ pub fn deliver_iop_packets(
         for (i, b) in p.iter().enumerate() {
             st.mem[(buf.wrapping_add(i as u32) as u64 & mask) as usize] = *b;
         }
-        let handlers: Vec<u32> = hs
+        let handlers: Vec<(u32, u32)> = hs
             .dmac_handlers
             .iter()
             .filter(|h| h.channel == iop::DMAC_SIF0 && h.enabled)
-            .map(|h| h.addr)
+            .map(|h| (h.addr, h.arg))
             .collect();
-        for h in handlers {
+        for (h, arg) in handlers {
             steps += call_handler(
                 image,
                 mm,
@@ -999,7 +999,7 @@ pub fn deliver_iop_packets(
                 hs,
                 out,
                 h,
-                [iop::DMAC_SIF0, 0, 0, 0],
+                [iop::DMAC_SIF0, arg, 0, 0],
                 HANDLER_MAX_STEPS,
             )?;
             if (hs.handler_ret as i32) < 0 {
