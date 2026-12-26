@@ -189,19 +189,11 @@ impl PortRt {
         let image = &self.m.image;
         let (mm, rf) = (&self.m.mm, &self.m.rf);
         let (st, hs) = (&mut self.m.state, &mut self.hs);
-        let mut r = Ok(0);
-        if hs.devices.dma_irq != 0 {
-            r = crate::dma_end_interrupts(image, mm, rf, st, hs, &mut stdout)
-                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
+        // Held back while the program has interrupts disabled (D119).
+        if !hs.iop.pending.is_empty() {
+            hs.irq_deferred = true;
         }
-        if r.is_ok() && hs.intc.clock >= crate::next_event(hs) {
-            r = crate::service_interrupts(image, mm, rf, st, hs, &mut stdout)
-                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
-        }
-        if r.is_ok() && !hs.iop.pending.is_empty() {
-            r = crate::deliver_iop_packets(image, mm, rf, st, hs, &mut stdout)
-                .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut stdout)?));
-        }
+        let r = crate::service_enabled(image, mm, rf, st, hs, &mut stdout);
         let a = self.map_outcome(r);
         self.conclude(a)
     }
@@ -216,16 +208,18 @@ impl PortRt {
         crate::perf::count(&mut self.m.state, 1);
         self.hs.intc.clock += 1;
         self.hs.devices.clock = self.hs.intc.clock;
-        let mask = self.m.mm.mask();
-        let a = match hle::syscall(
-            &mut self.m.state,
+        let r = crate::syscall(
+            &self.m.image,
+            &self.m.mm,
             &self.m.rf,
-            mask,
+            &mut self.m.state,
             &mut self.hs,
             &mut write_stdout,
-        ) {
-            hle::Action::Exit(s) => PortAction::Exit(s),
-            hle::Action::Continue { new_unimplemented } => {
+        );
+        let a = match r {
+            Err(o) => self.map_outcome(Err(o)),
+            Ok((hle::Action::Exit(s), _)) => PortAction::Exit(s),
+            Ok((hle::Action::Continue { new_unimplemented }, _)) => {
                 if let Some(num) = new_unimplemented {
                     let pc = self.hs.unimplemented.last().map_or(0, |u| u.first_pc);
                     eprintln!("[pc-port] unimplemented syscall {num} at pc {pc:#010x}");
@@ -236,7 +230,7 @@ impl PortRt {
                 // Thread switch (D43; idles to the next event while every
                 // thread waits, D44): the C dispatcher reloads all registers
                 // and looks the new pc up.
-                let r = crate::deliver_iop_packets(image, mm, rf, st, hs, &mut out)
+                let r = crate::deliver_if_enabled(image, mm, rf, st, hs, &mut out)
                     .and_then(|n| Ok(n + crate::schedule(image, mm, rf, st, hs, &mut out)?));
                 self.map_outcome(r)
             }

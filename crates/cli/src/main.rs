@@ -4,21 +4,29 @@
 //! Every MCP tool is also a subcommand; `--json` prints exactly what the MCP
 //! tool would return.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pc_port_mcp::tools::{self, TestOptions, Workspace};
 use serde::Serialize;
+use settings::Renderer;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(feature = "gui")]
+mod build_window;
 mod capture;
 mod disc;
 mod fps;
 mod gamepad;
+#[cfg(feature = "gui")]
+mod gui;
+#[cfg(feature = "gui")]
+mod gui_state;
 mod host_audio;
 mod keys;
 mod overlay;
 mod pacing;
+mod package;
 mod settings;
 mod wav;
 mod window;
@@ -244,8 +252,9 @@ enum Cmd {
         cd: Option<PathBuf>,
         /// When disc commands complete (D92): `real` = modelled seek +
         /// transfer time in guest time (default), `instant` = at once.
-        #[arg(long, value_name = "real|instant", default_value = "real", value_parser = parse_cd_timing)]
-        cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
+        /// Default: the settings file's `cd_timing` (D98), else `real`.
+        #[arg(long, value_name = "real|instant", value_parser = parse_cd_timing)]
+        cd_timing: Option<pc_port_runtime_ps2::cdvd::CdTiming>,
         /// With `--window`: key bindings file (D73). Default:
         /// `pc-port-keys.txt` next to the ELF if present. See `pc-port keys`.
         #[arg(long, requires = "window")]
@@ -266,29 +275,83 @@ enum Cmd {
         /// GS renderer: `software` (default) or `vulkan` (D82: draws on the
         /// GPU, falls back to software when Vulkan is unavailable; no
         /// `--scale` > 1 or forced texture filtering yet). Not with
-        /// `--trace-pc`.
-        #[arg(long, value_enum, default_value_t = Renderer::Software)]
-        renderer: Renderer,
+        /// `--trace-pc`. Default: the settings file's `renderer` (D98).
+        #[arg(long, value_enum)]
+        renderer: Option<Renderer>,
         /// Run the program's lifted code from a shared library built from
         /// the ELF (D84); falls back to the interpreter when the build
-        /// fails. Not with `--trace-pc`.
+        /// fails. Not with `--trace-pc`. Default: the settings file's
+        /// `native` (D98).
         #[arg(long)]
         native: bool,
+        /// Interpreter only, even if the settings file says `native = on`.
+        #[arg(long, conflicts_with = "native")]
+        no_native: bool,
         /// With `--native`: folder for the built library (default:
         /// `pcport-native/` next to the ELF).
-        #[arg(long, requires = "native")]
+        #[arg(long, conflicts_with = "no_native")]
         native_dir: Option<PathBuf>,
         /// With `--native`: rebuild the library even if one is cached.
-        #[arg(long, requires = "native")]
+        #[arg(long, conflicts_with = "no_native")]
         native_rebuild: bool,
         /// With `--native`: record the pcs where lifted code fell back to the
         /// interpreter; the next `--native` start lifts them (D86). Entries
         /// learned earlier are used with or without this flag.
-        #[arg(long, requires = "native")]
+        #[arg(long, conflicts_with = "no_native")]
         native_learn: bool,
         /// With `--native`: C compiler to use (default: $PCPORT_CC, clang,
         /// cc, gcc).
-        #[arg(long, requires = "native")]
+        #[arg(long, conflicts_with = "no_native")]
+        cc: Option<String>,
+    },
+    /// Open the port builder window (D98): pick a game, choose defaults,
+    /// press Build. Needs a build with the `gui` cargo feature.
+    Gui,
+    /// Play a game folder made by `package` or the port builder (D98), the
+    /// same as starting the executable inside it.
+    Play {
+        /// The package folder (it holds `pc-port-package.txt`).
+        dir: PathBuf,
+    },
+    /// Build a self-contained game folder (D98): the game file, its assets,
+    /// chosen defaults, the native library and a copy of this executable.
+    /// Starting that executable without arguments plays the game.
+    Package {
+        /// The game's ELF, or a disc image you dumped yourself.
+        game: PathBuf,
+        /// Folder with the game's other files (copied next to the ELF).
+        #[arg(long)]
+        assets: Option<PathBuf>,
+        /// Output folder: new, empty, or a previous package.
+        #[arg(long)]
+        out: PathBuf,
+        /// Name of the executable and launchers (default: the game file's name).
+        #[arg(long)]
+        name: Option<String>,
+        /// GS renderer to start with (default: software).
+        #[arg(long, value_enum)]
+        renderer: Option<Renderer>,
+        /// Build the native library into the package (the default; a failed
+        /// build still gives a working interpreter package).
+        #[arg(long, conflicts_with = "no_native")]
+        native: bool,
+        /// Interpreter only: no native library.
+        #[arg(long)]
+        no_native: bool,
+        /// GS internal resolution factor: 1, 2 or 4 (default 1).
+        #[arg(long)]
+        scale: Option<u32>,
+        /// Upscaling filter: nearest, linear or fsr (default nearest).
+        #[arg(long, value_enum)]
+        upscale: Option<settings::Upscale>,
+        /// Disc timing: real or instant (default real).
+        #[arg(long, value_name = "real|instant", value_parser = parse_cd_timing)]
+        cd_timing: Option<pc_port_runtime_ps2::cdvd::CdTiming>,
+        /// Also write `<out>.zip` next to the folder.
+        #[arg(long)]
+        zip: bool,
+        /// C compiler for the native build (default: $PCPORT_CC, clang, cc, gcc).
+        #[arg(long)]
         cc: Option<String>,
     },
     /// Print the default settings file for `run` (save it as
@@ -337,7 +400,128 @@ fn print_json<T: Serialize>(v: &T) -> Result<()> {
     Ok(())
 }
 
+/// Options of the launcher mode (D98): like `run <game> --window` with the
+/// package's settings file, save folder and native library.
+fn launch_run_opts(l: &package::Launch) -> RunOpts {
+    RunOpts {
+        // Effectively unlimited: a player quits by closing the window.
+        max_steps: 1 << 62,
+        trace_pc: None,
+        frame_out: None,
+        window: true,
+        unthrottled: false,
+        record_pad: None,
+        pad_script: None,
+        audio_out: None,
+        frame_at: Vec::new(),
+        stop_at_vsync: None,
+        pc_histogram_from: None,
+        peek: Vec::new(),
+        fpu_watch_from: None,
+        json: false,
+        native: Some(l.manifest.native),
+        native_opts: NativeOpts {
+            dir: l.manifest.native.then(|| l.native_dir.clone()),
+            rebuild: false,
+            // Playing teaches the package (D107): pcs that fell back to the
+            // interpreter are saved in its native folder and compiled at the
+            // next start.
+            learn: l.manifest.native,
+            cc: None,
+        },
+        profile: false,
+        keys: None,
+        settings_flag: Some(l.settings.clone()),
+        scale: None,
+        renderer: None,
+        save_dir: SaveDir::At(l.saves.clone()),
+        cd: None,
+        cd_timing: None,
+    }
+}
+
+fn launch(l: &package::Launch) -> Result<ExitCode> {
+    // Saves are created at the first write; make the folder now so a
+    // read-only share fails early with a clear message.
+    std::fs::create_dir_all(&l.saves)
+        .with_context(|| format!("creating the save folder {}", l.saves.display()))?;
+    let game = l.game.to_string_lossy().into_owned();
+    run_ps2(&Workspace::unconfined(), &game, launch_run_opts(l))
+}
+
+/// Whether starting without a package should open the port builder:
+/// no arguments, no package manifest next to the executable (launcher mode
+/// has priority), a build with the `gui` feature, and a display.
+fn wants_gui(arg_count: usize, has_package: bool, gui_built: bool, display: bool) -> bool {
+    arg_count == 1 && !has_package && gui_built && display
+}
+
+/// Whether a window can be opened: always on Windows and macOS, on other
+/// systems when `DISPLAY` or `WAYLAND_DISPLAY` is set. A non-empty
+/// `PCPORT_NO_GUI` says no (tests and scripts that start pc-port bare).
+fn display_available(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    if env("PCPORT_NO_GUI").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        return true;
+    }
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|k| env(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// `pc-port gui`.
+#[cfg(feature = "gui")]
+fn run_gui() -> ExitCode {
+    match gui::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `pc-port gui` in a build without the `gui` feature.
+#[cfg(not(feature = "gui"))]
+fn run_gui() -> ExitCode {
+    eprintln!("this build has no GUI (cargo feature `gui`)");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
+    // Started without arguments next to a package manifest: play the game
+    // (double click). Otherwise the normal command line.
+    if std::env::args_os().len() == 1 {
+        match package::find_launch_for_current_exe() {
+            Ok(Some(l)) => {
+                return match launch(&l) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        eprintln!("error: {e:#}");
+                        ExitCode::from(2)
+                    }
+                };
+            }
+            Ok(None) => {
+                // No package next to us: a double click on a GUI build
+                // opens the port builder instead of printing usage.
+                if wants_gui(
+                    1,
+                    false,
+                    cfg!(feature = "gui"),
+                    display_available(&|k| std::env::var_os(k)),
+                ) {
+                    return run_gui();
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
@@ -554,6 +738,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             scale,
             renderer,
             native,
+            no_native,
             native_dir,
             native_rebuild,
             native_learn,
@@ -567,9 +752,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 !(profile && trace_pc.is_some()),
                 "--profile cannot be combined with --trace-pc"
             );
-            let vulkan = renderer == Renderer::Vulkan;
             anyhow::ensure!(
-                !(vulkan && trace_pc.is_some()),
+                !(renderer == Some(Renderer::Vulkan) && trace_pc.is_some()),
                 "--renderer vulkan cannot be combined with --trace-pc"
             );
             check_run_flags(
@@ -634,19 +818,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .transpose()?
                     .unwrap_or_default(),
                 json: cli.json,
-                native: native.then_some(NativeOpts {
+                native: if native {
+                    Some(true)
+                } else {
+                    no_native.then_some(false)
+                },
+                native_opts: NativeOpts {
                     dir: native_dir,
                     rebuild: native_rebuild,
                     learn: native_learn,
                     cc,
-                }),
+                },
                 profile,
                 cd,
                 cd_timing,
                 keys,
                 settings_flag: settings,
                 scale,
-                vulkan,
+                renderer,
                 save_dir: if no_saves {
                     SaveDir::None
                 } else {
@@ -654,6 +843,65 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             };
             return run_ps2(&ws, &file, opts);
+        }
+        Cmd::Gui => return Ok(run_gui()),
+        Cmd::Play { dir } => {
+            let dir = std::fs::canonicalize(&dir)
+                .with_context(|| format!("opening the folder {}", dir.display()))?;
+            let Some(l) = package::find_launch(&dir)? else {
+                bail!(
+                    "{} is not a PC-PORT game folder (no {})",
+                    dir.display(),
+                    package::MANIFEST_FILE
+                );
+            };
+            return launch(&l);
+        }
+        Cmd::Package {
+            game,
+            assets,
+            out,
+            name,
+            renderer,
+            native: _,
+            no_native,
+            scale,
+            upscale,
+            cd_timing,
+            zip,
+            cc,
+        } => {
+            let mut st = settings::Settings::default();
+            if let Some(n) = scale {
+                anyhow::ensure!(
+                    pc_port_gpu_ps2::SCALES.contains(&n),
+                    "--scale: {n} is not one of {:?}",
+                    pc_port_gpu_ps2::SCALES
+                );
+                st.scale = n;
+            }
+            st.renderer = renderer.unwrap_or_default();
+            st.upscale = upscale.unwrap_or_default();
+            st.cd_timing = cd_timing.unwrap_or_default();
+            let mut opts = package::PackageOptions::new(game, out);
+            opts.assets = assets;
+            opts.name = name;
+            opts.settings = st;
+            opts.native = !no_native;
+            opts.cc = cc;
+            opts.zip = zip;
+            let mut last = String::new();
+            let report = package::build_package(&opts, &mut |p| {
+                if p.step != last {
+                    eprintln!("[package] {}", p.step);
+                    last = p.step;
+                }
+            })?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_package(&report);
+            }
         }
         Cmd::Probe {
             file,
@@ -794,6 +1042,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "known_entries": known.len(),
                     "functions": prog.functions,
                     "lift_failures": failures,
+                    "static_code_pointers": prog.static_code_pointers,
                 }))?;
             } else {
                 println!(
@@ -889,19 +1138,21 @@ struct RunOpts {
     peek: Vec<u32>,
     fpu_watch_from: Option<u64>,
     json: bool,
-    /// `--native` and its sub-options (D84); `None` = interpreter.
-    native: Option<NativeOpts>,
+    /// `--native` / `--no-native`; `None` = the settings file decides (D98).
+    native: Option<bool>,
+    /// The `--native-*` sub-options (D84); used when native code is on.
+    native_opts: NativeOpts,
     profile: bool,
     keys: Option<PathBuf>,
     settings_flag: Option<PathBuf>,
     scale: Option<u32>,
-    /// `--renderer vulkan` (D82).
-    vulkan: bool,
+    /// `--renderer` (D82); `None` = the settings file decides (D98).
+    renderer: Option<Renderer>,
     save_dir: SaveDir,
     /// `--cd` disc image (D91).
     cd: Option<PathBuf>,
-    /// `--cd-timing` (D92).
-    cd_timing: pc_port_runtime_ps2::cdvd::CdTiming,
+    /// `--cd-timing` (D92); `None` = the settings file decides (D98).
+    cd_timing: Option<pc_port_runtime_ps2::cdvd::CdTiming>,
 }
 
 fn parse_cd_timing(s: &str) -> Result<pc_port_runtime_ps2::cdvd::CdTiming, String> {
@@ -926,6 +1177,7 @@ fn attach_native(
     m: &pc_port_runtime_ps2::Machine,
     elf: Option<&std::path::Path>,
     opts: &NativeOpts,
+    show_progress: bool,
 ) -> bool {
     let Some(elf) = elf else {
         eprintln!("native: off (cannot locate the ELF file); using the interpreter");
@@ -943,12 +1195,52 @@ fn attach_native(
     if !known.is_empty() {
         eprintln!("native: {} learned entries", known.len());
     }
+    let game = elf.file_stem().map_or_else(
+        || "the game".to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    eprintln!(
+        "native: preparing the native library for {game} (a build after an update takes \
+         a few minutes; a cached library loads at once)"
+    );
+    // D123: a window run shows a progress window while the library is built.
+    #[cfg_attr(not(feature = "gui"), allow(unused_mut))]
+    let mut rebuild = opts.rebuild;
+    #[cfg(feature = "gui")]
+    if show_progress && display_available(&|k| std::env::var_os(k)) {
+        let outcome = build_window::run_with_window(&game, |log| {
+            nativelib::load_or_build_with(
+                m.image(),
+                elf,
+                opts.dir.as_deref(),
+                opts.cc.as_deref(),
+                rebuild,
+                &known,
+                log,
+            )
+            .map(drop)
+        });
+        match outcome {
+            build_window::Outcome::Cancelled => {
+                eprintln!("native: build cancelled; quitting (finished parts stay cached)");
+                std::process::exit(0);
+            }
+            build_window::Outcome::Finished(Err(e)) => {
+                eprintln!("native: off ({e}); using the interpreter");
+                return false;
+            }
+            // The library is in the cache now: load it below.
+            build_window::Outcome::Finished(Ok(())) => rebuild = false,
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    let _ = show_progress;
     match nativelib::load_or_build_with(
         m.image(),
         elf,
         opts.dir.as_deref(),
         opts.cc.as_deref(),
-        opts.rebuild,
+        rebuild,
         &known,
         &mut |s| eprintln!("{s}"),
     ) {
@@ -969,6 +1261,25 @@ fn attach_native(
 enum FastForwardArg {
     Interp,
     Native,
+}
+
+/// Prints a [`package::PackageReport`] as text.
+fn print_package(r: &package::PackageReport) {
+    println!(
+        "packaged {} ({} files, {} bytes) into {}",
+        r.name, r.files_copied, r.bytes_copied, r.out_dir
+    );
+    println!("start it with: {}", r.executable);
+    println!("mode: {}", r.mode);
+    if let Some(n) = &r.native_note {
+        println!("note: {n}");
+    }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    if let Some(z) = &r.zip {
+        println!("zip: {z}");
+    }
 }
 
 /// Prints a [`tools::ProbeResult`] as text.
@@ -1139,52 +1450,90 @@ fn learn_native_entries(
     }
 }
 
-/// `run --renderer` (D82).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Renderer {
-    Software,
-    Vulkan,
+/// Writes a disc's boot ELF next to the native library of `disc` (D116):
+/// `<native dir>/<disc file stem>.boot.elf`, rewritten only when it changed.
+pub(crate) fn write_boot_elf_copy(
+    disc: Option<&std::path::Path>,
+    dir: Option<&std::path::Path>,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    let disc = disc.context("the disc image path is unknown")?;
+    let cache = pc_port_runtime_ps2::nativelib::cache_dir_for(disc, dir);
+    let stem = disc
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "disc".into());
+    let path = cache.join(format!("{stem}.boot.elf"));
+    if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+        std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(path)
 }
 
-/// Switches `session`'s GS to the Vulkan renderer (D82); `None` (with a
+thread_local! {
+    /// The Vulkan GS renderer (D82) of a run, kept on the thread that runs
+    /// the GS: the GS thread (D110) or the main thread without it. Only
+    /// closures run through `devices.gs` touch it.
+    static HW_GS: std::cell::RefCell<Option<pc_port_gpu_vk::hwgs::HwGs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Switches `session`'s GS to the Vulkan renderer (D82); `false` (with a
 /// message) when Vulkan is unavailable, then the software renderer stays.
-fn vulkan_renderer(
-    session: &mut pc_port_runtime_ps2::Session,
-    bilinear: bool,
-) -> Option<std::rc::Rc<std::cell::RefCell<pc_port_gpu_vk::hwgs::HwGs>>> {
-    let mut hw = match pc_port_gpu_vk::hwgs::HwGs::new() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("renderer vulkan: unavailable ({e}); using the software renderer");
-            return None;
+/// The renderer is created, attached and flushed on the GS's own thread
+/// (D110), so the replay of a chunk overlaps with emulating the next one.
+fn vulkan_renderer(session: &mut pc_port_runtime_ps2::Session, bilinear: bool) -> bool {
+    let made = session
+        .hs
+        .devices
+        .gs
+        .request(|gs| -> Result<String, String> {
+            let mut hw = pc_port_gpu_vk::hwgs::HwGs::new().map_err(|e| {
+                format!("renderer vulkan: unavailable ({e}); using the software renderer")
+            })?;
+            hw.attach(gs)
+                .map_err(|e| format!("renderer vulkan: {e}; using the software renderer"))?;
+            let name = hw.device_name().to_string();
+            HW_GS.with(|h| *h.borrow_mut() = Some(hw));
+            Ok(name)
+        })
+        .wait();
+    match made {
+        Ok(name) => eprintln!("renderer: vulkan on {name}"),
+        Err(msg) => {
+            eprintln!("{msg}");
+            return false;
         }
-    };
-    if let Err(e) = hw.attach(&mut session.hs.devices.gs) {
-        eprintln!("renderer vulkan: {e}; using the software renderer");
-        return None;
     }
-    eprintln!("renderer: vulkan on {}", hw.device_name());
     if bilinear {
         eprintln!("renderer vulkan: texture_filter = bilinear is ignored (software renderer only)");
     }
-    let hw = std::rc::Rc::new(std::cell::RefCell::new(hw));
-    let h = hw.clone();
-    session.set_gs_flush(Some(Box::new(move |gs| {
+    session.set_gs_flush(Some(Box::new(|gs| {
         if !gs.hw_replay() {
             return;
         }
-        if let Err(e) = h.borrow_mut().flush(gs) {
-            eprintln!("renderer vulkan: {e}; switching to the software renderer");
-            let _ = gs.set_hw_replay(false);
-        }
+        HW_GS.with(|h| {
+            if let Some(hw) = h.borrow_mut().as_mut() {
+                if let Err(e) = hw.flush(gs) {
+                    eprintln!("renderer vulkan: {e}; switching to the software renderer");
+                    let _ = gs.set_hw_replay(false);
+                }
+            }
+        });
     })));
-    Some(hw)
+    true
 }
 
-/// One line about the Vulkan renderer's work (D82).
-fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
-    let s = hw.stats;
-    format!(
+/// One line about the Vulkan renderer's work (D82), after the GS caught up.
+fn vulkan_summary(session: &mut pc_port_runtime_ps2::Session) -> Option<String> {
+    let s = session
+        .hs
+        .devices
+        .gs
+        .request(|_| HW_GS.with(|h| h.borrow().as_ref().map(|hw| hw.stats)))
+        .wait()?;
+    Some(format!(
         "renderer vulkan: {} primitives drawn on the GPU, {} skipped, {} ops dropped, {} flushes, \
          {} GPU submissions, {} dispatches; replay {:.0} ms = GPU (submit + wait) {:.0} ms + CPU {:.0} ms",
         s.drawn,
@@ -1196,7 +1545,7 @@ fn vulkan_summary(hw: &pc_port_gpu_vk::hwgs::HwGs) -> String {
         s.draw_ns as f64 / 1e6,
         s.gpu_ns as f64 / 1e6,
         s.draw_ns.saturating_sub(s.gpu_ns) as f64 / 1e6
-    )
+    ))
 }
 
 /// Rejects flag combinations `run` cannot honour.
@@ -1297,12 +1646,13 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         peek,
         fpu_watch_from,
         json,
-        native,
+        native: native_flag,
+        native_opts,
         profile,
         keys,
         settings_flag,
         scale,
-        vulkan,
+        renderer,
         save_dir,
         cd,
         cd_timing,
@@ -1318,10 +1668,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             cd.is_none(),
             "{file} is a disc image already; --cd is for running an ELF with a disc"
         );
-        anyhow::ensure!(
-            native.is_none(),
-            "--native does not support disc images yet; run the ELF with `--cd`"
-        );
         let bytes = disc::boot_elf(&image)?;
         let path = std::fs::canonicalize(file).with_context(|| format!("reading {file}"))?;
         (bytes, Some(image), Some(path))
@@ -1335,10 +1681,51 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .transpose()?;
         (ws.read(file)?, image, ws.resolve_file(file).ok())
     };
+    let from_disc = cd_image.is_some() && cd.is_none();
+    // Port settings (D79): read for every run; flags win over the file
+    // (`--scale` for this run only, the file is not changed).
+    let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
+    let mut settings = match &settings_path {
+        Some(p) => settings::load(p)?,
+        None => settings::Settings::default(),
+    };
+    if let Some(p) = settings_path.as_deref().filter(|p| p.is_file()) {
+        eprintln!("settings: {}", p.display());
+    }
+    let vulkan = renderer.unwrap_or(settings.renderer) == Renderer::Vulkan && trace_pc.is_none();
+    let mut native_wanted = native_flag.unwrap_or(settings.native) && trace_pc.is_none();
+    // Native code is built from an ELF file: a disc boot writes its boot ELF
+    // into the native folder and builds from that copy (D116).
+    let mut native_elf = elf.clone();
+    if native_wanted && from_disc {
+        match write_boot_elf_copy(elf.as_deref(), native_opts.dir.as_deref(), &bytes) {
+            Ok(p) => native_elf = Some(p),
+            Err(e) => {
+                eprintln!("native: off ({e:#}); using the interpreter");
+                native_wanted = false;
+            }
+        }
+    }
+    if !native_wanted && trace_pc.is_none() {
+        anyhow::ensure!(
+            native_opts.dir.is_none()
+                && !native_opts.rebuild
+                && !native_opts.learn
+                && native_opts.cc.is_none(),
+            "--native-dir, --native-rebuild, --native-learn and --cc need native code: \
+             pass --native or set `native = on` in the settings file"
+        );
+    }
+    let native = native_wanted.then_some(native_opts);
     let (_, img) = tools::load(&bytes)?;
     let mut m = Machine::new(img)?;
+    // The boot ROM hands a disc's program its BOOT2 path as argv[0] (D108);
+    // programs pick `cdrom0:` paths from it.
+    if let Some(a) = cd_image.as_ref().and_then(|c| c.boot_argv0()) {
+        m.boot_argv = vec![a];
+    }
     m.cd_image = cd_image;
-    m.cd_timing = cd_timing;
+    m.cd_timing = cd_timing.unwrap_or(settings.cd_timing);
     // HLE FILEIO reads files next to the ELF, read-only (D42).
     m.host_root = elf
         .as_ref()
@@ -1349,15 +1736,6 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         SaveDir::Default => m.host_root.as_ref().map(|r| r.join("pcport-saves")),
         SaveDir::At(d) => Some(d),
     };
-    // Port settings (D79): read for every run; `--scale` wins for this run.
-    let settings_path = settings::settings_path(elf.as_deref(), settings_flag.as_deref());
-    let mut settings = match &settings_path {
-        Some(p) => settings::load(p)?,
-        None => settings::Settings::default(),
-    };
-    if let Some(p) = settings_path.as_deref().filter(|p| p.is_file()) {
-        eprintln!("settings: {}", p.display());
-    }
     if let Some(n) = scale {
         settings.scale = n;
     }
@@ -1371,8 +1749,9 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             eprintln!("key bindings: {}", path.display());
         }
         let mut session = Session::new(&m);
+        session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n, true);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
@@ -1385,9 +1764,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
-        let hw = vulkan
-            .then(|| vulkan_renderer(&mut session, bilinear))
-            .flatten();
+        let hw = vulkan && vulkan_renderer(&mut session, bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -1443,19 +1820,20 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 path.display()
             ));
         }
-        if let Some(h) = &hw {
-            eprintln!("{}", vulkan_summary(&h.borrow()));
+        if let Some(line) = hw.then(|| vulkan_summary(&mut session)).flatten() {
+            eprintln!("{line}");
         }
         if let (true, Some(n)) = (native_on, &native) {
-            learn_native_entries(&session, elf.as_deref(), n);
+            learn_native_entries(&session, native_elf.as_deref(), n);
         }
         (session.report(), Vec::new())
     } else if trace_pc.is_some() {
         m.run_interp_traced(max_steps, trace_pc)
     } else {
         let mut session = Session::new(&m);
+        session.set_gs_thread(pc_port_runtime_ps2::gs_thread_from_env());
         if let Some(n) = &native {
-            native_on = attach_native(&mut session, &m, elf.as_deref(), n);
+            native_on = attach_native(&mut session, &m, native_elf.as_deref(), n, false);
         }
         if vulkan && settings.scale != 1 {
             eprintln!(
@@ -1468,9 +1846,7 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
             .set_scale(settings.scale)
             .map_err(|e| anyhow::anyhow!("scale: {e}"))?;
         session.set_texture_filter(bilinear);
-        let hw = vulkan
-            .then(|| vulkan_renderer(&mut session, bilinear))
-            .flatten();
+        let hw = vulkan && vulkan_renderer(&mut session, bilinear);
         session.set_profile(profile);
         if let Some(s) = pad_script {
             session.hs.iop.pads.script = s;
@@ -1509,11 +1885,11 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
         } else {
             cap_report = capture::run_headless(&mut session, &mut m, max_steps, &cap, None)?.1;
         }
-        if let Some(h) = &hw {
-            eprintln!("{}", vulkan_summary(&h.borrow()));
+        if let Some(line) = hw.then(|| vulkan_summary(&mut session)).flatten() {
+            eprintln!("{line}");
         }
         if let (true, Some(n)) = (native_on, &native) {
-            learn_native_entries(&session, elf.as_deref(), n);
+            learn_native_entries(&session, native_elf.as_deref(), n);
         }
         (session.report(), Vec::new())
     };
@@ -1578,7 +1954,12 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                 },
             },
             "unimplemented_rpc_calls": r.rpc_calls.iter().map(|c| serde_json::json!({"server": format!("{:#010x}", c.sid), "function": c.func, "count": c.count})).collect::<Vec<_>>(),
-            "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func})).collect::<Vec<_>>()},
+            "iop_modules": {"untrusted": true, "modules": r.iop_modules.iter().map(|m| serde_json::json!({"id": m.id, "name": pc_port_scan::escape_untrusted(&String::from_utf8_lossy(&m.name), 64).0, "loadfile_function": m.func, "run": m.run.name(), "version": format!("{:#06x}", m.version), "load_address": format!("{:#010x}", m.base), "started": m.started, "resident": m.resident, "start_result": m.start_result})).collect::<Vec<_>>()},
+            "unimplemented_iop_imports": {"untrusted": true, "imports": r.unimplemented_iop_imports.iter().map(|u| serde_json::json!({"library": pc_port_scan::escape_untrusted(&pc_port_runtime_ps2::irx::lib_name(&u.lib), 16).0, "function": u.fno, "count": u.count, "first_pc": format!("{:#010x}", u.first_pc)})).collect::<Vec<_>>()},
+            "iop_steps": r.iop_steps,
+            "iop_threads": r.iop_threads.iter().map(|(id, entry, prio, state, pc)| serde_json::json!({"id": id, "entry": format!("{entry:#010x}"), "prio": prio, "state": state, "pc": format!("{pc:#010x}")})).collect::<Vec<_>>(),
+            "sio2": {"transfers": r.sio2_transfers, "memcard_writes": r.memcard_writes},
+            "iop_faults": r.iop_faults.iter().map(|f| serde_json::json!({"pc": format!("{:#010x}", f.pc), "code": f.code, "thread": f.thread})).collect::<Vec<_>>(),
             "thread_switches": r.thread_switches,
             "threads": r.threads.iter().map(|t| serde_json::json!({"id": t.id, "status": t.status, "prio": t.prio, "entry": format!("{:#010x}", t.entry), "wait": t.wait, "wait_sema": t.wait_sema, "wakeups": t.wakeups, "pc": t.pc.map(|v| format!("{v:#010x}")), "ra": t.ra.map(|v| format!("{v:#010x}"))})).collect::<Vec<_>>(),
             "semas": r.semas.iter().map(|s| serde_json::json!({"id": s.id, "count": s.count, "max": s.max, "waiters": s.waiters})).collect::<Vec<_>>(),
@@ -1668,6 +2049,10 @@ fn run_ps2(ws: &Workspace, file: &str, opts: RunOpts) -> Result<ExitCode> {
                     ns.stop_syscall,
                     ns.stop_need_interp
                 );
+                eprintln!(
+                    "[pc-port] native device accesses: {} reads, {} writes",
+                    ns.bus_reads, ns.bus_writes
+                );
                 eprintln!("[pc-port] top interpreted pcs (pc, times, insns):");
                 for (pc, c, i) in ns.top_fallbacks(15) {
                     eprintln!(
@@ -1756,6 +2141,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gui_opens_only_without_arguments_package_and_with_display() {
+        assert!(wants_gui(1, false, true, true));
+        assert!(!wants_gui(2, false, true, true), "arguments given");
+        assert!(
+            !wants_gui(1, true, true, true),
+            "launcher mode has priority"
+        );
+        assert!(!wants_gui(1, false, false, true), "no gui feature");
+        assert!(!wants_gui(1, false, true, false), "no display");
+    }
+
+    #[test]
+    fn display_detection_reads_the_environment() {
+        let none = |_: &str| None;
+        let x11 = |k: &str| (k == "DISPLAY").then(|| std::ffi::OsString::from(":0"));
+        let wl = |k: &str| (k == "WAYLAND_DISPLAY").then(|| std::ffi::OsString::from("wayland-0"));
+        let empty = |_: &str| Some(std::ffi::OsString::new());
+        let no_gui = |k: &str| (k != "WAYLAND_DISPLAY").then(|| std::ffi::OsString::from("1"));
+        assert!(!display_available(&no_gui), "PCPORT_NO_GUI wins everywhere");
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(display_available(&none));
+        } else {
+            assert!(!display_available(&none));
+            assert!(!display_available(&empty));
+            assert!(display_available(&x11));
+            assert!(display_available(&wl));
+        }
+    }
+
+    #[test]
     fn unthrottled_requires_window() {
         assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--unthrottled"]).is_err());
         assert!(
@@ -1825,6 +2240,102 @@ mod tests {
         let c = Cli::try_parse_from(["pc-port", "run", "x.elf", "--scale", "2"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Run { scale: Some(2), .. }));
         assert!(Cli::try_parse_from(["pc-port", "run", "x.elf", "--scale", "x"]).is_err());
+    }
+
+    #[test]
+    fn package_parses_and_native_flags_conflict() {
+        let c = Cli::try_parse_from([
+            "pc-port",
+            "package",
+            "g.elf",
+            "--out",
+            "o",
+            "--assets",
+            "a",
+            "--renderer",
+            "vulkan",
+            "--no-native",
+            "--scale",
+            "2",
+            "--upscale",
+            "fsr",
+            "--cd-timing",
+            "instant",
+            "--zip",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Package {
+                no_native: true,
+                zip: true,
+                scale: Some(2),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["pc-port", "package", "g.elf"]).is_err()); // --out
+        assert!(Cli::try_parse_from([
+            "pc-port",
+            "package",
+            "g.elf",
+            "--out",
+            "o",
+            "--native",
+            "--no-native"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "pc-port",
+            "package",
+            "g.elf",
+            "--out",
+            "o",
+            "--cd-timing",
+            "x"
+        ])
+        .is_err());
+        // run: --no-native conflicts with --native; flags are optional.
+        assert!(
+            Cli::try_parse_from(["pc-port", "run", "x.elf", "--native", "--no-native"]).is_err()
+        );
+        let c = Cli::try_parse_from(["pc-port", "run", "x.elf"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Run {
+                renderer: None,
+                cd_timing: None,
+                native: false,
+                no_native: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn launcher_options_mirror_run_window() {
+        let root = PathBuf::from("/pkg");
+        let l = package::Launch {
+            root: root.clone(),
+            manifest: package::Manifest::parse(
+                "format = 1\nname = g\nkind = elf\ngame = game/g.elf\n\
+                 settings = pc-port-settings.txt\nsaves = saves\nnative = on\n\
+                 native_dir = pcport-native\ncomplete = yes\n",
+            )
+            .unwrap(),
+            game: root.join("game/g.elf"),
+            settings: root.join("pc-port-settings.txt"),
+            saves: root.join("saves"),
+            native_dir: root.join("pcport-native"),
+        };
+        let o = launch_run_opts(&l);
+        assert!(o.window && !o.json && o.trace_pc.is_none());
+        assert_eq!(o.native, Some(true));
+        assert_eq!(o.native_opts.dir, Some(root.join("pcport-native")));
+        assert!(o.native_opts.learn, "a native package learns while playing");
+        assert_eq!(o.settings_flag, Some(root.join("pc-port-settings.txt")));
+        assert!(matches!(o.save_dir, SaveDir::At(ref d) if *d == root.join("saves")));
+        assert!(o.renderer.is_none() && o.cd_timing.is_none()); // the settings file decides
+        assert!(o.max_steps > 1 << 50);
     }
 
     #[test]

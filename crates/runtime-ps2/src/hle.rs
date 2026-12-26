@@ -50,6 +50,37 @@ pub const SYS_SIF_SET_DCHAIN: i32 = 120;
 pub const SYS_SIF_SET_REG: i32 = 121;
 /// `sceSifGetReg(reg)`.
 pub const SYS_SIF_GET_REG: i32 = 122;
+/// `SetSyscall(number, handler)` (`RFU116`): installs a guest function as the
+/// kernel's handler of `number` (D100). The HLE writes it into
+/// [`SYSCALL_TABLE`]; programs that add their own kernel calls search kernel
+/// RAM for these words to find the table.
+pub const SYS_SET_SYSCALL: i32 = 116;
+/// `GetEntryAddress(number)` (`0x5B`): the number's [`SYSCALL_TABLE`] word,
+/// 0 for the HLE's built-in calls (D100).
+pub const SYS_GET_ENTRY_ADDRESS: i32 = 91;
+/// `Deci2Call(op, param)` (`0x7C`): the DECI2 debug channel of development
+/// kits. A retail console has no DECI2 host, so every operation fails with
+/// -1 and programs skip their debug output (D103). Answering 0 made a
+/// program wait forever for a send to complete.
+pub const SYS_DECI2_CALL: i32 = 124;
+/// `SetOsdConfigParam(ConfigParam *)` / `GetOsdConfigParam(ConfigParam *)`
+/// (`0x4A`/`0x4B`): the console's system settings word (D115).
+pub const SYS_SET_OSD_CONFIG: i32 = 74;
+pub const SYS_GET_OSD_CONFIG: i32 = 75;
+/// Default `ConfigParam` (ps2sdk `osd_config.h` bit layout, facts only): 4:3
+/// screen, RGB, non-Japanese (bit 4), OSD version 2 (bits 13–15), English
+/// (language 1, bits 16–20), GMT. Programs that read 0 see Japanese.
+pub const DEFAULT_OSD_CONFIG: u32 = 1 << 4 | 2 << 13 | 1 << 16;
+/// `sceSifStopDma()` (`0x6B`): SIF DMA always finishes at once in the HLE.
+pub const SYS_SIF_STOP_DMA: i32 = 107;
+/// Kernel (kseg0) address of the HLE's syscall table: one word per number,
+/// 0 = the HLE's built-in call (D100). Handlers outside the program's code
+/// (kernel code a program copied into kernel RAM, as ps2sdk's kernel patches
+/// do) cannot run, so their numbers keep the built-in call. Low physical RAM is kernel space on the
+/// real console, so no user program keeps data there.
+pub const SYSCALL_TABLE: u32 = 0x8000_1000;
+/// Syscall numbers the table covers (`0..SYSCALL_TABLE_LEN`).
+pub const SYSCALL_TABLE_LEN: u32 = 256;
 // Numbers verified 2026-12-01 against ps2sdk's public `syscallnr.h` (facts
 // only; 60/61 are listed as RFU060/RFU061 there). Argument conventions of
 // SetupThread/SetupHeap are still from memory (UNVERIFIED).
@@ -133,6 +164,20 @@ pub struct HleState {
     pub devices: crate::devices::Devices,
     /// The HLE IOP (SIF command channel).
     pub iop: crate::iop::HleIop,
+    /// `SetOsdConfigParam` value; `None` = [`DEFAULT_OSD_CONFIG`] (D115).
+    pub osd_config: Option<u32>,
+    /// `argv` for `main`, written into `SetupThread`'s argument block (D108).
+    pub boot_argv: Vec<Vec<u8>>,
+    /// `SetSyscall` was called: [`SYSCALL_TABLE`] in guest RAM is consulted
+    /// before the built-in calls (D100, `crate::syscall`).
+    pub user_syscalls: bool,
+    /// Interrupt work (DMA-end handlers, SIF packets, due INTC causes) was
+    /// held back because the running code had interrupts disabled; it runs
+    /// at the first service point with them enabled again (D119).
+    pub irq_deferred: bool,
+    /// INTC causes raised while interrupts were disabled; their handlers
+    /// run once when they are enabled again (D119).
+    pub deferred_causes: u32,
 }
 
 /// One `AddDmacHandler` registration.
@@ -141,6 +186,9 @@ pub struct DmacHandler {
     pub id: u32,
     pub channel: u32,
     pub addr: u32,
+    /// `AddDmacHandler2`'s argument (a3), passed as the handler's second
+    /// argument (D126); 0 for `AddDmacHandler`.
+    pub arg: u32,
     pub enabled: bool,
 }
 
@@ -219,6 +267,7 @@ const V1: u8 = 3;
 const A0: u8 = 4;
 const A1: u8 = 5;
 const A2: u8 = 6;
+const A3: u8 = 7;
 const GP: u8 = 28;
 
 /// Sign-extends a 32-bit kernel result into a 64-bit GPR value.
@@ -280,6 +329,7 @@ fn syscall_inner(
                 (stack, stack.wrapping_add(size))
             };
             hs.stack_bottom = Some(bottom);
+            write_boot_args(st, mem_mask, st.reg(gpr(A3)) as u32, &hs.boot_argv);
             let gp = st.reg(gpr(A0));
             st.set_reg(rf, gpr(GP), gp);
             st.set_reg(rf, gpr(V0), sx(top & !15));
@@ -311,6 +361,7 @@ fn syscall_inner(
                     id: hs.dmac_id,
                     channel: ch,
                     addr: handler,
+                    arg: st.reg(gpr(A3)) as u32,
                     enabled: false,
                 };
                 hs.dmac_handlers.insert(at, h);
@@ -350,6 +401,27 @@ fn syscall_inner(
             for i in 0..n as u32 {
                 let e = arr.wrapping_add(16 * i);
                 let (src, dest, size) = (rd(st, e), rd(st, e + 4), rd(st, e + 8));
+                if crate::iop::trace_enabled() {
+                    let attr = rd(st, e + 12);
+                    eprintln!("[iop] sif dma src {src:#010x} dest {dest:#010x} size {size:#x} attr {attr:#x}");
+                    if size <= 0x100 && attr == 0 {
+                        let b: Vec<u8> = (0..size)
+                            .map(|k| st.mem[(src.wrapping_add(k) as u64 & mem_mask) as usize])
+                            .collect();
+                        // Printable ASCII only; everything else as \xNN.
+                        let t: String = b
+                            .iter()
+                            .map(|&c| {
+                                if (0x20..0x7f).contains(&c) {
+                                    (c as char).to_string()
+                                } else {
+                                    format!("\\x{c:02x}")
+                                }
+                            })
+                            .collect();
+                        eprintln!("[iop]   data {t}");
+                    }
+                }
                 if dest == cmd_buf {
                     let len = (size as usize).min(crate::iop::MAX_PACKET);
                     let p: Vec<u8> = (0..len as u32)
@@ -357,37 +429,7 @@ fn syscall_inner(
                         .collect();
                     hs.iop.clock = hs.intc.clock;
                     hs.iop.command(&p);
-                    // FILEIO tty writes: the guest's printf output, shown like
-                    // the debug print (same cap).
-                    for (head, ee, len) in std::mem::take(&mut hs.iop.tty) {
-                        let room = MAX_STDOUT.saturating_sub(hs.stdout_total);
-                        let mut bytes = head;
-                        bytes.extend(
-                            (0..len.min(MAX_PRINT_LEN as u32))
-                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
-                        );
-                        bytes.truncate(room);
-                        hs.stdout_total += bytes.len();
-                        if !bytes.is_empty() {
-                            out(&bytes);
-                        }
-                    }
-                    // FILEIO writes to host files (D69): the reply already
-                    // promised the full size; a failing host write is lost.
-                    for (fd, (mut bytes, ee, len)) in std::mem::take(&mut hs.iop.file_writes) {
-                        bytes.extend(
-                            (0..len.min(crate::fileio::MAX_SAVE_FILE as u32))
-                                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
-                        );
-                        let _ = hs.iop.files.write_data(fd, &bytes);
-                    }
-                    // RPC return data / RPC_RDATA: instant IOP → EE DMA.
-                    for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
-                        for (k, b) in data.iter().enumerate() {
-                            let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
-                            st.mem[a as usize] = *b;
-                        }
-                    }
+                    drain_iop_output(st, mem_mask, hs, out);
                 } else {
                     // Send data (RPC arguments, IRX images) into IOP RAM.
                     let len = (size as usize).min(crate::iop::IOP_RAM_SIZE) as u32;
@@ -404,6 +446,41 @@ fn syscall_inner(
             let (reg, v) = (st.reg(gpr(A0)) as u32, st.reg(gpr(A1)) as u32);
             hs.sif_set(reg, v);
             st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_SET_SYSCALL => {
+            let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
+            if n < SYSCALL_TABLE_LEN {
+                let entry = st.reg(gpr(A1)) as u32;
+                let at = SYSCALL_TABLE + 4 * n;
+                for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                    st.mem[(at.wrapping_add(k as u32) as u64 & mem_mask) as usize] = b;
+                }
+                hs.user_syscalls = true;
+            }
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_DECI2_CALL => st.set_reg(rf, gpr(V0), sx(u32::MAX)),
+        SYS_SET_OSD_CONFIG => {
+            hs.osd_config = Some(rd(st, st.reg(gpr(A0)) as u32));
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_GET_OSD_CONFIG => {
+            let v = hs.osd_config.unwrap_or(DEFAULT_OSD_CONFIG);
+            let p = st.reg(gpr(A0)) as u32;
+            for (k, b) in v.to_le_bytes().into_iter().enumerate() {
+                st.mem[(p.wrapping_add(k as u32) as u64 & mem_mask) as usize] = b;
+            }
+            st.set_reg(rf, gpr(V0), 0);
+        }
+        SYS_SIF_STOP_DMA => st.set_reg(rf, gpr(V0), 0),
+        SYS_GET_ENTRY_ADDRESS => {
+            let n = (st.reg(gpr(A0)) as u32 as i32).unsigned_abs();
+            let v = if n < SYSCALL_TABLE_LEN {
+                rd(st, SYSCALL_TABLE + 4 * n)
+            } else {
+                0
+            };
+            st.set_reg(rf, gpr(V0), sx(v));
         }
         SYS_SIF_GET_REG => {
             let v = hs.sif_get(st.reg(gpr(A0)) as u32);
@@ -436,13 +513,103 @@ fn syscall_inner(
             st.set_reg(rf, gpr(V0), 0);
         }
     }
-    // Resume after the syscall exactly like a normal sequential step (also
-    // correct in a branch delay slot: npc already holds the branch target).
+    resume_after_syscall(st, rf);
+    Action::Continue { new_unimplemented }
+}
+
+/// `argv` slots and string bytes of `SetupThread`'s argument block (the crt0
+/// layout: `int argc; char *argv[16]; char payload[256]`, D108).
+pub const BOOT_ARGV_SLOTS: usize = 16;
+pub const BOOT_ARGS_PAYLOAD: usize = 256;
+
+/// Fills the argument block at `args` with `argv` (NUL-terminated strings in
+/// the payload). Nothing is written for `args == 0` or an empty `argv`;
+/// arguments that do not fit in the slots or the payload are dropped.
+fn write_boot_args(st: &mut GuestState, mem_mask: u64, args: u32, argv: &[Vec<u8>]) {
+    if args == 0 || argv.is_empty() {
+        return;
+    }
+    let mut put = |a: u32, b: u8| st.mem[(a as u64 & mem_mask) as usize] = b;
+    let payload = args + 4 + 4 * BOOT_ARGV_SLOTS as u32;
+    let (mut used, mut argc) = (0usize, 0u32);
+    for arg in argv.iter().take(BOOT_ARGV_SLOTS) {
+        if used + arg.len() + 1 > BOOT_ARGS_PAYLOAD {
+            break;
+        }
+        let at = payload + used as u32;
+        for (k, &b) in arg.iter().chain(&[0]).enumerate() {
+            put(at + k as u32, b);
+        }
+        for (k, b) in at.to_le_bytes().into_iter().enumerate() {
+            put(args + 4 + 4 * argc + k as u32, b);
+        }
+        used += arg.len() + 1;
+        argc += 1;
+    }
+    for (k, b) in argc.to_le_bytes().into_iter().enumerate() {
+        put(args + k as u32, b);
+    }
+}
+
+/// Resumes after the syscall exactly like a normal sequential step (also
+/// correct in a branch delay slot: npc already holds the branch target).
+pub fn resume_after_syscall(st: &mut GuestState, rf: &RegFile) {
     let npc = st.reg(NPC) as u32;
     st.set_reg(rf, PC, npc as u64);
     st.set_reg(rf, NPC, npc.wrapping_add(4) as u64);
     st.set_reg(rf, DS, 0);
-    Action::Continue { new_unimplemented }
+}
+
+/// Applies what the IOP produced for the EE: tty text (FILEIO writes to
+/// fd 1/2, IOP `printf`) to `out` under the debug-print cap, host-file
+/// writes, then IOP → EE memory writes (RPC reply data, RPC_RDATA, IOP
+/// `sceSifSetDma`), which must land before the pending packets are
+/// delivered. Used by the SIF DMA syscall and the VSync IOP work (D104).
+pub fn drain_iop_output(
+    st: &mut GuestState,
+    mem_mask: u64,
+    hs: &mut HleState,
+    out: &mut dyn FnMut(&[u8]),
+) {
+    // FILEIO tty writes: the guest's printf output, shown like the debug
+    // print (same cap).
+    for (head, ee, len) in std::mem::take(&mut hs.iop.tty) {
+        let room = MAX_STDOUT.saturating_sub(hs.stdout_total);
+        let mut bytes = head;
+        bytes.extend(
+            (0..len.min(MAX_PRINT_LEN as u32))
+                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+        );
+        bytes.truncate(room);
+        hs.stdout_total += bytes.len();
+        if !bytes.is_empty() {
+            out(&bytes);
+        }
+    }
+    // FILEIO writes to host files (D69): the reply already promised the
+    // full size; a failing host write is lost.
+    for (fd, (mut bytes, ee, len)) in std::mem::take(&mut hs.iop.file_writes) {
+        bytes.extend(
+            (0..len.min(crate::fileio::MAX_SAVE_FILE as u32))
+                .map(|k| st.mem[(ee.wrapping_add(k) as u64 & mem_mask) as usize]),
+        );
+        let _ = hs.iop.files.write_data(fd, &bytes);
+    }
+    // RPC return data / RPC_RDATA: instant IOP -> EE DMA.
+    for (addr, data) in std::mem::take(&mut hs.iop.ee_writes) {
+        if crate::iop::trace_enabled() {
+            let head = &data[..data.len().min(64)];
+            eprintln!("[iop] ee write {addr:#010x} len {} {head:02x?}", data.len());
+        }
+        for (k, b) in data.iter().enumerate() {
+            let a = addr.wrapping_add(k as u32) as u64 & mem_mask;
+            st.mem[a as usize] = *b;
+        }
+    }
+    // IOP reads of EE memory (sceSifGetOtherData, D113).
+    let mem = &st.mem;
+    hs.iop
+        .serve_ee_reads(&|a| mem[(a as u64 & mem_mask) as usize]);
 }
 
 /// Human-readable name of a known syscall number (our own static strings).
@@ -465,6 +632,12 @@ pub fn syscall_name(num: i32) -> Option<&'static str> {
         SYS_SIF_SET_DMA => Some("sceSifSetDma"),
         SYS_SIF_SET_REG => Some("sceSifSetReg"),
         SYS_SIF_GET_REG => Some("sceSifGetReg"),
+        SYS_SET_SYSCALL => Some("SetSyscall"),
+        SYS_GET_ENTRY_ADDRESS => Some("GetEntryAddress"),
+        SYS_DECI2_CALL => Some("Deci2Call"),
+        SYS_SET_OSD_CONFIG => Some("SetOsdConfigParam"),
+        SYS_GET_OSD_CONFIG => Some("GetOsdConfigParam"),
+        SYS_SIF_STOP_DMA => Some("sceSifStopDma"),
         SYS_PCPORT_DEBUG_PRINT => Some("pcport_debug_print"),
         _ => None,
     }

@@ -7,8 +7,9 @@ use pc_port_core::Loader;
 use pc_port_platform_ps2::testutil::{build_elf32, PF_R, PF_W, PF_X};
 use pc_port_platform_ps2::Elf32Loader;
 use pc_port_runtime_ps2::hle::{
-    SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP,
-    SYS_SETUP_THREAD,
+    DEFAULT_OSD_CONFIG, SYSCALL_TABLE, SYS_DECI2_CALL, SYS_END_OF_HEAP, SYS_EXIT, SYS_FLUSH_CACHE,
+    SYS_GET_ENTRY_ADDRESS, SYS_GET_OSD_CONFIG, SYS_PCPORT_DEBUG_PRINT, SYS_SETUP_HEAP,
+    SYS_SETUP_THREAD, SYS_SET_OSD_CONFIG, SYS_SET_SYSCALL,
 };
 use pc_port_runtime_ps2::{Machine, Outcome, RuntimeError, MAX_STDOUT};
 
@@ -273,6 +274,198 @@ fn crt0_kernel_calls_set_up_stack_and_heap() {
     assert_eq!(reg(SP), 0x0200_0000); // top of 32 MiB RAM
     assert_eq!(reg(T0), 0x01FF_0000); // heap end = stack bottom
     assert_eq!(reg(T1), 0x01FF_0000);
+}
+
+/// `SetSyscall` (D100): the handler lands in the kernel syscall table, where
+/// the program can find it, and the number then runs the handler as a nested
+/// call: its `v0` is the result, every other register comes back unchanged.
+#[test]
+fn set_syscall_installs_a_guest_handler() {
+    const V0: u8 = 2;
+    const A2: u8 = 6;
+    const T2: u8 = 10;
+    const T3: u8 = 11;
+    const S0: u8 = 16;
+    const S1: u8 = 17;
+    const RA: u8 = 31;
+    const HANDLER: u16 = 4 * 30;
+    let mut ops = vec![
+        Op::Lui {
+            rt: A1,
+            imm: (CODE >> 16) as u16,
+        },
+        imm(AluImm::Ori, A1, A1, HANDLER as i16),
+        li(A0, 131),
+        li(V1, SYS_SET_SYSCALL as i16),
+        SYSCALL,
+        li(A0, 2),
+        li(A1, 5),
+        li(T0, 77),
+        li(RA, 99),
+        li(V1, 131),
+        SYSCALL,
+        addu(T1, V0, ZERO),
+        li(A0, 131),
+        li(V1, SYS_GET_ENTRY_ADDRESS as i16),
+        SYSCALL,
+        addu(S0, V0, ZERO),
+        li(A0, 5),
+        li(V1, SYS_GET_ENTRY_ADDRESS as i16),
+        SYSCALL,
+        addu(S1, V0, ZERO),
+        Op::Lui {
+            rt: T3,
+            imm: (SYSCALL_TABLE >> 16) as u16,
+        },
+        Op::Mem {
+            op: Mem::Lw,
+            rt: A2,
+            base: T3,
+            imm: (SYSCALL_TABLE as u16).wrapping_add(4 * 131) as i16,
+        },
+        addu(A0, T1, ZERO),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    ops.resize(HANDLER as usize / 4, NOP);
+    ops.extend([
+        addu(V0, A0, A1),
+        li(T0, 1),
+        li(T2, 1),
+        Op::Jr { rs: RA },
+        NOP,
+    ]);
+    let mut m = machine(&ops, &[]);
+    let r = m.run_interp(10_000);
+    assert_eq!(r.outcome, Outcome::Exited(7));
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+    let reg = |i: u8| m.state.regs[i as usize];
+    assert_eq!(reg(A2), (CODE + HANDLER as u32) as u64, "table entry");
+    assert_eq!(reg(S0), (CODE + HANDLER as u32) as u64, "GetEntryAddress");
+    assert_eq!(reg(S1), 0, "GetEntryAddress of a built-in call");
+    assert_eq!((reg(T0), reg(T2), reg(RA)), (77, 0, 99), "restored");
+}
+
+/// `GetOsdConfigParam` (D115) writes the default settings word (English,
+/// 4:3) until `SetOsdConfigParam` stores another one.
+#[test]
+fn osd_config_defaults_to_english_and_can_be_set() {
+    let ops = [
+        Op::Lui {
+            rt: A0,
+            imm: (DATA >> 16) as u16,
+        },
+        li(V1, SYS_GET_OSD_CONFIG as i16),
+        SYSCALL,
+        Op::Mem {
+            op: Mem::Lw,
+            rt: T0,
+            base: A0,
+            imm: 0,
+        },
+        imm(AluImm::Ori, T1, ZERO, 0x55),
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T1,
+            base: A0,
+            imm: 4,
+        },
+        imm(AluImm::Addiu, A0, A0, 4),
+        li(V1, SYS_SET_OSD_CONFIG as i16),
+        SYSCALL,
+        imm(AluImm::Addiu, A0, A0, 4),
+        li(V1, SYS_GET_OSD_CONFIG as i16),
+        SYSCALL,
+        li(A0, 0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0u8; 16]);
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(0));
+    let word =
+        |a: u32| u32::from_le_bytes(m.state.mem[a as usize..a as usize + 4].try_into().unwrap());
+    assert_eq!(m.state.regs[T0 as usize] as u32, DEFAULT_OSD_CONFIG);
+    assert_eq!((DEFAULT_OSD_CONFIG >> 16) & 31, 1, "English");
+    assert_eq!(word(DATA + 8), 0x55, "the stored value comes back");
+}
+
+/// `Deci2Call` (D103): no DECI2 host on a retail console, every operation
+/// fails with -1 (open = 1 here); the exit status is the result.
+#[test]
+fn deci2_call_reports_no_debug_host() {
+    let ops = [
+        li(A0, 1),
+        li(V1, SYS_DECI2_CALL as i16),
+        SYSCALL,
+        addu(A0, 2, ZERO),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[]);
+    let r = m.run_interp(1_000);
+    assert_eq!(r.outcome, Outcome::Exited(-1));
+    assert!(r.unimplemented.is_empty(), "{:?}", r.unimplemented);
+}
+
+/// A `SetSyscall` handler outside the program's code (kernel code copied into
+/// kernel RAM) cannot run: the number keeps its built-in call (D100).
+#[test]
+fn set_syscall_outside_the_code_keeps_the_builtin_call() {
+    let ops = [
+        Op::Lui {
+            rt: A1,
+            imm: 0x8007,
+        },
+        li(A0, SYS_EXIT as i16),
+        li(V1, SYS_SET_SYSCALL as i16),
+        SYSCALL,
+        li(A0, 3),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[]);
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(3));
+}
+
+/// `SetupThread` fills the crt0 argument block with `Machine::boot_argv`
+/// (D108): argc at +0, argv pointers at +4, strings in the payload at +0x44.
+#[test]
+fn setup_thread_passes_boot_argv() {
+    const A2: u8 = 6;
+    const A3: u8 = 7;
+    let ops = [
+        Op::Lui {
+            rt: A0,
+            imm: 0x0012,
+        },
+        li(A1, -1),
+        Op::Lui {
+            rt: A2,
+            imm: 0x0001,
+        },
+        Op::Lui {
+            rt: A3,
+            imm: (DATA >> 16) as u16,
+        },
+        li(V1, SYS_SETUP_THREAD as i16),
+        SYSCALL,
+        li(A0, 0),
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0u8; 0x200]);
+    m.boot_argv = vec![b"cdrom0:\\SLUS_123.45;1".to_vec(), b"-x".to_vec()];
+    assert_eq!(m.run_interp(1_000).outcome, Outcome::Exited(0));
+    let mem = &m.state.mem;
+    let word = |a: u32| u32::from_le_bytes(mem[a as usize..a as usize + 4].try_into().unwrap());
+    assert_eq!(word(DATA), 2, "argc");
+    let (p0, p1) = (word(DATA + 4), word(DATA + 8));
+    assert_eq!(p0, DATA + 0x44);
+    assert_eq!(
+        &mem[p0 as usize..p0 as usize + 22],
+        b"cdrom0:\\SLUS_123.45;1\0"
+    );
+    assert_eq!(&mem[p1 as usize..p1 as usize + 3], b"-x\0");
 }
 
 /// An explicit stack and heap size are used as given.
@@ -773,4 +966,82 @@ fn cd_read_completes_later_and_wakes_a_sleeping_thread() {
             }
         }
     }
+}
+
+#[path = "common/iop_program.rs"]
+mod iop_program;
+
+/// D104 end to end: the program loads its own IOP module from a buffer
+/// through LOADFILE; the module runs on the IOP CPU (prints, starts its
+/// server thread), the program binds the module's server id, calls
+/// function 3 with `20` and exits with the module's reply `23`.
+#[test]
+fn ee_program_loads_and_calls_its_own_iop_module() {
+    use pc_port_runtime_ps2::iop::ModuleRun;
+    let (ops, data) = iop_program::ee_program();
+    let mut m = machine(&ops, &data);
+    let r = m.run_interp(1_000_000);
+    assert_eq!(r.outcome, Outcome::Exited(23), "{r:?}");
+    assert_eq!(r.stdout, iop_program::MODULE_BANNER);
+    assert_eq!(r.iop_modules.len(), 1);
+    let md = &r.iop_modules[0];
+    assert_eq!(md.name, b"rpctest");
+    assert_eq!(
+        (md.run, md.started, md.resident),
+        (ModuleRun::Iop, true, true)
+    );
+    assert_eq!(md.version, 0x0102);
+    assert!(r.rpc_calls.is_empty(), "{:?}", r.rpc_calls);
+    assert!(r.unimplemented_iop_imports.is_empty());
+    assert!(r.iop_faults.is_empty());
+    assert!(r.iop_steps > 0);
+}
+
+/// A program starts in user mode with IE, EIE and EDI set (D119); a
+/// library-style "DI, then spin until Status.EIE reads 0" loop ends, and EI
+/// sets the bit again. Exit code: the Status read at entry.
+#[test]
+fn boot_status_and_di_spin_loop() {
+    use pc_port_arch_mips::isa::Shift;
+    use pc_port_runtime_ps2::INITIAL_STATUS;
+    let status = 12;
+    let ops = vec![
+        Op::Mfc0 { rt: A0, rd: status },
+        Op::Di, // index 1: the DIntr loop
+        Op::Mfc0 { rt: T0, rd: status },
+        Op::Shift {
+            op: Shift::Srl,
+            rd: T0,
+            rt: T0,
+            sa: 16,
+        },
+        imm(AluImm::Andi, T0, T0, 1),
+        Op::Br2 {
+            op: Br2::Bne,
+            rs: T0,
+            rt: ZERO,
+            off: -5,
+        },
+        NOP,
+        Op::Ei,
+        Op::Mfc0 { rt: T1, rd: status },
+        Op::Lui {
+            rt: A1,
+            imm: 0x0020,
+        },
+        Op::Mem {
+            op: Mem::Sw,
+            rt: T1,
+            base: A1,
+            imm: 0,
+        },
+        li(V1, SYS_EXIT as i16),
+        SYSCALL,
+    ];
+    let mut m = machine(&ops, &[0; 16]);
+    let r = m.run_interp(1_000);
+    assert_eq!(INITIAL_STATUS, 0x7003_0C11);
+    assert_eq!(r.outcome, Outcome::Exited(INITIAL_STATUS as i32), "{r:?}");
+    let a = DATA as usize;
+    assert_eq!(&m.state.mem[a..a + 4], &INITIAL_STATUS.to_le_bytes());
 }

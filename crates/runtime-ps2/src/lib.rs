@@ -28,8 +28,15 @@ pub mod fileio;
 pub mod hle;
 pub mod intc;
 pub mod iop;
+#[cfg(test)]
+mod iop_tests;
+pub mod iopcpu;
+pub mod ioplibs;
+pub mod ipu;
+pub mod irx;
 pub mod iso9660;
 pub mod libhle;
+pub mod libsd;
 pub mod native;
 pub mod native_run;
 pub mod nativelib;
@@ -38,6 +45,7 @@ pub mod perf;
 pub mod port;
 pub mod probe;
 pub mod profile;
+pub mod sio2;
 pub mod spu2;
 pub mod threads;
 pub mod timers;
@@ -53,6 +61,11 @@ pub const RAM_SIZE: u64 = 32 << 20;
 /// Initial stack pointer (top of RAM minus a small red zone). Real ps2sdk
 /// programs set their own stack through the kernel; this is only a default.
 pub const INITIAL_SP: u64 = RAM_SIZE - 0x100;
+/// COP0 Status a program starts with (D119): user mode (KSU 2) with IE, the
+/// INTC and DMAC interrupt lines (IM2, IM3), EIE + EDI (EI/DI usable) and
+/// COP0..2 usable — the value a loader leaves a launched ELF with on a real
+/// PS2. Libraries test IE / EIE before entering critical sections.
+pub const INITIAL_STATUS: u32 = 0x7003_0C11;
 /// Maximum recorded hits of [`Machine::run_interp_traced`].
 pub const MAX_TRACE: usize = 100_000;
 pub use hle::{MAX_STDOUT, MAX_UNIMPLEMENTED};
@@ -91,8 +104,20 @@ pub struct RunReport {
     pub unimplemented: Vec<UnimplementedSyscall>,
     /// IOP RPC calls without an HLE server (input for the next task).
     pub rpc_calls: Vec<iop::RpcCall>,
-    /// IOP modules loaded through the HLE LOADFILE server (D41).
+    /// IOP modules loaded through the HLE LOADFILE server (D41) or by IOP
+    /// code; how each was handled (D104).
     pub iop_modules: Vec<iop::LoadedModule>,
+    /// IOP library functions called by module code that no HLE implements.
+    pub unimplemented_iop_imports: Vec<iop::UnimplementedImport>,
+    /// IOP CPU instructions executed and traps in IOP code (D104).
+    pub iop_steps: u64,
+    pub iop_faults: Vec<iopcpu::IopFault>,
+    /// IOP threads at the end of the run: (id, entry, priority, state, pc).
+    pub iop_threads: Vec<(u32, u32, u32, String, u32)>,
+    /// SIO2 transfers by program-run pad / card drivers and memory-card
+    /// write-data commands (D114).
+    pub sio2_transfers: u64,
+    pub memcard_writes: u64,
     /// EE thread register swaps (D43; 0 = the program used no threads).
     pub thread_switches: u64,
     /// EE threads and semaphores at the end of the run (stall diagnosis).
@@ -130,6 +155,9 @@ pub struct Machine {
     pub cd_image: Option<iso9660::CdImage>,
     /// When CDVD commands complete (D92; default real).
     pub cd_timing: cdvd::CdTiming,
+    /// `argv` the kernel hands to `main` through `SetupThread` (D108); empty
+    /// = `argc` stays 0. A disc boot passes its BOOT2 path as `argv[0]`.
+    pub boot_argv: Vec<Vec<u8>>,
 }
 
 impl Machine {
@@ -160,6 +188,11 @@ impl Machine {
         state.set_reg(&rf, NPC, entry.wrapping_add(4) as u64);
         state.set_reg(&rf, DS, 0);
         state.set_reg(&rf, gpr(SP), INITIAL_SP);
+        state.set_reg(
+            &rf,
+            pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS),
+            INITIAL_STATUS as u64,
+        );
         Ok(Machine {
             rf,
             mm,
@@ -170,6 +203,7 @@ impl Machine {
             save_root: None,
             cd_image: None,
             cd_timing: cdvd::CdTiming::Real,
+            boot_argv: Vec::new(),
         })
     }
 
@@ -224,13 +258,21 @@ pub struct Session {
     end: Option<Outcome>,
     /// Called with the GS at the end of every [`Session::run`] chunk (D82:
     /// the Vulkan renderer replays the chunk's recorded draws there).
-    gs_flush: Option<GsFlush>,
+    gs_flush: Option<std::sync::Arc<std::sync::Mutex<GsFlush>>>,
     /// Lifted code run instead of the interpreter where possible (D84).
     native: Option<Box<dyn native_run::NativeCode>>,
 }
 
+/// Whether front ends should run the GS on its own thread (D110):
+/// on unless the environment sets `PCPORT_GS_THREAD=0` (results are the
+/// same either way; the switch is for A/B timing and bisecting).
+pub fn gs_thread_from_env() -> bool {
+    std::env::var("PCPORT_GS_THREAD").map_or(true, |v| v.trim() != "0")
+}
+
 /// See [`Session::set_gs_flush`].
-pub type GsFlush = Box<dyn FnMut(&mut pc_port_gpu_ps2::Gs)>;
+/// `Send`: with the GS thread (D110) it runs there.
+pub type GsFlush = Box<dyn FnMut(&mut pc_port_gpu_ps2::Gs) + Send>;
 
 impl Session {
     /// Fresh runtime state for a run of `machine` from its current state
@@ -241,6 +283,7 @@ impl Session {
         hs.iop.files.save_root = machine.save_root.clone();
         hs.iop.files.cd = machine.cd_image.clone();
         hs.iop.cdvd.timing = machine.cd_timing;
+        hs.boot_argv = machine.boot_argv.clone();
         Session {
             hs,
             stdout: Vec::new(),
@@ -261,8 +304,13 @@ impl Session {
     /// run chunk, before frames are read (D82). With the GS in hardware
     /// replay mode (`Gs::set_hw_replay`) the hook must replay the recorded
     /// ops; time spent in it counts as GS drawing in `--profile`.
+    ///
+    /// With the GS thread (D110) the hook runs on that thread, in queue
+    /// order, while the EE goes on; state it needs on the GS side belongs in
+    /// a thread-local set up through `devices.gs.request` (the CLI keeps the
+    /// Vulkan renderer there). Choose the GS thread mode before installing.
     pub fn set_gs_flush(&mut self, f: Option<GsFlush>) {
-        self.gs_flush = f;
+        self.gs_flush = f.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
     }
 
     /// Runs at most about `max_steps` more instructions (interrupt handlers and
@@ -311,18 +359,19 @@ impl Session {
                 stop,
             ),
         };
-        if let Some(f) = self.gs_flush.as_mut() {
-            let t = self
-                .hs
-                .devices
-                .profile
-                .is_some()
-                .then(std::time::Instant::now);
-            f(&mut self.hs.devices.gs);
-            if let (Some(t), Some(p)) = (t, self.hs.devices.profile.as_mut()) {
-                p.gs_vulkan.time += t.elapsed();
-                p.gs_vulkan.calls += 1;
-            }
+        if let Some(f) = self.gs_flush.clone() {
+            // At this chunk's end of the GS queue (D110): on the GS thread
+            // without waiting, or here at once without it.
+            let prof = self.hs.devices.profile.is_some();
+            self.hs.devices.gs.run(move |gs| {
+                let t = prof.then(std::time::Instant::now);
+                (f.lock().unwrap())(gs);
+                if let (Some(t), Some(g)) = (t, gs.timing.as_mut()) {
+                    g.replay += t.elapsed();
+                    g.replays += 1;
+                }
+            });
+            self.hs.devices.prof_gs();
         }
         if let (Some(t0), Some(p)) = (t0, self.hs.devices.profile.as_mut()) {
             p.total += t0.elapsed();
@@ -354,18 +403,38 @@ impl Session {
     /// before running; it does not change what the guest does.
     pub fn set_profile(&mut self, on: bool) {
         self.hs.devices.profile = on.then(profile::Profile::default);
-        self.hs.devices.gs.timing = on.then(Default::default);
+        self.hs.devices.gs.lock().timing = on.then(Default::default);
     }
 
     /// Sets the GS internal resolution factor (1, 2 or 4; D79): frames get
     /// N× larger, the guest sees no difference.
     pub fn set_scale(&mut self, n: u32) -> Result<(), String> {
-        self.hs.devices.gs.set_scale(n)
+        self.hs.devices.gs.lock().set_scale(n)
     }
 
     /// Forces bilinear texture sampling in the GS (D81), shadows included.
     pub fn set_texture_filter(&mut self, bilinear: bool) {
-        self.hs.devices.gs.set_texture_filter(bilinear);
+        self.hs.devices.gs.lock().set_texture_filter(bilinear);
+    }
+
+    /// Runs the GS on its own thread (D110) or on the EE thread (`false`,
+    /// the default). Results are identical either way; only wall time
+    /// changes. Can be switched between chunks.
+    pub fn set_gs_thread(&mut self, on: bool) {
+        self.hs.devices.gs.set_threaded(on);
+    }
+
+    /// Whether the GS runs on its own thread (D110).
+    pub fn gs_thread(&self) -> bool {
+        self.hs.devices.gs.is_threaded()
+    }
+
+    /// The frame the GS displays right now, delivered later (D110): with
+    /// the GS thread the run can go on while the GS finishes drawing it.
+    /// [`devices::FrameTicket::wait`] gives exactly what [`Session::frame`]
+    /// gives at this point.
+    pub fn request_frame(&mut self) -> devices::FrameTicket {
+        self.hs.devices.request_frame()
     }
 
     /// Keep the audio the guest plays (D75) for [`Session::take_audio`].
@@ -393,6 +462,23 @@ pub(crate) fn make_report(
     steps: u64,
     stdout: Vec<u8>,
 ) -> RunReport {
+    let (prims, unsupported, timing) = {
+        let g = hs.devices.gs.lock();
+        (g.prims_drawn, g.unsupported.clone(), g.timing)
+    };
+    let mut profile = hs.devices.profile.clone();
+    if let (Some(p), true) = (profile.as_mut(), hs.devices.gs.is_threaded()) {
+        // The GS thread's own (parallel) draw / transfer time (D110).
+        p.gs_thread = true;
+        if let Some(t) = timing {
+            p.gs_draw.time += t.draw;
+            p.gs_draw.calls += t.draws;
+            p.gs_transfer.time += t.xfer;
+            p.gs_transfer.calls += t.xfers;
+            p.gs_vulkan.time += t.replay;
+            p.gs_vulkan.calls += t.replays;
+        }
+    }
     RunReport {
         outcome: end.unwrap_or(Outcome::StepLimit),
         steps,
@@ -400,6 +486,16 @@ pub(crate) fn make_report(
         unimplemented: hs.unimplemented.clone(),
         rpc_calls: hs.iop.rpc_calls.clone(),
         iop_modules: hs.iop.modules.clone(),
+        unimplemented_iop_imports: hs.iop.unimplemented_imports.clone(),
+        iop_steps: hs.iop.iop_steps,
+        iop_faults: hs.iop.iop_faults.clone(),
+        iop_threads: hs
+            .iop
+            .cpu
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.thread_summary()),
+        sio2_transfers: hs.iop.sio2.transfers,
+        memcard_writes: hs.iop.sio2.cards.iter().map(|c| c.writes).sum(),
         file_opens: hs.iop.files.opens.clone(),
         thread_switches: hs.threads.switches,
         threads: hs.threads.snapshot(),
@@ -408,10 +504,10 @@ pub(crate) fn make_report(
         unknown_iop_commands: hs.iop.unknown.clone(),
         dma_qwords: hs.devices.dma_qwords,
         dma_transfers: hs.devices.dma_transfers,
-        gs_prims: hs.devices.gs.prims_drawn,
+        gs_prims: prims,
         frame: hs.devices.frame(),
-        gs_unsupported: hs.devices.gs.unsupported.clone(),
-        profile: hs.devices.profile.clone(),
+        gs_unsupported: unsupported,
+        profile,
     }
 }
 
@@ -441,7 +537,29 @@ pub fn interp_loop(
 ) -> (LoopEnd, u64) {
     let mut steps = 0;
     let count = pc_port_arch_mips::cop0(9);
+    // Debugging aid (D119): `PCPORT_WATCH=<hex address>` logs every change
+    // of that RAM word with the pc after the change (interpreter only).
+    let watch: Option<usize> = std::env::var("PCPORT_WATCH")
+        .ok()
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .map(|a| a as usize & (st.mem.len() - 4) & !3);
+    let rd = |st: &GuestState, a: usize| {
+        u32::from_le_bytes([st.mem[a], st.mem[a + 1], st.mem[a + 2], st.mem[a + 3]])
+    };
+    let mut wv = watch.map_or(0, |a| rd(st, a));
     while steps < max_steps {
+        if let Some(a) = watch {
+            let v = rd(st, a);
+            if v != wv {
+                eprintln!(
+                    "[watch] {a:#x}: {wv:#010x} -> {v:#010x} pc {:#010x} ra {:#010x} vsync {}",
+                    st.reg(PC) as u32,
+                    st.reg(gpr(31)) as u32,
+                    hs.intc.vblanks
+                );
+                wv = v;
+            }
+        }
         // A thread function returned: ExitThread (D43).
         if st.reg(PC) as u32 == threads::THREAD_EXIT && st.reg(DS) == 0 {
             hs.threads.exit_live();
@@ -451,11 +569,10 @@ pub fn interp_loop(
             }
             continue;
         }
-        // Interrupts due now (VSync, D44), between two instructions.
-        if hs.intc.clock >= next_event(hs) {
-            match service_interrupts(image, mm, rf, st, hs, out)
-                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
-            {
+        // Interrupts due now (VSync, D44), between two instructions; held
+        // back while the program has them disabled (D119).
+        if hs.irq_deferred || hs.intc.clock >= next_event(hs) {
+            match service_enabled(image, mm, rf, st, hs, out) {
                 Ok(n) => steps += n,
                 Err(o) => return (LoopEnd::Done(o), steps),
             }
@@ -463,8 +580,11 @@ pub fn interp_loop(
         steps += 1;
         hs.intc.clock += 1;
         hs.devices.clock = hs.intc.clock;
-        // COP0 Count follows the instruction clock (D31: time belongs to the runtime).
+        // COP0 Count follows the instruction clock (D31: time belongs to the
+        // runtime): MFC0 Count reads `clk + 1` (D106), so `clk` is the clock
+        // before this step.
         st.regs[count.0 as usize] = hs.intc.clock & 0xFFFF_FFFF;
+        st.regs[pc_port_arch_mips::CLK.0 as usize] = hs.intc.clock - 1;
         // Performance counters see the instruction about to run (D95).
         perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {
@@ -475,10 +595,14 @@ pub fn interp_loop(
                 return (LoopEnd::Done(Outcome::Trap { code: u32::MAX, pc }), steps);
             }
             StepResult::Trap(TRAP_SYSCALL) => {
-                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
-                    return (LoopEnd::Done(Outcome::Exited(s)), steps);
+                match syscall(image, mm, rf, st, hs, out) {
+                    Ok((hle::Action::Exit(s), _)) => {
+                        return (LoopEnd::Done(Outcome::Exited(s)), steps)
+                    }
+                    Ok((_, n)) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
                 }
-                match deliver_iop_packets(image, mm, rf, st, hs, out)
+                match deliver_if_enabled(image, mm, rf, st, hs, out)
                     .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
                 {
                     Ok(n) => steps += n,
@@ -509,11 +633,15 @@ pub fn interp_loop(
         }
         // DMA-end interrupts of transfers this instruction finished (D55).
         if hs.devices.dma_irq != 0 {
-            match dma_end_interrupts(image, mm, rf, st, hs, out)
-                .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
-            {
-                Ok(n) => steps += n,
-                Err(o) => return (LoopEnd::Done(o), steps),
+            if interrupts_enabled(st) {
+                match dma_end_interrupts(image, mm, rf, st, hs, out)
+                    .and_then(|n| Ok(n + schedule(image, mm, rf, st, hs, out)?))
+                {
+                    Ok(n) => steps += n,
+                    Err(o) => return (LoopEnd::Done(o), steps),
+                }
+            } else {
+                hs.irq_deferred = true;
             }
         }
         if stop(st) {
@@ -521,6 +649,86 @@ pub fn interp_loop(
         }
     }
     (LoopEnd::Done(Outcome::StepLimit), steps)
+}
+
+/// Whether the running code takes interrupts (D119): COP0 Status has IE and
+/// EIE set and neither EXL nor ERL. `DI` clears EIE, so a program's
+/// critical sections are not entered by interrupt handlers or SIF packets.
+pub fn interrupts_enabled(st: &GuestState) -> bool {
+    let s = st.reg(pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS)) as u32;
+    s & 1 != 0 && s & pc_port_arch_mips::STATUS_EIE != 0 && s & 6 == 0
+}
+
+/// A service point (D44, D119): with interrupts enabled, the held-back
+/// DMA-end handlers and SIF packets run, then the interrupts due now (with
+/// the thread switch); with them disabled everything waits
+/// ([`hle::HleState::irq_deferred`]). Returns handler instructions.
+pub fn service_enabled(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    if !interrupts_enabled(st) {
+        // The device side (VSync, I_STAT, IOP time) goes on; handlers wait.
+        hs.irq_deferred = true;
+        if hs.intc.clock >= next_event(hs) {
+            return service_interrupts_as(image, mm, rf, st, hs, out, false);
+        }
+        return Ok(0);
+    }
+    let mut steps = take_deferred(image, mm, rf, st, hs, out)?;
+    if hs.intc.clock >= next_event(hs) {
+        steps += service_interrupts_as(image, mm, rf, st, hs, out, true)?;
+    }
+    Ok(steps + schedule(image, mm, rf, st, hs, out)?)
+}
+
+/// Runs what waited for interrupts to be enabled (D119): DMA-end
+/// handlers, SIF packets, then the handlers of the INTC causes raised
+/// meanwhile (once per cause, like a pending I_STAT bit).
+fn take_deferred(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    if hs.devices.dma_irq != 0 {
+        steps += dma_end_interrupts(image, mm, rf, st, hs, out)?;
+    }
+    if !std::mem::take(&mut hs.irq_deferred) {
+        return Ok(steps);
+    }
+    if !hs.iop.pending.is_empty() {
+        steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+    }
+    let causes = std::mem::take(&mut hs.deferred_causes);
+    for cause in (0..32).filter(|c| causes & 1 << c != 0) {
+        steps += intc_handlers(image, mm, rf, st, hs, out, cause)?;
+    }
+    Ok(steps)
+}
+
+/// [`deliver_iop_packets`] after a syscall, held back while interrupts are
+/// disabled (D119).
+pub fn deliver_if_enabled(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    if !interrupts_enabled(st) {
+        hs.irq_deferred |= !hs.iop.pending.is_empty();
+        return Ok(0);
+    }
+    deliver_iop_packets(image, mm, rf, st, hs, out)
 }
 
 /// Clock of the next interrupt event: VSync/INTC (D44) or a timer (D64).
@@ -553,14 +761,18 @@ pub fn schedule(
             return Ok(steps);
         }
         hs.intc.clock = hs.intc.clock.max(next_event(hs));
-        steps += service_interrupts(image, mm, rf, st, hs, out)?;
+        // Idle: nothing runs, interrupts are taken (D119).
+        steps += take_deferred(image, mm, rf, st, hs, out)?;
+        steps += service_interrupts_as(image, mm, rf, st, hs, out, true)?;
     }
     Err(deadlock(st))
 }
 
 /// Raises the interrupts due at the current clock (D44): VSync sets GS CSR
 /// VSINT/FIELD, every cause sets its I_STAT bit, and the enabled handlers of
-/// enabled causes run as nested calls `handler(cause, arg, 0)`.
+/// enabled causes run as nested calls `handler(cause, arg, 0)` — or, while
+/// the running code has interrupts disabled, once when it enables them
+/// again (D119; the device side happens now either way).
 pub fn service_interrupts(
     image: &CodeImage,
     mm: &MemModel,
@@ -568,6 +780,21 @@ pub fn service_interrupts(
     st: &mut GuestState,
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
+) -> Result<u64, Outcome> {
+    let enabled = interrupts_enabled(st);
+    service_interrupts_as(image, mm, rf, st, hs, out, enabled)
+}
+
+/// [`service_interrupts`] with the interrupt-enable state given: the idle
+/// loop (every thread waits) always takes interrupts.
+fn service_interrupts_as(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    enabled: bool,
 ) -> Result<u64, Outcome> {
     let mut steps = 0;
     // Delayed IOP completions due by now (D92 CD timing): data first, then
@@ -582,7 +809,11 @@ pub fn service_interrupts(
             }
             hs.iop.queue(d.packet);
         }
-        steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+        if enabled {
+            steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+        } else {
+            hs.irq_deferred = true;
+        }
     }
     // Timer events due by now (D64) join the device causes.
     hs.devices.sync_timers(hs.intc.clock);
@@ -595,6 +826,11 @@ pub fn service_interrupts(
             let prof = hs.devices.prof_in(profile::Cat::IopVsync);
             hs.devices.vsync();
             hs.iop.audsrv_vsync();
+            // IOP CPU threads (D104): a VSync's worth of IOP time; their
+            // EE writes land now, their packets are delivered below.
+            hs.iop.clock = hs.intc.clock;
+            hs.iop.iop_vsync();
+            hle::drain_iop_output(st, mm.mask(), hs, out);
             // The pad driver's per-frame DMA into the game's pad areas (D67).
             let mask = mm.mask();
             for (addr, data) in hs.iop.pads.vsync() {
@@ -603,15 +839,53 @@ pub fn service_interrupts(
                 }
             }
             hs.devices.prof_out(prof);
+            if hs.iop.cpu.is_some() && !hs.iop.pending.is_empty() {
+                if enabled {
+                    steps += deliver_iop_packets(image, mm, rf, st, hs, out)?;
+                } else {
+                    hs.irq_deferred = true;
+                }
+            }
         }
         hs.devices.raise(cause);
-        for (addr, arg) in hs.intc.handlers_for(cause) {
-            let n = call_handler(image, mm, rf, st, hs, out, addr, [cause, arg, 0])?;
-            hs.intc.clock += n;
-            steps += n;
-            if (hs.handler_ret as i32) < 0 {
-                break; // a negative return cancels the rest of the chain
-            }
+        if enabled {
+            steps += intc_handlers(image, mm, rf, st, hs, out, cause)?;
+        } else {
+            hs.deferred_causes |= 1 << cause;
+            hs.irq_deferred = true;
+        }
+    }
+    Ok(steps)
+}
+
+/// Runs the INTC handlers of `cause` as nested calls; a negative return
+/// value cancels the rest of the chain.
+fn intc_handlers(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+    cause: u32,
+) -> Result<u64, Outcome> {
+    let mut steps = 0;
+    for (addr, arg) in hs.intc.handlers_for(cause) {
+        let n = call_handler(
+            image,
+            mm,
+            rf,
+            st,
+            hs,
+            out,
+            addr,
+            [cause, arg, 0, 0],
+            HANDLER_MAX_STEPS,
+        )?;
+        hs.intc.clock += n;
+        steps += n;
+        if (hs.handler_ret as i32) < 0 {
+            break; // a negative return cancels the rest of the chain
         }
     }
     Ok(steps)
@@ -637,14 +911,24 @@ pub fn dma_end_interrupts(
         if !hs.devices.dmac_enabled(ch) {
             continue;
         }
-        let handlers: Vec<u32> = hs
+        let handlers: Vec<(u32, u32)> = hs
             .dmac_handlers
             .iter()
             .filter(|h| h.channel == ch && h.enabled)
-            .map(|h| h.addr)
+            .map(|h| (h.addr, h.arg))
             .collect();
-        for h in handlers {
-            let n = call_handler(image, mm, rf, st, hs, out, h, [ch, 0, 0])?;
+        for (h, arg) in handlers {
+            let n = call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                h,
+                [ch, arg, 0, 0],
+                HANDLER_MAX_STEPS,
+            )?;
             hs.intc.clock += n;
             steps += n;
             if (hs.handler_ret as i32) < 0 {
@@ -700,14 +984,24 @@ pub fn deliver_iop_packets(
         for (i, b) in p.iter().enumerate() {
             st.mem[(buf.wrapping_add(i as u32) as u64 & mask) as usize] = *b;
         }
-        let handlers: Vec<u32> = hs
+        let handlers: Vec<(u32, u32)> = hs
             .dmac_handlers
             .iter()
             .filter(|h| h.channel == iop::DMAC_SIF0 && h.enabled)
-            .map(|h| h.addr)
+            .map(|h| (h.addr, h.arg))
             .collect();
-        for h in handlers {
-            steps += call_handler(image, mm, rf, st, hs, out, h, [iop::DMAC_SIF0, 0, 0])?;
+        for (h, arg) in handlers {
+            steps += call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                h,
+                [iop::DMAC_SIF0, arg, 0, 0],
+                HANDLER_MAX_STEPS,
+            )?;
             if (hs.handler_ret as i32) < 0 {
                 break;
             }
@@ -716,8 +1010,9 @@ pub fn deliver_iop_packets(
     Ok(steps)
 }
 
-/// Runs the guest function at `entry` with `a0..a2 = args` until it returns to
-/// [`HANDLER_RETURN`]; restores all registers afterwards.
+/// Runs the guest function at `entry` with `a0..a3 = args` until it returns to
+/// [`HANDLER_RETURN`] (at most `max_steps` instructions); restores all
+/// registers afterwards.
 #[allow(clippy::too_many_arguments)]
 fn call_handler(
     image: &CodeImage,
@@ -727,7 +1022,8 @@ fn call_handler(
     hs: &mut hle::HleState,
     out: &mut dyn FnMut(&[u8]),
     entry: u32,
-    args: [u32; 3],
+    args: [u32; 4],
+    max_steps: u64,
 ) -> Result<u64, Outcome> {
     let saved = st.regs.clone();
     let sp = (st.reg(gpr(SP)) as u32).wrapping_sub(0x400) & !15;
@@ -744,7 +1040,7 @@ fn call_handler(
         if st.reg(PC) as u32 == HANDLER_RETURN && st.reg(DS) == 0 {
             break Ok(steps);
         }
-        if steps >= HANDLER_MAX_STEPS {
+        if steps >= max_steps {
             break Err(Outcome::Trap {
                 code: TRAP_HANDLER_HANG,
                 pc: st.reg(PC) as u32,
@@ -755,11 +1051,11 @@ fn call_handler(
         perf::count(st, 1);
         match interp::step_bus(mm, image, st, &mut hs.devices) {
             StepResult::Continue => {}
-            StepResult::Trap(TRAP_SYSCALL) => {
-                if let hle::Action::Exit(s) = hle::syscall(st, rf, mm.mask(), hs, out) {
-                    break Err(Outcome::Exited(s));
-                }
-            }
+            StepResult::Trap(TRAP_SYSCALL) => match syscall(image, mm, rf, st, hs, out) {
+                Ok((hle::Action::Exit(s), _)) => break Err(Outcome::Exited(s)),
+                Ok((_, n)) => steps += n,
+                Err(o) => break Err(o),
+            },
             StepResult::Trap(pc_port_arch_mips::TRAP_VU) => {
                 if let Err(code) = vuexec::serve(image, st, rf, &mut hs.devices) {
                     break Err(Outcome::Trap {
@@ -787,6 +1083,55 @@ fn call_handler(
         st.regs = saved;
     }
     result
+}
+
+/// Step limit of a `SetSyscall` handler (D100): kernel-side helpers may
+/// search all of kernel RAM (512 KiB) word by word.
+pub const USER_SYSCALL_MAX_STEPS: u64 = 16_000_000;
+
+/// [`hle::syscall`] plus `SetSyscall` handlers (D100): when the number's
+/// [`hle::SYSCALL_TABLE`] word points into the program's code, that guest
+/// handler runs as a nested call with the syscall's `a0..a3`, its `v0`
+/// becomes the result and every other register is restored (the kernel's
+/// syscall return). Returns the action and the handler instructions executed
+/// (already added to the clock).
+pub(crate) fn syscall(
+    image: &CodeImage,
+    mm: &MemModel,
+    rf: &RegFile,
+    st: &mut GuestState,
+    hs: &mut hle::HleState,
+    out: &mut dyn FnMut(&[u8]),
+) -> Result<(hle::Action, u64), Outcome> {
+    let num = (st.reg(gpr(3)) as u32 as i32).unsigned_abs();
+    if hs.user_syscalls && num < hle::SYSCALL_TABLE_LEN {
+        let at = hle::SYSCALL_TABLE + 4 * num;
+        let b = |k: u32| st.mem[(at.wrapping_add(k) as u64 & mm.mask()) as usize];
+        let entry = u32::from_le_bytes([b(0), b(1), b(2), b(3)]);
+        if entry != 0 && pc_port_arch_mips::isa::fetch(image, entry as u64).is_some() {
+            hle::resume_after_syscall(st, rf);
+            let a = |r: u8| st.reg(gpr(r)) as u32;
+            let args = [a(4), a(5), a(6), a(7)];
+            let n = call_handler(
+                image,
+                mm,
+                rf,
+                st,
+                hs,
+                out,
+                entry,
+                args,
+                USER_SYSCALL_MAX_STEPS,
+            )?;
+            hs.intc.clock += n;
+            st.set_reg(rf, gpr(2), hs.handler_ret as i32 as i64 as u64);
+            let a = hle::Action::Continue {
+                new_unimplemented: None,
+            };
+            return Ok((a, n));
+        }
+    }
+    Ok((hle::syscall(st, rf, mm.mask(), hs, out), 0))
 }
 
 /// Trap code: a nested handler did not return within [`HANDLER_MAX_STEPS`].

@@ -73,6 +73,8 @@ const MAX_SAMPLES: usize = 1024;
 const ADPCM_CHANNELS: u32 = crate::spu2::VOICES as u32;
 /// The SPU2 consumes blocks of 512 samples at 48000 Hz.
 const BLOCK_SAMPLES: u64 = 512;
+/// Frames per SPU2 block (D122: libsd streams this many per block).
+pub const BLOCK_FRAMES: u32 = BLOCK_SAMPLES as u32;
 /// Per NTSC VSync (1001/60000 s): 48000 * 1001 / 60000 = 800.8 samples,
 /// kept exact in units of 1/60 sample (800.8 * 60 = 48048).
 const VSYNC_UNITS: u64 = 48048;
@@ -309,7 +311,7 @@ impl Audsrv {
         let active = self.initialized && self.playing && self.ring > 0;
         // The voices run whether or not anyone listens: ENDX timing is
         // guest-visible (IS_ADPCM_PLAYING, channel allocation).
-        let voices: Vec<(i32, i32)> = if self.spu.any_active() {
+        let voices: Vec<(i32, i32)> = if self.spu.busy() {
             (0..BLOCK_SAMPLES)
                 .map(|_| self.spu.render_frame())
                 .collect()
@@ -569,6 +571,11 @@ impl Audsrv {
     /// read head by `feed`, wrapping like the IOP play thread (it reads on
     /// regardless of the write position). The accumulator runs while
     /// stopped, the head does not. A failed callback bind is retried here.
+    /// SPU2 blocks the next [`Audsrv::vsync`] renders.
+    pub fn blocks_next_vsync(&self) -> u64 {
+        (self.acc + VSYNC_UNITS) / BLOCK_UNITS
+    }
+
     pub fn vsync(&mut self) {
         if self.cb == CbClient::Retry && self.initialized {
             self.send_bind();

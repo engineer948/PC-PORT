@@ -154,6 +154,7 @@ Build, test and install:
 cargo build --release --workspace
 cargo test --workspace
 cargo install --path crates/cli      # produces the `pc-port` binary in ~/.cargo/bin
+# Optional cargo features: gamepad, audio, gui (the port builder window)
 ```
 
 ## CLI usage
@@ -183,6 +184,37 @@ pc-port scan-injection <file>... [--json]
 # directory (default: the current directory).
 pc-port mcp [--workspace <dir>]
 ```
+
+### Package a game
+
+`pc-port package` turns a game you legally own and dumped yourself (a decrypted ELF, or your own disc image) into a folder that starts the game with a double click. PC-PORT ships no game data; the package contains only your own files, for your personal use.
+
+```sh
+pc-port package game.elf --assets ./game-folder --out ./my-game \
+    [--name "My Game"] [--renderer software|vulkan] [--scale 1|2|4] \
+    [--upscale nearest|linear|fsr] [--cd-timing real|instant] \
+    [--no-native] [--cc clang] [--zip] [--json]
+```
+
+The output folder holds a copy of the `pc-port` executable named after the game, the game files (`game/`), the chosen defaults (`pc-port-settings.txt`, editable, also changed by the in-game F1 menu), the native library (`pcport-native/`, built with your C compiler; if that fails the package runs in the interpreter and the command says so), a save folder (`saves/`), and launcher files: a `.desktop` entry (Linux) and a minimal `.app` bundle (macOS, unsigned: right-click, Open the first time). Starting the copied executable with no arguments plays the game; saves go to `saves/` inside the folder. The output folder must be new or empty (or a previous package); `--zip` also writes `<folder>.zip`.
+
+### Port builder (GUI)
+
+The release packages include a small window that does the same as `pc-port package`, without a command line. Open it from the application menu ("PC-PORT Port builder"), by double clicking `pc-port` (when no game package sits next to it), or with:
+
+```sh
+pc-port gui
+```
+
+1. **Game file:** your own decrypted ELF, or a disc image you dumped yourself (type or paste the path, or press Browse). For an ELF you can also pick an **assets folder** with the game's other files; a disc image already holds them, so that field is greyed out.
+2. **Output folder** and **package name** (the name is checked as you type; empty means the game file name). An empty output folder means `PC-PORT Games/<name>` in your home folder.
+3. **Defaults:** renderer, native code, scale, upscale, sharpness, aspect ratio, texture filter, frame limiter and disc timing. They are written into the package's `pc-port-settings.txt` and can be changed later in the game with F1.
+4. Press **Build**. The bar and log show the steps; the native build can take a while and cannot be cancelled. When it is done, **Open folder** shows the package and **Play** starts it.
+5. Every game you build appears under **Your games** at the top of the window, with **Play**, **Open folder** and **Remove** (removes it from the list; the folder stays). Play starts the game with the app itself (`pc-port play <folder>`), so it also works inside the Flatpak. While you play, code paths the native build could not see are recorded and compiled at the next start.
+
+**Games that read their disc:** most commercial discs load their data through the PS2 disc drive, so give PC-PORT the disc image you dumped (`.iso`), not only the extracted ELF. From the command line: `pc-port run <ELF> --cd <disc.iso> --window --native`, or `pc-port run <disc.iso> --window --native`.
+
+The window remembers your last folders and options (a small text file in your config folder). Building from source: `cargo build --release -p pc-port --features gui` (the release packages already have it). On Linux it needs a desktop session (X11 or Wayland) and OpenGL; no GTK. The Browse button uses the desktop's file chooser portal (xdg-desktop-portal); without one, type the path instead.
 
 ## Connect an AI (MCP)
 

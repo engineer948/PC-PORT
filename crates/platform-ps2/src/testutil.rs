@@ -212,3 +212,154 @@ pub fn build_elf32(
     }
     b.build()
 }
+
+/// One IOP module (IRX) to build with [`build_irx`] (DECISIONS D104).
+/// The text is linked at address 0; data follows the text (padded to 16
+/// bytes), then `bss` zero bytes.
+#[derive(Clone, Debug, Default)]
+pub struct IrxSpec {
+    pub name: Vec<u8>,
+    pub version: u16,
+    /// Instruction / data words of `.text`.
+    pub text: Vec<u32>,
+    pub data: Vec<u8>,
+    pub bss: u32,
+    /// Entry point and `gp` (offsets from the module start).
+    pub entry: u32,
+    pub gp: u32,
+    /// `SHT_REL` entries: (offset, `R_MIPS_*` type).
+    pub relocs: Vec<(u32, u8)>,
+}
+
+impl IrxSpec {
+    /// Size of `.text` in bytes (padded to 16).
+    pub fn text_size(&self) -> u32 {
+        (4 * self.text.len() as u32).next_multiple_of(16)
+    }
+}
+
+/// Builds an IRX: ELF header (`e_type` 0xFF80), a `PT_SCE_IOPMOD` program
+/// header with the module info (id, entry, gp, text/data/bss sizes,
+/// version, name at +26), one `PT_LOAD` segment, then sections null,
+/// `.text`, `.data`, `.bss`, `.rel.text`, `.shstrtab`. Layout facts from
+/// ps2sdk's public `irx.h` (AFL-2.0, facts only).
+pub fn build_irx(s: &IrxSpec) -> Vec<u8> {
+    let text_size = s.text_size();
+    let mut text: Vec<u8> = s.text.iter().flat_map(|w| w.to_le_bytes()).collect();
+    text.resize(text_size as usize, 0);
+    let data_size = s.data.len() as u32;
+    let mut out = vec![0u8; 52 + 2 * 32];
+    // Module info.
+    let mut info = Vec::new();
+    for w in [0, s.entry, s.gp, text_size, data_size, s.bss] {
+        p32(&mut info, w);
+    }
+    p16(&mut info, s.version);
+    info.extend_from_slice(&s.name);
+    info.push(0);
+    let info_off = place(&info, &mut out);
+    while !out.len().is_multiple_of(16) {
+        out.push(0);
+    }
+    let text_off = out.len() as u32;
+    out.extend_from_slice(&text);
+    out.extend_from_slice(&s.data);
+    let mut rel = Vec::new();
+    for &(at, ty) in &s.relocs {
+        p32(&mut rel, at);
+        p32(&mut rel, ty as u32);
+    }
+    let rel_off = place(&rel, &mut out);
+    let mut shstr = vec![0u8];
+    let names: Vec<u32> = [".text", ".data", ".bss", ".rel.text", ".shstrtab"]
+        .iter()
+        .map(|n| add_name(n, &mut shstr))
+        .collect();
+    let shstr_off = place(&shstr, &mut out);
+    align4(&mut out);
+    let shoff = out.len() as u32;
+    // (name, type, flags, addr, offset, size, link, info, entsize)
+    let sh: [[u32; 9]; 6] = [
+        [0; 9],
+        [names[0], 1, 6, 0, text_off, text_size, 0, 0, 0],
+        [
+            names[1],
+            1,
+            3,
+            text_size,
+            text_off + text_size,
+            data_size,
+            0,
+            0,
+            0,
+        ],
+        [names[2], 8, 3, text_size + data_size, 0, s.bss, 0, 0, 0],
+        [names[3], 9, 0, 0, rel_off, rel.len() as u32, 0, 1, 8],
+        [names[4], 3, 0, 0, shstr_off, shstr.len() as u32, 0, 0, 0],
+    ];
+    for h in &sh {
+        for w in [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 0, h[8]] {
+            p32(&mut out, w);
+        }
+    }
+    // Program headers: iopmod, then the load segment.
+    let mut ph = Vec::new();
+    for w in [0x7000_0080, info_off, 0, 0, info.len() as u32, 0, 4, 4] {
+        p32(&mut ph, w);
+    }
+    let filesz = text_size + data_size;
+    for w in [1, text_off, 0, 0, filesz, filesz + s.bss, 7, 16] {
+        p32(&mut ph, w);
+    }
+    out[52..52 + 64].copy_from_slice(&ph);
+    let mut h = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+    h.extend_from_slice(&[0u8; 8]);
+    p16(&mut h, 0xFF80);
+    p16(&mut h, 8);
+    p32(&mut h, 1);
+    p32(&mut h, s.entry);
+    p32(&mut h, 52);
+    p32(&mut h, shoff);
+    p32(&mut h, 0);
+    p16(&mut h, 52);
+    p16(&mut h, 32);
+    p16(&mut h, 2);
+    p16(&mut h, 40);
+    p16(&mut h, sh.len() as u16);
+    p16(&mut h, 5);
+    out[..52].copy_from_slice(&h);
+    out
+}
+
+/// Words of an IRX import table for library `lib` with one stub per
+/// function number: magic, 0, version 1.1, name (8 bytes), stubs
+/// `jr ra` + `addiu $0, $0, fno`, terminator 0, 0. Stub `i` starts at
+/// byte `20 + 8 * i` of the table.
+pub fn irx_import_table(lib: &[u8], fnos: &[u16]) -> Vec<u32> {
+    let mut name = [0u8; 8];
+    name[..lib.len().min(8)].copy_from_slice(&lib[..lib.len().min(8)]);
+    let mut v = vec![0x41E0_0000, 0, 0x0101];
+    v.push(u32::from_le_bytes([name[0], name[1], name[2], name[3]]));
+    v.push(u32::from_le_bytes([name[4], name[5], name[6], name[7]]));
+    for &f in fnos {
+        v.push(0x03E0_0008);
+        v.push(0x2400_0000 | f as u32);
+    }
+    v.extend([0, 0]);
+    v
+}
+
+/// Words of an IRX export table for library `lib`: magic, 0, version,
+/// name (8 bytes), then the function pointers (module offsets: the caller
+/// adds an `R_MIPS_32` relocation for each), terminator 0. Pointer `i`
+/// is at byte `20 + 4 * i`.
+pub fn irx_export_table(lib: &[u8], version: u16, funcs: &[u32]) -> Vec<u32> {
+    let mut name = [0u8; 8];
+    name[..lib.len().min(8)].copy_from_slice(&lib[..lib.len().min(8)]);
+    let mut v = vec![0x41C0_0000, 0, version as u32];
+    v.push(u32::from_le_bytes([name[0], name[1], name[2], name[3]]));
+    v.push(u32::from_le_bytes([name[4], name[5], name[6], name[7]]));
+    v.extend_from_slice(funcs);
+    v.push(0);
+    v
+}

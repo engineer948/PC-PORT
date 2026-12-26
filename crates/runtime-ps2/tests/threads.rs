@@ -554,4 +554,118 @@ mod interrupts {
         assert_eq!(run_two_handlers(0, 0x89AB_CDEF, 2), "M1M1");
         assert_eq!(run_two_handlers(0, u32::MAX, 2), "M1M1");
     }
+
+    /// While the program has interrupts disabled (DI, D119) VSyncs still
+    /// happen (GS CSR VSINT is polled twice) but the VBLANK handler waits;
+    /// EI runs it once — one pending cause, not one call per VSync — and
+    /// its iSignalSema lets main through. Exit: count seen under DI × 256
+    /// + count after EI.
+    #[test]
+    fn di_holds_back_handlers_until_ei() {
+        let csr = pc_port_runtime_ps2::devices::GS_CSR;
+        let mut main = Asm::default();
+        main.li(A0, DATA)
+            .sys(SYS_CREATE_SEMA)
+            .mem(Mem::Sw, V0, 0x100)
+            .li(A0, INTC_VBLANK_S)
+            .li(A1, WORKER)
+            .li(6, 0)
+            .sys(SYS_ADD_INTC_HANDLER)
+            .li(A0, INTC_VBLANK_S)
+            .sys(SYS_ENABLE_INTC);
+        main.0.push(Op::Di);
+        for _ in 0..2 {
+            main.li(T0, csr);
+            let top = main.0.len() as i16;
+            main.0.extend([
+                Op::Mem {
+                    op: Mem::Lw,
+                    rt: 9,
+                    base: T0,
+                    imm: 0,
+                },
+                Op::AluImm {
+                    op: AluImm::Andi,
+                    rt: 10,
+                    rs: 9,
+                    imm: 8,
+                },
+            ]);
+            let here = main.0.len() as i16;
+            main.0.extend([
+                Op::Br2 {
+                    op: pc_port_arch_mips::isa::Br2::Beq,
+                    rs: 10,
+                    rt: 0,
+                    off: top - here - 1,
+                },
+                NOP,
+                addiu(10, 0, 8),
+                Op::Mem {
+                    op: Mem::Sw,
+                    rt: 10,
+                    base: T0,
+                    imm: 0,
+                }, // clear VSINT
+            ]);
+        }
+        main.mem(Mem::Lw, S0, 0x108);
+        main.0.push(Op::Ei);
+        main.mem(Mem::Lw, A0, 0x100).sys(SYS_WAIT_SEMA);
+        main.mem(Mem::Lw, A0, 0x108);
+        main.0.extend([
+            Op::Shift {
+                op: pc_port_arch_mips::isa::Shift::Sll,
+                rd: S0,
+                rt: S0,
+                sa: 8,
+            },
+            Op::Alu3 {
+                op: pc_port_arch_mips::isa::Alu3::Addu,
+                rd: A0,
+                rs: A0,
+                rt: S0,
+            },
+        ]);
+        main.sys(SYS_EXIT);
+        let mut m = machine(&main, &handler(), &data());
+        let r = m.run_interp(4 * VSYNC_INTERVAL);
+        assert_eq!(r.outcome, Outcome::Exited(1), "{r:?}");
+        assert_eq!(r.vblanks, 2);
+    }
+}
+
+/// A started thread runs with the boot COP0 Status, interrupts enabled
+/// (D119), not with an all-zero register file; a DI in one thread does not
+/// leak into another (Status is part of the thread context).
+#[test]
+fn started_thread_has_user_status_with_interrupts_enabled() {
+    let mut main = Asm::default();
+    main.0.push(Op::Di); // main's own critical section
+    main.li(A0, DATA + 0x40)
+        .sys(SYS_CREATE_THREAD)
+        .mv(A0, V0)
+        .li(A1, 0)
+        .sys(SYS_START_THREAD)
+        .li(A0, 0)
+        .li(A1, 1)
+        .sys(SYS_CHANGE_THREAD_PRIORITY) // → the worker runs and returns
+        .mem(Mem::Lw, A0, 0x104);
+    main.0.push(Op::Mfc0 { rt: S0, rd: 12 });
+    main.mem(Mem::Sw, S0, 0x108).sys(SYS_EXIT);
+
+    let mut worker = Asm::default();
+    worker.0.push(Op::Mfc0 { rt: S0, rd: 12 });
+    worker
+        .mem(Mem::Sw, S0, 0x104)
+        .0
+        .extend([Op::Jr { rs: RA }, NOP]);
+
+    let mut m = machine(&main, &worker, &data());
+    let r = m.run_interp(100_000);
+    let status = pc_port_runtime_ps2::INITIAL_STATUS;
+    assert_eq!(r.outcome, Outcome::Exited(status as i32), "{r:?}");
+    let a = DATA as usize + 0x108;
+    let main_status = u32::from_le_bytes(m.state.mem[a..a + 4].try_into().unwrap());
+    assert_eq!(main_status, status & !pc_port_arch_mips::STATUS_EIE);
 }

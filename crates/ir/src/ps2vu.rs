@@ -168,24 +168,47 @@ pub fn div_unit(op: VuDiv, s: u32, t: u32) -> (u32, bool, bool) {
 pub const FIX_SHIFTS: [u32; 4] = [0, 4, 12, 15];
 
 /// `ITOFn`: integer with `n` fraction bits → float (cvt.s.w, then an exact
-/// multiply by 2^-n).
+/// multiply by 2^-n). A non-zero cvt.s.w result has an exponent of at
+/// least 127, so the multiply is a plain exponent decrement (D105; same
+/// values as `itof_generic` in the tests).
+#[inline]
 pub fn itof(x: u32, n: u32) -> u32 {
     let f = pf::cvt_s_w(x);
-    if n == 0 {
-        f
+    if f == 0 {
+        0
     } else {
-        pf::mul(f, (127 - n) << 23)
+        f - (n << 23)
     }
 }
 
-/// `FTOIn`: float × 2^n → integer toward zero, saturating.
+/// `FTOIn`: float × 2^n → integer toward zero, saturating. The scaling by
+/// 2^n is folded into the conversion's exponent (D105; a product that
+/// would saturate converts to the saturated integer either way).
+#[inline]
 pub fn ftoi(x: u32, n: u32) -> u32 {
-    let f = if n == 0 {
-        x
+    let e = ((x >> 23) & 0xFF) as i32;
+    if e == 0 {
+        return 0;
+    }
+    let ue = e - 127 + n as i32;
+    if ue < 0 {
+        return 0;
+    }
+    let neg = x & 0x8000_0000 != 0;
+    if ue >= 31 {
+        return if neg { 0x8000_0000 } else { 0x7FFF_FFFF };
+    }
+    let m = (x & 0x7F_FFFF) | 0x80_0000;
+    let mag = if ue <= 23 {
+        m >> (23 - ue)
     } else {
-        pf::mul(x, (127 + n) << 23)
+        m << (ue - 23)
     };
-    pf::cvt_w_s(f)
+    if neg {
+        mag.wrapping_neg()
+    } else {
+        mag
+    }
 }
 
 /// Six new clip bits of `CLIPw.xyz fs, ft`: bit 0 +x (fs.x > |ft.w|), 1 −x
@@ -287,6 +310,48 @@ pub fn to_halves(v: Vec4) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ITOF/FTOI as composed before D105 (conversion and an explicit
+    /// multiply): the oracle of [`itof`] / [`ftoi`].
+    fn itof_generic(x: u32, n: u32) -> u32 {
+        let f = pf::cvt_s_w(x);
+        if n == 0 {
+            f
+        } else {
+            pf::mul(f, (127 - n) << 23)
+        }
+    }
+    fn ftoi_generic(x: u32, n: u32) -> u32 {
+        let f = if n == 0 {
+            x
+        } else {
+            pf::mul(x, (127 + n) << 23)
+        };
+        pf::cvt_w_s(f)
+    }
+
+    /// D105: the folded ITOF/FTOI equal the composed forms on every
+    /// exponent and random significands, all four scales.
+    #[test]
+    fn fast_itof_ftoi_equal_generic() {
+        let mut r: u64 = 0xD105_0000_ABCD_1234;
+        for k in 0..2_000_000u32 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            let x = match k % 4 {
+                0 => r as u32,
+                // Every exponent, both signs.
+                1 => (k / 4 % 512) << 23 | (r as u32 & 0x7F_FFFF),
+                2 => (r as u32) >> (r >> 59),
+                _ => [0, 1, 0x8000_0000, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x4F00_0000][k as usize / 4 % 6],
+            };
+            for n in FIX_SHIFTS {
+                assert_eq!(itof(x, n), itof_generic(x, n), "itof {x:#x} {n}");
+                assert_eq!(ftoi(x, n), ftoi_generic(x, n), "ftoi {x:#x} {n}");
+            }
+        }
+    }
 
     const ONE: u32 = 0x3F80_0000;
     const TWO: u32 = 0x4000_0000;

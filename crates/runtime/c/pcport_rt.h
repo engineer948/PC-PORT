@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #define PCP_STATUS_EXIT 0u
 #define PCP_STATUS_HALT 1u
@@ -64,9 +65,34 @@ static inline uint64_t pcp_load_be(const uint8_t *mem, uint64_t mask, uint64_t a
     for (i = 0; i < n; i++) v = (v << 8) | mem[(addr + i) & mask];
     return v;
 }
+/* Little-endian hosts read and write an access that does not wrap around the
+ * end of memory with one host access (D111); n is a constant at every call
+ * site, so the memcpy is a single load or store. The byte loops below are the
+ * reference and handle wrapping. A naturally aligned access never wraps
+ * (memory is a power of two of at least n bytes); testing that first lets
+ * the C compiler drop the end check after the lifter's alignment trap
+ * check (D121). */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define PCP_HOST_LE 1
+#else
+#define PCP_HOST_LE 0
+#endif
 static inline uint64_t pcp_load_le(const uint8_t *mem, uint64_t mask, uint64_t addr, unsigned n) {
     uint64_t v = 0;
     unsigned i;
+#if PCP_HOST_LE
+    uint64_t o = addr & mask;
+    if (((addr & (n - 1u)) == 0 && mask >= n - 1u) || o + (n - 1u) <= mask) {
+        switch (n) {
+        case 1: return mem[o];
+        case 2: { uint16_t x; memcpy(&x, mem + o, 2); return x; }
+        case 4: { uint32_t x; memcpy(&x, mem + o, 4); return x; }
+        case 8: { uint64_t x; memcpy(&x, mem + o, 8); return x; }
+        default: break;
+        }
+    }
+#endif
     for (i = 0; i < n; i++) v |= (uint64_t)mem[(addr + i) & mask] << (8 * i);
     return v;
 }
@@ -76,6 +102,18 @@ static inline void pcp_store_be(uint8_t *mem, uint64_t mask, uint64_t addr, uint
 }
 static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint64_t v, unsigned n) {
     unsigned i;
+#if PCP_HOST_LE
+    uint64_t o = addr & mask;
+    if (((addr & (n - 1u)) == 0 && mask >= n - 1u) || o + (n - 1u) <= mask) {
+        switch (n) {
+        case 1: mem[o] = (uint8_t)v; return;
+        case 2: { uint16_t x = (uint16_t)v; memcpy(mem + o, &x, 2); return; }
+        case 4: { uint32_t x = (uint32_t)v; memcpy(mem + o, &x, 4); return; }
+        case 8: memcpy(mem + o, &v, 8); return;
+        default: break;
+        }
+    }
+#endif
     for (i = 0; i < n; i++) mem[(addr + i) & mask] = (uint8_t)(v >> (8 * i));
 }
 
@@ -86,10 +124,15 @@ static inline void pcp_store_le(uint8_t *mem, uint64_t mask, uint64_t addr, uint
  * are small ints (|e| < 600, no overflow), everything else is unsigned. */
 #define PCP_F_SIGN UINT32_C(0x80000000)
 
+/* Index of the highest set bit of v != 0. */
 static inline int pcp_f_top(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return 63 - __builtin_clzll(v);
+#else
     int p = 63;
     while (!((v >> p) & 1u)) p--;
     return p;
+#endif
 }
 
 /* *fl gets 1 = underflow (packed as +-0), 2 = overflow (saturated), else 0
@@ -180,31 +223,15 @@ static inline uint32_t pcp_f_mulou(uint32_t a, uint32_t b) {
 }
 
 /* FPU multiplier significand product (D94, ps2float::booth_product): radix-4
- * Booth partial products of x in two's complement, columns below
- * PCP_F_BOOTH_DROP dropped (their carries are lost). */
-#define PCP_F_BOOTH_DROP 1
+ * Booth partial products of x in two's complement, column 0 dropped (its
+ * carry is lost), for 24-bit significands x, y. Closed form (D121): the
+ * digits sum to y, and every row i >= 1 (mag or -mag - 4^i, plus 4^i) has
+ * a zero bit 0, so only digit 0 = -2*y1 + y0 loses anything: its bit 0
+ * (positive digit: (y0 & x0)), or for a negative digit the row's bit 0 and
+ * the +1 (2 - (y0 & x0)). Exhaustive over y in tests (ps2float). */
 static inline uint64_t pcp_f_booth(uint64_t x, uint64_t y) {
-    uint64_t keep = ~((UINT64_C(1) << PCP_F_BOOTH_DROP) - 1), tot = 0;
-    int i;
-    for (i = 0; i < 13; i++) {
-        uint64_t b1 = (y >> (2 * i + 1)) & 1, b0 = (y >> (2 * i)) & 1;
-        uint64_t bm = i > 0 ? (y >> (2 * i - 1)) & 1 : 0;
-        uint64_t one = UINT64_C(1) << (2 * i), row, hot = 0, mag;
-        /* d = -2*b1 + b0 + bm in {-2..2}: magnitude and sign */
-        uint64_t pos = b0 + bm, neg = 2 * b1;
-        if (pos == neg) continue;
-        if (pos > neg) {
-            mag = ((pos - neg) * x) << (2 * i);
-            row = mag;
-        } else {
-            mag = ((neg - pos) * x) << (2 * i);
-            row = (UINT64_C(0) - mag) - one;
-            hot = one;
-        }
-        if ((hot & keep) == 0) hot = 0;
-        tot += (row & keep) + hot;
-    }
-    return tot;
+    uint64_t t = y & x & 1u;
+    return x * y - (((y >> 1) & 1u) ? 2u - t : t);
 }
 
 static inline uint32_t pcp_f_mulbf(uint32_t a, uint32_t b, uint32_t *fl) {

@@ -74,10 +74,21 @@ jobs:
         run: vulkaninfo --summary
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
+      # --no-fail-fast runs every test binary; on failure the failing test
+      # names and panic lines become annotations (readable through the
+      # public API without a login, unlike job logs).
       - name: Test
-        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked --no-fail-fast --features pc-port/gamepad,pc-port/audio,pc-port/gui 2>&1 | tee test.log; then
+            grep -E "^test .* FAILED$|panicked at|^---- .* stdout ----$" test.log | head -40 | while IFS= read -r line; do
+              echo "::error title=test failure::${line//%/%25}"
+            done
+            exit 1
+          fi
 
   # Fedora: build and test with the distribution's own Rust and clang
   # packages (no rustup), inside the official Fedora container image.
@@ -101,10 +112,10 @@ jobs:
           clang --version
 
       - name: Build
-        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio
+        run: cargo build --workspace --locked --all-targets --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
       - name: Test
-        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio
+        run: cargo test --workspace --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui
 
   lint:
     name: lint
@@ -127,7 +138,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad,pc-port/audio -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features pc-port/gamepad,pc-port/audio,pc-port/gui -- -D warnings
 
   # Hardware-truth tests (DECISIONS D93): ps2autotests built from source in Docker,
   # run in `pc-port run`, compared with output recorded on a real PS2.

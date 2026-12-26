@@ -1770,3 +1770,358 @@ Data: ps2autotests `.expected` (real PS2), same harness as D93/D94; start of the
   triangle, circle, cross, square, L1, R1, L2, R2; the ELF's own handler reads the same order). Digital mode drops it.
 - Rejected: zero-filling 32 bytes with length 8 (libpad would not copy them; held buttons would still never work).
   Analog trigger/button pressures of host gamepads are not passed on (keys are fully pressed or not).
+
+## D97 — 2026-12-22 — One-click native part 1: static computed-jump targets (SCHEDULE 21c)
+- **Problem (D86):** on TyraCraft 58 % of instructions ran in the interpreter because `jalr`/`jr` targets (C++
+  vtables, function pointers, `switch` jump tables) are never found by recursive descent; `--native-learn` needs
+  several play rounds. Owner (2026-12-18): the first `--native` build should already cover almost everything.
+- **Decision (part 1, static):** `discover_native` adds a third entry source next to symbols/`jal` targets and
+  resume points: **code pointers found in the loaded image's data**. Every 4-aligned word in every loaded segment
+  (data and code — MIPS jump tables usually sit in `.rodata`, vtables in `.data`/`.rodata`) is a candidate if its
+  value is a 4-aligned address inside an executable segment that decodes to a non-reserved instruction and is **not
+  a delay slot** (the word before it is not a branch/jump). Two acceptance rules, both cheap and linear:
+  (a) **vtable/function pointer:** the target looks like a function start: the instructions before it end a
+  function (`jr ra` + its delay slot, or alignment `nop`s after that), or the target is already an entry;
+  (b) **jump table:** a run of ≥ 3 consecutive candidate words whose targets all lie inside one already discovered
+  function's address range. Both are iterated with the resume-point fixpoint (new entries can reveal new functions).
+- **Soundness:** an extra entry only splits a function (paths already stop at other entries and leave through the
+  normal exit to the dispatcher, as resume points do), so a false positive costs lifting time and a few exits,
+  never wrong results; `diverge` (D85) and `native_reports` still check the lifted code. Caps: at most
+  `max(4096, code words / 4)` data-derived entries (largest-evidence first is not needed: the cap is a DoS guard on
+  untrusted ELFs, not a heuristic), logged in the native JSON (`static_code_pointers`).
+- **Measure** on TyraCraft (owner-chosen ELF, D29): interpreted-instruction share and fallback count with
+  `run --native --profile` before/after, same pad script and VSync; result goes into STATUS.
+- **Rejected:** constant propagation of `lui`/`addiu`/`lw` before each `jr` (more exact for jump tables, misses
+  vtables, much more code); lifting jump tables into an IR `Switch` (IR has no indirect-jump terminator yet; later).
+- **Part 2 (open):** background learner thread during `--window` play (21c second half), after part 1 is measured.
+
+## D98 — 2026-12-22 — Port builder: `pc-port package` + `pc-port gui` (SCHEDULE 21d)
+- **Goal (owner 2026-12-18/22):** pick a game (ELF or own disc image + assets folder), choose defaults, press
+  Build → a folder that starts the game with a double click, native code included. CLI first, GUI on top of it,
+  same code path (every MCP/GUI action also exists in the CLI).
+- **`pc-port package <elf|iso> [--assets DIR] --out DIR [--name N] [--renderer software|vulkan] [--native|--no-native]
+  [--scale 1|2|4] [--upscale ..] [--cd-timing ..] [--zip]`** in `crates/cli/src/package.rs`, API
+  `build_package(&PackageOptions, &mut dyn FnMut(Progress)) -> Result<PackageReport>` (Progress = step name +
+  done/total, used by the GUI progress bar). Steps: validate input (same loaders as `run`), copy the game files
+  (ELF/ISO + assets tree, no symlinks followed, size-capped), write `pc-port-settings.txt` with the chosen defaults,
+  build the native library into `<out>/pcport-native/` (D84 cache layout, D97 static entries, so the package starts
+  native at once; failure → package still works with the interpreter, reported), copy the running `pc-port`
+  executable (`current_exe`) as `<name>[.exe]`, write `pc-port-package.txt` (format version, game file, relative
+  paths only). Optional `--zip` (crate `zip`, MIT, pinned, deflate only).
+- **Launcher mode:** `pc-port` started with **no arguments** and a valid `pc-port-package.txt` next to its own
+  executable runs `run <game> --window` with that package's settings, save dir `<out>/saves`. Double click works
+  on Windows (exe), Linux (plus a generated `<name>.desktop`) and macOS (a minimal `<name>.app` bundle wrapping the
+  folder; unsigned, README says how to open it). No AppImage/Flatpak per game yet (later, packaging/).
+- **Settings file grows:** `renderer = software|vulkan`, `native = on|off`, `cd_timing = ..` (defaults = today's
+  behaviour); `run` uses them when the flag is absent (flags still win). **F1 overlay** shows and changes them;
+  renderer/native changes say "applies at next start" (no live switch in this step).
+- **GUI `pc-port gui`:** `eframe`/`egui` (MIT/Apache-2.0), pinned exact versions compatible with our winit 0.30,
+  `glow` backend only (no wgpu), behind cargo feature `gui` (on in release packages). One window: game file + assets
+  pickers (text field + `rfd` file dialog only if it adds no non-Rust system dependency beyond what winit needs;
+  otherwise text fields), options = the settings above, output folder, Build button → `build_package` on a worker
+  thread with a progress bar and a log, then "Open folder"/"Play". Shows the legal line: the package contains the
+  user's own game, for personal use; PC-PORT ships no game data.
+- **Rejected:** a separate launcher binary (two executables to keep in sync), Tauri/web UI (Node toolchain), our own
+  Vulkan-drawn UI (too much work for a form).
+- **As built (2026-12-22, PR on branch ccr-…):** `crates/cli/src/package.rs` + `pc-port package`; manifest gained
+  `complete = yes|no` (launcher refuses an unfinished package); ISO packages run in the interpreter (`--native` has
+  no disc support); `.desktop` uses absolute paths (regenerated by re-running `package`, left out of the zip);
+  launcher `max_steps = 1 << 62`. `run` flags `--renderer/--cd-timing/--native|--no-native` now fall back to the
+  settings file; native sub-flags are checked at run time. **New dependency:** `zip =4.6.1` (MIT),
+  `default-features = false`, feature `deflate-flate2-zlib-rs` (pulls flate2, zlib-rs, crc32fast — pure Rust,
+  permissive); 9.x needs rustc 1.89 > our MSRV 1.88.
+
+## D99 — 2026-12-22 — VU EFU: a unit-level arithmetic model (SCHEDULE 21b, last ps2autotests suite)
+- **Problem:** ESIN/EATAN/EATANxy/EATANxz/EEXP were missing, and with them the whole `vu/lower/efu` suite. Fitting
+  polynomials on our `pf` helpers failed: even the existing ERCPR/ESQRT/ELENG/ERSQRT/ERLENG were 1 ulp off on 9 of
+  the 208 real-PS2 lines, and no rounding mode, evaluation order or ±1-ulp coefficient search fitted ESIN.
+- **Decision:** `crates/arch-vu/src/efu.rs`, integer Rust, shared by both VU interpreters, adapted from ARMSX2's EE
+  FPU unit model (GPL-3.0+, commit 2e86b7c, CREDITS.md): guard-masked adder (smaller operand loses `diff−1` low
+  bits), multiplier with the Booth-array 2^15 borrow (not commutative: `ft` is recoded), radix-2 SRT divide/sqrt
+  without a rounding step. Series: coefficient words exactly as f32, power is the first multiply operand, the
+  constant term (π/4 = 0x3F490FDA, or 1.0 for EEXP) is added one slot before the last term. Special2 codes from
+  ps2autotests' assembler: EATANxy 0x74, EATANxz 0x75, ESIN 0x7C, EATAN 0x7D, EEXP 0x7E. All 208 lines match in
+  `crates/arch-vu/tests/efu.rs` (both interpreters; mutation-checked). `vu/lower/efu` stays in
+  `known-failures.txt` until CI (which builds the suite from source) passes it.
+- **Rejected:** replacing `pf` everywhere now (FPU + VU FMAC + `pcport_rt.h` mirror; would need all 51 suites
+  re-checked), keeping our own fit (not achievable), putting it in `ir::ps2float` (C mirror needed).
+- **Open:** whether FPU ADD/DIV/SQRT and the VU upper FMAC should move to the same unit model (the EFU shows the real
+  unit differs in unlike-sign adds with exponent difference 2..24 and SRT ±1-ulp cases); P latency still immediate
+  (WAITP hides it, UNVERIFIED); adder underflow rule ported but not exercised by the 208 lines.
+
+## D100 — 2026-12-22 — `SetSyscall` handlers and a kernel syscall table in guest RAM
+- **Problem:** an owner-dumped commercial disc ELF hung at 0 FPS: it installs two of its own functions with
+  `SetSyscall` (116), then calls syscall 131 (its own search helper) in a loop until it finds both pointers in kernel
+  RAM 0x8000_0000–0x8008_0000 at table offsets 131·4 and 90·4 (it locates the kernel syscall table that way). We
+  ignored 116 and answered 131 with 0, so the loop never ended (210 M syscalls in 600 VSyncs, no GS prims).
+- **Decision:** `SetSyscall(n, f)` writes `f` into `hle::SYSCALL_TABLE` (kseg0 0x8000_1000, 256 words, low physical
+  RAM is kernel space on the console) and sets `HleState::user_syscalls`. From then on `crate::syscall` (every run
+  loop: interpreter, nested handlers, `--native`, native ports) checks the number's word first: non-zero and inside the
+  program's code → the guest function runs through `call_handler` (a0..a3, its v0 is the result, all other registers
+  restored = the kernel's syscall return; limit `USER_SYSCALL_MAX_STEPS` = 16 M). Otherwise the built-in HLE call runs.
+- **Why the code check:** ps2sdk programs (TyraCraft) copy kernel-side code into kernel RAM and point `SetSyscall` at
+  it (0x8007_6000); we fetch only from the loaded image, so those numbers keep the built-in call (a first version
+  without the check trapped TyraCraft at that address).
+- **Rejected:** answering 131 with a built-in "FindAddress" (the program's own helper must run, and the table must hold
+  its pointers anyway); a RAM trampoline for the return (instructions are fetched from the image only).
+- **Open:** built-in numbers read back from the table are 0, not a kernel address (a program that saves and later
+  `jalr`s the old handler would jump to 0); handlers run in the interpreter even under `--native`.
+
+## D101 — 2026-12-22 — Port builder plays games itself (game list, `pc-port play <dir>`)
+- **Owner request:** convert and play from inside the Flatpak app, without starting a per-game executable.
+- **Decision:** the window keeps a game list (`library.txt` next to `gui.txt`, absolute package folders, newest first,
+  ≤ 200) with Play / Open folder / Remove; Play runs the app's own binary as `pc-port play <dir>` (same as the
+  package launcher: `find_launch` + `launch`). Inside a Flatpak only `/app/bin/pc-port` has its runtime, so a copied
+  launcher is not needed there. An empty output folder means `~/PC-PORT Games/<name>`. Packages still contain their
+  launcher copy for use outside the app.
+
+## D102 — 2026-12-22 — ERET, and GetEntryAddress (91)
+- **Problem:** after D100 the same program ran a `SetSyscall` handler that does kernel work (di, Status ERL, a store,
+  `mtc0 ErrorEPC = ra`) and returns with ERET (0x42000018), which decoded as reserved → trap 0xa. It also calls
+  syscall 91 (`GetEntryAddress`, number from ps2sdk's public `syscallnr.h`).
+- **Decision:** `Op::Eret` (no delay slot): Status.ERL set → `pc = ErrorEPC`, clear ERL; else `pc = EPC`, clear EXL.
+  Interpreter only: the lifter ends the block with an exit at the ERET (state just before it), the interpreter runs
+  it. Through `call_handler` `ra` is `HANDLER_RETURN`, so such a handler returns normally. 91 returns the
+  `SYSCALL_TABLE` word (0 for built-in calls, matching what a later `SetSyscall(n, 0)` restores).
+- **Open:** Status bits other than ERL/EXL are still plain storage (no kernel/user mode, no interrupt masking by
+  EIE/IE); an ERET at a lifted function's entry would loop between exit and lookup (not seen).
+
+## D103 — 2026-12-22 — Deci2Call (124) answers "no DECI2 host"
+- **Problem:** the same program then polled `Deci2Call(4, …)` while a flag stayed set (157 M calls, no frame): our
+  unimplemented answer 0 looked like a working debug channel whose send never completes.
+- **Decision:** every `Deci2Call` operation returns -1, what a retail console without a DECI2 host gives (number
+  0x7C from ps2sdk's public `syscallnr.h`). Debug text sent over DECI2 is therefore not shown.
+- **Seen next (not done):** RPC calls with no HLE answer: LOADFILE function 255, server 0x80001300, and a program's own
+  server 0x00123456 (its own IRX module; a real IOP CPU would be needed to run it — see NEXT).
+
+## D104 — 2026-12-22 — IOP CPU: the program's own IRX modules run on the MIPS interpreter
+- **Problem:** commercial programs load their own IRX modules and bind their RPC servers (the D103 program binds
+  0x00123456); the pure HLE IOP (D41) only recorded module names, so those binds never reached a real server.
+- **Decision:** IRX modules the HLE does not emulate run on an IOP CPU: the R5900 interpreter (MIPS I superset) with
+  its own registers, the 2 MiB IOP RAM, one CodeImage segment per module text, a stub hardware bus. `irx.rs` parses
+  and relocates (ELF 0xFF80/0xFF81, iopmod info, REL 32/26/HI16+LO16/GPREL16; hostile input → error). Import stubs go
+  to another module's exports (RegisterLibraryEntries) or to Rust HLE libraries (`ioplibs.rs`: loadcore, sysmem,
+  intrman, thbase, thsemap, thevent, sifman, sifcmd, stdio, sysclib, ioman/iomanX, cdvdman, modload, vblank; numbers
+  from ps2sdk headers, facts only); unknown imports are counted (`unimplemented_iop_imports`) and return 0.
+- Threads: priority scheduling, switches at library calls and blocking (no time slicing); IOP time = instructions,
+  pulled up to EE clock / 8. IOP code runs on module load (`start` on a priority-88 loader thread), on RPC calls to
+  module servers, before a bind is answered, and each VSync (614 400 instructions).
+- RPC: `sceSifRegisterRpc` servers answer binds with their real sd/buf; `sceSifRpcLoop` runs `func` as a frame on the
+  server thread (it may block); reply bytes only for a non-NULL return, then RPC_END. Rust HLE servers unchanged.
+- HLE-emulated module names stay HLE; USB/network/HDD drivers are recorded, not run (`iop.rs` list). LOADFILE 0xFF =
+  GET_VERSION → 0x30303133. Report: `iop_modules` (hle/not_run/iop/failed, version, address, start result),
+  `unimplemented_iop_imports`, `iop_steps`, `iop_faults` (a trap stops only that IOP thread).
+- **Rejected:** nested calls instead of server threads (a server function could not block); IOP RAM owned by the CPU
+  at all times (every HLE server would change) — it moves into the CPU only inside `with_cpu`.
+- **UNVERIFIED / open:** no load-delay slots, no IOP interrupts/alarms, WEF_CLEAR clears all bits, VBlank handler
+  return values ignored; libsd imports for a program's own sound module, IOP→EE `sceSifCallRpc`, ioman `AddDrv`
+  routing, hardware registers read 0 (a polling driver burns its VSync budget).
+
+## D105 — 2026-12-22 — VU interpreter speed-up with identical results
+- **Decision:** each micro-memory pair is decoded once into a cached entry (`arch-vu/src/interp_fast.rs`: raw words,
+  ops, read/write footprint, one handler per half chosen for the exact form). The raw words are compared on every
+  fetch, so MPG, EE stores and DMA rewrites need no invalidation. From the footprints a pair runs lower-first or
+  upper-first (equal to the D59 "both halves see the pre-pair state, upper wins" rule), DIV next to a flag-setting
+  FMAC drops its overwritten status write, everything else keeps the old effect path. Branch-free lane loops (the
+  real microprograms were misprediction-bound), XGKICK copies whole packets, cheaper ps2float add/mul and ITOF/FTOI
+  normalisation (old formulas kept as test oracles). `interp_reference.rs` is untouched.
+- **Result:** TyraCraft `vif_vu1` 10.8 → 8.3 ms per VSync (1.3×; the VU core alone 1.6×), frame at VSync 3000 and the
+  JSON report byte-identical. Target was 3×: that needs a VU recompiler (microprogram → C/IR cached by a hash of
+  micro memory, static timing per block; est. 5–10×).
+- **Rejected:** host f64 arithmetic (D49, not faster), hot-lane stall filter and one big inlined dispatch (no gain),
+  branch-free soft float (slower: game float data predicts well).
+
+## D106 — 2026-12-22 — MFC0 Count = instruction clock + 1 in the oracle and in lifted code
+- **Problem:** the runtime wrote Count before every interpreted step, but native code only got it at chunk start,
+  so a Count read inside a native run returned a stale value (TyraCraft reads Count in 26 places).
+- **Decision:** `MFC0 rt, $9` reads `low32(clk + 1)` (the clock including the MFC0) in `interp.rs` and the lifter
+  (flushes the pending clock first); the interpreter loop sets `clk` to the runtime clock before each step, so
+  interpreted values are unchanged. MTC0 Count still only writes the storage (the runtime always owned Count, D31).
+- **Finding:** `diverge` on TyraCraft (5e9 steps, 9462 checked native runs) found no divergence and both runs print the
+  same world seed: the remaining native/interpreter difference is interrupt timing (native code takes them at loop
+  back edges and calls, D83), which shifts which game frame a VSync-timed pad input lands on.
+
+## D107 — 2026-12-22 — Packages learn while they are played (21c part 2, first step)
+- **Decision:** the package launcher (double click, GUI Play, `pc-port play`) runs with `--native-learn` when the
+  package has native code: at window close the pcs that fell back to the interpreter are written to the package's
+  native folder, and the next start compiles them (incremental build, D87). TyraCraft is already 98.7 % native
+  (D97), so this mostly helps games whose code paths D97 cannot see statically.
+- **Deferred:** a background thread that compiles while the game runs (start-up rebuild then disappears); needs a
+  hot-swap of the loaded library and its own cancellation — not worth it before a game shows many fallbacks.
+
+## D108 — 2026-12-24 — Disc boots get argv[0]; ROM LOADFILE version "3000"; mode-0 disc opens; IOP trace
+- **Found on an owner-dumped commercial disc** (never named in the repo), each a generic PS2 rule:
+  - The boot ROM passes a disc program its BOOT2 path as `argv[0]` (`cdrom0:\NAME;1`); programs derive their file
+    device from it (that one built empty module paths with `argc = 0`). `Machine::boot_argv` is written by the
+    `SetupThread` HLE into the crt0 argument block (`argc` +0, `argv[16]` +4, 256-byte payload +0x44); the CLI sets
+    it from SYSTEM.CNF whenever a disc image is attached (`disc::boot_argv0`).
+  - Sony's EE loadfile client compares LOADFILE's GET_VERSION word with its own and refuses module loads
+    otherwise. The ROM LOADFILE answers "3000" (ps2sdk's IOP LOADFILE says "3100"; homebrew never asks); after a
+    reset that boots an `IOPRPnn…` image the answer is "nn00".
+  - The read-only `cdrom0:` device ignores the access bits: mode-0 opens read.
+- **Debug aid:** `PCPORT_TRACE_IOP=1` logs every SIF command, SIF DMA (data as escaped ASCII), LOADFILE path
+  request and FILEIO open on stderr.
+- **Result there:** 8 IRX modules load from the disc and run on the IOP CPU (D104), no unanswered RPC, first GS
+  primitives. Next missing: sio2man/libsd/timrman/secrman imports, syscalls 74/75/107, `thbase#43`.
+
+## D109 — 2026-12-24 — IOP: timrman hard timers, GetSystemTimeLow, first libsd
+- **timrman** (export numbers/id layout from ps2sdk, facts only): Alloc/Free/SetTimerHandler/SetupHardTimer/
+  Start/StopHardTimer/GetTimerCounter; a running timer queues its time-up handler as an IOP interrupt every
+  `compare` ticks (system clock / prescale, pixel, H-line), at most 8 catch-up interrupts per scheduler step.
+  UNVERIFIED: the handler's return value (next compare, 0 = stop) is ignored.
+- **thbase#43 GetSystemTimeLow** = low word of the IOP clock (sound/stream modules polled it 112× and saw 0).
+- **libsd first step:** VoiceTrans completes at once and calls the channel's transfer interrupt handler,
+  VoiceTransStatus = done, settings accepted, reads 0. The data is not copied into SPU2 RAM yet (no sound).
+- **Effect on the D108 disc:** 345 k GS primitives by VSync 4000 (was 2); still on its legal screen.
+
+## D113 — 2026-12-24 — IOP `sceSifGetOtherData` (IOP reads EE memory)
+- The IOP CPU cannot see EE RAM, so `sifcmd#23` queues an `EeRead` and blocks the thread (`Wait::EeRead`);
+  `hle::drain_iop_output` (runs after SIF commands and every VSync, with EE RAM at hand) copies the bytes into IOP
+  RAM and wakes the thread. Latency: until the next service point (UNVERIFIED against real SIF DMA timing).
+
+## D115 — 2026-12-24 — Get/SetOsdConfigParam (74/75) and sceSifStopDma (107)
+- `GetOsdConfigParam` writes the stored settings word, default `DEFAULT_OSD_CONFIG` = English, 4:3, RGB, OSD
+  version 2, GMT (ps2sdk `osd_config.h` layout, facts only); before, programs read whatever was in their buffer
+  (0 = Japanese). `SetOsdConfigParam` stores it; `sceSifStopDma` returns 0 (SIF DMA always completes at once).
+- **Effect:** TyraCraft now takes another path through its menus: with the same pad script its world seed is
+  2123327254 (was 2024900272) — reference frames at VSync 2800 changed; the world still loads.
+
+## D116 — 2026-12-24 — Native code for disc images
+- Native code is built from an ELF file, so a disc boot (`run <disc.iso> --native`, or a package made from a disc
+  image) writes the boot ELF to `<native dir>/<disc stem>.boot.elf` (rewritten only when it changed) and builds
+  and caches the library from that copy. The package builder does the same at build time, so its launcher finds
+  the library. The GUI's native checkbox now applies to disc images too. Learned entries live next to the copy.
+
+## D114 — 2026-12-24 — SIO2 HLE for a program's own pad and memory-card drivers
+- `sio2man` and `secrman` stay HLE modules; their exports run in Rust (`runtime-ps2/src/sio2.rs`): transfers
+  complete synchronously, each sub-transfer goes to the device its first byte selects (0x01 pad, 0x81 card;
+  anything else answers 0xFF with the missing-device status). Port 0 = DualShock 2 fed by the host pad input or
+  `--pad-script`; port 1 = a neutral pad. Each card slot holds an 8 MiB card in the raw 528-byte-page `.ps2`
+  format at `<save dir>/mcdN.ps2`: blank until the first write, then written through; a wrong-sized file or a
+  symlink is never touched (card absent). The transfer lock is a real IOP semaphore (as in ps2sdk).
+- MagicGate is not emulated: SecrAuthCard returns success, handler registrations are recorded, the card answers
+  the F0/F3/F7/BF steps. SIO2 interrupts and multitap callbacks are recorded, never run.
+- Reply bytes adapted from PCSX2 (GPL-3.0-or-later, CREDITS.md); export numbers and layouts are ps2sdk facts.
+  Report: `sio2.transfers`, `sio2.memcard_writes`. Rejected: real SIO2MAN on SIO2 registers (needs a dmacman/
+  intrman IRQ model); an RPC-level mcserv HLE (the program brings its own drivers).
+
+## D117 — 2026-12-24 — sifman `sceSifSetDmaIntr`
+- `sifman#32 (dmat, count, callback, userdata)`: the same instant IOP→EE copy as `sceSifSetDma`, then the
+  completion callback is queued as an IOP interrupt with `userdata`.
+
+## D111 — 2026-12-24 — Native EE: cheaper lifted code per instruction
+- Measured (TyraCraft, 3000 VSyncs): native_code 11.7 ms/VSync for ~2.9 M instructions; exits were not the cost
+  (learning cut them 6.6 M → 38 K with no speed-up). Causes: guest registers lived in `pcp_ctx` and every RAM
+  byte store (a `uint8_t` store may alias anything) forced gcc to keep them in memory; RAM accesses were byte
+  loops; every instruction of a function with `jr` was a dispatch target; a 43k-entry binary search per
+  call/return; ~650 ordinary functions compiled at -O0 next to two huge ones.
+- Decisions: registers a function uses are C locals, written back in one epilogue (`clk_limit` stays in ctx:
+  device callbacks lower it); one-access RAM helpers on little-endian hosts when the access does not wrap (the
+  byte loop stays the reference); a 4096-slot lookup cache before the search; parts end before 4 MiB of C;
+  dynamic jumps dispatch to block starts only, other in-function targets exit with the exact oracle state
+  (difftests finish such runs in the oracle: `resume_inside`). `--profile` counts native device accesses.
+- Result: native_code ≈ 5.5–6 ms/VSync, identical run counts, frame at 2800 and diverge (9462 checks, none).
+- Rejected: a fast + slow copy of every function (2× C over the 1 GiB budget); `restrict` on ctx (does not stop
+  char aliasing through `ctx->mem`). Next: -O2/clang, direct calls between lifted functions, tail-call starts.
+
+## D118 — 2026-12-24 — IOP debugging aids
+- Run report: `iop_threads` (id, entry, priority, state incl. what it waits for, saved pc) at the end of the run.
+- `PCPORT_TRACE_IOP=1` additionally logs timrman calls and the first 3000 IOP library calls (library#number,
+  thread id, interrupt context, a0/a1).
+
+## D110 — 2026-12-24 — The GS on its own thread, pipelined with EE/VU (bit-identical)
+- `gpu-ps2::pipe::GsPipe`: the `Gs` behind `Arc<Mutex>` + optional worker thread; GIF data in 4096-qword batches
+  over a `sync_channel(64)` (back-pressure); commands run strictly in order, so the `Gs` passes through exactly the
+  single-threaded states. Guest-visible answers of GIF data (SIGNAL/FINISH → CSR/INTC, SIGLBLID) come from
+  `gpu-ps2::front::GifFront` on the EE side (same GIFtag walk), so the EE never waits for drawing; local→host is
+  only counted (no GS data reaches EE RAM).
+- Sync points (`GsPipe::lock` drains): `frame()`, reports, scale/filter/profile/reference switches, Vulkan attach.
+  `request()` runs a closure at the queue position without waiting (`Session::request_frame`); the window shows
+  each frame one chunk later. Vulkan: `GsFlush` is `Send` and queued at chunk ends; `HwGs` (not `Send`) lives in a
+  CLI thread-local on the GS thread (compile-checked only; CI lavapipe is the first real test).
+- On by default in run/probe/MCP; `PCPORT_GS_THREAD=0` = off; profile rows `gs_thr_*` = parallel worker time.
+- TyraCraft: frames and report identical threaded vs not; ≈101 → ≈79 ms/VSync with the software renderer, whose
+  rasterizer is now the critical path; Vulkan estimate ≈ max(CPU 23, GPU 35) ms instead of their sum.
+
+## D112 — 2026-12-24 — VU block engine: straight-line runs with timing resolved per entry state
+- `Vu::run` executes blocks (up to a branch + delay slot, the pair after an E bit, a stopping pair, 96 pairs) cached
+  per start pc; raw words are checked once per run. A block's D95 stalls depend only on its entry state (ready
+  cycles of vf lanes read by its first three pairs, a pending FDIV); per key the timing is simulated once and
+  compiled into fn-pointer steps (decode-cache handlers, clock steps before DIV/CLIP/clip-flag pairs, land-Q steps,
+  final clock and vf ready cycles). `step()` and the oracle are unchanged.
+- Result: TyraCraft `vif_vu1` 10.2–10.6 → 6.5–6.8 ms/VSync (loaded machine, ≈1.55×), frame and report identical.
+  3× needs blocks compiled to C (vf lanes in locals, dead flags/lanes removed by the compiler). Rejected:
+  dest-mask specialised handlers (~20 % slower), forced inlining of soft-float (noise).
+
+## D119 — 2026-12-24 — EE boot Status / EIE model; fromSPR destination chain; sceCdSC
+- Programs and started threads begin with COP0 Status 0x70030C11 (what a loader leaves on a real PS2); EI/DI
+  toggle EIE (interpreter + lifter); INTC/DMA-end handlers and SIF packets wait while IE/EIE is off or EXL/ERL is
+  set and run once per pending cause at EI (device state keeps going; the idle loop always takes interrupts).
+  Before, Status 0 made a disc's thread-start wrapper skip StartThread (stuck first screen).
+- fromSPR (DMA 8) chain mode is a destination chain (tags in the scratchpad, ADDR = RAM destination).
+- sceCdSC: -9 → 0x0226, -13/-12 → 1, others 0. Debug: `PCPORT_WATCH=<hex>` logs writes to one RAM word.
+- Result: the owner's disc reaches its main menu and accepts the pad; after "New Game" it waits — next: wire libsd
+  (SetParam/SetAddr/SetSwitch/GetAddr/GetSwitch/VoiceTrans) to `spu2.rs` so NAX/ENDX advance.
+
+## D120 — 2026-12-24 — Band-parallel software GS rasterizer (bit-identical)
+- `raster::setup` (register reads, counters, in order) is split from `raster::draw(Mem, Job, Rows)`; VRAM is
+  accessed as relaxed atomics (no data race; serial speed unchanged). Inside `gif_qwords` primitives form segments
+  drawn by the GS thread plus a persistent std-thread pool taking 16-row stripes from a counter (jobs sorted per
+  stripe, every primitive in order); late workers do not join, so a descheduled thread cannot stall a segment.
+- Exactness: each frame/Z buffer stays in a rectangle where its mapping cannot alias (words shared only inside
+  aligned 8/16-row blocks → one stripe owns each word); different buffers use disjoint pages; no texture reads a
+  written page (conservative page sets). A breaking primitive ends the segment or is drawn alone. CLUT snapshots
+  per indexed primitive; transfers and local copies flush.
+- `PCPORT_GS_THREADS` (1 = serial; default min(cores, 4)); segments under 4096 estimated pixels draw serially.
+- TyraCraft 2800 VSyncs: `gs_thr_draw` 157 → 52 s (4 threads), frame identical; whole run ≈171 → ≈70 s.
+- Rejected: fixed row shares per thread (stragglers: 6 threads slower than 4); stepped Gouraud/Z division (slower).
+
+## D123 — 2026-12-24 — Progress window while the native library builds before play
+- A window run (launcher, `play`, `--window`) that has to build the native library shows a small egui window
+  (progress from the build's `native:` lines: "N to compile", "compiled i/N parts", "linking"); the build runs on
+  a worker thread; the window opens only on a real build, never on a cache hit. Cancel quits (compiled parts stay
+  cached, D87). The main thread reloads the library from the cache afterwards (it cannot cross threads; the code
+  is lifted twice, seconds). Without `gui`, without a display, or headless: unchanged; a first stderr line always
+  says a build after an update takes a few minutes. Untested here (no display); macOS second event loop unchecked.
+
+## D121 — 2026-12-24 — Native EE: the next ~2× (TyraCraft native_code −46 % A/B)
+- A SIGPROF sampler showed `pcp_f_mulbf` (FPU MUL Booth loop, 13 unpredictable branches) at 33 % of native time.
+  Only Booth column 0 is dropped, so booth(x, y) = x·y − (y1 ? 2 − (y0&x0) : (y0&x0)); `pcp_f_top` uses clz.
+- Direct exits: an exit to a constant lifted entry with ds = 0 tail-calls it while clk < clk_limit, at most 64 per
+  dispatch; `-foptimize-sibling-calls` makes gcc -O1 jump; functions over 1 MB never chain (−7 %). Aligned RAM
+  accesses skip the end check; `PCP_IS_DEV` rules out main RAM with one compare (−6 %).
+- D97 rule (a) also accepts function starts after `j`/`jr` + slot (not `b`): need-interpreter 40238 → 29240.
+- Rejected: -O2 (gcc 12: no gain, ~1.8× build time), another sign-extension form (gcc already emits movslq), a
+  scratchpad pointer (device accesses ≈ 0.1 ms/VSync). Identical run counts, frame at 2800, diverge none.
+
+## D122 — 2026-12-24 — IOP: libsd drives the SPU2 model
+- `runtime-ps2/src/libsd.rs` (state in `HleIop::sd`) on the same SPU2 as audsrv: voice params, KON/KOFF, ENDX
+  (from the model, cleared on write), SSA/LSAX/NAX, core attributes; sceSdInit sets the state ps2sdk's open libsd
+  sets up; VoiceTrans copies IOP↔SPU2 RAM at once (DMA 64-byte blocks → handler/callback; I/O halfwords);
+  BlockTrans AutoDMA (per 256 frames 512 B L + 512 B R) feeds the core input queue each VSync, mixed via MMIX
+  bits 7/6, handler per finished half; status (half<<24)|address. Reverb accepted, ignored; READ not modelled.
+- Loop address: LSAX before KON kept (START may replace it), after KON wins (UNVERIFIED, after psx-spx).
+- Result on the owner's disc: no sound-library errors, no repeated disc reads, real audio in the WAV; it still
+  stalls after "New Game" with all IOP threads idle and EE threads waiting on semaphores → next: EE side.
+
+## D125 — 2026-12-25 — IPU (MPEG-2 macroblock decoder) with DMA channels 3/4 (SCHEDULE 27–28)
+- `runtime-ps2/src/ipu/` + `devices/ipu_bus.rs`: registers 0x1000_2000..0x40, FIFO windows 0x1000_7000/7010, all
+  10 commands (BCLR, IDEC, BDEC, VDEC, FDEC, SETIQ, SETVQ, CSC, PACK, SETTH). Commands run synchronously in atomic
+  units (one macroblock / one address increment) with bitstream rollback when input runs out; toIPU (normal +
+  source chain) keeps the 8-qword FIFO full; fromIPU (normal) drains; output back-pressure ≤ 8 qwords; command end
+  raises INTC 8, DMA ends set D_STAT. Adapted from PCSX2 (GPL-3.0+ / GPL-2.0+ files, master a06903e8; no GPL-2.0-only
+  file): VLC tables, libmpeg2 integer IDCT, fixed-point CSC, dither, VQ, register/bit-buffer model.
+- Inverse quantisation follows ISO/IEC 13818-2 7.4 where PCSX2 differs (truncation, natural-position matrix,
+  mismatch control): UNVERIFIED, as are IDCT bit-exactness and the IDEC QSC mapping. No decode timing.
+- Verified against our own test encoder and an independent oracle (code tables from the standard, float IDCT):
+  exact for DC-only, ±1 otherwise; IEEE-1180 limits; a guest ELF (interrupt, DMA in, pixels out) in interpreter
+  and native code. Rejected: unbounded FIFO slurping (breaks suspend/rewind of toIPU), a per-bit state machine.
+
+## D124 / D126 — 2026-12-26 — Semaphore trace; DMAC handler argument; native loop under DI
+- D124: `PCPORT_TRACE_SEMA=1` logs EE semaphore calls (thread, pc, ra) to stderr.
+- D126: syscall 0x12 used as `AddDmacHandler2` passes an argument in a3; DMAC (and SIF0) handlers now run as
+  `(channel, arg, 0)` like INTC handlers (before: 0, so a handler counting DMA ends through its argument wrote to
+  address 0 and the main loop waited forever). `native_loop` keeps running guest code when a pending DMA end cannot
+  be delivered because interrupts are disabled (before: it retried the service forever and never reached the EI).
+- Result on the owner's disc (with the D125 IPU): past "New Game" — an IPU movie, then a fully rendered 3D
+  in-engine scene by VSync 3500. Controllable gameplay not yet checked.

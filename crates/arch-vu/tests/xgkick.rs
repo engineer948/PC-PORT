@@ -29,7 +29,7 @@ fn decode_raw_words() {
     );
     assert_eq!(decode_lower(0x8002_06BD), Lower::Xtop { it: 2, itop: true });
     assert!(matches!(decode_lower(0x8000_06FD), Lower::Unimplemented(_)));
-    assert!(matches!(decode_lower(0x8000_07FC), Lower::Unimplemented(_)));
+    assert!(matches!(decode_lower(0x8000_06FF), Lower::Unimplemented(_)));
 }
 
 #[test]

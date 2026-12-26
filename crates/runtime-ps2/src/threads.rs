@@ -272,6 +272,13 @@ const NAMES: [&str; 36] = [
     "iReferSemaStatus",
 ];
 
+/// `PCPORT_TRACE_SEMA` set (non-empty): log every EE semaphore call with
+/// the calling thread, `pc` and `ra` to stderr (debugging aid, D124).
+fn sema_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PCPORT_TRACE_SEMA").is_some_and(|v| !v.is_empty()))
+}
+
 /// Name of a thread/semaphore syscall number.
 pub fn name(num: i32) -> Option<&'static str> {
     THREAD_CALLS
@@ -461,6 +468,14 @@ impl Threads {
         }
         self.ensure_init();
         let me = self.live;
+        if sema_trace_enabled() && (0x40..=0x49).contains(&num.unsigned_abs()) {
+            eprintln!(
+                "ee-sema: {}({a0:#x}) thread {me} pc {:#010x} ra {:#010x}",
+                name(num).unwrap_or("?"),
+                st.reg(PC) as u32,
+                st.reg(gpr(31)) as u32
+            );
+        }
         let v0 = match num {
             SYS_CREATE_THREAD => self.create_thread(&Mem { st, mask, spr }, a0),
             SYS_DELETE_THREAD => match self.get(a0) {
@@ -773,7 +788,8 @@ impl Threads {
     }
 
     /// `StartThread(id, arg)`: fresh registers, `a0 = arg`, `ra` =
-    /// [`THREAD_EXIT`], `sp` = 16-byte aligned stack top.
+    /// [`THREAD_EXIT`], `sp` = 16-byte aligned stack top, COP0 Status =
+    /// [`crate::INITIAL_STATUS`].
     fn start_thread(&mut self, id: u32, arg: u32, rf: &RegFile) -> u32 {
         let seq = self.next_seq();
         let Some(t) = self.get(id) else { return ERR };
@@ -793,6 +809,12 @@ impl Threads {
         s.set_reg(rf, gpr(28), sx(t.gp));
         s.set_reg(rf, gpr(29), sx(sp));
         s.set_reg(rf, gpr(31), sx(THREAD_EXIT));
+        // A new thread runs in user mode with interrupts enabled (D119).
+        s.set_reg(
+            rf,
+            pc_port_arch_mips::cop0(pc_port_arch_mips::COP0_STATUS),
+            crate::INITIAL_STATUS as u64,
+        );
         t.regs = s.regs;
         t.status = THS_READY;
         t.prio = t.init_prio;

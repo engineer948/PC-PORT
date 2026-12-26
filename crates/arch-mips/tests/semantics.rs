@@ -940,7 +940,8 @@ fn lq_sq_128_bit() {
 }
 
 /// MTC0 stores the low 32 bits of rt; MFC0 sign-extends the 32-bit COP0
-/// register into rt (D31). Count (9) is plain storage: it does not advance.
+/// register into rt (D31). Count (9) reads the instruction clock including
+/// the MFC0 itself, `clk + 1` (D106); MTC0 Count only writes the storage.
 #[test]
 fn mfc0_mtc0_status_and_count() {
     use pc_port_arch_mips::{cop0, COP0_COUNT, COP0_STATUS};
@@ -967,17 +968,46 @@ fn mfc0_mtc0_status_and_count() {
         },
     ]);
     c.set(A0, 0x1234_5678_8000_0401); // only the low word reaches Status
-    c.st.regs[cop0(COP0_COUNT).0 as usize] = 0x7FFF_FFFF;
+    c.st.regs[cop0(COP0_COUNT).0 as usize] = 5; // ignored by MFC0
     c.ok();
     assert_eq!(c.st.regs[cop0(COP0_STATUS).0 as usize], 0x8000_0401);
     c.ok();
     assert_eq!(c.r(V0), 0xFFFF_FFFF_8000_0401); // sign-extended
+    c.st.regs[pc_port_arch_mips::CLK.0 as usize] = 0x1_7FFF_FFFE;
     c.ok();
-    assert_eq!(c.r(T0), 0x7FFF_FFFF); // positive: zero upper half, unchanged
+    assert_eq!(c.r(T0), 0x7FFF_FFFF); // low word of clk + 1, positive
     c.ok();
     assert_eq!(c.r(ZERO), 0);
     c.ok();
     assert_eq!(c.st.regs[cop0(COP0_COUNT).0 as usize], 0);
+}
+
+/// ERET (D102): with Status.ERL it jumps to ErrorEPC and clears ERL, else to
+/// EPC and clears EXL; no delay slot (npc = target + 4, ds = 0). The word
+/// decodes, encodes and disassembles.
+#[test]
+fn eret_returns_through_error_epc_or_epc() {
+    use pc_port_arch_mips::isa::{decode, disasm, encode, ERET_WORD};
+    use pc_port_arch_mips::{cop0, COP0_STATUS, DS, NPC, PC};
+    assert_eq!(decode(ERET_WORD), Op::Eret);
+    assert_eq!(encode(&Op::Eret), ERET_WORD);
+    assert_eq!(disasm(&Op::Eret, 0), "eret");
+    let st = |c: &Cpu| c.st.regs[cop0(COP0_STATUS).0 as usize];
+    for (status, want_pc, want_status) in [
+        (0x7u64, 0x0010_2000u64, 0x3u64),
+        (0x3, 0x0010_1000, 0x1),
+        (0x0, 0x0010_1000, 0x0),
+    ] {
+        let mut c = Cpu::new(&[Op::Eret]);
+        c.st.regs[cop0(COP0_STATUS).0 as usize] = status;
+        c.st.regs[cop0(14).0 as usize] = 0x0010_1000;
+        c.st.regs[cop0(30).0 as usize] = 0x0010_2000;
+        c.ok();
+        assert_eq!(c.st.reg(PC), want_pc, "status {status:#x}");
+        assert_eq!(c.st.reg(NPC), want_pc + 4);
+        assert_eq!(c.st.reg(DS), 0);
+        assert_eq!(st(&c), want_status, "status {status:#x}");
+    }
 }
 
 /// LWC1/SWC1 move raw 32-bit patterns between memory and the FPU registers
@@ -2666,4 +2696,36 @@ mod vu_sem {
             assert_eq!(getv(&c, 2), [0x3F80_0000 | new as u32; 4]);
         }
     }
+}
+
+/// EI sets and DI clears Status.EIE (bit 16) and nothing else (D119), so a
+/// library's "DI, then spin until EIE reads 0" loop ends.
+#[test]
+fn ei_di_toggle_status_eie() {
+    use pc_port_arch_mips::{cop0, COP0_STATUS, STATUS_EIE};
+    let mut c = Cpu::new(&[
+        Op::Di,
+        Op::Mfc0 {
+            rt: V0,
+            rd: COP0_STATUS,
+        },
+        Op::Ei,
+        Op::Mfc0 {
+            rt: T0,
+            rd: COP0_STATUS,
+        },
+        Op::Ei,
+    ]);
+    let st = |c: &Cpu| c.st.regs[cop0(COP0_STATUS).0 as usize] as u32;
+    c.st.regs[cop0(COP0_STATUS).0 as usize] = 0x7003_0C11;
+    c.ok();
+    assert_eq!(st(&c), 0x7002_0C11);
+    c.ok();
+    assert_eq!(c.r(V0) as u32 & STATUS_EIE, 0);
+    c.ok();
+    assert_eq!(st(&c), 0x7003_0C11);
+    c.ok();
+    assert_eq!(c.r(T0) as u32 & STATUS_EIE, STATUS_EIE);
+    c.ok();
+    assert_eq!(st(&c), 0x7003_0C11, "EI twice keeps the other bits");
 }

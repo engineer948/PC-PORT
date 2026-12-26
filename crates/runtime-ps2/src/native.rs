@@ -18,7 +18,7 @@
 //! Guest data is embedded as C byte arrays (capped at [`MAX_EMBEDDED_BYTES`]).
 //! No text from the binary reaches the C source: only numbers.
 
-use crate::{INITIAL_SP, RAM_SIZE};
+use crate::{INITIAL_SP, INITIAL_STATUS, RAM_SIZE};
 use pc_port_arch_mips::isa::{self, Br1, Op};
 use pc_port_arch_mips::{discover, lift, MipsArch, TRAP_SYSCALL};
 use pc_port_codegen_c::{emit_module_with, fn_symbol, EmitOptions};
@@ -33,6 +33,12 @@ pub const EXIT_TRAP: i32 = 126;
 pub const MAX_EMBEDDED_BYTES: usize = 16 << 20;
 /// Rounds of entry discovery (each round can only add entries).
 const MAX_ROUNDS: usize = 16;
+/// Shortest run of code pointers accepted as a jump table (D97).
+const MIN_TABLE_RUN: usize = 3;
+/// Alignment `nop`s allowed between a `jr ra` delay slot and a function start.
+const MAX_PAD_NOPS: usize = 4;
+/// Lower bound of the cap on data-derived entries (D97).
+const MIN_POINTER_CAP: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuildError {
@@ -51,6 +57,8 @@ pub struct NativeProgram {
     pub functions: usize,
     /// Entry addresses whose function failed to lift (they need the interpreter).
     pub lift_failures: Vec<u64>,
+    /// Entries derived from code pointers in the image's data (D97).
+    pub static_code_pointers: usize,
 }
 
 /// Addresses the dispatcher must resume at, found in `funcs`.
@@ -124,20 +132,142 @@ fn resume_points(image: &CodeImage, funcs: &[FunctionInfo]) -> BTreeSet<u64> {
     out
 }
 
+/// Code pointers in the image's data (D97): vtable and function pointer
+/// words that look like function starts, and runs of at least
+/// [`MIN_TABLE_RUN`] words that point into one discovered function (switch
+/// jump tables). Returns at most `cap` addresses that are not in `entries`
+/// yet, in ascending order. A false positive only splits a function.
+fn code_pointers(
+    image: &CodeImage,
+    funcs: &[FunctionInfo],
+    entries: &BTreeSet<u64>,
+    cap: usize,
+) -> BTreeSet<u64> {
+    let word_at = |a: u64| isa::fetch(image, a);
+    let is_nop = |a: u64| word_at(a) == Some(0);
+    // A jump that leaves the function: `jr` with any register (returns and
+    // tail calls through a register) or `j` (tail calls); D121 extends D97
+    // rule (a), which only knew `jr ra`. Always-taken branches (`b`) are
+    // left out: compilers use them inside functions.
+    let ends_flow = |a: u64| {
+        word_at(a)
+            .is_some_and(|w| matches!(isa::decode(w), Op::Jr { .. } | Op::J { link: false, .. }))
+    };
+    // Valid code address that is no delay slot.
+    let candidate = |v: u64| -> bool {
+        let Some(w) = word_at(v) else {
+            return false;
+        };
+        if matches!(isa::decode(w), Op::Reserved(_)) {
+            return false;
+        }
+        match word_at(v.wrapping_sub(4)) {
+            Some(p) => !discover::successors(&isa::decode(p), (v - 4) as u32).0,
+            None => true,
+        }
+    };
+    // The words before `v` end a function: `jr` or `j` + its slot, then at
+    // most 4 nops.
+    let after_return = |v: u64| -> bool {
+        let mut p = v.wrapping_sub(4);
+        for _ in 0..=MAX_PAD_NOPS {
+            if ends_flow(p.wrapping_sub(4)) {
+                return true;
+            }
+            if !is_nop(p) {
+                return false;
+            }
+            p = p.wrapping_sub(4);
+        }
+        false
+    };
+    let ranges: Vec<(u64, u64)> = funcs
+        .iter()
+        .filter_map(|f| Some((*f.insn_addrs.first()?, *f.insn_addrs.last()?)))
+        .collect();
+    let mut out = BTreeSet::new();
+    let mut accept = |out: &mut BTreeSet<u64>, v: u64| {
+        if out.len() < cap && !entries.contains(&v) {
+            out.insert(v);
+        }
+    };
+    for seg in &image.segments {
+        // Targets of the current run of consecutive candidate words.
+        let mut run: Vec<u64> = Vec::new();
+        let first = (4 - seg.addr % 4) % 4;
+        let flush = |run: &mut Vec<u64>,
+                     out: &mut BTreeSet<u64>,
+                     accept: &mut dyn FnMut(&mut BTreeSet<u64>, u64)| {
+            if run.len() >= MIN_TABLE_RUN {
+                let lo = *run.iter().min().unwrap();
+                let hi = *run.iter().max().unwrap();
+                if ranges.iter().any(|&(a, b)| a <= lo && hi <= b) {
+                    for &v in run.iter() {
+                        accept(out, v);
+                    }
+                }
+            }
+            run.clear();
+        };
+        for chunk in seg
+            .bytes
+            .get(first as usize..)
+            .unwrap_or(&[])
+            .as_chunks::<4>()
+            .0
+        {
+            let v = u32::from_le_bytes(*chunk) as u64;
+            if v.is_multiple_of(4) && candidate(v) {
+                run.push(v);
+                if entries.contains(&v) || after_return(v) {
+                    accept(&mut out, v);
+                }
+            } else {
+                flush(&mut run, &mut out, &mut accept);
+            }
+        }
+        flush(&mut run, &mut out, &mut accept);
+    }
+    out
+}
+
 /// Discovery with resume points, iterated to a fixpoint (bounded).
 /// `known` = extra entries from earlier runs (the port's fallback log).
 pub fn discover_native(image: &CodeImage, known: &BTreeSet<u64>) -> Vec<FunctionInfo> {
+    discover_native_stats(image, known).0
+}
+
+/// [`discover_native`] plus the number of entries that came only from code
+/// pointers in the image's data (D97).
+pub fn discover_native_stats(
+    image: &CodeImage,
+    known: &BTreeSet<u64>,
+) -> (Vec<FunctionInfo>, usize) {
+    let words: usize = image
+        .segments
+        .iter()
+        .filter(|s| s.executable)
+        .map(|s| s.bytes.len() / 4)
+        .sum();
+    let cap = MIN_POINTER_CAP.max(words / 4);
     let mut extra = known.clone();
+    let mut pointers: BTreeSet<u64> = BTreeSet::new();
     let mut funcs = discover::discover_with_entries(image, &extra);
     for _ in 0..MAX_ROUNDS {
-        let more = resume_points(image, &funcs);
+        let mut more = resume_points(image, &funcs);
+        let mut all = discover::entries(image);
+        all.extend(&extra);
+        all.extend(&more);
+        let ptrs = code_pointers(image, &funcs, &all, cap - pointers.len());
+        pointers.extend(&ptrs);
+        more.extend(ptrs);
         if more.is_subset(&extra) {
             break;
         }
         extra.extend(more);
         funcs = discover::discover_with_entries(image, &extra);
     }
-    funcs
+    (funcs, pointers.len())
 }
 
 /// True if the lifted code writes PCCR or reads or writes PCR0/PCR1 (MTPS,
@@ -152,7 +282,13 @@ fn changes_counters(f: &Function) -> bool {
     })
 }
 
-type Lifted = (Vec<Function>, Vec<u64>, pc_port_ir::RegFile, MemModel);
+type Lifted = (
+    Vec<Function>,
+    Vec<u64>,
+    pc_port_ir::RegFile,
+    MemModel,
+    usize,
+);
 
 /// Discovers and lifts every function (sorted by entry); the second value
 /// lists entries that failed to lift.
@@ -164,7 +300,8 @@ fn lift_all(image: &CodeImage, known: &BTreeSet<u64>) -> Result<Lifted, BuildErr
     let mm = MemModel::new(RAM_SIZE, Endian::Little);
     let mut lifted: Vec<Function> = Vec::new();
     let mut lift_failures = Vec::new();
-    for f in discover_native(image, known) {
+    let (funcs, static_ptrs) = discover_native_stats(image, known);
+    for f in funcs {
         match lift::lift(image, &f) {
             // Left to the interpreter: see `changes_counters`.
             Ok(func) if changes_counters(&func) => {}
@@ -173,7 +310,7 @@ fn lift_all(image: &CodeImage, known: &BTreeSet<u64>) -> Result<Lifted, BuildErr
         }
     }
     lifted.sort_by_key(|f| f.entry_addr);
-    Ok((lifted, lift_failures, rf, mm))
+    Ok((lifted, lift_failures, rf, mm, static_ptrs))
 }
 
 /// `pcp_save` / `pcp_load`: register exchange with the Rust side, in
@@ -205,7 +342,7 @@ pub fn emit_native_program(
     if embedded > MAX_EMBEDDED_BYTES {
         return Err(BuildError::TooLarge(embedded));
     }
-    let (lifted, lift_failures, rf, mm) = lift_all(image, known)?;
+    let (lifted, lift_failures, rf, mm, static_code_pointers) = lift_all(image, known)?;
     let cg = |e: pc_port_codegen_c::CodegenError| BuildError::Codegen(e.to_string());
 
     let mut s = String::from(
@@ -266,6 +403,7 @@ pub fn emit_native_program(
     let _ = writeln!(s, "#define PCP_RAM_SIZE {RAM_SIZE}u");
     let _ = writeln!(s, "#define PCP_ENTRY {:#x}u", image.entry as u32);
     let _ = writeln!(s, "#define PCP_INITIAL_SP UINT64_C({INITIAL_SP:#x})");
+    let _ = writeln!(s, "#define PCP_INITIAL_STATUS {INITIAL_STATUS:#x}u");
     let _ = writeln!(s, "#define PCP_TRAP_SYSCALL {TRAP_SYSCALL}u");
     let _ = writeln!(s, "#define PCP_EXIT_TRAP {EXIT_TRAP}");
     let _ = writeln!(s, "#define PCP_NREGS {}u", rf.len());
@@ -275,6 +413,7 @@ pub fn emit_native_program(
         c_source: s,
         functions: lifted.len(),
         lift_failures,
+        static_code_pointers,
     })
 }
 
@@ -283,7 +422,8 @@ pub fn emit_native_program(
 /// `ctx->r_clk` before `pcp_ctx` exists. The generated code only passes
 /// side-effect-free `(uint64_t)vN` as `a`, so evaluating it twice is fine.
 /// `PCP_IS_DEV` is a superset of what the Rust `Devices` claim (top nibble
-/// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM.
+/// 1, 7, 9, 0xB); Rust decides, unclaimed accesses use RAM. Main RAM (top
+/// nibble 0) is ruled out by one compare first (D121).
 const BUS_EXE_PRELUDE_C: &str = r#"
 typedef struct pcp_rt pcp_rt;
 static pcp_rt *pcp_g_rt;
@@ -300,18 +440,17 @@ static uint64_t pcp_dev_load(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t
                              uint64_t a, unsigned n);
 static void pcp_dev_store(uint8_t *mem, uint64_t mask, uint64_t clk, uint64_t *limit,
                           uint64_t a, uint64_t v, unsigned n);
-#define PCP_IS_DEV(a) ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u)
-#define PCP_BUS_LOAD(ctx, a, n) \
-    (PCP_IS_DEV(a) ? pcp_dev_load((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
-                                  &(ctx)->r_clk_limit, (a), (n)) \
-                   : pcp_load_le((ctx)->mem, (ctx)->mem_mask, (a), (n)))
-#define PCP_BUS_STORE(ctx, a, v, n) \
+#define PCP_IS_DEV(a) \
+    ((uint32_t)(a) >= 0x10000000u && ((0xA82u >> ((uint32_t)(a) >> 28)) & 1u))
+#define PCP_BUS_LOAD(ctx, mem, mask, clk, a, n) \
+    (PCP_IS_DEV(a) ? pcp_dev_load((mem), (mask), (clk), &(ctx)->r_clk_limit, (a), (n)) \
+                   : pcp_load_le((mem), (mask), (a), (n)))
+#define PCP_BUS_STORE(ctx, mem, mask, clk, a, v, n) \
     do { \
         if (PCP_IS_DEV(a)) \
-            pcp_dev_store((ctx)->mem, (ctx)->mem_mask, (ctx)->r_clk, \
-                          &(ctx)->r_clk_limit, (a), (v), (n)); \
+            pcp_dev_store((mem), (mask), (clk), &(ctx)->r_clk_limit, (a), (v), (n)); \
         else \
-            pcp_store_le((ctx)->mem, (ctx)->mem_mask, (a), (v), (n)); \
+            pcp_store_le((mem), (mask), (a), (v), (n)); \
     } while (0)
 "#;
 
@@ -343,7 +482,7 @@ extern void pcp_rt_flush(void);
 #define PCP_RT_NATIVE 0u
 #define PCP_RT_EXIT 1u
 
-static pcp_fn pcp_lookup(uint32_t pc) {
+static pcp_fn pcp_search(uint32_t pc) {
     uint32_t lo = 0, hi = PCP_NENTRIES;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -351,6 +490,23 @@ static pcp_fn pcp_lookup(uint32_t pc) {
         if (pcp_table[mid].pc < pc) lo = mid + 1u; else hi = mid;
     }
     return 0;
+}
+/* Direct-mapped cache of found entries in front of the binary search (D111):
+ * every call and return passes through the dispatcher. A slot holds pc + 1
+ * (0 = empty) and is only filled with a found function, so a hit returns
+ * exactly what the search would. */
+#define PCP_LOOKUP_SLOTS 4096u
+static struct { uint32_t key; pcp_fn fn; } pcp_lookup_cache[PCP_LOOKUP_SLOTS];
+static pcp_fn pcp_lookup(uint32_t pc) {
+    uint32_t i = (pc >> 2) & (PCP_LOOKUP_SLOTS - 1u);
+    pcp_fn fn;
+    if (pcp_lookup_cache[i].key == pc + 1u) return pcp_lookup_cache[i].fn;
+    fn = pcp_search(pc);
+    if (fn) {
+        pcp_lookup_cache[i].key = pc + 1u;
+        pcp_lookup_cache[i].fn = fn;
+    }
+    return fn;
 }
 static uint32_t pcp_is_entry(uint32_t pc) { return pcp_lookup(pc) != 0; }
 
@@ -369,6 +525,7 @@ int main(void) {
     ctx.r_clk = 0;
     ctx.r_clk_limit = 0; /* the first service call sets the real limit */
     ctx.r_r29 = PCP_INITIAL_SP;
+    ctx.r_c0r12 = PCP_INITIAL_STATUS;
     for (;;) {
         pcp_fn fn = ctx.r_ds ? 0 : pcp_lookup(ctx.r_pc);
         uint32_t st;
@@ -422,6 +579,12 @@ typedef struct pcp_host {
                           uint64_t *limit);
 } pcp_host;
 extern const pcp_host *pcp_g_host;
+/* Direct exits between lifted functions (D121): an exit to a lifted entry
+ * calls it when the dispatcher would (clock below the limit; `ds` = 0 is
+ * checked at code generation), at most PCP_CHAIN_MAX times per dispatch. */
+#define PCP_CHAIN_MAX 64u
+#define PCP_CHAIN_OK(ctx) \
+    ((ctx)->r_clk < (ctx)->r_clk_limit && (ctx)->chain != 0u && ((ctx)->chain--, 1))
 "#;
 
 /// Library variant of the bus helpers: the host callbacks decide.
@@ -448,7 +611,7 @@ PCP_EXPORT const uint32_t *pcp_native_entries(uint32_t *n) {
     *n = PCP_NENTRIES;
     return pcp_entry_pcs;
 }
-static pcp_fn pcp_lookup(uint32_t pc) {
+static pcp_fn pcp_search(uint32_t pc) {
     uint32_t lo = 0, hi = PCP_NENTRIES;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -456,6 +619,23 @@ static pcp_fn pcp_lookup(uint32_t pc) {
         if (pcp_table[mid].pc < pc) lo = mid + 1u; else hi = mid;
     }
     return 0;
+}
+/* Direct-mapped cache of found entries in front of the binary search (D111):
+ * every call and return passes through the dispatcher. A slot holds pc + 1
+ * (0 = empty) and is only filled with a found function, so a hit returns
+ * exactly what the search would. */
+#define PCP_LOOKUP_SLOTS 4096u
+static struct { uint32_t key; pcp_fn fn; } pcp_lookup_cache[PCP_LOOKUP_SLOTS];
+static pcp_fn pcp_lookup(uint32_t pc) {
+    uint32_t i = (pc >> 2) & (PCP_LOOKUP_SLOTS - 1u);
+    pcp_fn fn;
+    if (pcp_lookup_cache[i].key == pc + 1u) return pcp_lookup_cache[i].fn;
+    fn = pcp_search(pc);
+    if (fn) {
+        pcp_lookup_cache[i].key = pc + 1u;
+        pcp_lookup_cache[i].fn = fn;
+    }
+    return fn;
 }
 PCP_EXPORT uint32_t pcp_native_run(const pcp_host *h, uint8_t *mem, uint64_t mem_mask,
                                    uint64_t *regs, uint32_t nregs, uint32_t *trap_code) {
@@ -477,6 +657,7 @@ PCP_EXPORT uint32_t pcp_native_run(const pcp_host *h, uint8_t *mem, uint64_t mem
             pcp_save(&ctx, regs);
             return 2u;
         }
+        ctx.chain = PCP_CHAIN_MAX;
         st = fn(&ctx);
         if (st == PCP_STATUS_EXIT) {
             if (ctx.r_clk < ctx.r_clk_limit) continue;
@@ -504,6 +685,7 @@ pub struct LibraryParts {
     pub(crate) tail: String,
     pub functions: usize,
     pub lift_failures: Vec<u64>,
+    pub static_code_pointers: usize,
 }
 
 /// More functions than this are split over several C files compiled in
@@ -515,6 +697,16 @@ pub const WINDOW_SHIFT: u32 = 14;
 /// A window with more functions than this is split into consecutive chunks
 /// of this many functions (by ascending entry).
 pub const MAX_FUNCS_PER_PART: usize = 400;
+/// A chunk also ends before the function that would take its C text over
+/// this many bytes (D111), so one huge function (which compiles at `-O0`,
+/// see [`crate::nativelib::BIG_PART_BYTES`]) gets a part of its own instead
+/// of taking a whole window of ordinary functions down to `-O0` with it.
+pub const MAX_PART_FUNC_BYTES: usize = 4 << 20;
+
+/// Functions with more C than this never chain (D121): they may compile at
+/// `-O0` (see [`MAX_PART_FUNC_BYTES`]) with a big stack frame, which would
+/// stay alive under the chained calls when the call is not turned into a jump.
+pub const MAX_CHAIN_FUNC_BYTES: usize = 1 << 20;
 
 /// One compilation unit of the library: the prelude plus the functions of
 /// one guest address window (chunk). Text depends only on those functions,
@@ -539,7 +731,8 @@ impl LibraryParts {
     }
 
     /// Function parts grouped by guest window (see [`WINDOW_SHIFT`],
-    /// [`MAX_FUNCS_PER_PART`]), ordered by (window, chunk). Deterministic.
+    /// [`MAX_FUNCS_PER_PART`], [`MAX_PART_FUNC_BYTES`]), ordered by (window,
+    /// chunk). Deterministic.
     pub fn window_parts(&self) -> Vec<Part> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -549,17 +742,29 @@ impl LibraryParts {
             while j < self.funcs.len() && (self.entries[j] >> WINDOW_SHIFT) as u32 == window {
                 j += 1;
             }
-            for (chunk, c) in self.funcs[i..j].chunks(MAX_FUNCS_PER_PART).enumerate() {
+            let mut chunk = 0u32;
+            let mut k = i;
+            while k < j {
+                let (mut e, mut bytes) = (k, 0usize);
+                while e < j
+                    && e - k < MAX_FUNCS_PER_PART
+                    && (e == k || bytes + self.funcs[e].1.len() <= MAX_PART_FUNC_BYTES)
+                {
+                    bytes += self.funcs[e].1.len();
+                    e += 1;
+                }
                 let mut text = self.header.clone();
-                for (_, f) in c {
+                for (_, f) in &self.funcs[k..e] {
                     text.push_str(f);
                     text.push('\n');
                 }
                 out.push(Part {
                     window,
-                    chunk: chunk as u32,
+                    chunk,
                     text,
                 });
+                chunk += 1;
+                k = e;
             }
             i = j;
         }
@@ -600,16 +805,32 @@ pub fn emit_native_library_parts(
     image: &CodeImage,
     known: &BTreeSet<u64>,
 ) -> Result<LibraryParts, BuildError> {
-    let (lifted, lift_failures, rf, mm) = lift_all(image, known)?;
+    let (lifted, lift_failures, rf, mm, static_code_pointers) = lift_all(image, known)?;
     let cg = |e: pc_port_codegen_c::CodegenError| BuildError::Codegen(e.to_string());
     let mut header = String::from(LIB_PRELUDE_C);
     header.push_str(BUS_MACROS_C);
     header.push_str(&emit_module_with(&[], &rf, &mm, &EmitOptions { bus: true }).map_err(cg)?);
     header.push_str(LIB_HELPERS_C);
     let opts = EmitOptions { bus: true };
+    let symbols: std::collections::BTreeMap<u64, String> = lifted
+        .iter()
+        .map(|f| Ok((f.entry_addr, fn_symbol(f)?)))
+        .collect::<Result<_, pc_port_codegen_c::CodegenError>>()
+        .map_err(cg)?;
+    let target = |pc: u64| symbols.get(&pc).cloned();
+    let chain = pc_port_codegen_c::Chain {
+        target: &target,
+        zero_reg: pc_port_arch_mips::DS,
+    };
     let mut funcs = Vec::new();
     for f in &lifted {
-        let text = pc_port_codegen_c::emit_function_with(f, &rf, &mm, &opts).map_err(cg)?;
+        let mut text = pc_port_codegen_c::emit_function_chained(f, &rf, &mm, &opts, Some(&chain))
+            .map_err(cg)?;
+        if text.len() > MAX_CHAIN_FUNC_BYTES {
+            // Huge functions may compile at -O0 with a big stack frame: no
+            // nested calls out of them (D121).
+            text = pc_port_codegen_c::emit_function_with(f, &rf, &mm, &opts).map_err(cg)?;
+        }
         funcs.push((fn_symbol(f).map_err(cg)?, text));
     }
     let mut tail = String::from(
@@ -647,6 +868,7 @@ pub fn emit_native_library_parts(
         tail,
         functions: lifted.len(),
         lift_failures,
+        static_code_pointers,
     })
 }
 
@@ -660,6 +882,7 @@ pub fn emit_native_library(
         c_source: parts.single_source(),
         functions: parts.functions,
         lift_failures: parts.lift_failures,
+        static_code_pointers: parts.static_code_pointers,
     })
 }
 
@@ -898,4 +1121,213 @@ pub fn parse_entry_list(text: &str) -> Result<BTreeSet<u64>, String> {
         out.insert(v as u64);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pc_port_core::Segment;
+
+    /// Parts with functions of the given C sizes, all in one window.
+    fn parts_of(sizes: &[usize]) -> Vec<Vec<usize>> {
+        let lp = LibraryParts {
+            header: String::new(),
+            funcs: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (format!("f{i}"), "x".repeat(n - 1)))
+                .collect(),
+            entries: (0..sizes.len() as u64).map(|i| 0x10_0000 + 4 * i).collect(),
+            tail: String::new(),
+            functions: sizes.len(),
+            lift_failures: vec![],
+            static_code_pointers: 0,
+        };
+        // Each function's text is `n - 1` bytes plus a newline.
+        lp.window_parts()
+            .iter()
+            .map(|p| {
+                assert_eq!(p.window, 0x40);
+                p.text.split_inclusive('\n').map(str::len).collect()
+            })
+            .collect()
+    }
+
+    /// D111: a huge function gets a part of its own; ordinary functions stay
+    /// together up to `MAX_PART_FUNC_BYTES` (so they compile at -O1).
+    #[test]
+    fn huge_function_gets_its_own_part() {
+        const M: usize = 1 << 20;
+        let p = parts_of(&[M, M, 18 * M, 2 * M, 2 * M, M]);
+        assert_eq!(
+            p,
+            vec![vec![M, M], vec![18 * M], vec![2 * M, 2 * M], vec![M]]
+        );
+        // The function-count limit still applies.
+        let small = parts_of(&vec![10; MAX_FUNCS_PER_PART + 1]);
+        assert_eq!(
+            small.iter().map(Vec::len).collect::<Vec<_>>(),
+            [MAX_FUNCS_PER_PART, 1]
+        );
+    }
+
+    const BASE: u64 = 0x0010_0000;
+    const DATA: u64 = 0x0020_0000;
+    const JR_RA: u32 = 0x03E0_0008;
+    const JALR_T0: u32 = 0x0100_F809; // jalr ra, t0
+    const ADDIU_V0_1: u32 = 0x2402_0001;
+    const ADDIU_V0_2: u32 = 0x2402_0002;
+    const ADDIU_V0_3: u32 = 0x2402_0003;
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn image(code: &[u32], data: &[u32]) -> CodeImage {
+        let seg = |name: &str, addr, w: &[u32], executable| Segment {
+            name: name.into(),
+            addr,
+            bytes: words(w),
+            executable,
+        };
+        CodeImage {
+            arch: pc_port_arch_mips::ARCH_NAME.into(),
+            format: "test".into(),
+            entry: BASE,
+            segments: vec![
+                seg(".text", BASE, code, true),
+                seg(".data", DATA, data, false),
+            ],
+            symbols: vec![],
+            strings: vec![],
+        }
+    }
+
+    fn scan(img: &CodeImage, cap: usize) -> BTreeSet<u64> {
+        let funcs = discover::discover(img);
+        let entries = discover::entries(img);
+        code_pointers(img, &funcs, &entries, cap)
+    }
+
+    /// Entry function at +0 (`jr ra` at +4, slot +8, nop +12), second function at +0x10.
+    fn two_functions() -> Vec<u32> {
+        vec![
+            ADDIU_V0_1, JR_RA, 0, 0, //
+            ADDIU_V0_2, ADDIU_V0_3, JR_RA, 0,
+        ]
+    }
+
+    #[test]
+    fn vtable_word_at_function_start_accepted() {
+        let img = image(&two_functions(), &[(BASE + 0x10) as u32]);
+        assert_eq!(scan(&img, 100), BTreeSet::from([BASE + 0x10]));
+    }
+
+    /// D121: a function start after a tail jump (`j` or `jr` with any
+    /// register) + slot is accepted; after an always-taken branch it is not.
+    #[test]
+    fn vtable_word_after_tail_jump_accepted() {
+        let j_base = 0x0800_0000 | ((BASE as u32 >> 2) & 0x03FF_FFFF);
+        let jr_t9 = 0x0320_0008;
+        let b_back = 0x1000_FFFF; // beq zero, zero, -1
+        for (jump, ok) in [(j_base, true), (jr_t9, true), (b_back, false)] {
+            let code = [ADDIU_V0_1, jump, 0, ADDIU_V0_2, JR_RA, 0];
+            let img = image(&code, &[(BASE + 12) as u32]);
+            let want = if ok {
+                BTreeSet::from([BASE + 12])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(scan(&img, 100), want, "{jump:#x}");
+        }
+    }
+
+    #[test]
+    fn pointer_into_function_middle_rejected() {
+        let img = image(&two_functions(), &[(BASE + 0x14) as u32]);
+        assert!(scan(&img, 100).is_empty());
+    }
+
+    #[test]
+    fn pointer_at_delay_slot_rejected() {
+        let img = image(&two_functions(), &[(BASE + 8) as u32]);
+        assert!(scan(&img, 100).is_empty());
+        // A delay slot breaks a jump-table run (it would lie inside the function).
+        let code = [
+            ADDIU_V0_1, ADDIU_V0_2, ADDIU_V0_3, ADDIU_V0_1, ADDIU_V0_2, JR_RA, 0,
+        ];
+        let t = |i: u64| (BASE + 4 * i) as u32;
+        assert!(scan(&image(&code, &[t(3), t(4), t(6)]), 100).is_empty());
+    }
+
+    #[test]
+    fn jump_table_of_three_accepted_two_rejected() {
+        let code = [
+            ADDIU_V0_1, ADDIU_V0_2, ADDIU_V0_3, ADDIU_V0_1, ADDIU_V0_2, JR_RA, 0,
+        ];
+        let t = |i: u64| (BASE + 4 * i) as u32;
+        let three = image(&code, &[t(1), t(2), t(3)]);
+        assert_eq!(
+            scan(&three, 100),
+            BTreeSet::from([t(1) as u64, t(2) as u64, t(3) as u64])
+        );
+        let two = image(&code, &[t(1), t(2)]);
+        assert!(scan(&two, 100).is_empty());
+        // Separated by a non-pointer word: runs of two and two.
+        let split = image(&code, &[t(1), t(2), 0xFFFF_FFFF, t(3), t(1)]);
+        assert!(scan(&split, 100).is_empty());
+    }
+
+    #[test]
+    fn outside_code_and_unaligned_rejected() {
+        let data = [
+            (BASE + 0x11) as u32, // unaligned
+            0x0030_0000,          // outside code
+            DATA as u32,          // data segment is not executable
+            (BASE + 0x40) as u32, // past the end of code
+        ];
+        let img = image(&two_functions(), &data);
+        assert!(scan(&img, 100).is_empty());
+    }
+
+    #[test]
+    fn cap_limits_accepted_entries() {
+        let mut code = vec![];
+        for _ in 0..8 {
+            code.extend([ADDIU_V0_1, JR_RA, 0, 0]);
+        }
+        let data: Vec<u32> = (1..8).map(|i| (BASE + 0x10 * i) as u32).collect();
+        let img = image(&code, &data);
+        assert_eq!(scan(&img, 100).len(), 7);
+        assert_eq!(
+            scan(&img, 3),
+            BTreeSet::from([BASE + 0x10, BASE + 0x20, BASE + 0x30])
+        );
+    }
+
+    #[test]
+    fn function_reachable_only_through_data_pointer_is_discovered() {
+        let code = [
+            0x3C08_0020, // lui t0, 0x0020
+            0x8D08_0000, // lw t0, 0(t0)
+            JALR_T0,
+            0,
+            JR_RA,
+            0,
+            0, // padding
+            ADDIU_V0_1,
+            JR_RA,
+            0,
+        ];
+        let callee = BASE + 4 * 7;
+        let img = image(&code, &[callee as u32]);
+        let plain = discover::discover_with_entries(&img, &BTreeSet::new());
+        assert!(!plain.iter().any(|f| f.entry == callee));
+        let (funcs, n) = discover_native_stats(&img, &BTreeSet::new());
+        assert_eq!(n, 1);
+        assert!(funcs.iter().any(|f| f.entry == callee));
+        assert!(discover_native(&img, &BTreeSet::new())
+            .iter()
+            .any(|f| f.entry == callee));
+    }
 }

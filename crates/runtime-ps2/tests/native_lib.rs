@@ -284,6 +284,106 @@ fn vsync_handler_polled_by_a_native_loop() {
     assert_eq!(r.vblanks, 3);
 }
 
+/// A DMA ends while the program has interrupts disabled (D126): the DMAC
+/// handler must wait for EI, and native code must keep running meanwhile —
+/// the native loop used to retry the (held-back) service forever without
+/// executing a guest instruction.
+#[test]
+fn dma_end_inside_a_di_section_does_not_stall_native_code() {
+    if !have_cc() {
+        return;
+    }
+    let handler = CODE + 4 * 48;
+    let mut ops = Vec::new();
+    ops.push(li(A0, 9)); // toSPR
+    ops.extend(la(A1, handler));
+    ops.push(li(A2, 0));
+    ops.extend(syscall(0x12)); // AddDmacHandler
+    ops.push(li(A0, 9));
+    ops.extend(syscall(0x16)); // _EnableDmac
+    ops.push(Op::Di);
+    ops.extend(la(T0, 0x1000_D400));
+    ops.extend(la(T1, DATA));
+    ops.push(sw(T1, T0, 0x10)); // MADR
+    ops.push(li(T1, 1));
+    ops.push(sw(T1, T0, 0x20)); // QWC
+    ops.push(li(T1, 0x100));
+    ops.push(sw(T1, T0, 0)); // CHCR: STR -> the transfer ends at once
+    ops.push(li(S0, 0));
+    let top = ops.len();
+    ops.push(imm(AluImm::Addiu, S0, S0, 1));
+    ops.push(imm(AluImm::Slti, T2, S0, 2000));
+    ops.push(br(Br2::Bne, T2, ZERO, ops.len(), top));
+    ops.push(NOP);
+    ops.push(Op::Ei);
+    ops.extend(la(T0, DATA + 0x40));
+    let wait = ops.len();
+    ops.push(lw(T1, T0, 0));
+    ops.push(br(Br2::Beq, T1, ZERO, ops.len(), wait));
+    ops.push(NOP);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: T1,
+        rs: T1,
+        rt: S0,
+    });
+    ops.extend(exit_with(T1));
+    assert!(ops.len() <= 48);
+    ops.resize(48, NOP);
+    // handler: flag = 7
+    ops.extend(la(T3, DATA + 0x40));
+    ops.push(li(T4, 7));
+    ops.push(sw(T4, T3, 0));
+    ops.push(Op::Jr { rs: RA });
+    ops.push(NOP);
+    let r = assert_same_report(&ops, &[0u8; 0x80]);
+    assert_eq!(r.outcome, Outcome::Exited(2007));
+}
+
+/// `AddDmacHandler2` (D126): the fourth argument reaches the handler as its
+/// second argument; the handler counts DMA ends through it.
+#[test]
+fn dmac_handler_gets_its_argument() {
+    if !have_cc() {
+        return;
+    }
+    let handler = CODE + 4 * 48;
+    let mut ops = Vec::new();
+    ops.push(li(A0, 9)); // toSPR
+    ops.extend(la(A1, handler));
+    ops.push(li(A2, 0));
+    ops.extend(la(A3, DATA + 0x40));
+    ops.extend(syscall(0x12)); // AddDmacHandler(2)
+    ops.push(li(A0, 9));
+    ops.extend(syscall(0x16)); // _EnableDmac
+    ops.extend(la(T0, 0x1000_D400));
+    ops.extend(la(T2, DATA + 0x40));
+    // Two transfers, each waited for (native code takes the interrupt at
+    // the loop's back edge).
+    for k in 1..=2 {
+        ops.push(li(T1, 1));
+        ops.push(sw(T1, T0, 0x20)); // QWC
+        ops.push(li(T1, 0x100));
+        ops.push(sw(T1, T0, 0)); // CHCR: STR
+        let wait = ops.len();
+        ops.push(lw(T1, T2, 0));
+        ops.push(imm(AluImm::Slti, T3, T1, k));
+        ops.push(br(Br2::Bne, T3, ZERO, ops.len(), wait));
+        ops.push(NOP);
+    }
+    ops.extend(exit_with(T1));
+    assert!(ops.len() <= 48);
+    ops.resize(48, NOP);
+    // handler(channel, arg): *arg += 1
+    ops.push(lw(T4, A1, 0));
+    ops.push(imm(AluImm::Addiu, T4, T4, 1));
+    ops.push(sw(T4, A1, 0));
+    ops.push(Op::Jr { rs: RA });
+    ops.push(NOP);
+    let r = assert_same_report(&ops, &[0u8; 0x80]);
+    assert_eq!(r.outcome, Outcome::Exited(2));
+}
+
 /// A native loop polls GS CSR.VSINT through the device bus, acknowledges it
 /// and exits after 4 VSyncs.
 #[test]
@@ -638,6 +738,85 @@ fn panic_in_bus_callback_unwinds_after_the_c_call() {
     }));
 }
 
+/// D83/D111: a device access that lowers `clk_limit` (an interrupt became
+/// due) makes lifted code leave at the very next loop back edge, although the
+/// function keeps the other registers in C locals.
+#[test]
+fn device_access_lowering_the_limit_stops_at_the_next_back_edge() {
+    if !have_cc() {
+        return;
+    }
+    /// Claims every read (value 0) and makes the clock due at the first one.
+    struct DueNow(u32);
+    impl NativeHost for DueNow {
+        fn bus_read(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            clk: u64,
+            limit: &mut u64,
+        ) -> Option<u64> {
+            self.0 += 1;
+            *limit = if self.0 == 1 { clk } else { u64::MAX };
+            Some(0)
+        }
+        fn bus_write(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            _: u64,
+            _: u64,
+            limit: &mut u64,
+        ) -> bool {
+            *limit = u64::MAX;
+            false
+        }
+    }
+    // t2 = 0; t3 = 100; do { t1 = TIMER0_COUNT; t2 += 1 } while (t2 != t3)
+    let mut ops: Vec<Op> = la(T0, 0x1000_0000).to_vec();
+    ops.extend([li(T2, 0), li(T3, 100)]);
+    let top = ops.len();
+    ops.push(lw(T1, T0, 0));
+    ops.push(imm(AluImm::Addiu, T2, T2, 1));
+    ops.push(br(Br2::Bne, T2, T3, ops.len(), top));
+    ops.push(NOP);
+    ops.extend(exit_with(T2));
+    let elf = elf_bytes(&ops, &[0; 16]);
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("prog.elf");
+    std::fs::write(&elf_path, &elf).unwrap();
+    let mut m = Machine::new(Elf32Loader.load(&elf).unwrap()).unwrap();
+    let mut lib = load_or_build(
+        m.image(),
+        &elf_path,
+        Some(&dir.path().join("cache")),
+        None,
+        false,
+        &mut |_| {},
+    )
+    .expect("native library");
+    assert!(lib.is_entry(CODE));
+    let (clk, lim) = (
+        pc_port_arch_mips::CLK.0 as usize,
+        pc_port_arch_mips::CLK_LIMIT.0 as usize,
+    );
+    m.state.regs[clk] = 0;
+    m.state.regs[lim] = u64::MAX;
+    let mut host = DueNow(0);
+    let stop = lib.run(&mut m.state.regs, &mut m.state.mem, &mut host);
+    assert_eq!(stop, NativeStop::Service);
+    assert_eq!(host.0, 1, "one device read before the back edge");
+    assert_eq!(m.state.regs[T2 as usize], 1, "left at the first back edge");
+    assert_eq!(
+        m.state.regs[pc_port_arch_mips::PC.0 as usize],
+        (CODE + 4 * top as u32) as u64
+    );
+    // la (2) + li (2) + lw + addiu + bne + its slot.
+    assert_eq!(m.state.regs[clk], 8);
+}
+
 /// COP0 performance counters (D95) count retired instructions, the same in
 /// the interpreter and with a lifted callee (counted per native chunk).
 #[test]
@@ -675,4 +854,62 @@ fn performance_counters_count_native_chunks() {
     let r = assert_same_report(&ops, &[0u8; 16]);
     // jal + slot, li, 3000 loop, jr + slot, and the disabling mtps.
     assert_eq!(r.outcome, Outcome::Exited(3006));
+}
+
+/// D111: the dispatcher's lookup cache is direct-mapped on `pc >> 2`; two
+/// lifted functions 16 KiB apart share a slot and must still each run.
+#[test]
+fn colliding_entries_in_the_lookup_cache() {
+    if !have_cc() {
+        return;
+    }
+    let (f1, f2) = (CODE + 0x1000, CODE + 0x5000);
+    let call = |f: u32| Op::J {
+        link: true,
+        index: f >> 2,
+    };
+    let mut ops = vec![call(f1), NOP];
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: V0,
+        rt: ZERO,
+    });
+    ops.extend([call(f2), NOP, call(f1), NOP]);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: S0,
+        rt: V0,
+    });
+    ops.extend([call(f2), NOP]);
+    ops.push(Op::Alu3 {
+        op: Alu3::Addu,
+        rd: S0,
+        rs: S0,
+        rt: V0,
+    });
+    ops.extend(exit_with(S0));
+    for (f, v) in [(f1, 1), (f2, 0x20)] {
+        ops.resize(((f - CODE) / 4) as usize, NOP);
+        ops.extend([Op::Jr { rs: RA }, li(V0, v)]);
+    }
+    let r = assert_same_report(&ops, &[0u8; 16]);
+    assert_eq!(r.outcome, Outcome::Exited(0x22));
+}
+
+#[path = "common/iop_program.rs"]
+mod iop_program;
+
+/// D104: the program that loads and calls its own IOP module gives the
+/// same report natively (the IOP work runs in the shared service paths).
+#[test]
+fn iop_module_rpc_native_matches_interpreter() {
+    if !have_cc() {
+        return;
+    }
+    let (ops, data) = iop_program::ee_program();
+    let r = assert_same_report(&ops, &data);
+    assert_eq!(r.outcome, Outcome::Exited(23));
+    assert_eq!(r.stdout, iop_program::MODULE_BANNER);
 }

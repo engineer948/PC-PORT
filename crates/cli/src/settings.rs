@@ -4,6 +4,7 @@
 //! Every value defaults to the original look.
 
 use anyhow::{Context, Result};
+use pc_port_runtime_ps2::cdvd::CdTiming;
 use std::path::{Path, PathBuf};
 
 /// File next to the ELF that holds the settings when `--settings` is absent.
@@ -16,7 +17,7 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub const MAX_LINES: usize = 1000;
 
 /// Upscaling filter of the presented frame (D81).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Upscale {
     #[default]
     Nearest,
@@ -123,7 +124,42 @@ impl TextureFilter {
     }
 }
 
+/// GS renderer (D82, D98): software (default) or Vulkan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Renderer {
+    #[default]
+    Software,
+    Vulkan,
+}
+
+impl Renderer {
+    pub const ALL: [Renderer; 2] = [Renderer::Software, Renderer::Vulkan];
+
+    /// The settings-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Renderer::Software => "software",
+            Renderer::Vulkan => "vulkan",
+        }
+    }
+}
+
+/// Disc timings (D92) in settings-file order.
+pub const CD_TIMINGS: [CdTiming; 2] = [CdTiming::Real, CdTiming::Instant];
+
+/// The settings-file spelling of a disc timing.
+pub fn cd_timing_str(t: CdTiming) -> &'static str {
+    match t {
+        CdTiming::Real => "real",
+        CdTiming::Instant => "instant",
+    }
+}
+
 /// All settings of a port. Defaults = original PS2 look (4:3 display).
+///
+/// `renderer`, `native` and `cd_timing` (D98) are read at start; `run` uses
+/// them when the matching flag is absent. The F1 overlay changes them but
+/// they apply at the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// GS internal resolution factor: 1, 2 or 4
@@ -135,6 +171,10 @@ pub struct Settings {
     pub texture_filter: TextureFilter,
     /// false = run unthrottled.
     pub frame_limiter: bool,
+    pub renderer: Renderer,
+    /// Run lifted code from a native library (D84).
+    pub native: bool,
+    pub cd_timing: CdTiming,
 }
 
 impl Default for Settings {
@@ -146,6 +186,9 @@ impl Default for Settings {
             aspect: Aspect::default(),
             texture_filter: TextureFilter::default(),
             frame_limiter: true,
+            renderer: Renderer::default(),
+            native: false,
+            cd_timing: CdTiming::default(),
         }
     }
 }
@@ -165,6 +208,14 @@ fn join<T: Copy>(all: &[T], f: impl Fn(T) -> &'static str) -> String {
 /// Looks `value` up among `all` by its file spelling.
 fn pick<T: Copy>(all: &[T], f: impl Fn(T) -> &'static str, value: &str) -> Option<T> {
     all.iter().copied().find(|&v| f(v) == value)
+}
+
+fn on_off(value: &str) -> Option<bool> {
+    match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
 }
 
 impl Settings {
@@ -226,12 +277,19 @@ impl Settings {
                     s.texture_filter = pick(&TextureFilter::ALL, TextureFilter::as_str, value)
                         .ok_or_else(|| bad(join(&TextureFilter::ALL, TextureFilter::as_str)))?;
                 }
+                "frame_limiter" => {
+                    s.frame_limiter = on_off(value).ok_or_else(|| bad("on, off".to_string()))?;
+                }
+                "renderer" => {
+                    s.renderer = pick(&Renderer::ALL, Renderer::as_str, value)
+                        .ok_or_else(|| bad(join(&Renderer::ALL, Renderer::as_str)))?;
+                }
+                "native" => {
+                    s.native = on_off(value).ok_or_else(|| bad("on, off".to_string()))?;
+                }
                 _ => {
-                    s.frame_limiter = match value {
-                        "on" => true,
-                        "off" => false,
-                        _ => return Err(bad("on, off".to_string())),
-                    };
+                    s.cd_timing = pick(&CD_TIMINGS, cd_timing_str, value)
+                        .ok_or_else(|| bad(join(&CD_TIMINGS, cd_timing_str)))?;
                 }
             }
         }
@@ -255,7 +313,13 @@ impl Settings {
              # texture_filter: texture sampling ({}); bilinear forces smoothing\n\
              texture_filter = {}\n\
              # frame_limiter: on = real-time speed, off = as fast as possible\n\
-             frame_limiter = {}\n",
+             frame_limiter = {}\n\
+             # renderer: GS drawing ({}); applies at the next start\n\
+             renderer = {}\n\
+             # native: run lifted code from a native library (on, off); applies at the next start\n\
+             native = {}\n\
+             # cd_timing: when disc commands complete ({}); applies at the next start\n\
+             cd_timing = {}\n",
             allowed_scales(),
             self.scale,
             join(&Upscale::ALL, Upscale::as_str),
@@ -267,18 +331,26 @@ impl Settings {
             join(&TextureFilter::ALL, TextureFilter::as_str),
             self.texture_filter.as_str(),
             if self.frame_limiter { "on" } else { "off" },
+            join(&Renderer::ALL, Renderer::as_str),
+            self.renderer.as_str(),
+            if self.native { "on" } else { "off" },
+            join(&CD_TIMINGS, cd_timing_str),
+            cd_timing_str(self.cd_timing),
         )
     }
 }
 
 /// Setting keys in file order.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 9] = [
     "scale",
     "upscale",
     "sharpness",
     "aspect",
     "texture_filter",
     "frame_limiter",
+    "renderer",
+    "native",
+    "cd_timing",
 ];
 
 /// The settings file for a run: the `--settings` file if given, else
@@ -378,23 +450,33 @@ mod tests {
                     for aspect in Aspect::ALL {
                         for texture_filter in TextureFilter::ALL {
                             for frame_limiter in [true, false] {
-                                let s = Settings {
-                                    scale,
-                                    upscale,
-                                    sharpness,
-                                    aspect,
-                                    texture_filter,
-                                    frame_limiter,
-                                };
-                                assert_eq!(Settings::parse(&s.to_file_text()).unwrap(), s);
-                                n += 1;
+                                for renderer in Renderer::ALL {
+                                    for native in [false, true] {
+                                        for cd_timing in CD_TIMINGS {
+                                            let s = Settings {
+                                                scale,
+                                                upscale,
+                                                sharpness,
+                                                aspect,
+                                                texture_filter,
+                                                frame_limiter,
+                                                renderer,
+                                                native,
+                                                cd_timing,
+                                            };
+                                            let back = Settings::parse(&s.to_file_text());
+                                            assert_eq!(back.unwrap(), s);
+                                            n += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        assert_eq!(n, 720);
+        assert_eq!(n, 720 * 8);
     }
 
     #[test]
@@ -439,6 +521,42 @@ mod tests {
                 "texture_filter" => "original",
                 _ => "on",
             };
+            let e = Settings::parse(&format!("{k} = {v}\n{k} = {v}\n")).unwrap_err();
+            assert_eq!(e, format!("line 2: duplicate setting `{k}`"));
+        }
+    }
+
+    #[test]
+    fn d98_keys_parse_strictly_and_default_to_today() {
+        let d = Settings::default();
+        assert_eq!(d.renderer, Renderer::Software);
+        assert!(!d.native);
+        assert_eq!(d.cd_timing, CdTiming::Real);
+        // Old files without the new keys keep today's behaviour.
+        assert_eq!(Settings::parse("scale = 2\n").unwrap().renderer, d.renderer);
+        let t = "renderer = vulkan\nnative = on\ncd_timing = instant\n";
+        let s = Settings::parse(t).unwrap();
+        assert_eq!(s.renderer, Renderer::Vulkan);
+        assert!(s.native);
+        assert_eq!(s.cd_timing, CdTiming::Instant);
+        for (k, bad) in [
+            ("renderer", "gpu"),
+            ("native", "yes"),
+            ("native", "true"),
+            ("cd_timing", "fast"),
+            ("cd_timing", ""),
+        ] {
+            let e = Settings::parse(&format!("\n{k} = {bad}")).unwrap_err();
+            assert!(
+                e.starts_with(&format!("line 2: bad value `{bad}` for `{k}` (allowed: ")),
+                "{e}"
+            );
+        }
+        for (k, v) in [
+            ("renderer", "software"),
+            ("native", "off"),
+            ("cd_timing", "real"),
+        ] {
             let e = Settings::parse(&format!("{k} = {v}\n{k} = {v}\n")).unwrap_err();
             assert_eq!(e, format!("line 2: duplicate setting `{k}`"));
         }

@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! VU state and reference interpreter (oracle), D59.
 
+use crate::efu;
 use crate::isa::{self, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuDiv, VuSrc};
 use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4, VuArith};
 
 #[path = "interp_reference.rs"]
 mod reference;
+
+#[path = "interp_fast.rs"]
+mod fast;
+
+#[path = "interp_block.rs"]
+mod block;
 
 /// 1.0 as a float bit pattern (vf0.w).
 const ONE: u32 = 0x3F80_0000;
@@ -125,7 +132,7 @@ pub struct Vu {
     /// Whether the unit is running (set by [`Vu::start`], cleared on end).
     pub running: bool,
     /// Set after an E-bit pair: the next pair is the last one.
-    end_pending: bool,
+    pub(crate) end_pending: bool,
     pub micro: Vec<u8>,
     pub data: Vec<u8>,
     /// GIF qwords kicked by XGKICK (PATH1), drained by VIF1.
@@ -134,28 +141,38 @@ pub struct Vu {
     /// every fetch (so direct writes to `micro` never need invalidation).
     /// Host-side cache: ignored by `==` and `Debug`.
     decoded: DecodeCache,
+    /// Blocks with resolved timing used by [`Vu::run`] (D112). Host-side
+    /// cache like `decoded`.
+    blocks: BlockSlot,
 }
 
-/// What [`Vu::step`] needs from a decoded pair.
-#[derive(Clone, Copy, Debug)]
-enum Pre {
-    /// Executable: the upper op, the lower op (`None` = NOP or I bit) and
-    /// the pair's pipeline footprint.
-    Run(Upper, Option<Lower>, Timing),
-    /// Reserved upper word: stop.
-    Reserved,
-    /// Unimplemented lower word (this value): stop.
-    Unimplemented(u32),
+/// [`block::BlockCache`] ignored by `==` and `Debug`.
+#[derive(Clone, Default)]
+struct BlockSlot(block::BlockCache);
+
+impl PartialEq for BlockSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for BlockSlot {}
+impl std::fmt::Debug for BlockSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlockCache")
+    }
 }
 
 /// Pipeline footprint of a pair (D95), precomputed at decode.
 #[derive(Clone, Copy, Debug, Default)]
 struct Timing {
     /// vf lanes read: (register, dest-style lane mask x = 8). vf0 and unused
-    /// entries are (0, 0).
+    /// entries are (0, 0); the used entries come first (`nreads`).
     reads: [(u8, u8); 4],
-    /// vf lanes written (upper, lower), same encoding.
+    /// vf lanes written (upper, lower), same encoding; the entries that
+    /// write at least one lane of vf1..vf31 come first (`nwrites`).
     writes: [(u8, u8); 2],
+    nreads: u8,
+    nwrites: u8,
     /// WAITQ or DIV/SQRT/RSQRT: waits for a pending FDIV result.
     waits_q: bool,
 }
@@ -246,7 +263,9 @@ impl Timing {
                     match op {
                         Efu::Esadd | Efu::Ersadd | Efu::Eleng | Efu::Erleng => isa::DEST_XYZ,
                         Efu::Esum => 15,
-                        Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt => fld(fsf),
+                        Efu::Eatanxy => 0b1100,
+                        Efu::Eatanxz => 0b1010,
+                        _ => fld(fsf),
                     },
                 ),
                 Lower::R {
@@ -266,24 +285,24 @@ impl Timing {
                 _ => {}
             }
         }
-        let w = |(r, m): (u8, u8)| if r & 31 == 0 { (0, 0) } else { (r & 31, m) };
-        t.writes = [w(w_up), w(w_lo)];
+        t.nreads = n as u8;
+        let mut nw = 0;
+        for (r, m) in [w_up, w_lo] {
+            if r & 31 != 0 && m != 0 {
+                t.writes[nw] = (r & 31, m);
+                nw += 1;
+            }
+        }
+        t.nwrites = nw as u8;
         t.waits_q = waits_q;
         t
     }
 }
 
-/// One cache slot: the raw pair it was decoded from.
-#[derive(Clone, Copy, Debug)]
-struct Slot {
-    lw: u32,
-    uw: u32,
-    pre: Pre,
-}
-
-/// Per-pair decode cache (see [`Vu::decoded`]).
+/// Per-pair decode cache (see [`Vu::decoded`]): one [`fast::Dec`] per pair
+/// of micro memory, each holding the raw pair it was decoded from.
 #[derive(Clone, Default)]
-struct DecodeCache(Vec<Option<Slot>>);
+struct DecodeCache(Vec<fast::Dec>);
 
 impl PartialEq for DecodeCache {
     fn eq(&self, _: &Self) -> bool {
@@ -327,6 +346,7 @@ impl Vu {
             data: vec![0; n],
             gif_out: Vec::new(),
             decoded: DecodeCache::default(),
+            blocks: BlockSlot::default(),
         }
     }
 
@@ -390,6 +410,15 @@ impl Vu {
         self.drain_pipeline();
         self.cycle = 0;
         self.vf_ready = [[0; 4]; 32];
+    }
+
+    /// Test hook (D112): pairs [`Vu::run`] executed as whole blocks, block
+    /// timing variants compiled, and those of them for an entry state with
+    /// latencies still pending, since this unit was created or cloned.
+    #[doc(hidden)]
+    pub fn block_stats(&self) -> (u64, u64, u64) {
+        let b = &self.blocks.0;
+        (b.pairs_run, b.variants, b.keyed)
     }
 
     /// Completes the FDIV operation in flight (end of a microprogram: the
@@ -456,14 +485,45 @@ impl Vu {
     /// microprogram or on an unimplemented/reserved instruction (the unit
     /// stays at that pc, `running` stays true).
     pub fn run(&mut self, max_steps: u64) -> Stop {
-        for _ in 0..max_steps {
-            match self.step() {
+        // The caches are taken out for the run so a decoded pair or block
+        // can be borrowed while the handlers mutate the unit (D105).
+        let mut cache = std::mem::take(&mut self.decoded.0);
+        self.size_cache(&mut cache);
+        let mut blocks = std::mem::take(&mut self.blocks.0);
+        blocks.begin_run(self.micro.len() / 8);
+        let mut stop = Stop::StepLimit;
+        let mut left = max_steps;
+        while left > 0 {
+            // A whole block when the pc sequence is the plain one (D112).
+            if !self.end_pending && self.npc == self.next_pc(self.pc) {
+                match blocks.run(self, &mut cache, left) {
+                    Some((block::Exit::Continue, n)) => {
+                        left -= n;
+                        continue;
+                    }
+                    Some((block::Exit::Ended, _)) => {
+                        stop = Stop::Ended;
+                        break;
+                    }
+                    Some((block::Exit::Declined, _)) | None => {}
+                }
+            }
+            left -= 1;
+            match self.step_cached(&mut cache) {
                 Ok(true) => {}
-                Ok(false) => return Stop::Ended,
-                Err(stop) => return stop,
+                Ok(false) => {
+                    stop = Stop::Ended;
+                    break;
+                }
+                Err(s) => {
+                    stop = s;
+                    break;
+                }
             }
         }
-        Stop::StepLimit
+        self.decoded.0 = cache;
+        self.blocks.0 = blocks;
+        stop
     }
 
     /// Executes one pair. `Ok(true)` = continue, `Ok(false)` = the
@@ -475,30 +535,79 @@ impl Vu {
     /// lower word is an immediate written to I *after* the upper op read
     /// the old I (UNVERIFIED).
     pub fn step(&mut self) -> Result<bool, Stop> {
+        let mut cache = std::mem::take(&mut self.decoded.0);
+        self.size_cache(&mut cache);
+        let r = self.step_cached(&mut cache);
+        self.decoded.0 = cache;
+        r
+    }
+
+    /// [`Vu::step`] with the decode cache passed in: the decoded pair at
+    /// `pc`, re-decoded when its raw words changed (so direct writes to
+    /// `micro` never need an invalidation).
+    #[inline]
+    fn step_cached(&mut self, cache: &mut [fast::Dec]) -> Result<bool, Stop> {
         let pc = self.pc;
-        let (lw, uw) = self.fetch(pc);
-        let (upper, lower, t) = match self.predecode(pc, lw, uw) {
-            Pre::Run(u, l, t) => (u, l, t),
-            Pre::Reserved => return Err(Stop::Reserved { pc, upper: uw }),
-            Pre::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
+        let a = (pc as usize & !7) & (self.micro.len() - 1);
+        let raw = u64::from_le_bytes(self.micro[a..a + 8].try_into().unwrap());
+        let d = &mut cache[a >> 3];
+        if d.raw != raw {
+            *d = fast::Dec::decode(self.kind, raw);
+        }
+        self.exec(d, pc)
+    }
+
+    /// One cache entry per pair of micro memory (all decoded from a zero
+    /// pair at first; the raw-word check replaces them on use).
+    fn size_cache(&self, cache: &mut Vec<fast::Dec>) {
+        if cache.len() != self.micro.len() / 8 {
+            *cache = vec![fast::Dec::decode(self.kind, 0); self.micro.len() / 8];
+        }
+    }
+
+    /// Executes the decoded pair `d` fetched at `pc` (see [`Vu::step`]).
+    #[inline]
+    fn exec(&mut self, d: &fast::Dec, pc: u32) -> Result<bool, Stop> {
+        let (lw, uw) = (d.raw as u32, (d.raw >> 32) as u32);
+        match d.kind {
+            fast::Kind::Run => {}
+            fast::Kind::Reserved => return Err(Stop::Reserved { pc, upper: uw }),
+            fast::Kind::Unimplemented(w) => return Err(Stop::Unimplemented { pc, lower: w }),
+        }
+        self.issue(&d.t);
+        let target = match d.order {
+            // Checked at decode: neither half reads or writes what the other
+            // one writes (except a common target the upper result wins), so
+            // the handlers can write directly in this order (D105).
+            fast::Order::UpperFirst => {
+                (d.up)(self, d);
+                (d.lo)(self, d, pc)
+            }
+            fast::Order::LowerFirst => {
+                let target = (d.lo)(self, d, pc);
+                (d.up)(self, d);
+                target
+            }
+            fast::Order::General => {
+                let effect = self.upper(d.upper);
+                // The lower op runs before `effect` is applied, so it sees
+                // the pre-pair registers and the upper result wins on the
+                // same vf.
+                let target = match d.lower {
+                    Some(l) => self.lower(l, pc),
+                    None => None,
+                };
+                self.apply(effect);
+                target
+            }
         };
-        self.issue(&t);
-        let effect = self.upper(upper);
-        // The lower op runs before `effect` is applied, so it sees the
-        // pre-pair registers and the upper result wins on the same vf.
-        let target = match lower {
-            Some(l) => self.lower(l, pc),
-            None => None,
-        };
-        self.apply(effect);
         // Writes of this pair: readers wait FMAC_LATENCY cycles.
         let ready = self.cycle + FMAC_LATENCY;
-        for &(r, m) in &t.writes {
-            let lanes = &mut self.vf_ready[r as usize];
+        for &(r, m) in &d.t.writes[..d.t.nwrites as usize] {
+            let lanes = &mut self.vf_ready[r as usize & 31];
             for (l, x) in lanes.iter_mut().enumerate() {
-                if m & vu::lane_bit(l) != 0 {
-                    *x = ready;
-                }
+                let on = (m >> (3 - l)) & 1 != 0;
+                *x = if on { ready } else { *x };
             }
         }
         self.cycle += 1;
@@ -508,7 +617,10 @@ impl Vu {
         // MIPS-style delay slot (D61): the pair at `npc` always runs next;
         // a taken branch decides the pair after it.
         self.pc = self.npc;
-        self.npc = target.unwrap_or_else(|| self.next_pc(self.npc));
+        self.npc = match target {
+            Some(t) => t,
+            None => self.next_pc(self.npc),
+        };
         if self.end_pending {
             self.end_pending = false;
             self.running = false;
@@ -527,13 +639,14 @@ impl Vu {
     #[inline]
     fn issue(&mut self, t: &Timing) {
         let mut at = self.cycle;
-        for &(r, m) in &t.reads {
-            let lanes = &self.vf_ready[r as usize];
-            for (l, &x) in lanes.iter().enumerate() {
-                if m & vu::lane_bit(l) != 0 {
-                    at = at.max(x);
-                }
-            }
+        for &(r, m) in &t.reads[..t.nreads as usize] {
+            let x = &self.vf_ready[r as usize & 31];
+            // Branch-free, as a tree (a chain of 16 max operations is a long
+            // dependency): lanes outside `m` count as cycle 0.
+            let on = |l: u32| 0u64.wrapping_sub(((m >> (3 - l)) & 1) as u64);
+            let xy = (x[0] & on(0)).max(x[1] & on(1));
+            let zw = (x[2] & on(2)).max(x[3] & on(3));
+            at = at.max(xy.max(zw));
         }
         if let Some((ready, v)) = self.q_pending {
             if t.waits_q {
@@ -545,44 +658,9 @@ impl Vu {
             }
         }
         self.cycle = at;
-        self.clip_tick();
-    }
-
-    /// The decoded pair (`lw`, `uw`) at `pc`, from the cache when the raw
-    /// words still match.
-    #[inline]
-    fn predecode(&mut self, pc: u32, lw: u32, uw: u32) -> Pre {
-        let k = (pc as usize & (self.micro.len() - 1)) >> 3;
-        if let Some(Some(s)) = self.decoded.0.get(k) {
-            if s.lw == lw && s.uw == uw {
-                return s.pre;
-            }
+        if !self.clip_q.is_empty() {
+            self.clip_tick();
         }
-        let pre = Self::decode_pair(self.kind, lw, uw);
-        if self.decoded.0.len() != self.micro.len() / 8 {
-            self.decoded.0 = vec![None; self.micro.len() / 8];
-        }
-        self.decoded.0[k] = Some(Slot { lw, uw, pre });
-        pre
-    }
-
-    /// Decodes a pair exactly as the reference `step` does.
-    fn decode_pair(kind: VuKind, lw: u32, uw: u32) -> Pre {
-        let upper = isa::decode_upper(uw);
-        if let Upper::Reserved(_) = upper {
-            return Pre::Reserved;
-        }
-        let lower = if uw & isa::BIT_I != 0 {
-            None
-        } else {
-            match isa::decode_lower(lw) {
-                Lower::Nop => None,
-                Lower::Unimplemented(w) => return Pre::Unimplemented(w),
-                Lower::Xgkick { .. } if kind != VuKind::Vu1 => return Pre::Unimplemented(lw),
-                l => Some(l),
-            }
-        };
-        Pre::Run(upper, lower, Timing::of(&upper, lower.as_ref()))
     }
 
     /// Computes an upper operation from the current state without writing.
@@ -665,18 +743,26 @@ impl Vu {
     fn load_q(&self, index: u32) -> Vec4 {
         // `qaddr` is qword aligned inside `data`: no wrap within the qword.
         let a = self.qaddr(index) as usize;
-        let q = &self.data[a..a + 16];
-        std::array::from_fn(|l| u32::from_le_bytes(q[4 * l..4 * l + 4].try_into().unwrap()))
+        let q: &[u8; 16] = self.data[a..a + 16].try_into().unwrap();
+        std::array::from_fn(|l| {
+            u32::from_le_bytes([q[4 * l], q[4 * l + 1], q[4 * l + 2], q[4 * l + 3]])
+        })
     }
 
     /// Stores the lanes of `v` selected by `dest` at qword `index`.
     fn store_q(&mut self, index: u32, v: Vec4, dest: u8) {
         let a = self.qaddr(index) as usize;
-        let q = &mut self.data[a..a + 16];
-        for (l, &x) in v.iter().enumerate() {
-            if dest & vu::lane_bit(l) != 0 {
-                q[4 * l..4 * l + 4].copy_from_slice(&x.to_le_bytes());
-            }
+        let q: &mut [u8; 16] = (&mut self.data[a..a + 16]).try_into().unwrap();
+        // The whole qword is rewritten with the old words outside `dest`
+        // (no data-dependent branch per lane, D105).
+        for (l, w) in q.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let old = u32::from_le_bytes(*w);
+            let x = if dest & vu::lane_bit(l) != 0 {
+                v[l]
+            } else {
+                old
+            };
+            w.copy_from_slice(&x.to_le_bytes());
         }
     }
 
@@ -808,22 +894,9 @@ impl Vu {
                 self.status = vu::status_div(self.status, invalid, div0);
             }
             Lower::WaitQ | Lower::WaitP => {}
-            Lower::Efu { op, fs, fsf } => {
-                let v = self.vf(fs);
-                let sq = |x: u32| pf::mul(x, x);
-                let len2 = || pf::add(pf::add(sq(v[0]), sq(v[1])), sq(v[2]));
-                let x = v[fsf as usize & 3];
-                self.p = match op {
-                    Efu::Esadd => len2(),
-                    Efu::Ersadd => pf::div(ONE, len2()),
-                    Efu::Eleng => pf::sqrt(len2()),
-                    Efu::Erleng => pf::rsqrt(ONE, len2()),
-                    Efu::Esum => pf::add(pf::add(pf::add(v[0], v[1]), v[2]), v[3]),
-                    Efu::Ercpr => pf::div(ONE, x),
-                    Efu::Esqrt => pf::sqrt(x),
-                    Efu::Ersqrt => pf::rsqrt(ONE, x),
-                };
-            }
+            // P is written at issue (immediate model, latency UNVERIFIED:
+            // the real-PS2 `vu/lower/efu` waits with WAITP).
+            Lower::Efu { op, fs, fsf } => self.p = efu::eval(op, self.vf(fs), fsf),
             Lower::Mfp { dest, ft } => {
                 let r = vu::merge(self.vf(ft), [self.p; 4], dest);
                 self.set_vf(ft, r);
@@ -895,27 +968,17 @@ impl Vu {
 
     /// XGKICK: copies the GIF packet starting at qword `addr & 0x3FF` into
     /// `gif_out` (whole packet at once, no timing). At most 1024 qwords.
+    /// The GIF tags are walked first to find the length, then the packet is
+    /// copied in contiguous pieces (D105; same output as `xgkick_ref`).
     fn xgkick(&mut self, addr: u16) {
         const CAP: usize = 1024;
         let qwords = self.data.len() / 16;
-        let mut q = (addr as usize & 0x3FF) % qwords;
+        let start = (addr as usize & 0x3FF) % qwords;
         let mut n = 0usize;
-        let take = |s: &mut Self, q: &mut usize, n: &mut usize| -> Option<[u8; 16]> {
-            if *n >= CAP {
-                return None;
-            }
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&s.data[*q * 16..*q * 16 + 16]);
-            s.gif_out.push(b);
-            *q = (*q + 1) % qwords;
-            *n += 1;
-            Some(b)
-        };
-        loop {
-            let Some(tag) = take(self, &mut q, &mut n) else {
-                return;
-            };
-            let lo = u64::from_le_bytes(tag[..8].try_into().unwrap());
+        while n < CAP {
+            let q = (start + n) % qwords;
+            let lo = u64::from_le_bytes(self.data[q * 16..q * 16 + 8].try_into().unwrap());
+            n += 1;
             let nloop = (lo & 0x7FFF) as usize;
             let eop = lo >> 15 & 1 != 0;
             let flg = lo >> 58 & 3;
@@ -928,14 +991,19 @@ impl Vu {
                 1 => (nloop * nreg).div_ceil(2),
                 _ => nloop,
             };
-            for _ in 0..data {
-                if take(self, &mut q, &mut n).is_none() {
-                    return;
-                }
-            }
+            n = (n + data).min(CAP);
             if eop {
-                return;
+                break;
             }
+        }
+        self.gif_out.reserve(n);
+        let mut q = start;
+        while n > 0 {
+            let k = n.min(qwords - q);
+            let piece = self.data[q * 16..(q + k) * 16].as_chunks::<16>().0;
+            self.gif_out.extend_from_slice(piece);
+            n -= k;
+            q = (q + k) % qwords;
         }
     }
 
@@ -986,6 +1054,24 @@ impl Vu {
         for k in 0..n as usize {
             self.data[(a as usize + k) & mask] = (v >> (8 * k)) as u8;
         }
+    }
+}
+
+/// Test hook (D105): how the fast interpreter executes the pair
+/// (`lw`, `uw`): "upper-first", "lower-first", "general" (effect path),
+/// "upper-first-div" (upper first, the DIV's status write dropped) or
+/// "stop" (reserved / unimplemented).
+#[doc(hidden)]
+pub fn pair_order(kind: VuKind, lw: u32, uw: u32) -> &'static str {
+    let d = fast::Dec::decode(kind, lw as u64 | (uw as u64) << 32);
+    if d.kind != fast::Kind::Run {
+        return "stop";
+    }
+    match fast::order(&d.upper, d.lower.as_ref()) {
+        (fast::Order::UpperFirst, true) => "upper-first-div",
+        (fast::Order::UpperFirst, false) => "upper-first",
+        (fast::Order::LowerFirst, _) => "lower-first",
+        (fast::Order::General, _) => "general",
     }
 }
 

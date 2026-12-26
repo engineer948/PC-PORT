@@ -15,12 +15,21 @@ finish-args:
   # Projects/binaries to analyze usually live in the home directory.
   # `pc-port mcp --workspace DIR` still confines file access to DIR.
   - --filesystem=home
+  # Port builder window (`pc-port gui`, `run --window`): display, GPU, shared memory.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Playing a built package needs audio.
+  - --socket=pulseaudio
 modules:
   - name: pc-port
     buildsystem: simple
     build-commands:
       - install -Dm755 pc-port /app/bin/pc-port
       - install -Dm644 libpcport_rt.a /app/lib/pc-port/libpcport_rt.a
+      - install -Dm644 io.github.engineer948.PcPort.desktop /app/share/applications/io.github.engineer948.PcPort.desktop
+      - install -Dm644 io.github.engineer948.PcPort.svg /app/share/icons/hicolor/scalable/apps/io.github.engineer948.PcPort.svg
       - install -Dm644 LICENSE /app/share/licenses/io.github.engineer948.PcPort/LICENSE
       - install -Dm644 io.github.engineer948.PcPort.metainfo.xml /app/share/metainfo/io.github.engineer948.PcPort.metainfo.xml
     sources:
@@ -32,3 +41,7 @@ modules:
         path: ../../LICENSE
       - type: file
         path: io.github.engineer948.PcPort.metainfo.xml
+      - type: file
+        path: ../linux/io.github.engineer948.PcPort.desktop
+      - type: file
+        path: ../linux/io.github.engineer948.PcPort.svg

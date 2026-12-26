@@ -125,7 +125,9 @@ pub fn shared_library_file_name(stem: &str) -> String {
 
 /// Flags of one library object compile (hashed into object cache names).
 pub fn object_flags() -> Vec<&'static str> {
-    let mut v = vec!["-std=c11", "-O1"];
+    // Sibling calls turn the chained exits of lifted functions (D121) into
+    // jumps; -O1 does not enable them by itself (gcc).
+    let mut v = vec!["-std=c11", "-O1", "-foptimize-sibling-calls"];
     if !cfg!(windows) {
         v.extend(["-fPIC", "-fvisibility=hidden"]);
     }
@@ -234,7 +236,9 @@ pub fn link_shared_library(
 }
 
 fn library_flags(cmd: &mut Command) {
-    cmd.arg("-std=c11").arg("-O1");
+    cmd.arg("-std=c11")
+        .arg("-O1")
+        .arg("-foptimize-sibling-calls");
     if !cfg!(windows) {
         // Everything but the exported entry points stays private to the library.
         cmd.arg("-fPIC").arg("-fvisibility=hidden");

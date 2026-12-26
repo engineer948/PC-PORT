@@ -17,6 +17,10 @@ Every package also ships the **runtime library for native ports** (`crates/port-
 `/usr/lib/pc-port/` (deb, rpm) and `/app/lib/pc-port/` (Flatpak). `pc-port build` finds it there (or via `--rt-lib` /
 `PCPORT_RT_LIB`). Each package job's smoke test runs `pc-port self-test` (build + run a tiny native port).
 
+All Linux packages ship `linux/io.github.engineer948.PcPort.desktop` ("PC-PORT Port builder", `Exec=pc-port gui`) and are built with the `gui` feature
+(egui on OpenGL; the libraries are loaded at run time, so no extra build packages; the deb recommends `libgl1`, `libegl1`, `libxkbcommon0`).
+The Flatpak has the Wayland/X11/DRI/audio sockets for it. Inside the Flatpak "Open folder" needs a desktop that provides `xdg-open`; the file chooser goes through the portal.
+
 Release notes: `release-notes/<tag>.md` (required; the publish job fails without it).
 
 Release checklist:

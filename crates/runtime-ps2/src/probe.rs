@@ -150,7 +150,7 @@ pub fn run(
         || opts.pc_from.is_some()
         || opts.deadline.is_some()
         || opts.cancel.is_some()
-        || session.hs.devices.gs.hw_replay()
+        || session.hs.devices.gs.lock().hw_replay()
     {
         chunk = chunk.min(CAPTURE_CHUNK);
     }

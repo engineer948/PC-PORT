@@ -58,7 +58,7 @@ pub fn validate(f: &Function, rf: &RegFile) -> Result<(), ValidationError> {
                     return Err(err(format!("v{} defined twice", d.0)));
                 }
             }
-            check_inst(inst, f, rf).map_err(&err)?;
+            check_inst(inst, f, rf).map_err(err)?;
             if let Some(d) = inst.dst() {
                 local.insert(d);
             }

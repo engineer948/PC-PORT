@@ -337,3 +337,80 @@ fn loop_check_mutant_is_seen_by_the_prefix_property() {
         assert_eq!(f.contains(st.reg(PC)), inside, "{m:?}");
     }
 }
+
+/// Lifted code leaves ERET to the interpreter (D102): it exits at the ERET
+/// with the state the oracle has just before it, then the oracle's ERET
+/// jumps through ErrorEPC.
+#[test]
+fn eret_exits_lifted_code_before_the_instruction() {
+    use pc_port_arch_mips::{cop0, COP0_STATUS};
+    let ops = [
+        Op::AluImm {
+            op: AluImm::Addiu,
+            rt: 2,
+            rs: 0,
+            imm: 7,
+        },
+        Op::Eret,
+        Op::Jr { rs: 31 },
+        Op::Shift {
+            op: Shift::Sll,
+            rd: 0,
+            rt: 0,
+            sa: 0,
+        },
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    let arch = MipsArch::new();
+    let f = &arch.discover_functions(&img)[0];
+    let ir = lift_mutated(&img, f, Mutation::None).unwrap();
+    let mut st = start(BASE, &[]);
+    st.regs[cop0(COP0_STATUS).0 as usize] = 4;
+    st.regs[cop0(30).0 as usize] = 0x0040_0000;
+    st.regs[CLK_LIMIT.0 as usize] = u64::MAX;
+    let out = eval_function(&ir, arch.reg_file(), arch.mem_model(), &mut st, 1000);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(st.reg(PC), (BASE + 4) as u64, "exit at the ERET");
+    assert_eq!(st.regs[2], 7);
+    assert_eq!(st.regs[cop0(COP0_STATUS).0 as usize], 4, "ERL still set");
+    assert_eq!(arch.step(&img, &mut st), StepResult::Continue);
+    assert_eq!(st.reg(PC), 0x0040_0000);
+}
+
+/// MFC0 Count reads `clk + 1` in the middle of a block, in the oracle and in
+/// lifted code alike (D106): three ALU steps, then two reads.
+#[test]
+fn count_reads_the_exact_clock_inside_a_block() {
+    let addiu = |rt: u8, imm: u16| Op::AluImm {
+        op: AluImm::Addiu,
+        rt,
+        rs: 0,
+        imm,
+    };
+    let ops = [
+        addiu(8, 1),
+        addiu(9, 2),
+        addiu(10, 3),
+        Op::Mfc0 { rt: 2, rd: 9 },
+        Op::Mfc0 { rt: 3, rd: 9 },
+        Op::Jr { rs: 31 },
+        Op::Shift {
+            op: Shift::Sll,
+            rd: 0,
+            rt: 0,
+            sa: 0,
+        },
+    ];
+    let img = image_from_ops(BASE, &ops, &[]);
+    let f = &MipsArch::new().discover_functions(&img)[0];
+    let mut init = start(BASE, &[(31, 0x4000)]);
+    init.regs[CLK.0 as usize] = 0xFFFF_FFF0; // low word wraps past 2^32 - 1 → negative
+    let (out, exp, act) = both(&img, f, &init, Mutation::None);
+    assert_eq!(out, Outcome::Exit);
+    assert_eq!(act, exp);
+    assert_eq!(
+        exp.regs[2], 0xFFFF_FFFF_FFFF_FFF4,
+        "clk + 3 done + 1, sign-extended"
+    );
+    assert_eq!(exp.regs[3], 0xFFFF_FFFF_FFFF_FFF5);
+}

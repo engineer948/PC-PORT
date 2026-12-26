@@ -249,11 +249,10 @@ fn raw_words_decode() {
         }
     );
     assert_eq!(decode_lower(isa::LOWER_NOP), Lower::Nop);
-    // Not yet implemented: ESIN (0x7C), EEXP (0x7E); unused
-    // opcode 0x7F.
+    // Unused special2 codes 0x77, 0x7F; unused opcode 0x7F.
     for w in [
-        lw40(0x7C, true, 0, 0, 1, 0),
-        lw40(0x7E, true, 0, 0, 1, 0),
+        lw40(0x77, true, 0, 0, 1, 0),
+        lw40(0x7F, true, 0, 0, 1, 0),
         0x7F << 25,
     ] {
         assert_eq!(decode_lower(w), Lower::Unimplemented(w));

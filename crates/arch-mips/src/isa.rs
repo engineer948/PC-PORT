@@ -163,6 +163,8 @@ pub enum NoEffect {
 
 pub const EI_WORD: u32 = 0x4200_0038;
 pub const DI_WORD: u32 = 0x4200_0039;
+/// `ERET` (COP0 CO function 0x18).
+pub const ERET_WORD: u32 = 0x4200_0018;
 
 /// Two-register branches: `op rs, rt, target`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1104,6 +1106,9 @@ pub enum Op {
     /// modelled (DECISIONS D27).
     Ei,
     Di,
+    /// `ERET`: return from an exception (no delay slot). Status.ERL set →
+    /// `pc = ErrorEPC`, ERL cleared; else `pc = EPC`, EXL cleared (D102).
+    Eret,
     TrapR {
         op: TrapR,
         rs: u8,
@@ -1613,6 +1618,7 @@ pub fn decode(w: u32) -> Op {
         OP_COP0 if rs == 4 && w & 0x7FF == 0 => Op::Mtc0 { rt, rd },
         0x10 if w == EI_WORD => Op::Ei,
         0x10 if w == DI_WORD => Op::Di,
+        0x10 if w == ERET_WORD => Op::Eret,
         _ => Op::Reserved(w),
     }
 }
@@ -1840,6 +1846,7 @@ pub fn encode(op: &Op) -> u32 {
         Op::Mtc0 { rt, rd } => r_type(OP_COP0, 4, rt, rd, 0, 0),
         Op::Ei => EI_WORD,
         Op::Di => DI_WORD,
+        Op::Eret => ERET_WORD,
         Op::TrapR { op, rs, rt, code } => {
             (OP_SPECIAL << 26)
                 | ((rs as u32 & 31) << 21)
@@ -2313,6 +2320,7 @@ pub fn disasm(op: &Op, pc: u64) -> String {
         Op::Mtc0 { rt, rd } => format!("mtc0 {}, ${rd}", rn(rt)),
         Op::Ei => "ei".into(),
         Op::Di => "di".into(),
+        Op::Eret => "eret".into(),
         Op::TrapR {
             op,
             rs,

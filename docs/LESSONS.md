@@ -14,29 +14,26 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Mutation-test your tests:** a differential test that never fails proves nothing. `broken_lifter_is_detected` (toy) and a manual runtime-header mutation confirmed the harness catches bugs. Edge values (0) can mask bugs in some cases — assert "many" mismatches, not "all".
 - **scan-injection false positives (known, benign):** our own README/CLAUDE.md (MCP setup text, `.mcp.json`, "Claude"), rustdoc `display:none` style blocks in crate READMEs, `curl | sh` installer lines. Medium = review, High = read carefully; never auto-act either way.
 - **regex perf (scan crate):** Unicode `\b` can make the lazy DFA bail on non-ASCII → use `(?-u:\b)`; case-insensitive alternations of long literals are ~50x slower → wrap them in `(?-i:...)`; per-match column computation must be cached per line (O(n²) otherwise).
-- **Hidden-char traps** (D58): decoded `'\u{FEFF}'` yields a real hidden char; write `\u{200B}`, never the raw char.
 - **Hostile-binary DoS is the main MCP risk**, not injection: every per-call loop/allocation must be bounded by input-independent limits (see DECISIONS D12). Allocation failure aborts the whole process — `spawn_blocking` cannot contain it.
 - **Child processes need timeouts:** `Command::output()` waits forever; use `difftest::cc::output_with_timeout` (captures to temp files, kills on timeout). Killing the clang driver may leave `cc1` running (unverified).
 - **Cloud session proxy:** pushing tags (`git push origin vX`) and GitHub API writes (`git/refs`, releases) are refused; only branch pushes work. A maintainer creates tags/releases in the GitHub UI; `release.yml` also runs on `release: published`.
 - **Run `cargo fmt --all` after every scripted edit**; `rustup update stable` THEN `cargo +stable clippy --workspace
-  --all-targets -- -D warnings` (an old local stable missed `chunks_exact` → `as_chunks`, PR #73). Merge only on exit 0.
+  --all-targets -- -D warnings` (old stable missed `as_chunks`, PR #73). Chain gates with `&&` before push; merge on exit 0.
 - **`arch-mips::fuzz` only branches forward** (2026-12-14, D83): random programs never loop, so back edges were only
   covered by hand-written tests. Loop-specific code (clock checks) needs its own generator (`tests/clock.rs`).
 - **A test that compares whole register files breaks when the register file grows:** new pseudo-registers (`clk`)
   must be added to the "only pc/npc differ" exemption lists in `tests/mmi.rs` / `tests/semantics.rs`.
 - **MIPS fuzz programs must not end with `jr ra`:** after a not-taken `bltzal`/`bgezal`, `ra` points back into the program → infinite loop → all cases skipped. Generators end with `jr t9`/`jr t1`.
-- **IR total semantics pay off:** `udiv/urem` already match R5900 DIVU-by-zero and `sdiv/srem` match MIN/-1; only the DIV-by-zero quotient needs a `select`.
 - **ps2sdk is AFL-2.0 (GPL-incompatible):** use it only as a CI toolchain to build test binaries; never copy its code. RPCS3 = GPL-2.0-only, rev.ng = GPL-2.0 → never copy.
 - **MIPS interpreter fetches from `CodeImage`, not guest RAM:** overlays/self-modifying code need fetch-from-RAM.
 - **`arch-mips` discovery does not use `jal` targets as entries** (ARCH_MIPS §5 says it does): only ELF entry + symbols.
   The native build adds them as resume points (`runtime-ps2/src/native.rs`); stripped ELFs depend on that.
 - **Native ports need resume points:** a function-entry-only dispatcher cannot resume after a `SYSCALL` or at a call's
   return site unless those addresses are entries. Mutation-tested in `runtime-ps2/tests/native.rs`.
-- **Build `pcport_rt` once per test binary (`OnceLock`)**: parallel `cargo build`s raced on macOS CI.
-- **`cargo test` does not produce `staticlib` artifacts.** Tests that link `pcport_rt` run `$CARGO build -p
-  pc-port-port-rt` themselves (same profile); this does not deadlock because cargo releases its lock before running tests.
-  Take the artifact path from `--message-format=json` (`compiler-artifact.filenames`): newer cargo puts test binaries
-  under `target/<profile>/build/...`, so paths derived from `current_exe()` broke in CI (local cargo was older).
+- **Build `pcport_rt` once per test binary (`OnceLock`)**: parallel `cargo build`s raced on macOS CI. Hidden-char
+  traps (D58): write `\u{200B}` in tests, never the raw char.
+- **`cargo test` builds no `staticlib`:** tests run `$CARGO build -p pc-port-port-rt` themselves (no deadlock) and take
+  the path from `--message-format=json` (`compiler-artifact.filenames`), never from `current_exe()` (CI broke).
 - **Code reachable only through computed jumps is never discovered**, so calls inside it add no entries/resume points;
   it runs interpreted (logged as fallback pcs). Plan: feed the fallback log back into discovery (NEXT).
 - **A fallback test must prove control returns to native code**: with `is_entry` stubbed to 0 everything still
@@ -138,23 +135,28 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   `norm.py ADDRESS_LINES` (also in the cargo harness); check such a value by hand with `pc-port disasm`.
 - **PCSX2 master's FPU MUL/RSQRT are plain host float ops** (2026-12-21, `pcsx2/FPU.cpp`): no help for last-bit
   quirks; sparse clone `--filter=blob:none --sparse` + `sparse-checkout set --no-cone /path` fetches one file.
-- **The EE scratchpad is not guest RAM** (D94 agent): syscalls writing to a user pointer must special-case
-  0x7000_0000.. (`devices.scratchpad`) or they corrupt RAM at offset 0.
+- **The EE scratchpad is not guest RAM** (D94): syscalls writing user pointers special-case 0x7000_0000.. (`devices.scratchpad`).
+- **`scan-injection` reads UTF-16 as bytes** (2026-12-22): TyraCraft `CHANGELOG.md` (BOM FF FE) → many false `unicode.control`
+  highs; `iconv -f UTF-16 -t UTF-8` first. Podman container w/o root may lack cargo/7z (rustup; scratch `sevenz-rust`).
+- **Never run the prebuilt ps2autotests `.elf`s** (SCHEDULE 21b, rule 4): only text data (`.expected`, sources) may
+  be used without docker; I ran `efu.elf` once by mistake on 2026-12-22. The suite is built from source in CI.
+- **The EFU is not the `pf` helpers** (D99): even ERCPR/ESQRT were 1 ulp off; the real unit (guard-masked adder, Booth
+  2^15 borrow, SRT divide) is in `arch-vu/src/efu.rs`. EFU series: power is the first mul operand, constant term one
+  slot early, π/4 = 0x3F490FDA (not the published decimal's ...DB). Opcodes 0x7C..0x7E are now valid: tests that
+  used them as "unimplemented" moved to 0x7F/0x77.
+- **Session/agent tooling (2026-12-22):** fresh containers lack rustfmt/clippy (`rustup component add rustfmt clippy`);
+  worktree agents get compound Bash (`&&` chains, heredocs) refused — one command per call; `--profile`'s native
+  split line is printed only without `--json`; zip 9.x needs rustc 1.89 (we pin 4.6.1, `deflate-flate2-zlib-rs`).
 
 ## Don't do this
 - Don't put binary-derived text (symbols, strings) into generated C/IR, not even comments (`*/` breakout, prompt injection).
 - Don't let generated C rely on implementation-defined behaviour (signed right shift, signed overflow, out-of-range signed conversion).
-- Don't mark a function verified without the compiled-C layer.
-- Don't copy GPL-2.0-only code (RPCS3).
+- Don't mark a function verified without the compiled-C layer. Don't copy GPL-2.0-only code (RPCS3).
 
 ## Unverified assumptions (test before relying on them)
-- **R5900 (from the oracle subagent, 2026-12-01):** (MADD/MADDU funct 0x00/0x01 confirmed by the Ghidra EE spec, D65) SYNC.P stype 0x10;
-  DIV/DIVU divide-by-zero results (lo = ±1/-1, hi = rs32); DADDI/DADD/DSUB/LWU/REGIMM traps as in MIPS III; trap instructions compare 64-bit;
-  must-be-zero fields ignored (lenient decode); LWR with a partial word keeps rt[63:32] (PCSX2-observed); EE kernel `Exit` = syscall 4 (runtime-ps2 HLE, from memory of the public ps2sdk list). Verify with a hardware test homebrew before relying on them.
-- **EE threads (D43):** main thread priority 0 (inferred from ps2sdk `InitThread`, which starts a priority-0 thread and
-  then lowers main to 1); whether a running thread that lowers itself to an *equal* priority yields; PollSema/
-  failed calls return -1 (real kernel error codes not checked); initial thread `sp` = stack top & ~15 (the real
-  kernel may reserve a context area). Verify with a hardware test homebrew.
+- **R5900 / EE threads (2026-12-01, D43), from memory:** DIV-by-zero results, MIPS III traps, lenient decode, LWR
+  upper half, `Exit` = syscall 4, thread priorities/yield/error codes, initial `sp` — mostly exercised by the passing
+  ps2autotests `cpu/ee*` and kernel suites (D93–D95); anything those suites do not print is still UNVERIFIED.
 - **Interrupts (D44):** VSync = 4.92M instructions assumes 1 instruction per cycle (real EE IPC is lower, so guest
   frames are "faster" than hardware); `_EnableIntc` return value (1 = changed)
   and GS IMR reset value 0x7F00 from memory. Verify with a hardware test homebrew.
@@ -170,9 +172,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **Hand-computed test expectations are the weakest link:** 4 "failing" tests in one session were wrong expectations
   ("0.75 ulp" was 1.5 ulp) while a property test vs f64 caught the real bugs. Prefer property tests against an
   independent computation; redo the arithmetic before touching code.
-- **TyraCraft prints a log** through FILEIO write on fd 1 (D50): `pc-port run <elf>` shows "LOG: IRX: …", "Path3
-  initialized". Read it first when a run stops — it says what the game was doing.
-- **Chain the gates with `&&` before `git push`** (`;` pushed a commit that failed clippy, 2026-12-08).
+- **TyraCraft prints a log** (FILEIO fd 1, D50: "LOG: IRX: …"): read it first when a run stops.
 - **Branch/delay-slot mutants are caught only by programs that branch over code with side effects**: both "no delay
   slot" and "link = pc + 8" were caught by `arch-vu/tests/branch.rs`, but only because each skipped pair increments a
   distinct vi. Keep one "never runs" pair with a side effect after every branch in such tests.
@@ -189,7 +189,7 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
 - **A subagent's "nothing outside my crate failed" is a claim** (2026-12-08): the XGKICK agent ran the workspace on
   its own base commit, which predated the orchestrator's VIF1 changes; after the cherry-pick a runtime-ps2 test that
   used XGKICK as its "unimplemented" fixture failed. Re-run the workspace after every cherry-pick. When an op gets
-  implemented, grep all tests for its raw words (e.g. `special2(0x6C` / `0x0EFC`) — ESIN 0x7C is the new fixture.
+  implemented, grep all tests for its raw words (e.g. `special2(0x6C` / `0x0EFC`) — 0x7F is the new fixture (D99).
 - **VIF1/UNPACK (D63) from memory, UNVERIFIED:** INTC cause 5 for VIF1, FIFO at 0x1000_5000, STAT bit numbers (MRK 6,
   VIS 10, INT 11, ER1 13), V2 → xyxy / V3 w = 0, fill writes = ROW, mode not applied to fill writes, GIF_MODE M3R.
 - **Vulkan in the session (2026-12-11):** `apt-get update && apt-get install -y mesa-vulkan-drivers vulkan-tools
@@ -269,31 +269,31 @@ Add entries immediately when you hit them. Keep ≤ 300 lines; compress/delete o
   1/(1 + 4·lobe) ≈ 4× at sharpness 0 → bound per sharpness, not a flat ±2. Random 8-bit noise has neighbours with
   exactly equal luma, where EASU's direction analysis divides rounding noise: CPU and GPU may pick different
   directions (diffs up to ~50 in small clusters) — test noise by "few bytes over the bound", edges/gradients exactly.
-- **lavapipe hides memory-type mistakes** (D82): one memory type has every flag there. On discrete GPUs a
-  HOST_VISIBLE buffer is system RAM (shader atomics over PCIe, 380 ms/frame) and CPU writes into mapped BAR memory
-  crashed the NVIDIA driver. Keep shader buffers DEVICE_LOCAL and unmapped; stage through host memory.
-- **Replaying recorded GS ops needs the VRAM from before the ops** (D82): the record-only GS already applied the
-  chunk's transfers to its own VRAM; replaying on top of that lets early draws see later uploads.
-- `cargo test <filter>` filters per test binary; a full debug `cargo test --workspace` + cold `+stable clippy` takes
-  ~50 min in the container — iterate with `--bin pc-port -- settings::` / `--test <name>`.
-- **Diverge (D85):** a survivor mutant (comparing `clk_limit` too) passed the fake-native tests because only a
-  device write that makes an interrupt due lowers `clk_limit` (GIF DMA program in `diverge_lib.rs` caught it). A
-  `jal` callee runs inside its caller's native run, so a divergence reports the *caller's* entry; handlers passed in
-  registers are not lifted (`known = {}`) and run interpreted. A new MCP tool must also be added to the tool list in
-  `crates/cli/tests/mcp_stdio.rs`. Corrupted-C tests match printed constants (`UINT64_C(0x7)`): codegen changes break them loudly.
-- **`dlopen` of the same path returns the same mapping** (D85 review): C globals in a loaded library (the native
-  host pointer) are shared by every `NativeLib` of that file, even after the file was replaced. Serialize native
-  runs or keep per-run state out of C globals. A 4-thread test aborted 3/3 without the lock.
+- **lavapipe hides memory-type mistakes** (D82): keep shader buffers DEVICE_LOCAL + unmapped, stage through host
+  memory (HOST_VISIBLE atomics over PCIe = 380 ms/frame; mapped BAR writes crashed NVIDIA). GS replay needs the VRAM
+  from before the chunk's ops.
+- **Commands for the owner: run them here first.** `probe` caps `--max-steps` at 5e9 and `--max-seconds` at 600,
+  `run --frame-at` wants `vsync:path`; three wrong commands in a row cost the owner a round trip each.
+- **IOP RAM ownership (D104):** it lives in `HleIop.ram` except inside `with_cpu`; HLE code inside a session must
+  use the CPU accessors (`self.read8` sees an empty RAM there). A library call that switches the thread out must set
+  the return value before switching. IRX export tables end at a NULL pointer.
+- **TyraCraft reference frames change with kernel answers** (D115): compare frames of the same build only.
+- **Profiling here:** `perf_event_open` is blocked; A/B runs in alternation (timing drifts ±10 %) and knock-out
+  experiments beat a SIGPROF sampler. VU1 work is branch-misprediction bound. After a PC restart a resumed agent and
+  a second instance can share one worktree — resume one agent only.
+- **SIO2 drivers** address cards as port 2/3 in `regdata` (physical port = `port & 1`, the 0x81 byte selects the
+  card), use 0x24-word DMA blocks per sub-transfer and test `stat6c & 0xF000 == 0x1000` for "device answered".
+- **Worktree agents start from `main`, not from the work branch:** cherry-pick their commits (CREDITS.md conflicts are
+  the usual ones); in worktrees heredocs/`$(…)` Bash commands are refused — agents use script files.
+- **`SetSyscall` targets can be kernel RAM** (D100): only handlers inside the loaded image may run.
+- **Diverge (D85):** only a device write that makes an interrupt due lowers `clk_limit`; a `jal` callee runs inside its
+  caller's native run (divergence reports the caller's entry). New MCP tools must be listed in `tests/mcp_stdio.rs`.
+- **`dlopen` of the same path returns the same mapping** (D85): C globals of a loaded library are shared by every
+  `NativeLib` of that file — serialize native runs or keep per-run state out of C globals.
 - **Probe/debug tools (D90):** `pc_histogram_from`/`fpu_watch_from`/`frame_at` are guest **VSync** numbers, and pc
   sampling starts at the first chunk boundary after that VSync: a program shorter than one chunk (¼ VSync) gives no
   samples. Peeks exist only at frame targets and the end (use the last entry). A raw JSON-RPC test client must stash
   responses of other ids (two calls behind the shared gate finish in any order; dropping them hung a test run).
-- **rmcp 3.12:** `#[tool_router]` and `#[prompt_router]` need separate `impl` blocks (+ a `prompt_router` field);
-  a tool can take `context: RequestContext<RoleServer>` and await `context.ct.cancelled_owned()` for client cancels.
-- **A panic unwinding out of an `extern "C"` callback aborts the process** (D85 L4): catch it in the trampoline,
-  make the C code stop (`limit = 0`), resume the panic after the C call returns. Test aborted with SIGABRT without it.
-- **Timed IOP answers delay data + RPC_END together** (D92, `HleIop::delayed`, due clock in `next_event` → free idle
-  skip). Check packet words against the IOP handler too (cdvdstm READ count = word 1; agent tests shared the slip).
 - **CDVD search packets are told apart by their send size** (D91): libcdvd's EE `SearchFilePkt` is 0x124 bytes (path at
   +32), newer clients 0x128/0x12c (path at +36, layer at 0x128) — the HLE needs the call's send_size, not only the
   buffer address. cdvdman compares file names on 12 bytes (`;1` needed for short names, `LONGNAME.DATX` finds

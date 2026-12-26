@@ -61,6 +61,10 @@ struct App<'a> {
     window: Option<Window>,
     /// The frame shown last (re-presented after resizes and exposes).
     last: Option<(Vec<u8>, u32, u32)>,
+    /// With the GS thread (D110): the frame requested at the end of the
+    /// previous chunk, shown after the next chunk ran, so the GS finishes
+    /// drawing it while the EE already emulates the next one.
+    pending_frame: Option<pc_port_runtime_ps2::devices::FrameTicket>,
     finished: bool,
     error: Option<anyhow::Error>,
 }
@@ -91,7 +95,27 @@ impl App<'_> {
     /// Takes the frame on screen from the session (black when none).
     /// Takes the session's frame; returns whether the picture changed.
     fn grab_frame(&mut self) -> bool {
-        let new = match self.session.frame() {
+        self.pending_frame = None;
+        self.show(self.session.frame())
+    }
+
+    /// [`App::grab_frame`] after a run chunk. With the GS thread (D110) the
+    /// frame is requested now and shown one chunk later (`last`: the run
+    /// ended, show the newest frame at once); every frame is still the one
+    /// the single-threaded run shows at that chunk end.
+    fn grab_frame_after_chunk(&mut self, last: bool) -> bool {
+        if !self.session.gs_thread() || last {
+            return self.grab_frame();
+        }
+        let t = self.session.request_frame();
+        match self.pending_frame.replace(t) {
+            Some(prev) => self.show(prev.wait()),
+            None => false,
+        }
+    }
+
+    fn show(&mut self, f: Option<pc_port_gpu_ps2::Frame>) -> bool {
+        let new = match f {
             Some(f) => (f.rgba, f.width, f.height),
             None => (vec![0; (WIDTH * HEIGHT * 4) as usize], WIDTH, HEIGHT),
         };
@@ -111,7 +135,8 @@ impl App<'_> {
             Action::None => return was_open,
             Action::Opened => self.held.clear(),
             Action::Applied(s) => {
-                let msg = self.apply(s).err();
+                // Start-only rows (D98) are saved on close; say so.
+                let msg = self.apply(s).err().or_else(|| self.overlay.restart_note());
                 self.overlay.set_message(msg);
                 self.grab_frame();
             }
@@ -297,7 +322,7 @@ impl ApplicationHandler for App<'_> {
                 f(&samples);
             }
         }
-        let changed = self.grab_frame();
+        let changed = self.grab_frame_after_chunk(end.is_some());
         if let Some(r) = self.fps.tick(Instant::now(), changed) {
             let t = r.text();
             eprintln!("{t}");
@@ -438,6 +463,7 @@ pub fn run_windowed<'a>(
         presenter: None,
         window: None,
         last: None,
+        pending_frame: None,
         finished: false,
         error: None,
     };

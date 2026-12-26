@@ -442,6 +442,9 @@ impl HostFiles {
 
     pub fn open(&mut self, name: &[u8], mode: u32) -> i32 {
         let result = self.try_open(name, mode).unwrap_or_else(|e| -e);
+        if crate::iop::trace_enabled() {
+            eprintln!("[iop] fileio open mode {mode:#x} -> {result}");
+        }
         if self.opens.len() < MAX_OPEN_LOG {
             self.opens.push(FileOpen {
                 name: name.to_vec(),
@@ -452,11 +455,16 @@ impl HostFiles {
     }
 
     fn try_open(&mut self, name: &[u8], mode: u32) -> Result<i32, i32> {
-        let access = mode & 3;
+        let (dev, comps) = parse(name)?;
+        // The read-only disc device ignores the access bits: programs open
+        // `cdrom0:` files with mode 0 (D108).
+        let access = match mode & 3 {
+            0 if dev == Dev::Cd => FIO_O_RDONLY,
+            a => a,
+        };
         if access == 0 || mode & !FIO_O_KNOWN != 0 {
             return Err(EINVAL);
         }
-        let (dev, comps) = parse(name)?;
         let changes = access != FIO_O_RDONLY || mode & (FIO_O_CREAT | FIO_O_TRUNC) != 0;
         let file = if dev == Dev::Cd && self.cd.is_some() {
             if changes {
@@ -1506,6 +1514,10 @@ mod tests {
         let fd = h.open(b"cdrom0:\\GAME\\BIG.BIN;1", 1);
         assert_eq!(fd, FD_BASE);
         assert_eq!(h.read(fd, 10).unwrap(), &pat[..10]);
+        // Mode 0 opens the read-only disc device for reading (D108).
+        let fd0 = h.open(b"cdrom0:\\GAME\\BIG.BIN;1", 0);
+        assert_eq!(h.read(fd0, 4).unwrap(), &pat[..4]);
+        assert_eq!(h.close(fd0), 0);
         // Crosses the sector boundary at 2048.
         assert_eq!(h.lseek(fd, 2040, 0), 2040);
         assert_eq!(h.read(fd, 20).unwrap(), &pat[2040..2060]);
@@ -1524,7 +1536,7 @@ mod tests {
         assert_eq!(h.close(fd), 0);
         assert_eq!(h.close(fd), -EBADF);
         assert_eq!(h.read(fd, 1), Err(EBADF));
-        assert_eq!(h.opens.len(), 1);
+        assert_eq!(h.opens.len(), 2);
     }
 
     #[test]

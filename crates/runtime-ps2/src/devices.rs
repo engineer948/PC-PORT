@@ -17,6 +17,7 @@
 use pc_port_arch_mips::interp::Bus;
 use std::collections::HashMap;
 
+mod ipu_bus;
 mod spr;
 
 pub const SCRATCHPAD: u32 = 0x7000_0000;
@@ -92,6 +93,9 @@ pub const VU1_DATA: u32 = 0x1100_C000;
 const VU0_SIZE: u32 = 4 * 1024;
 const VU1_SIZE: u32 = 16 * 1024;
 
+/// A frame requested at a GS queue position ([`Devices::request_frame`]).
+pub type FrameTicket = pc_port_gpu_ps2::pipe::Ticket<Option<pc_port_gpu_ps2::Frame>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Devices {
     pub scratchpad: Vec<u8>,
@@ -102,8 +106,12 @@ pub struct Devices {
     pub dma_qwords: [u64; 10],
     /// Completed DMA transfers per channel.
     pub dma_transfers: [u64; 10],
-    /// The GS (software renderer) fed by GIF DMA.
-    pub gs: pc_port_gpu_ps2::Gs,
+    /// The GS (software renderer) fed by GIF DMA, optionally on its own
+    /// thread (D110); read it through `gs.lock()` (a sync point).
+    pub gs: pc_port_gpu_ps2::pipe::GsPipe,
+    /// The guest-visible GS answers of the GIF stream (SIGNAL / FINISH
+    /// events, SIGLBLID), computed here without waiting for the GS (D110).
+    pub gif_front: pc_port_gpu_ps2::front::GifFront,
     /// GS SIGNAL/FINISH events not yet seen by the INTC (CSR bit layout).
     pub gs_irq: u64,
     /// DMA channels that completed since the run loop last looked (bit n =
@@ -134,6 +142,8 @@ pub struct Devices {
     /// Route DMA/VIF1/VU1/GS transfers through the frozen pre-speed-up
     /// paths (test oracle, see [`Devices::reference_paths`]).
     reference: bool,
+    /// The IPU with DMA channels 3/4 (D125).
+    pub ipu: crate::ipu::Ipu,
 }
 
 impl Default for Devices {
@@ -144,7 +154,8 @@ impl Default for Devices {
             gif_log: Vec::new(),
             dma_qwords: [0; 10],
             dma_transfers: [0; 10],
-            gs: pc_port_gpu_ps2::Gs::default(),
+            gs: Default::default(),
+            gif_front: Default::default(),
             gs_irq: 0,
             dma_irq: 0,
             vu0: pc_port_arch_vu::Vu::new(pc_port_arch_vu::VuKind::Vu0),
@@ -158,6 +169,7 @@ impl Default for Devices {
             clock: 0,
             profile: None,
             reference: false,
+            ipu: Default::default(),
         }
     }
 }
@@ -202,7 +214,7 @@ impl Devices {
         self.reference = on;
         self.vif1.set_reference(on);
         self.vif0.set_reference(on);
-        self.gs.set_reference(on);
+        self.gs.lock().set_reference(on);
     }
 
     /// Starts a profile section (`None` and one branch when profiling is off).
@@ -218,12 +230,20 @@ impl Devices {
     }
 
     /// Moves the GS renderer's draw / transfer times into the profile and
-    /// out of the section being timed.
-    fn prof_gs(&mut self) {
+    /// out of the section being timed. With the GS thread (D110) the times
+    /// stay in the `Gs` (parallel work, added by the report).
+    pub(crate) fn prof_gs(&mut self) {
         use crate::profile::Cat;
-        if let (Some(p), Some(t)) = (self.profile.as_mut(), self.gs.take_timing()) {
+        if self.gs.is_threaded() {
+            return;
+        }
+        let t = self.gs.lock().take_timing();
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), t) {
             p.credit(Cat::GsDraw, t.draw, t.draws);
             p.credit(Cat::GsTransfer, t.xfer, t.xfers);
+            // Replays run at chunk ends, outside any section (D82).
+            p.gs_vulkan.time += t.replay;
+            p.gs_vulkan.calls += t.replays;
         }
     }
 
@@ -389,6 +409,7 @@ impl Devices {
         if qs.is_empty() {
             return;
         }
+        self.gif_front.feed(qs);
         self.gs.gif_qwords(qs);
         if self.profile.is_some() {
             self.prof_gs();
@@ -471,6 +492,7 @@ impl Devices {
     /// One qword into the GIF (PATH3 from channel 2, PATH2 from VIF1);
     /// reference path.
     fn gif(&mut self, q: [u8; 16]) {
+        self.gif_front.feed(std::slice::from_ref(&q));
         self.gs.gif_qword(&q);
         if self.profile.is_some() {
             self.prof_gs();
@@ -564,7 +586,7 @@ impl Devices {
 
     /// Moves GS SIGNAL/FINISH events into CSR and the pending INTC set.
     fn gs_events(&mut self) {
-        let ev = self.gs.take_events();
+        let ev = self.gif_front.take_events();
         if ev != 0 {
             let csr = self.reg(GS_CSR, 8);
             self.set_reg(GS_CSR, 8, csr | ev);
@@ -719,8 +741,25 @@ impl Devices {
 
     /// The frame currently shown (from PMODE / DISPFB / DISPLAY), if any, at
     /// the GS internal resolution (D79).
+    /// Waits for the GS thread (D110 sync point).
     pub fn frame(&self) -> Option<pc_port_gpu_ps2::Frame> {
-        self.gs.snapshot_scaled(
+        let (pmode, dispfb, display) = self.display_regs();
+        self.gs.lock().snapshot_scaled(pmode, dispfb, display)
+    }
+
+    /// [`Devices::frame`] taken at the current GS queue position without
+    /// waiting (D110): the display registers are read now, the GS state is
+    /// the one after everything submitted so far, the picture comes from the
+    /// GS thread when it gets there. Byte-identical to `frame()` now.
+    pub fn request_frame(&mut self) -> FrameTicket {
+        let (pmode, dispfb, display) = self.display_regs();
+        self.gs
+            .request(move |gs| gs.snapshot_scaled(pmode, dispfb, display))
+    }
+
+    /// PMODE, DISPFB1/2, DISPLAY1/2.
+    fn display_regs(&self) -> (u64, [u64; 2], [u64; 2]) {
+        (
             self.reg(GS_PMODE, 8),
             [self.reg(GS_DISPFB1, 8), self.reg(GS_DISPFB2, 8)],
             [self.reg(GS_DISPLAY1, 8), self.reg(GS_DISPLAY2, 8)],
@@ -729,7 +768,7 @@ impl Devices {
 }
 
 impl Bus for Devices {
-    fn read(&mut self, _mem: &mut [u8], addr: u32, n: u32) -> Option<u64> {
+    fn read(&mut self, mem: &mut [u8], addr: u32, n: u32) -> Option<u64> {
         if (SCRATCHPAD..SCRATCHPAD + SCRATCHPAD_SIZE).contains(&addr) {
             let o = (addr - SCRATCHPAD) as usize;
             return Some((0..n as usize).fold(0, |v, i| {
@@ -743,6 +782,9 @@ impl Bus for Devices {
         if (VIF0_FIFO..VIF0_FIFO + 16).contains(&a) || (VIF1_FIFO..VIF1_FIFO + 16).contains(&a) {
             return Some(0);
         }
+        if let Some(v) = self.ipu_read(mem, a, n) {
+            return Some(v);
+        }
         if a & !3 == GIF_STAT {
             let v = (self.reg(GIF_MODE, 4) as u32 & 1) | (self.vif1.mask_path3 as u32) << 1;
             return Some((v as u64 >> (8 * (a & 3))) & (u64::MAX >> (64 - 8 * n.min(8))));
@@ -754,7 +796,7 @@ impl Bus for Devices {
         }
         if (GS_SIGLBLID..GS_SIGLBLID + 8).contains(&a) {
             let sh = 8 * (a - GS_SIGLBLID);
-            return Some(self.gs.siglblid >> sh & (u64::MAX >> (64 - 8 * n.min(8))));
+            return Some(self.gif_front.siglblid >> sh & (u64::MAX >> (64 - 8 * n.min(8))));
         }
         Some(self.reg(a, n))
     }
@@ -784,6 +826,9 @@ impl Bus for Devices {
                 return true;
             }
         }
+        if self.ipu_write(mem, a, n, v) {
+            return true;
+        }
         if let Some((t, r)) = crate::timers::decode(a) {
             self.timers.write(t, r, v as u32, self.clock);
             self.irq_causes |= std::mem::take(&mut self.timers.irq);
@@ -809,7 +854,7 @@ impl Bus for Devices {
             }
             GS_SIGLBLID => {
                 let m = u64::MAX >> (64 - 8 * n.min(8));
-                self.gs.siglblid = (self.gs.siglblid & !m) | (v & m);
+                self.gif_front.siglblid = (self.gif_front.siglblid & !m) | (v & m);
             }
             I_MASK => {
                 let old = self.reg(a, 4) as u32;
@@ -916,7 +961,7 @@ mod tests {
         d.write(&mut mem, gif + 0x10, 4, 0x400);
         d.write(&mut mem, gif + 0x20, 4, 7);
         d.write(&mut mem, gif, 4, 0x101);
-        assert_eq!(d.gs.prims_drawn, 1);
+        assert_eq!(d.gs.lock().prims_drawn, 1);
         d.write(&mut mem, GS_PMODE, 8, 1);
         d.write(&mut mem, GS_DISPFB1, 8, 1 << 9); // FBW 1
         d.write(&mut mem, GS_DISPLAY1, 8, 63u64 << 32 | 31u64 << 44); // 64 × 32

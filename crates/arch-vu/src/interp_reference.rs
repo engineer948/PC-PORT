@@ -6,12 +6,12 @@
 //! tests (`tests/fast_vs_reference.rs`, runtime-ps2 `tests/vsync_bench.rs`)
 //! check it. Do not optimise this file.
 
-use super::{rnext, Effect, Stop, Vu, VuKind, ONE};
+use super::{rnext, Effect, Stop, Vu, VuKind};
+use crate::efu;
 use crate::isa::{
     self, arith, arith_code, arith_forms, Cond, Efu, FlagOp, Lower, Rop, UnOp, Upper, VuArith,
     VuDiv, VuSrc, DEST_XYZ,
 };
-use pc_port_ir::ps2float as pf;
 use pc_port_ir::ps2vu::{self as vu, Vec4};
 
 /// Reference copy of the D95 pipeline timing (kept separate from the fast
@@ -77,8 +77,12 @@ fn vf_reads_ref(u: &Upper, l: Option<&Lower>) -> Vec<(u8, usize)> {
         }
         Some(&Lower::Efu { op, fs, fsf }) => match op {
             Efu::Esum => out.extend((0..4).map(|k| (fs, k))),
-            Efu::Ercpr | Efu::Esqrt | Efu::Ersqrt => out.push((fs, fsf as usize & 3)),
-            _ => out.extend((0..3).map(|k| (fs, k))),
+            Efu::Esadd | Efu::Ersadd | Efu::Eleng | Efu::Erleng => {
+                out.extend((0..3).map(|k| (fs, k)))
+            }
+            Efu::Eatanxy => out.extend([(fs, 0), (fs, 1)]),
+            Efu::Eatanxz => out.extend([(fs, 0), (fs, 2)]),
+            _ => out.push((fs, fsf as usize & 3)),
         },
         Some(&Lower::R {
             op: Rop::Rinit | Rop::Rxor,
@@ -471,22 +475,7 @@ impl Vu {
                 self.status = vu::status_div(self.status, invalid, div0);
             }
             Lower::WaitQ | Lower::WaitP => {}
-            Lower::Efu { op, fs, fsf } => {
-                let v = self.vf(fs);
-                let sq = |x: u32| pf::mul(x, x);
-                let len2 = || pf::add(pf::add(sq(v[0]), sq(v[1])), sq(v[2]));
-                let x = v[fsf as usize & 3];
-                self.p = match op {
-                    Efu::Esadd => len2(),
-                    Efu::Ersadd => pf::div(ONE, len2()),
-                    Efu::Eleng => pf::sqrt(len2()),
-                    Efu::Erleng => pf::rsqrt(ONE, len2()),
-                    Efu::Esum => pf::add(pf::add(pf::add(v[0], v[1]), v[2]), v[3]),
-                    Efu::Ercpr => pf::div(ONE, x),
-                    Efu::Esqrt => pf::sqrt(x),
-                    Efu::Ersqrt => pf::rsqrt(ONE, x),
-                };
-            }
+            Lower::Efu { op, fs, fsf } => self.p = efu::eval(op, self.vf(fs), fsf),
             Lower::Mfp { dest, ft } => {
                 let r = vu::merge(self.vf(ft), [self.p; 4], dest);
                 self.set_vf(ft, r);

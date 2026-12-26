@@ -475,6 +475,32 @@ impl CdImage {
     }
 
     /// Reads a whole file (`size` capped by `max`).
+    /// `argv[0]` the boot ROM passes to the disc's program (D108): the
+    /// `BOOT2` value of the root `SYSTEM.CNF` (`cdrom0:\\NAME;1`), trimmed.
+    /// `None` without a readable `SYSTEM.CNF`, a `BOOT2` line, or when the value
+    /// is not plain text starting with `cdrom0:`.
+    pub fn boot_argv0(&self) -> Option<Vec<u8>> {
+        let e = self
+            .lookup(&[b"SYSTEM.CNF;1"])
+            .ok()
+            .flatten()
+            .or_else(|| self.lookup(&[b"SYSTEM.CNF"]).ok().flatten())
+            .filter(|e| !e.is_dir)?;
+        let text = self.read_file(&e, 64 << 10).ok()?;
+        let line = text.split(|&b| b == b'\n').find_map(|l| {
+            let eq = l.iter().position(|&b| b == b'=')?;
+            l[..eq]
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"BOOT2")
+                .then(|| l[eq + 1..].trim_ascii())
+        })?;
+        let ok = line.len() > 7
+            && line.len() <= 200
+            && line[..7].eq_ignore_ascii_case(b"cdrom0:")
+            && line.iter().all(|&b| b.is_ascii_graphic() || b == b' ');
+        ok.then(|| line.to_vec())
+    }
+
     pub fn read_file(&self, e: &DirEntry, max: u32) -> Result<Vec<u8>, IsoError> {
         if e.is_dir {
             return Err(fmt_err("is a directory"));
@@ -754,6 +780,30 @@ pub fn build_dual(layer0: &[(&str, &[u8])], layer1: &[(&str, &[u8])]) -> Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boot_argv0_is_the_boot2_value() {
+        let open = |files: &[(&str, &[u8])]| {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("d.iso");
+            std::fs::write(&p, build(files)).unwrap();
+            (d, CdImage::open(&p).unwrap())
+        };
+        let (_d, cd) = open(&[(
+            "SYSTEM.CNF",
+            b"BOOT2 = cdrom0:\\SLUS_123.45;1 \r\nVER = 1.00\r\n",
+        )]);
+        assert_eq!(
+            cd.boot_argv0().as_deref(),
+            Some(&b"cdrom0:\\SLUS_123.45;1"[..])
+        );
+        let (_d, cd) = open(&[("SYSTEM.CNF", b"BOOT = cdrom:\\SLUS_000.01;1\n")]);
+        assert_eq!(cd.boot_argv0(), None, "PS1 disc");
+        let (_d, cd) = open(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\\x1b[2J;1\n")]);
+        assert_eq!(cd.boot_argv0(), None, "control bytes");
+        let (_d, cd) = open(&[("A.TXT", b"x")]);
+        assert_eq!(cd.boot_argv0(), None);
+    }
+
     use super::*;
     use std::io::Write;
 
